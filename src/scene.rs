@@ -1,13 +1,88 @@
 //! The plate: models, supports, drain holes, and the edits the prepare view applies.
 
+use crate::bvh::Bvh;
 use crate::mesh::{BooleanOp, Mesh, face_normal, load_mesh, mesh_boolean};
 use crate::slice::{Drain, Hollow, Solid};
-use crate::supports::{self, Support, SupportStyle};
+use crate::supports::{self, Support, SupportStyle, TipSize};
 use anyhow::Result;
-use glam::{EulerRot, Mat4, Quat, Vec3};
+use glam::{EulerRot, Mat3, Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static MESH_REV: AtomicU64 = AtomicU64::new(1);
+
+/// A revision number no other mesh has had, so caches keyed on it can
+/// never mistake one mesh for another, even across undo.
+pub fn next_mesh_rev() -> u64 {
+    MESH_REV.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Faces whose normal points up more than this are tops: a tip from below
+/// cannot reach them.
+pub const UP_FACING: f32 = 0.35;
+
+/// What happened when a tip was placed by hand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddTip {
+    Added(u64),
+    /// The surface there faces up.
+    FacesUp,
+    /// No model surface near the point.
+    Missed,
+}
+
+struct Shape {
+    key: u64,
+    mesh: Arc<Mesh>,
+    bvh: Arc<Bvh>,
+    topo: Option<Arc<supports::detect::Topology>>,
+}
+
+/// A model's support forest, routed and meshed.
+pub struct Routed {
+    pub key: u64,
+    pub forest: supports::Forest,
+    pub parts: supports::SupportParts,
+    pub raft: Option<Mesh>,
+}
+
+#[derive(Default)]
+struct Caches {
+    shapes: HashMap<u64, Shape>,
+    routes: HashMap<u64, Arc<Routed>>,
+}
+
+fn shape_key(obj: &Object) -> u64 {
+    let mut h = supports::Fnv::new();
+    h.u64(obj.id);
+    h.u64(obj.mesh_rev);
+    h.vec3(obj.position);
+    h.vec3(obj.rotation_deg);
+    h.vec3(obj.scale);
+    h.finish()
+}
+
+/// Model coordinates to plate coordinates, for a point and a normal.
+pub fn to_world(mat: Mat4, p: Vec3, n: Vec3) -> (Vec3, Vec3) {
+    let normal_mat = Mat3::from_mat4(mat).inverse().transpose();
+    (
+        mat.transform_point3(p),
+        (normal_mat * n).normalize_or(-Vec3::Z),
+    )
+}
+
+/// Plate coordinates to model coordinates, for a point and a normal.
+pub fn to_local(mat: Mat4, p: Vec3, n: Vec3) -> (Vec3, Vec3) {
+    let inv = mat.inverse();
+    (
+        inv.transform_point3(p),
+        (Mat3::from_mat4(mat).transpose() * n).normalize_or(-Vec3::Z),
+    )
+}
 
 /// Support and raft settings that belong to one model. Changing them does
 /// not reshape the supports on any other model.
@@ -193,6 +268,9 @@ pub struct Document {
     pub changed: u64,
     /// Bumped for supports, meshes, and raft settings. A plain move does not.
     pub structure: u64,
+    /// Size of the next tip placed by hand.
+    pub tip_size: TipSize,
+    cache: RefCell<Caches>,
 }
 
 impl Document {
@@ -224,12 +302,18 @@ impl Document {
             redo: Vec::new(),
             changed: 1,
             structure: 1,
+            tip_size: TipSize::Normal,
+            cache: RefCell::new(Caches::default()),
         }
     }
 
     pub fn touch(&mut self) {
         self.changed = self.changed.wrapping_add(1);
         self.structure = self.structure.wrapping_add(1);
+        let live: HashSet<u64> = self.objects.iter().map(|o| o.id).collect();
+        let mut cache = self.cache.borrow_mut();
+        cache.shapes.retain(|id, _| live.contains(id));
+        cache.routes.retain(|id, _| live.contains(id));
     }
 
     /// A move, rotate, or scale. The sculpt's vertex buffer can stay put.
@@ -335,7 +419,7 @@ impl Document {
             bottom_cap_mm: 1.5,
             top_cap_mm: 1.5,
             support,
-            mesh_rev: 1,
+            mesh_rev: next_mesh_rev(),
             bounds_min: [0.0; 3],
             bounds_max: [0.0; 3],
         });
@@ -393,7 +477,7 @@ impl Document {
         let mut next = 1u64;
         for obj in &mut objects {
             cache_bounds(obj);
-            obj.mesh_rev = obj.mesh_rev.max(1);
+            obj.mesh_rev = next_mesh_rev();
             next = next.max(obj.id.saturating_add(1));
         }
         for support in &supports {
@@ -402,8 +486,24 @@ impl Document {
         for drain in &drains {
             next = next.max(drain.id.saturating_add(1));
         }
+        // Plates saved before 1.0 kept tips in plate coordinates.
+        let mut converted = Vec::with_capacity(supports.len());
+        for mut support in supports {
+            if !support.local {
+                let Some(obj) = objects.iter().find(|o| o.id == support.object_id) else {
+                    continue;
+                };
+                let (p, n) = to_local(Self::matrix(obj), support.point(), support.normal());
+                support.x = p.x;
+                support.y = p.y;
+                support.z_top = p.z;
+                support.normal = n.to_array();
+                support.local = true;
+            }
+            converted.push(support);
+        }
         self.objects = objects;
-        self.supports = supports;
+        self.supports = converted;
         self.drains = drains;
         self.selection = if self.objects.len() == 1 {
             Selection::Object(self.objects[0].id)
@@ -773,10 +873,11 @@ impl Document {
         for mut tip in tips {
             tip.id = self.alloc();
             tip.object_id = to;
-            tip.x += delta.x;
-            tip.y += delta.y;
-            tip.z_top += delta.z;
-            tip.z_base = (tip.z_base + delta.z).max(0.0);
+            if !tip.local {
+                tip.x += delta.x;
+                tip.y += delta.y;
+                tip.z_top += delta.z;
+            }
             self.supports.push(tip);
         }
         let holes: Vec<DrainHole> = {
@@ -798,12 +899,12 @@ impl Document {
     }
 
     fn shift_attachments(&mut self, id: u64, delta: Vec3, holes: &[u64]) {
+        // Tips in model coordinates ride along with the model.
         for support in &mut self.supports {
-            if support.object_id == id {
+            if support.object_id == id && !support.local {
                 support.x += delta.x;
                 support.y += delta.y;
                 support.z_top += delta.z;
-                support.z_base = (support.z_base + delta.z).max(0.0);
             }
         }
         for drain in &mut self.drains {
@@ -926,7 +1027,7 @@ impl Document {
             lower.position = Vec3::ZERO;
             lower.rotation_deg = Vec3::ZERO;
             lower.scale = Vec3::ONE;
-            lower.mesh_rev = lower.mesh_rev.wrapping_add(1);
+            lower.mesh_rev = next_mesh_rev();
             if !lower.name.ends_with(" lower") {
                 lower.name = format!("{} lower", lower.name);
             }
@@ -938,7 +1039,7 @@ impl Document {
         upper.position = Vec3::ZERO;
         upper.rotation_deg = Vec3::ZERO;
         upper.scale = Vec3::ONE;
-        upper.mesh_rev = 1;
+        upper.mesh_rev = next_mesh_rev();
         upper.assembly = 0;
         upper.name = format!("{} upper", obj.name);
         cache_bounds(&mut upper);
@@ -1048,7 +1149,7 @@ impl Document {
     pub fn flip_normals(&mut self, id: u64) {
         if let Some(obj) = self.object_mut(id) {
             obj.mesh.flip_winding();
-            obj.mesh_rev = obj.mesh_rev.wrapping_add(1);
+            obj.mesh_rev = next_mesh_rev();
         }
         self.touch();
     }
@@ -1081,7 +1182,7 @@ impl Document {
     pub fn repair(&mut self, id: u64) {
         if let Some(obj) = self.object_mut(id) {
             obj.mesh.repair();
-            obj.mesh_rev = obj.mesh_rev.wrapping_add(1);
+            obj.mesh_rev = next_mesh_rev();
             cache_bounds(obj);
         }
         self.touch();
@@ -1269,50 +1370,71 @@ impl Document {
         })
     }
 
-    /// Grow supports on the selected model only. Returns false when nothing
-    /// is selected, so another model on the plate is left alone.
+    /// Grow supports on the selected model only. Hand-placed tips stay and
+    /// the automatic ones fill around them. Returns false when nothing is
+    /// selected or the model needs no support.
     pub fn add_auto_supports(&mut self) -> bool {
+        self.grow_supports(false) > 0
+    }
+
+    /// Add tips only where the selected model is still unsupported, keeping
+    /// every tip that is already there. Returns how many were added.
+    pub fn fill_support_gaps(&mut self) -> usize {
+        self.grow_supports(true)
+    }
+
+    fn grow_supports(&mut self, keep_auto: bool) -> usize {
         let Some(id) = self.edit_target() else {
-            return false;
+            return 0;
         };
         let Some(profile) = self.object(id).map(|obj| obj.support) else {
-            return false;
+            return 0;
         };
+        if self.object(id).map(|o| o.kind) == Some(VolumeKind::Negative) {
+            return 0;
+        }
         let list = self.supports.clone();
-        let mut lifted = Vec::new();
         let previous = self.raise_bottom(id, profile.lift_mm.max(0.0));
         let Some(obj) = self.object(id) else {
-            return false;
+            return 0;
         };
-        let world = Self::world_mesh(obj);
-        let mut id_gen = self.next_id;
-        let mut found = supports::auto_supports(
-            &world.vertices,
-            &world.indices,
-            &profile.style,
-            profile.platform_only,
-            &mut id_gen,
-        );
-        self.next_id = id_gen;
-        if found.is_empty() {
+        let kept: Vec<Vec3> = self
+            .supports
+            .iter()
+            .filter(|s| s.object_id == id && (keep_auto || s.manual))
+            .map(|s| self.support_world(s).0)
+            .collect();
+        let topo = self.topology(obj);
+        let spots = supports::detect::candidates(&topo, &profile.style, 0.0);
+        let picked = supports::detect::select(&spots, &kept);
+        let mat = Self::matrix(obj);
+        let mut fresh = Vec::with_capacity(picked.len());
+        for spot in &picked {
+            let (p, n) = to_local(mat, spot.pos, spot.normal);
+            let sid = self.alloc();
+            fresh.push(Support::new_local(sid, id, p, n, TipSize::Normal, false));
+        }
+        let had_auto = self.supports.iter().any(|s| s.object_id == id && !s.manual);
+        if fresh.is_empty() && (keep_auto || !had_auto) {
             if let Some(position) = previous {
                 if let Some(obj) = self.object_mut(id) {
                     obj.position = position;
                 }
             }
-            return false;
+            return 0;
         }
-        for support in &mut found {
-            support.object_id = id;
-        }
+        let mut lifted = Vec::new();
         if let Some(position) = previous {
             lifted.push((id, position));
         }
-        self.supports.retain(|s| s.object_id != id);
-        self.supports.extend(found);
+        if !keep_auto {
+            self.supports.retain(|s| s.object_id != id || s.manual);
+        }
+        let added = fresh.len();
+        self.supports.extend(fresh);
         self.push_undo(Undo::Supports { list, lifted });
         self.touch();
-        true
+        added.max(1)
     }
 
     /// Remember the support list once, so a drag can move many times and still undo in one step.
@@ -1323,12 +1445,23 @@ impl Document {
         });
     }
 
+    /// A tip's contact point and outward normal on the plate.
+    pub fn support_world(&self, support: &Support) -> (Vec3, Vec3) {
+        if !support.local {
+            return (support.point(), support.normal());
+        }
+        match self.object(support.object_id) {
+            Some(obj) => to_world(Self::matrix(obj), support.point(), support.normal()),
+            None => (support.point(), support.normal()),
+        }
+    }
+
     /// The support tip closest to the ray, when it is within `radius` millimetres.
     pub fn support_near_ray(&self, origin: Vec3, dir: Vec3, radius: f32) -> Option<u64> {
         let mut best: Option<(f32, u64)> = None;
         let limit = radius.max(0.0) * radius.max(0.0);
         for support in &self.supports {
-            let tip = Vec3::new(support.x, support.y, support.z_top);
+            let (tip, _) = self.support_world(support);
             let along = (tip - origin).dot(dir);
             if along < 0.0 {
                 continue;
@@ -1342,120 +1475,142 @@ impl Document {
         best.map(|(_, id)| id)
     }
 
-    fn seated_support(&self, id: u64, x: f32, y: f32) -> Option<Support> {
-        let current = self.supports.iter().find(|s| s.id == id).copied()?;
+    /// Where a tip would land on its model if moved to this plate column:
+    /// the underside surface nearest its current height.
+    fn seat_in_column(&self, id: u64, x: f32, y: f32) -> Option<(Vec3, Vec3)> {
+        let current = self.supports.iter().find(|s| s.id == id)?;
         let obj = self.object(current.object_id)?;
-        let platform_only = obj.support.platform_only;
-        let world = Self::world_mesh(obj);
-        let mut next = supports::seat_on_mesh(
-            x,
-            y,
-            current.z_top,
-            &world.vertices,
-            &world.indices,
-            platform_only,
-            id,
-        )?;
-        next.object_id = current.object_id;
-        Some(next)
+        let (now, _) = self.support_world(current);
+        let (_, bvh) = self.shape(obj);
+        let (_, hi) = bvh.bounds()?;
+        let mut hits = Vec::new();
+        bvh.ray_all(
+            Vec3::new(x, y, hi.z + 1.0),
+            -Vec3::Z,
+            hi.z + 1.0 - (bvh.bounds()?.0.z - 1.0),
+            &mut hits,
+        );
+        hits.into_iter()
+            .filter(|h| h.normal.z < UP_FACING)
+            .min_by(|a, b| {
+                (a.point.z - now.z)
+                    .abs()
+                    .total_cmp(&(b.point.z - now.z).abs())
+            })
+            .map(|h| (h.point, h.normal))
     }
 
-    /// True when this column hits the tip's own model.
+    /// True when this plate column has an underside of the tip's own model.
     pub fn tip_can_land(&self, id: u64, x: f32, y: f32) -> bool {
-        self.seated_support(id, x, y).is_some()
+        self.seat_in_column(id, x, y).is_some()
     }
 
-    /// Move one tip to a new column and seat it on the nearest surface.
+    /// Move one tip to a new plate column and seat it on the underside there.
     /// The caller records undo. A miss leaves the tip where it was.
     pub fn reseat_support(&mut self, id: u64, x: f32, y: f32) -> bool {
-        let Some(next) = self.seated_support(id, x, y) else {
+        let Some((p, n)) = self.seat_in_column(id, x, y) else {
             return false;
         };
-        if let Some(slot) = self.supports.iter_mut().find(|s| s.id == id) {
-            *slot = next;
-        }
-        self.selection = Selection::Support(id);
-        self.touch();
-        true
+        self.place_existing(id, p, n)
     }
 
-    /// Move one tip onto a new point on its own model. The caller records undo.
-    pub fn relocate_support(&mut self, id: u64, point: Vec3) -> bool {
+    fn place_existing(&mut self, id: u64, p: Vec3, n: Vec3) -> bool {
         let Some(current) = self.supports.iter().find(|s| s.id == id).copied() else {
             return false;
         };
         let Some(obj) = self.object(current.object_id) else {
             return false;
         };
-        let platform_only = obj.support.platform_only;
-        let world = Self::world_mesh(obj);
-        let mut next = supports::manual_support(
-            point.x,
-            point.y,
-            point.z,
-            &world.vertices,
-            &world.indices,
-            platform_only,
-            id,
-        );
-        next.object_id = current.object_id;
+        let (lp, ln) = to_local(Self::matrix(obj), p, n);
         if let Some(slot) = self.supports.iter_mut().find(|s| s.id == id) {
-            *slot = next;
+            *slot = Support::new_local(id, current.object_id, lp, ln, current.tip, true);
         }
         self.selection = Selection::Support(id);
         self.touch();
         true
     }
 
+    /// The model surface under a clicked point: the closest point on the
+    /// model and the outward normal there.
+    fn surface_at(&self, object_id: u64, point: Vec3) -> Option<(Vec3, Vec3)> {
+        let obj = self.object(object_id)?;
+        let (_, bvh) = self.shape(obj);
+        let (_, q, _, n) = bvh.closest_point(point, 2.0)?;
+        Some((q, n))
+    }
+
+    /// Move one tip onto a new point on its own model. The caller records undo.
+    /// Returns false when the point faces up, where a tip cannot reach from below.
+    pub fn relocate_support(&mut self, id: u64, point: Vec3) -> bool {
+        let Some(object_id) = self
+            .supports
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.object_id)
+        else {
+            return false;
+        };
+        let Some((p, n)) = self.surface_at(object_id, point) else {
+            return false;
+        };
+        if n.z >= UP_FACING {
+            return false;
+        }
+        self.place_existing(id, p, n)
+    }
+
     /// Remove tips on one model that sit within `radius` of `point`.
     /// Returns how many were removed. The caller records undo.
     pub fn erase_supports_near(&mut self, object_id: u64, point: Vec3, radius: f32) -> usize {
         let limit = radius.max(0.0) * radius.max(0.0);
-        let before = self.supports.len();
-        self.supports.retain(|support| {
-            if support.object_id != object_id {
-                return true;
-            }
-            let tip = Vec3::new(support.x, support.y, support.z_top);
-            (tip - point).length_squared() > limit
-        });
-        let removed = before - self.supports.len();
-        if removed == 0 {
+        let doomed: HashSet<u64> = self
+            .supports
+            .iter()
+            .filter(|s| s.object_id == object_id)
+            .filter(|s| (self.support_world(s).0 - point).length_squared() <= limit)
+            .map(|s| s.id)
+            .collect();
+        if doomed.is_empty() {
             return 0;
         }
+        self.supports.retain(|s| !doomed.contains(&s.id));
         if let Selection::Support(id) = self.selection {
-            if !self.supports.iter().any(|s| s.id == id) {
+            if doomed.contains(&id) {
                 self.selection = Selection::Object(object_id);
             }
         }
         self.touch();
-        removed
+        doomed.len()
     }
 
-    pub fn add_support_at(&mut self, point: Vec3, object_id: u64) {
-        let Some(obj) = self.object(object_id) else {
-            return;
+    /// Place a tip by hand where the pointer hit the model.
+    pub fn add_support_at(&mut self, point: Vec3, object_id: u64) -> AddTip {
+        let Some((p, n)) = self.surface_at(object_id, point) else {
+            return AddTip::Missed;
         };
-        let platform_only = obj.support.platform_only;
-        let world = Self::world_mesh(obj);
+        if n.z >= UP_FACING {
+            return AddTip::FacesUp;
+        }
+        let Some(obj) = self.object(object_id) else {
+            return AddTip::Missed;
+        };
+        let (lp, ln) = to_local(Self::matrix(obj), p, n);
         self.push_undo(Undo::Supports {
             list: self.supports.clone(),
             lifted: Vec::new(),
         });
         let id = self.alloc();
-        let mut support = supports::manual_support(
-            point.x,
-            point.y,
-            point.z,
-            &world.vertices,
-            &world.indices,
-            platform_only,
+        self.supports.push(Support::new_local(
             id,
-        );
-        support.object_id = object_id;
-        self.supports.push(support);
+            object_id,
+            lp,
+            ln,
+            self.tip_size,
+            true,
+        ));
         self.selection = Selection::Support(id);
         self.touch();
+        AddTip::Added(id)
     }
 
     /// Plant supports under islands that belong to the selected model.
@@ -1467,62 +1622,79 @@ impl Document {
         let Some((min, max)) = self.object(object_id).and_then(Self::world_bounds) else {
             return 0;
         };
-        let mine: Vec<(f32, f32, f32)> = islands
+        let mine: Vec<Vec3> = islands
             .iter()
-            .copied()
-            .filter(|(x, y, _)| {
-                *x >= min.x - 2.0 && *x <= max.x + 2.0 && *y >= min.y - 2.0 && *y <= max.y + 2.0
+            .map(|&(x, y, z)| Vec3::new(x, y, z))
+            .filter(|p| {
+                p.x >= min.x - 2.0 && p.x <= max.x + 2.0 && p.y >= min.y - 2.0 && p.y <= max.y + 2.0
             })
             .collect();
-        if mine.is_empty() {
+        let placed: Vec<(Vec3, Vec3)> = mine
+            .iter()
+            .filter_map(|&p| self.surface_at(object_id, p))
+            .filter(|(_, n)| n.z < UP_FACING)
+            .collect();
+        if placed.is_empty() {
             return 0;
         }
-        let platform_only = self
-            .object(object_id)
-            .map(|obj| obj.support.platform_only)
-            .unwrap_or(false);
-        let world = self
-            .object(object_id)
-            .map(Self::world_mesh)
-            .unwrap_or(Mesh {
-                vertices: Vec::new(),
-                indices: Vec::new(),
-            });
+        let Some(mat) = self.object(object_id).map(Self::matrix) else {
+            return 0;
+        };
         self.push_undo(Undo::Supports {
             list: self.supports.clone(),
             lifted: Vec::new(),
         });
-        for (x, y, z) in &mine {
+        for (p, n) in &placed {
+            let (lp, ln) = to_local(mat, *p, *n);
             let id = self.alloc();
-            let mut support = supports::manual_support(
-                *x,
-                *y,
-                *z,
-                &world.vertices,
-                &world.indices,
-                platform_only,
+            self.supports.push(Support::new_local(
                 id,
-            );
-            support.object_id = object_id;
-            self.supports.push(support);
+                object_id,
+                lp,
+                ln,
+                self.tip_size,
+                true,
+            ));
         }
         self.touch();
-        mine.len()
+        placed.len()
+    }
+
+    /// Change the size of one tip. The caller records undo.
+    pub fn set_tip_size(&mut self, id: u64, size: TipSize) -> bool {
+        let Some(slot) = self.supports.iter_mut().find(|s| s.id == id) else {
+            return false;
+        };
+        if slot.tip == size {
+            return false;
+        }
+        slot.tip = size;
+        self.touch();
+        true
     }
 
     /// Remove supports that belong to the selected model.
     pub fn clear_supports(&mut self) -> bool {
+        self.clear_supports_where(|_| true)
+    }
+
+    /// Remove the automatic supports on the selected model and keep the hand-placed ones.
+    pub fn clear_auto_supports(&mut self) -> bool {
+        self.clear_supports_where(|s| !s.manual)
+    }
+
+    fn clear_supports_where(&mut self, doomed: impl Fn(&Support) -> bool) -> bool {
         let Some(id) = self.edit_target() else {
             return false;
         };
-        if !self.supports.iter().any(|s| s.object_id == id) {
+        if !self.supports.iter().any(|s| s.object_id == id && doomed(s)) {
             return false;
         }
         self.push_undo(Undo::Supports {
             list: self.supports.clone(),
             lifted: Vec::new(),
         });
-        self.supports.retain(|s| s.object_id != id);
+        self.supports.retain(|s| s.object_id != id || !doomed(s));
         if let Selection::Support(sid) = self.selection {
             if !self.supports.iter().any(|s| s.id == sid) {
                 self.selection = Selection::Object(id);
@@ -1530,6 +1702,188 @@ impl Document {
         }
         self.touch();
         true
+    }
+
+    /// The model's plate-space mesh and its BVH, cached until the model changes.
+    pub fn shape(&self, obj: &Object) -> (Arc<Mesh>, Arc<Bvh>) {
+        let key = shape_key(obj);
+        let mut cache = self.cache.borrow_mut();
+        if let Some(entry) = cache.shapes.get(&obj.id) {
+            if entry.key == key {
+                return (Arc::clone(&entry.mesh), Arc::clone(&entry.bvh));
+            }
+        }
+        let mesh = Self::world_mesh(obj);
+        let bvh = Bvh::build(&mesh.vertices, &mesh.indices);
+        let entry = Shape {
+            key,
+            mesh: Arc::new(mesh),
+            bvh: Arc::new(bvh),
+            topo: None,
+        };
+        let out = (Arc::clone(&entry.mesh), Arc::clone(&entry.bvh));
+        cache.shapes.insert(obj.id, entry);
+        out
+    }
+
+    fn topology(&self, obj: &Object) -> Arc<supports::detect::Topology> {
+        let _ = self.shape(obj);
+        let mut cache = self.cache.borrow_mut();
+        let entry = cache
+            .shapes
+            .get_mut(&obj.id)
+            .expect("shape was just cached");
+        if let Some(topo) = &entry.topo {
+            return Arc::clone(topo);
+        }
+        let topo = Arc::new(supports::detect::Topology::build(&entry.mesh));
+        entry.topo = Some(Arc::clone(&topo));
+        topo
+    }
+
+    fn routed(&self, obj: &Object) -> Arc<Routed> {
+        let mine: Vec<&Support> = self
+            .supports
+            .iter()
+            .filter(|s| s.object_id == obj.id)
+            .collect();
+        let profile = obj.support;
+        let mut h = supports::Fnv::new();
+        h.u64(shape_key(obj));
+        h.u64(profile.style.fingerprint());
+        h.u64(profile.platform_only as u64);
+        h.u64(profile.raft as u64);
+        h.f32(profile.raft_mm);
+        h.f32(profile.raft_margin);
+        h.f32(profile.raft_angle);
+        h.u64(profile.braces_on as u64);
+        h.f32(profile.brace_dist);
+        h.f32(profile.brace_angle);
+        for s in &mine {
+            h.u64(s.id);
+            h.f32(s.x);
+            h.f32(s.y);
+            h.f32(s.z_top);
+            h.vec3(s.normal());
+            h.u64(s.tip as u64);
+            h.u64(s.local as u64);
+        }
+        let key = h.finish();
+        if let Some(entry) = self.cache.borrow().routes.get(&obj.id) {
+            if entry.key == key {
+                return Arc::clone(entry);
+            }
+        }
+        let (_, bvh) = self.shape(obj);
+        let tips: Vec<supports::TipIn> = mine
+            .iter()
+            .map(|s| {
+                let (pos, normal) = self.support_world(s);
+                supports::TipIn {
+                    id: s.id,
+                    pos,
+                    normal,
+                    size: s.tip,
+                }
+            })
+            .collect();
+        let style = profile.style.sanitized();
+        let raft_top = if profile.raft {
+            profile.raft_mm.clamp(0.2, 5.0)
+        } else {
+            0.0
+        };
+        let forest = supports::route::route(
+            &tips,
+            &bvh,
+            &supports::RouteParams {
+                style,
+                bed_z: if profile.raft { raft_top - 0.1 } else { 0.0 },
+                platform_only: profile.platform_only,
+                braces: profile.braces_on,
+                brace_dist: profile.brace_dist,
+                brace_angle: profile.brace_angle,
+            },
+        );
+        let parts = forest.parts(&style);
+        let raft = if profile.raft && !forest.bed_points.is_empty() {
+            let foot = if style.foot_diam_mm > 0.05 {
+                style.foot_diam_mm
+            } else {
+                style.trunk_mm * 2.1
+            };
+            supports::support_raft(
+                &forest.bed_points,
+                foot,
+                profile.raft_mm,
+                profile.raft_margin,
+                profile.raft_angle,
+            )
+        } else {
+            None
+        };
+        let entry = Arc::new(Routed {
+            key,
+            forest,
+            parts,
+            raft,
+        });
+        self.cache
+            .borrow_mut()
+            .routes
+            .insert(obj.id, Arc::clone(&entry));
+        entry
+    }
+
+    /// Tips whose support could not reach the plate (or the model, where allowed).
+    pub fn failed_supports(&self) -> HashSet<u64> {
+        let mut out = HashSet::new();
+        for obj in &self.objects {
+            if self.supports.iter().any(|s| s.object_id == obj.id) {
+                out.extend(self.routed(obj).forest.failed.iter().copied());
+            }
+        }
+        out
+    }
+
+    /// Tips whose trunk rests on the model instead of the plate.
+    pub fn model_resting_supports(&self) -> HashSet<u64> {
+        let mut out = HashSet::new();
+        for obj in &self.objects {
+            if self.supports.iter().any(|s| s.object_id == obj.id) {
+                out.extend(self.routed(obj).forest.on_model.iter().copied());
+            }
+        }
+        out
+    }
+
+    /// Places on one model that still want a tip, in plate coordinates.
+    pub fn unsupported_spots(&self, id: u64) -> Vec<supports::detect::Spot> {
+        let Some(obj) = self.object(id) else {
+            return Vec::new();
+        };
+        if obj.kind == VolumeKind::Negative {
+            return Vec::new();
+        }
+        let failed = self.failed_supports();
+        let have: Vec<Vec3> = self
+            .supports
+            .iter()
+            .filter(|s| s.object_id == id && !failed.contains(&s.id))
+            .map(|s| self.support_world(s).0)
+            .collect();
+        let topo = self.topology(obj);
+        let spots = supports::detect::candidates(&topo, &obj.support.style, 0.0);
+        supports::detect::select(&spots, &have)
+    }
+
+    /// Plate-space tips for every model, with their routed forests.
+    pub fn routed_forests(&self) -> Vec<(u64, Arc<Routed>)> {
+        self.objects
+            .iter()
+            .filter(|obj| self.supports.iter().any(|s| s.object_id == obj.id))
+            .map(|obj| (obj.id, self.routed(obj)))
+            .collect()
     }
 
     /// A drain through the bottom center, aimed up into the part.
@@ -1729,7 +2083,7 @@ impl Document {
                     piece.rotation_deg = Vec3::ZERO;
                     piece.scale = Vec3::ONE;
                     piece.assembly = assembly;
-                    piece.mesh_rev = piece.mesh_rev.wrapping_add(1);
+                    piece.mesh_rev = next_mesh_rev();
                     if as_parts {
                         piece.name = format!("{} part", obj.name);
                     }
@@ -1744,7 +2098,7 @@ impl Document {
                 piece.rotation_deg = Vec3::ZERO;
                 piece.scale = Vec3::ONE;
                 piece.assembly = assembly;
-                piece.mesh_rev = 1;
+                piece.mesh_rev = next_mesh_rev();
                 piece.name = if as_parts {
                     format!("{} part {}", obj.name, i + 1)
                 } else {
@@ -1822,7 +2176,7 @@ impl Document {
             obj.rotation_deg = Vec3::ZERO;
             obj.scale = Vec3::ONE;
             obj.kind = VolumeKind::Part;
-            obj.mesh_rev = obj.mesh_rev.wrapping_add(1);
+            obj.mesh_rev = next_mesh_rev();
             cache_bounds(obj);
         }
         self.selection = Selection::Object(keep);
@@ -1876,7 +2230,7 @@ impl Document {
                     piece.scale = Vec3::ONE;
                     piece.assembly = 0;
                     piece.name = name;
-                    piece.mesh_rev = piece.mesh_rev.wrapping_add(1);
+                    piece.mesh_rev = next_mesh_rev();
                     cache_bounds(piece);
                 }
             } else {
@@ -1888,7 +2242,7 @@ impl Document {
                 piece.rotation_deg = Vec3::ZERO;
                 piece.scale = Vec3::ONE;
                 piece.assembly = 0;
-                piece.mesh_rev = 1;
+                piece.mesh_rev = next_mesh_rev();
                 piece.name = name;
                 cache_bounds(&mut piece);
                 self.objects.push(piece);
@@ -1918,47 +2272,11 @@ impl Document {
     pub fn display_supports(&self) -> (Vec<Mesh>, supports::SupportParts) {
         let mut rafts = Vec::new();
         let mut parts = supports::SupportParts::empty();
-        for obj in &self.objects {
-            let mine: Vec<Support> = self
-                .supports
-                .iter()
-                .copied()
-                .filter(|s| s.object_id == obj.id)
-                .collect();
-            if mine.is_empty() {
-                continue;
+        for (_, routed) in self.routed_forests() {
+            if let Some(raft) = &routed.raft {
+                rafts.push(raft.clone());
             }
-            let style = &obj.support.style;
-            let foot = if style.foot_diam_mm > 0.05 {
-                style.foot_diam_mm
-            } else {
-                style.trunk_mm * 2.1
-            };
-            let on_bed = mine.iter().any(|s| s.z_base <= 0.45);
-            if obj.support.raft && on_bed {
-                if let Some(raft) = supports::support_raft(
-                    &mine,
-                    foot,
-                    obj.support.raft_mm,
-                    obj.support.raft_margin,
-                    obj.support.raft_angle,
-                ) {
-                    rafts.push(raft);
-                }
-            }
-            let raft_top = if obj.support.raft && on_bed {
-                obj.support.raft_mm.max(0.2)
-            } else {
-                0.0
-            };
-            parts.append(&supports::forest_parts(
-                &mine,
-                style,
-                raft_top,
-                obj.support.braces_on,
-                obj.support.brace_dist,
-                obj.support.brace_angle,
-            ));
+            parts.append(&routed.parts);
         }
         (rafts, parts)
     }
@@ -1993,24 +2311,29 @@ impl Document {
         clip: Option<(f32, f32)>,
     ) -> Option<(u64, Vec3, Vec3)> {
         let mut best: Option<(f32, u64, Vec3, Vec3)> = None;
+        let mut hits = Vec::new();
         for obj in &self.objects {
             if hidden.contains(&obj.id) {
                 continue;
             }
-            let world = Self::world_mesh(obj);
-            for tri in world.indices.chunks_exact(3) {
-                let a = Vec3::from_array(world.vertices[tri[0] as usize]);
-                let b = Vec3::from_array(world.vertices[tri[1] as usize]);
-                let c = Vec3::from_array(world.vertices[tri[2] as usize]);
-                if let Some((t, p, n)) = ray_triangle(origin, dir, a, b, c) {
-                    if let Some((lo, hi)) = clip {
-                        if p.z > hi + 0.02 || p.z < lo - 0.02 {
-                            continue;
-                        }
-                    }
-                    if best.map(|(bt, ..)| t < bt).unwrap_or(true) {
-                        best = Some((t, obj.id, p, n));
-                    }
+            let (_, bvh) = self.shape(obj);
+            let limit = best.map(|(t, ..)| t).unwrap_or(f32::MAX);
+            let found = match clip {
+                None => bvh
+                    .raycast(origin, dir, limit)
+                    .map(|h| (h.t, h.point, h.normal)),
+                Some((lo, hi)) => {
+                    bvh.ray_all(origin, dir, limit, &mut hits);
+                    hits.iter()
+                        .find(|h| h.point.z <= hi + 0.02 && h.point.z >= lo - 0.02)
+                        .map(|h| (h.t, h.point, h.normal))
+                }
+            };
+            if let Some((t, p, n)) = found {
+                if best.map(|(bt, ..)| t < bt).unwrap_or(true) {
+                    // Report the normal facing the camera, like a picked face would.
+                    let n = if n.dot(dir) > 0.0 { -n } else { n };
+                    best = Some((t, obj.id, p, n));
                 }
             }
         }
@@ -2124,34 +2447,6 @@ fn overhang_score(mesh: &Mesh, rotation: Quat, angle: f32) -> f32 {
     score
 }
 
-fn ray_triangle(origin: Vec3, dir: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<(f32, Vec3, Vec3)> {
-    let ab = b - a;
-    let ac = c - a;
-    let pvec = dir.cross(ac);
-    let det = ab.dot(pvec);
-    if det.abs() < 1e-8 {
-        return None;
-    }
-    let inv = 1.0 / det;
-    let tvec = origin - a;
-    let u = tvec.dot(pvec) * inv;
-    if !(0.0..=1.0).contains(&u) {
-        return None;
-    }
-    let qvec = tvec.cross(ab);
-    let v = dir.dot(qvec) * inv;
-    if v < 0.0 || u + v > 1.0 {
-        return None;
-    }
-    let t = ac.dot(qvec) * inv;
-    if t < 0.001 {
-        return None;
-    }
-    let n = ab.cross(ac).normalize();
-    let n = if n.dot(dir) > 0.0 { -n } else { n };
-    Some((t, origin + dir * t, n))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2261,18 +2556,39 @@ mod tests {
     fn a_tip_can_move_and_a_nearby_tip_can_be_erased() {
         let mut doc = Document::new();
         let id = doc.add_mesh("box".into(), box_mesh([0.0, 0.0, 0.0], [20.0, 20.0, 10.0]));
-        doc.add_support_at(Vec3::new(4.0, 4.0, 10.0), id);
-        doc.add_support_at(Vec3::new(16.0, 4.0, 10.0), id);
+        doc.object_mut(id).unwrap().position.z = 5.0;
+        assert_eq!(
+            doc.add_support_at(Vec3::new(4.0, 4.0, 15.0), id),
+            AddTip::FacesUp
+        );
+        assert!(matches!(
+            doc.add_support_at(Vec3::new(4.0, 4.0, 5.0), id),
+            AddTip::Added(_)
+        ));
+        assert!(matches!(
+            doc.add_support_at(Vec3::new(16.0, 4.0, 5.0), id),
+            AddTip::Added(_)
+        ));
         let first = doc.supports[0].id;
-        let origin = Vec3::new(4.0, 4.0, 30.0);
-        let dir = Vec3::new(0.0, 0.0, -1.0);
+        let origin = Vec3::new(4.0, 4.0, -30.0);
+        let dir = Vec3::new(0.0, 0.0, 1.0);
         assert_eq!(doc.support_near_ray(origin, dir, 2.0), Some(first));
-        assert!(doc.relocate_support(first, Vec3::new(6.0, 5.0, 10.0)));
+        assert!(doc.relocate_support(first, Vec3::new(6.0, 5.0, 5.0)));
         let moved = doc.supports.iter().find(|s| s.id == first).unwrap();
-        assert!((moved.x - 6.0).abs() < 0.05, "x {}", moved.x);
+        let (world, normal) = doc.support_world(moved);
+        assert!(
+            (world - Vec3::new(6.0, 5.0, 5.0)).length() < 0.05,
+            "{world}"
+        );
+        assert!(normal.z < -0.99);
         assert_eq!(moved.object_id, id);
+        // The tip rides along when the model moves.
+        doc.object_mut(id).unwrap().position.x += 7.0;
+        let (world, _) = doc.support_world(doc.supports.iter().find(|s| s.id == first).unwrap());
+        assert!((world.x - 13.0).abs() < 0.05);
+        doc.object_mut(id).unwrap().position.x -= 7.0;
         doc.remember_supports();
-        let removed = doc.erase_supports_near(id, Vec3::new(6.0, 5.0, 10.0), 2.0);
+        let removed = doc.erase_supports_near(id, Vec3::new(6.0, 5.0, 5.0), 2.0);
         assert_eq!(removed, 1);
         assert_eq!(doc.supports.len(), 1);
         assert!(doc.supports.iter().all(|s| s.object_id == id));
@@ -2283,39 +2599,37 @@ mod tests {
     #[test]
     fn reseating_a_tip_follows_the_surface_and_stays_on_the_model() {
         let mut doc = Document::new();
-        let ramp = Mesh {
-            vertices: vec![
-                [0.0, 0.0, 10.0],
-                [10.0, 0.0, 20.0],
-                [10.0, 10.0, 20.0],
-                [0.0, 10.0, 10.0],
-                [0.0, 0.0, 0.0],
-                [10.0, 0.0, 0.0],
-                [10.0, 10.0, 0.0],
-                [0.0, 10.0, 0.0],
-            ],
-            indices: vec![0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6],
-        };
-        let id = doc.add_mesh("ramp".into(), ramp);
-        doc.add_support_at(Vec3::new(2.0, 5.0, 12.0), id);
+        // A block whose underside slopes from 10 mm at x=0 up to 20 mm at x=10.
+        let mut wedge = box_mesh([0.0, 0.0, 0.0], [10.0, 10.0, 30.0]);
+        for v in &mut wedge.vertices {
+            if v[2] < 1.0 {
+                v[2] = 10.0 + v[0];
+            }
+        }
+        let id = doc.add_mesh("wedge".into(), wedge);
+        assert!(matches!(
+            doc.add_support_at(Vec3::new(2.0, 5.0, 12.0), id),
+            AddTip::Added(_)
+        ));
         let sid = doc.supports[0].id;
         doc.remember_supports();
         assert!(doc.reseat_support(sid, 8.0, 5.0));
-        let moved = doc.supports.iter().find(|s| s.id == sid).unwrap();
-        assert!((moved.x - 8.0).abs() < 0.05, "x {}", moved.x);
-        assert!((moved.y - 5.0).abs() < 0.05, "y {}", moved.y);
+        let moved = *doc.supports.iter().find(|s| s.id == sid).unwrap();
+        let (p, n) = doc.support_world(&moved);
+        assert!((p.x - 8.0).abs() < 0.05, "x {}", p.x);
+        assert!((p.y - 5.0).abs() < 0.05, "y {}", p.y);
         assert!(
-            (moved.z_top - 18.0).abs() < 0.05,
-            "tip should sit on the ramp, z {}",
-            moved.z_top
+            (p.z - 18.0).abs() < 0.05,
+            "tip should sit on the slope, z {}",
+            p.z
         );
-        assert!(moved.z_base < 0.35, "foot {}", moved.z_base);
+        assert!(n.z < -0.5 && n.x > 0.5, "normal {n}");
         assert!(!doc.reseat_support(sid, 30.0, 5.0));
         let stayed = doc.supports.iter().find(|s| s.id == sid).unwrap();
-        assert!((stayed.x - 8.0).abs() < 0.05, "off-mesh x {}", stayed.x);
+        assert!((doc.support_world(stayed).0.x - 8.0).abs() < 0.05);
         assert!(doc.undo());
         let back = doc.supports.iter().find(|s| s.id == sid).unwrap();
-        assert!((back.x - 2.0).abs() < 0.05, "undo x {}", back.x);
+        assert!((doc.support_world(back).0.x - 2.0).abs() < 0.05);
     }
 
     #[test]
@@ -2357,9 +2671,13 @@ mod tests {
     fn a_copy_keeps_the_supports_and_the_hole() {
         let mut doc = Document::new();
         let id = doc.add_mesh("box".into(), box_mesh([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]));
-        doc.add_support_at(Vec3::new(4.0, 4.0, 10.0), id);
+        doc.object_mut(id).unwrap().position.z = 4.0;
+        assert!(matches!(
+            doc.add_support_at(Vec3::new(4.0, 4.0, 4.0), id),
+            AddTip::Added(_)
+        ));
         doc.punch_bottom_drain(id);
-        let tip_x = doc.supports[0].x;
+        let tip_x = doc.support_world(&doc.supports[0]).0.x;
         let copy = doc.duplicate(id).unwrap();
         let copied: Vec<_> = doc
             .supports
@@ -2367,11 +2685,8 @@ mod tests {
             .filter(|support| support.object_id == copy)
             .collect();
         assert_eq!(copied.len(), 1);
-        assert!(
-            (copied[0].x - (tip_x + 12.0)).abs() < 0.05,
-            "x {}",
-            copied[0].x
-        );
+        let copied_x = doc.support_world(copied[0]).0.x;
+        assert!((copied_x - (tip_x + 12.0)).abs() < 0.05, "x {copied_x}");
         assert_eq!(doc.supports.iter().filter(|s| s.object_id == id).count(), 1);
         assert_eq!(doc.drains.len(), 2);
         assert!(doc.undo());

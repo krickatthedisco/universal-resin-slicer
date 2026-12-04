@@ -252,16 +252,35 @@ impl ViewCache {
             if view.braces {
                 push_mesh_flat(&mut tris, &parts.braces, [0.38, 0.50, 0.68]);
             }
+            // Tips that found no way down are drawn red so they stand out.
+            let failed = doc.failed_supports();
+            for support in doc.supports.iter().filter(|s| failed.contains(&s.id)) {
+                let style = doc
+                    .object(support.object_id)
+                    .map(|obj| obj.support.style)
+                    .unwrap_or(doc.style);
+                let (pos, normal) = doc.support_world(support);
+                push_mesh_flat(
+                    &mut tris,
+                    &supports::tip_preview(pos, normal, support.tip, &style),
+                    [0.92, 0.22, 0.20],
+                );
+            }
             if let Selection::Support(id) = selection {
                 if let Some(support) = doc.supports.iter().find(|s| s.id == id) {
                     let style = doc
                         .object(support.object_id)
                         .map(|obj| obj.support.style)
                         .unwrap_or(doc.style);
+                    let (pos, normal) = doc.support_world(support);
+                    let mut big = style;
+                    big.contact_mm *= 1.6;
+                    big.tip_upper_mm *= 1.35;
+                    big.tip_lower_mm *= 1.35;
                     push_mesh_flat(
                         &mut tris,
-                        &supports::contact_marker(support, &style),
-                        [0.95, 0.78, 0.35],
+                        &supports::tip_preview(pos, normal, support.tip, &big),
+                        [0.98, 0.80, 0.30],
                     );
                 }
             }

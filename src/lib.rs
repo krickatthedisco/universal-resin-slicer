@@ -4,6 +4,7 @@
 pub const VERSION: &str = "0.2.8";
 
 pub mod app;
+pub mod bvh;
 pub mod catalog;
 pub mod cli;
 pub mod community;

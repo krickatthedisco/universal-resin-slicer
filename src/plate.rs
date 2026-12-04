@@ -224,10 +224,14 @@ mod tests {
     fn a_plate_round_trips_the_model_support_and_hole() {
         let mut doc = Document::new();
         let id = doc.add_mesh("cup".into(), box_mesh([0.0, 0.0, 0.0], [10.0, 12.0, 8.0]));
-        doc.object_mut(id).unwrap().position = Vec3::new(30.0, 4.0, 0.0);
+        doc.object_mut(id).unwrap().position = Vec3::new(30.0, 4.0, 5.0);
         doc.object_mut(id).unwrap().hollow = true;
         doc.object_mut(id).unwrap().wall_mm = 1.6;
-        doc.add_support_at(Vec3::new(32.0, 6.0, 8.0), id);
+        doc.tip_size = crate::supports::TipSize::Strong;
+        assert!(matches!(
+            doc.add_support_at(Vec3::new(32.0, 6.0, 5.0), id),
+            crate::scene::AddTip::Added(_)
+        ));
         doc.punch_bottom_drain(id);
         let support = doc.supports[0];
         let drain = doc.drains[0];
@@ -261,6 +265,9 @@ mod tests {
         assert_eq!(back.supports.len(), 1);
         assert_eq!(back.supports[0].object_id, id);
         assert!((back.supports[0].x - support.x).abs() < 1e-3);
+        assert!(back.supports[0].local);
+        assert_eq!(back.supports[0].tip, crate::supports::TipSize::Strong);
+        assert!(back.supports[0].normal().z < -0.99);
         assert_eq!(back.drains.len(), 1);
         assert!((back.drains[0].radius_mm - drain.radius_mm).abs() < 1e-4);
         let mut loaded = Document::new();
