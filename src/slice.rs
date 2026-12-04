@@ -1711,14 +1711,14 @@ fn paint_bits(bits: &mut Bits, img: &Image) {
 /// layer, so a tall part does not allocate and wipe a fresh mask every time.
 struct SeenMask {
     data: Vec<u8>,
-    gen: u8,
+    generation: u8,
 }
 
 impl SeenMask {
     fn new() -> Self {
         Self {
             data: Vec::new(),
-            gen: 0,
+            generation: 0,
         }
     }
 
@@ -1726,20 +1726,20 @@ impl SeenMask {
         if self.data.len() < n {
             self.data.resize(n, 0);
         }
-        if self.gen == u8::MAX {
+        if self.generation == u8::MAX {
             self.data[..n].fill(0);
-            self.gen = 1;
+            self.generation = 1;
         } else {
-            self.gen += 1;
+            self.generation += 1;
         }
     }
 
     fn seen(&self, i: usize) -> bool {
-        self.data[i] == self.gen
+        self.data[i] == self.generation
     }
 
     fn mark(&mut self, i: usize) {
-        self.data[i] = self.gen;
+        self.data[i] = self.generation;
     }
 }
 
@@ -3482,7 +3482,7 @@ mod tests {
         let a = find_islands(&first, &prev, machine, 3.0, &mut fresh_a);
         let b = find_islands(&second, &prev, machine, 4.0, &mut fresh_b);
         let again_a = find_islands(&first, &prev, machine, 3.0, &mut reused);
-        reused.gen = u8::MAX;
+        reused.generation = u8::MAX;
         let again_b = find_islands(&second, &prev, machine, 4.0, &mut reused);
         assert_eq!(a.len(), 1, "first island count {}", a.len());
         assert_eq!(b.len(), 1, "second island count {}", b.len());

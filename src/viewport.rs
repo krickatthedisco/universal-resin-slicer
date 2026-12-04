@@ -39,10 +39,10 @@ impl Camera {
     }
 
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
-        let view = Mat4::look_at_rh(self.eye(), self.target, Vec3::Z);
+        let view = glam::camera::rh::view::look_at_mat4(self.eye(), self.target, Vec3::Z);
         let near = (self.distance * 0.008).clamp(0.15, 40.0);
         let far = near + self.distance * 6.0 + 2000.0;
-        let proj = Mat4::perspective_rh(40.0_f32.to_radians(), aspect.max(0.2), near, far);
+        let proj = glam::camera::rh::proj::opengl::perspective(40.0_f32.to_radians(), aspect.max(0.2), near, far);
         proj * view
     }
 

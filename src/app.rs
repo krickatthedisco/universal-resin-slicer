@@ -196,7 +196,7 @@ struct Persist {
 }
 
 struct PreviewPlate {
-    gen: u64,
+    generation: u64,
     layer: usize,
     width: u32,
     height: u32,
@@ -205,7 +205,7 @@ struct PreviewPlate {
 }
 
 struct PreviewStamp {
-    gen: u64,
+    generation: u64,
     layer: usize,
     width: u32,
     height: u32,
@@ -4775,7 +4775,7 @@ impl AmberApp {
             }
         }
         let stamp = PreviewStamp {
-            gen: self.slice_gen,
+            generation: self.slice_gen,
             layer: self.preview_index,
             width: tw,
             height: th,
@@ -4784,7 +4784,7 @@ impl AmberApp {
             cy: center[1].to_bits(),
         };
         let stale = self.preview_stamp.as_ref().is_none_or(|old| {
-            old.gen != stamp.gen
+            old.generation != stamp.generation
                 || old.layer != stamp.layer
                 || old.width != stamp.width
                 || old.height != stamp.height
@@ -4830,11 +4830,11 @@ impl AmberApp {
 
     fn ensure_preview_plate(&mut self) -> bool {
         let index = self.preview_index;
-        let gen = self.slice_gen;
+        let generation = self.slice_gen;
         if self
             .preview_plate
             .as_ref()
-            .is_some_and(|plate| plate.gen == gen && plate.layer == index)
+            .is_some_and(|plate| plate.generation == generation && plate.layer == index)
         {
             return true;
         }
@@ -4867,7 +4867,7 @@ impl AmberApp {
             })
             .collect();
         let plate = PreviewPlate {
-            gen,
+            generation,
             layer: index,
             width: slice.width,
             height: slice.height,
