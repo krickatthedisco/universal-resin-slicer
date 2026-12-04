@@ -202,6 +202,12 @@ pub struct ViewCache {
     locals: HashMap<(u64, u64), Arc<Vec<f32>>>,
 }
 
+impl Default for ViewCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ViewCache {
     pub fn new() -> Self {
         Self {
@@ -266,23 +272,23 @@ impl ViewCache {
                     [0.92, 0.22, 0.20],
                 );
             }
-            if let Selection::Support(id) = selection {
-                if let Some(support) = doc.supports.iter().find(|s| s.id == id) {
-                    let style = doc
-                        .object(support.object_id)
-                        .map(|obj| obj.support.style)
-                        .unwrap_or(doc.style);
-                    let (pos, normal) = doc.support_world(support);
-                    let mut big = style;
-                    big.contact_mm *= 1.6;
-                    big.tip_upper_mm *= 1.35;
-                    big.tip_lower_mm *= 1.35;
-                    push_mesh_flat(
-                        &mut tris,
-                        &supports::tip_preview(pos, normal, support.tip, &big),
-                        [0.98, 0.80, 0.30],
-                    );
-                }
+            if let Selection::Support(id) = selection
+                && let Some(support) = doc.supports.iter().find(|s| s.id == id)
+            {
+                let style = doc
+                    .object(support.object_id)
+                    .map(|obj| obj.support.style)
+                    .unwrap_or(doc.style);
+                let (pos, normal) = doc.support_world(support);
+                let mut big = style;
+                big.contact_mm *= 1.6;
+                big.tip_upper_mm *= 1.35;
+                big.tip_lower_mm *= 1.35;
+                push_mesh_flat(
+                    &mut tris,
+                    &supports::tip_preview(pos, normal, support.tip, &big),
+                    [0.98, 0.80, 0.30],
+                );
             }
             for drain in &doc.drains {
                 let mesh = supports::hole_mesh(
@@ -359,10 +365,8 @@ impl ViewCache {
                 negative,
                 assembly: obj.assembly_id(),
             });
-            if selected {
-                if let Some((min, max)) = Document::display_bounds(obj) {
-                    push_box_lines(&mut lines, min, max, [0.89, 0.63, 0.18]);
-                }
+            if selected && let Some((min, max)) = Document::display_bounds(obj) {
+                push_box_lines(&mut lines, min, max, [0.89, 0.63, 0.18]);
             }
         }
         self.locals.retain(|key, _| live_locals.contains(key));
@@ -1488,17 +1492,28 @@ unsafe fn upload_attrib(
     stride_floats: i32,
     attrs: &[(u32, i32, i32)],
 ) {
-    gl.bind_vertex_array(Some(vao));
-    gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-    gl.buffer_data_u8_slice(
-        glow::ARRAY_BUFFER,
-        std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4),
-        glow::DYNAMIC_DRAW,
-    );
-    let stride = stride_floats * 4;
-    for &(index, size, offset_floats) in attrs {
-        gl.enable_vertex_attrib_array(index);
-        gl.vertex_attrib_pointer_f32(index, size, glow::FLOAT, false, stride, offset_floats * 4);
+    // SAFETY: the caller holds a current GL context that owns `vao` and
+    // `vbo`; the byte view covers exactly the f32 slice it is made from.
+    unsafe {
+        gl.bind_vertex_array(Some(vao));
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+        gl.buffer_data_u8_slice(
+            glow::ARRAY_BUFFER,
+            std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4),
+            glow::DYNAMIC_DRAW,
+        );
+        let stride = stride_floats * 4;
+        for &(index, size, offset_floats) in attrs {
+            gl.enable_vertex_attrib_array(index);
+            gl.vertex_attrib_pointer_f32(
+                index,
+                size,
+                glow::FLOAT,
+                false,
+                stride,
+                offset_floats * 4,
+            );
+        }
     }
 }
 

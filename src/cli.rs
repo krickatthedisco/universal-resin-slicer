@@ -56,11 +56,11 @@ pub fn run(args: &[String]) -> Result<()> {
     let id = doc.import(&input)?;
     doc.center_on_plate(id, machine.size_x, machine.size_y);
     doc.drop_object(id);
-    if hollow > 0.0 {
-        if let Some(obj) = doc.object_mut(id) {
-            obj.hollow = true;
-            obj.wall_mm = hollow;
-        }
+    if hollow > 0.0
+        && let Some(obj) = doc.object_mut(id)
+    {
+        obj.hollow = true;
+        obj.wall_mm = hollow;
     }
     if supports_name != "none" {
         let index = match supports_name.to_ascii_lowercase().as_str() {

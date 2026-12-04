@@ -529,11 +529,11 @@ pub fn select(spots: &[Spot], existing: &[Vec3]) -> Vec<Spot> {
         'scan: for dx in -reach..=reach {
             for dy in -reach..=reach {
                 for dz in -reach..=reach {
-                    if let Some(list) = grid.get(&(cx + dx, cy + dy, cz + dz)) {
-                        if list.iter().any(|p| (*p - s.pos).length_squared() < r2) {
-                            clear = false;
-                            break 'scan;
-                        }
+                    if let Some(list) = grid.get(&(cx + dx, cy + dy, cz + dz))
+                        && list.iter().any(|p| (*p - s.pos).length_squared() < r2)
+                    {
+                        clear = false;
+                        break 'scan;
                     }
                 }
             }

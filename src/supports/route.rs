@@ -269,16 +269,16 @@ fn neck(tip: &TipIn, bvh: &Bvh, st: &SupportStyle, bed_z: f32) -> NeckResult {
                 break;
             }
         }
-        if let Some((_, d, knee)) = fallback {
-            if !bvh.inside(knee) {
-                return NeckResult::Ok(Neck {
-                    contact: contact(d),
-                    knee,
-                    r_top: dims.r_top,
-                    r_knee: dims.r_knee,
-                    stub: false,
-                });
-            }
+        if let Some((_, d, knee)) = fallback
+            && !bvh.inside(knee)
+        {
+            return NeckResult::Ok(Neck {
+                contact: contact(d),
+                knee,
+                r_top: dims.r_top,
+                r_knee: dims.r_knee,
+                stub: false,
+            });
         }
     }
     // Too low for a tree, or nothing else fits: a stub to the plate.
@@ -729,29 +729,28 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
         }
 
         // Rest on the model below.
-        if !p.platform_only {
-            if let Some(hit) = bvh.raycast(a, -Vec3::Z, a.z - floor) {
-                if hit.normal.z > 0.05 {
-                    let cone_h = (st.tip_len_mm * 0.5).clamp(0.6, 2.0);
-                    let top = hit.point.z + cone_h;
-                    let r_model = weight_radius(trunk_r, wa).max(ra).min(trunk_r * 1.2);
-                    let q = pillars.len() as u32;
-                    pillars.push(Pillar {
-                        x: a.x,
-                        y: a.y,
-                        top: a.z,
-                        bottom: top.min(a.z),
-                        weight: wa,
-                        on_model: true,
-                        landing: hit.point,
-                        r: r_model,
-                    });
-                    pillar_grid.insert(q, a.x, a.y);
-                    owned_joints.push((id, a, r_model.max(ra)));
-                    nodes[ia].fate = Fate::Pillar;
-                    continue;
-                }
-            }
+        if !p.platform_only
+            && let Some(hit) = bvh.raycast(a, -Vec3::Z, a.z - floor)
+            && hit.normal.z > 0.05
+        {
+            let cone_h = (st.tip_len_mm * 0.5).clamp(0.6, 2.0);
+            let top = hit.point.z + cone_h;
+            let r_model = weight_radius(trunk_r, wa).max(ra).min(trunk_r * 1.2);
+            let q = pillars.len() as u32;
+            pillars.push(Pillar {
+                x: a.x,
+                y: a.y,
+                top: a.z,
+                bottom: top.min(a.z),
+                weight: wa,
+                on_model: true,
+                landing: hit.point,
+                r: r_model,
+            });
+            pillar_grid.insert(q, a.x, a.y);
+            owned_joints.push((id, a, r_model.max(ra)));
+            nodes[ia].fate = Fate::Pillar;
+            continue;
         }
         nodes[ia].fate = Fate::Failed;
         // Branches that merged into this node get another try on their own.
@@ -800,10 +799,10 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
     }
     let ok = |i: u32| grounded[i as usize].unwrap_or(false);
     for (i, n) in nodes.iter().enumerate() {
-        if let Some(t) = n.tip {
-            if !ok(i as u32) {
-                forest.failed.push(tips[t as usize].id);
-            }
+        if let Some(t) = n.tip
+            && !ok(i as u32)
+        {
+            forest.failed.push(tips[t as usize].id);
         }
     }
     for (owner, c) in owned_contacts {

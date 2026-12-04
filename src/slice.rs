@@ -285,22 +285,22 @@ pub fn slice(req: Request<'_>) -> Result<Slice, String> {
     let mut cavity_px_layers = 0.0f64;
     let mut sealed_layers = 0u32;
     for product in &mut products {
-        if let Some(layer) = product.layers.first_mut() {
-            if layer.boundary {
-                let img = image_from_rle(&layer.rle, machine.res_x as i32, machine.res_y as i32)?;
-                let z = (layer.index as f32 + 0.5) * h;
-                if img.width > 0 {
-                    layer.islands = find_islands(&img, &carry_bits, machine, z, &mut carry_seen);
-                    let mut seals = 0u32;
-                    for (x, y, area) in &carry_enclosed {
-                        if img.get(*x, *y) > 0 {
-                            seals += *area;
-                        }
+        if let Some(layer) = product.layers.first_mut()
+            && layer.boundary
+        {
+            let img = image_from_rle(&layer.rle, machine.res_x as i32, machine.res_y as i32)?;
+            let z = (layer.index as f32 + 0.5) * h;
+            if img.width > 0 {
+                layer.islands = find_islands(&img, &carry_bits, machine, z, &mut carry_seen);
+                let mut seals = 0u32;
+                for (x, y, area) in &carry_enclosed {
+                    if img.get(*x, *y) > 0 {
+                        seals += *area;
                     }
-                    layer.seals = seals;
-                    if seals > 0 {
-                        product.sealed += 1;
-                    }
+                }
+                layer.seals = seals;
+                if seals > 0 {
+                    product.sealed += 1;
                 }
             }
         }
@@ -1356,10 +1356,10 @@ fn fill_segments(segs: &[([f32; 2], [f32; 2])], machine: Machine, aa: u8) -> Ima
         // scanline blank.
         let mut crossings: Vec<f32> = Vec::with_capacity(hits.len());
         for (x, _) in hits {
-            if let Some(prev) = crossings.last() {
-                if (x - *prev).abs() < 0.02 {
-                    continue;
-                }
+            if let Some(prev) = crossings.last()
+                && (x - *prev).abs() < 0.02
+            {
+                continue;
             }
             crossings.push(x);
         }
@@ -2132,7 +2132,7 @@ fn window_any(solid: &[bool], w: usize, h: usize, radius: i32, any: bool) -> Vec
         }
     }
     let mut out = vec![false; w * h];
-    let r = radius.max(0) as i32;
+    let r = radius.max(0);
     let full = (r as u32 * 2) + 1;
     let full_area = full * full;
     for y in 0..h as i32 {

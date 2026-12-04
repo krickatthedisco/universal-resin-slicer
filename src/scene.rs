@@ -109,16 +109,11 @@ pub struct ModelSupport {
 
 /// A part adds resin. A negative volume cuts it back out of the other parts
 /// in the same assembly, at the printer's own pixel size.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum VolumeKind {
+    #[default]
     Part,
     Negative,
-}
-
-impl Default for VolumeKind {
-    fn default() -> Self {
-        Self::Part
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -339,11 +334,11 @@ impl Document {
         self.style = supports::PRESETS[self.preset].style;
         let preset = self.preset;
         let style = self.style;
-        if let Some(id) = self.edit_target() {
-            if let Some(obj) = self.object_mut(id) {
-                obj.support.preset = preset;
-                obj.support.style = style;
-            }
+        if let Some(id) = self.edit_target()
+            && let Some(obj) = self.object_mut(id)
+        {
+            obj.support.preset = preset;
+            obj.support.style = style;
         }
         self.touch();
     }
@@ -573,10 +568,10 @@ impl Document {
     /// slicer can use the exact non-zero fill for it.
     pub fn mesh_closed(&self, obj: &Object) -> bool {
         let mut cache = self.cache.borrow_mut();
-        if let Some(&(rev, closed)) = cache.closed.get(&obj.id) {
-            if rev == obj.mesh_rev {
-                return closed;
-            }
+        if let Some(&(rev, closed)) = cache.closed.get(&obj.id)
+            && rev == obj.mesh_rev
+        {
+            return closed;
         }
         let edges = obj.mesh.indices.len() / 2;
         let closed = obj.mesh.health().fills_by_winding(edges);
@@ -1447,10 +1442,10 @@ impl Document {
         }
         let had_auto = self.supports.iter().any(|s| s.object_id == id && !s.manual);
         if fresh.is_empty() && (keep_auto || !had_auto) {
-            if let Some(position) = previous {
-                if let Some(obj) = self.object_mut(id) {
-                    obj.position = position;
-                }
+            if let Some(position) = previous
+                && let Some(obj) = self.object_mut(id)
+            {
+                obj.position = position;
             }
             return 0;
         }
@@ -1605,10 +1600,10 @@ impl Document {
             return 0;
         }
         self.supports.retain(|s| !doomed.contains(&s.id));
-        if let Selection::Support(id) = self.selection {
-            if doomed.contains(&id) {
-                self.selection = Selection::Object(object_id);
-            }
+        if let Selection::Support(id) = self.selection
+            && doomed.contains(&id)
+        {
+            self.selection = Selection::Object(object_id);
         }
         self.touch();
         doomed.len()
@@ -1726,10 +1721,10 @@ impl Document {
             lifted: Vec::new(),
         });
         self.supports.retain(|s| s.object_id != id || !doomed(s));
-        if let Selection::Support(sid) = self.selection {
-            if !self.supports.iter().any(|s| s.id == sid) {
-                self.selection = Selection::Object(id);
-            }
+        if let Selection::Support(sid) = self.selection
+            && !self.supports.iter().any(|s| s.id == sid)
+        {
+            self.selection = Selection::Object(id);
         }
         self.touch();
         true
@@ -1739,10 +1734,10 @@ impl Document {
     pub fn shape(&self, obj: &Object) -> (Arc<Mesh>, Arc<Bvh>) {
         let key = shape_key(obj);
         let mut cache = self.cache.borrow_mut();
-        if let Some(entry) = cache.shapes.get(&obj.id) {
-            if entry.key == key {
-                return (Arc::clone(&entry.mesh), Arc::clone(&entry.bvh));
-            }
+        if let Some(entry) = cache.shapes.get(&obj.id)
+            && entry.key == key
+        {
+            return (Arc::clone(&entry.mesh), Arc::clone(&entry.bvh));
         }
         let mesh = Self::world_mesh(obj);
         let bvh = Bvh::build(&mesh.vertices, &mesh.indices);
@@ -1800,10 +1795,10 @@ impl Document {
             h.u64(s.local as u64);
         }
         let key = h.finish();
-        if let Some(entry) = self.cache.borrow().routes.get(&obj.id) {
-            if entry.key == key {
-                return Arc::clone(entry);
-            }
+        if let Some(entry) = self.cache.borrow().routes.get(&obj.id)
+            && entry.key == key
+        {
+            return Arc::clone(entry);
         }
         let (_, bvh) = self.shape(obj);
         let tips: Vec<supports::TipIn> = mine
@@ -2368,12 +2363,12 @@ impl Document {
                         .map(|h| (h.t, h.point, h.normal))
                 }
             };
-            if let Some((t, p, n)) = found {
-                if best.map(|(bt, ..)| t < bt).unwrap_or(true) {
-                    // Report the normal facing the camera, like a picked face would.
-                    let n = if n.dot(dir) > 0.0 { -n } else { n };
-                    best = Some((t, obj.id, p, n));
-                }
+            if let Some((t, p, n)) = found
+                && best.map(|(bt, ..)| t < bt).unwrap_or(true)
+            {
+                // Report the normal facing the camera, like a picked face would.
+                let n = if n.dot(dir) > 0.0 { -n } else { n };
+                best = Some((t, obj.id, p, n));
             }
         }
         best.map(|(_, id, p, n)| (id, p, n))

@@ -135,11 +135,12 @@ impl Bvh {
                 let start = node.first as usize;
                 for slot in start..start + node.count as usize {
                     let [a, b, c] = self.tris[slot];
-                    if let Some(t) = ray_triangle(origin, dir, a, b, c) {
-                        if t > 1e-6 && t < best_t {
-                            best_t = t;
-                            best = Some(slot);
-                        }
+                    if let Some(t) = ray_triangle(origin, dir, a, b, c)
+                        && t > 1e-6
+                        && t < best_t
+                    {
+                        best_t = t;
+                        best = Some(slot);
                     }
                 }
             } else {
@@ -207,10 +208,11 @@ impl Bvh {
                 let start = node.first as usize;
                 for slot in start..start + node.count as usize {
                     let [a, b, c] = self.tris[slot];
-                    if let Some(t) = ray_triangle(origin, dir, a, b, c) {
-                        if t > 1e-6 && t <= t_max {
-                            return true;
-                        }
+                    if let Some(t) = ray_triangle(origin, dir, a, b, c)
+                        && t > 1e-6
+                        && t <= t_max
+                    {
+                        return true;
                     }
                 }
             } else if sp + 2 <= stack.len() {
@@ -242,15 +244,16 @@ impl Bvh {
                 let start = node.first as usize;
                 for slot in start..start + node.count as usize {
                     let [a, b, c] = self.tris[slot];
-                    if let Some(t) = ray_triangle(origin, dir, a, b, c) {
-                        if t > 1e-6 && t <= t_max {
-                            out.push(Hit {
-                                t,
-                                tri: self.ids[slot],
-                                point: origin + dir * t,
-                                normal: (b - a).cross(c - a).normalize_or_zero(),
-                            });
-                        }
+                    if let Some(t) = ray_triangle(origin, dir, a, b, c)
+                        && t > 1e-6
+                        && t <= t_max
+                    {
+                        out.push(Hit {
+                            t,
+                            tri: self.ids[slot],
+                            point: origin + dir * t,
+                            normal: (b - a).cross(c - a).normalize_or_zero(),
+                        });
                     }
                 }
             } else if sp + 2 <= stack.len() {
@@ -357,7 +360,7 @@ impl Bvh {
         let dirs = [
             Vec3::new(0.0, 0.0, 1.0),
             Vec3::new(0.5773, 0.5774, -0.5773).normalize(),
-            Vec3::new(-0.7071, 0.1, 0.7).normalize(),
+            Vec3::new(-0.7, 0.1, 0.71).normalize(),
         ];
         let mut votes = 0;
         let mut hits = Vec::new();
@@ -728,10 +731,10 @@ pub fn segment_segment_dist2(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> f32 {
 /// Squared distance between segment `pq` and triangle `abc`.
 pub fn segment_triangle_dist2(p: Vec3, q: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f32 {
     let dir = q - p;
-    if let Some(t) = ray_triangle(p, dir, a, b, c) {
-        if (0.0..=1.0).contains(&t) {
-            return 0.0;
-        }
+    if let Some(t) = ray_triangle(p, dir, a, b, c)
+        && (0.0..=1.0).contains(&t)
+    {
+        return 0.0;
     }
     let mut best = (closest_on_triangle(p, a, b, c) - p).length_squared();
     best = best.min((closest_on_triangle(q, a, b, c) - q).length_squared());

@@ -85,30 +85,20 @@ fn default_section_z() -> f32 {
     10.0
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 enum ThemeMode {
+    #[default]
     Dark,
     Light,
 }
 
-impl Default for ThemeMode {
-    fn default() -> Self {
-        Self::Dark
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 enum Scheme {
+    #[default]
     Amber,
     Slate,
     Pine,
     Plum,
-}
-
-impl Default for Scheme {
-    fn default() -> Self {
-        Self::Amber
-    }
 }
 
 impl Scheme {
@@ -319,45 +309,44 @@ impl AmberApp {
         let mut theme_mode = ThemeMode::Dark;
         let mut dark_scheme = Scheme::Amber;
         let mut light_scheme = Scheme::Amber;
-        if let Some(storage) = cc.storage {
-            if let Some(raw) = storage.get_string("amber.print") {
-                if let Ok(saved) = serde_json::from_str::<Persist>(&raw) {
-                    settings = saved.settings;
-                    if let Some(profile) = catalog::find(&saved.machine_id) {
-                        machine = Machine::from_profile(profile);
-                    }
-                    machine.rotate_180 = saved.rotate_180;
-                    machine.mirror_x = saved.mirror_x;
-                    machine.mirror_y = saved.mirror_y;
-                    preset = saved.preset;
-                    raft = saved.raft;
-                    raft_mm = saved.raft_mm;
-                    raft_margin = saved.raft_margin;
-                    raft_angle = saved.raft_angle;
-                    braces_on = saved.braces_on;
-                    brace_dist = saved.brace_dist;
-                    brace_angle = saved.brace_angle;
-                    support_lift_mm = saved.support_lift_mm;
-                    saved_style = saved.style;
-                    platform_only = saved.platform_only;
-                    only_profiled = saved.only_profiled;
-                    workshop = saved.workshop;
-                    recent = saved.recent;
-                    plate_view.contacts = saved.show_contacts;
-                    plate_view.necks = saved.show_necks;
-                    plate_view.trunks = saved.show_trunks;
-                    plate_view.feet = saved.show_feet;
-                    plate_view.branches = saved.show_branches;
-                    plate_view.braces = saved.show_braces;
-                    plate_view.rafts = saved.show_rafts;
-                    plate_view.section = saved.section;
-                    plate_view.section_z = saved.section_z;
-                    plate_view.section_lo = saved.section_lo;
-                    theme_mode = saved.theme_mode;
-                    dark_scheme = saved.dark_scheme;
-                    light_scheme = saved.light_scheme;
-                }
+        if let Some(storage) = cc.storage
+            && let Some(raw) = storage.get_string("amber.print")
+            && let Ok(saved) = serde_json::from_str::<Persist>(&raw)
+        {
+            settings = saved.settings;
+            if let Some(profile) = catalog::find(&saved.machine_id) {
+                machine = Machine::from_profile(profile);
             }
+            machine.rotate_180 = saved.rotate_180;
+            machine.mirror_x = saved.mirror_x;
+            machine.mirror_y = saved.mirror_y;
+            preset = saved.preset;
+            raft = saved.raft;
+            raft_mm = saved.raft_mm;
+            raft_margin = saved.raft_margin;
+            raft_angle = saved.raft_angle;
+            braces_on = saved.braces_on;
+            brace_dist = saved.brace_dist;
+            brace_angle = saved.brace_angle;
+            support_lift_mm = saved.support_lift_mm;
+            saved_style = saved.style;
+            platform_only = saved.platform_only;
+            only_profiled = saved.only_profiled;
+            workshop = saved.workshop;
+            recent = saved.recent;
+            plate_view.contacts = saved.show_contacts;
+            plate_view.necks = saved.show_necks;
+            plate_view.trunks = saved.show_trunks;
+            plate_view.feet = saved.show_feet;
+            plate_view.branches = saved.show_branches;
+            plate_view.braces = saved.show_braces;
+            plate_view.rafts = saved.show_rafts;
+            plate_view.section = saved.section;
+            plate_view.section_z = saved.section_z;
+            plate_view.section_lo = saved.section_lo;
+            theme_mode = saved.theme_mode;
+            dark_scheme = saved.dark_scheme;
+            light_scheme = saved.light_scheme;
         }
         let shown = if theme_mode == ThemeMode::Light {
             light_scheme
@@ -674,10 +663,8 @@ impl AmberApp {
                 continue;
             }
             seen.push(filter_ext);
-            dialog = dialog.add_filter(
-                &format!("{} (.{filter_ext})", format.label()),
-                &[filter_ext],
-            );
+            dialog =
+                dialog.add_filter(format!("{} (.{filter_ext})", format.label()), &[filter_ext]);
         }
         let Some(path) = dialog.save_file() else {
             return;
@@ -969,10 +956,11 @@ impl AmberApp {
             .copied()
             .filter(|id| self.doc.object(*id).is_some())
             .collect();
-        if let Selection::Object(id) = self.doc.selection {
-            if self.doc.object(id).is_some() && !ids.contains(&id) {
-                ids.push(id);
-            }
+        if let Selection::Object(id) = self.doc.selection
+            && self.doc.object(id).is_some()
+            && !ids.contains(&id)
+        {
+            ids.push(id);
         }
         ids.sort_unstable();
         ids
@@ -1064,11 +1052,11 @@ impl AmberApp {
             self.doc.delete_selection();
             self.invalidate_slice();
         }
-        if let Selection::Object(id) = self.doc.selection {
-            if duplicate {
-                self.doc.duplicate(id);
-                self.invalidate_slice();
-            }
+        if let Selection::Object(id) = self.doc.selection
+            && duplicate
+        {
+            self.doc.duplicate(id);
+            self.invalidate_slice();
         }
         if self.view == View::Prepare {
             let step = if ctx.input(|i| i.modifiers.shift) {
@@ -1124,22 +1112,22 @@ impl AmberApp {
                 }
             }
         }
-        if self.view == View::Preview {
-            if let Some(slice) = &self.slice {
-                let count = slice.layers.len();
-                if count > 0 {
-                    let up = ctx.input(|i| {
-                        i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::ArrowRight)
-                    });
-                    let down = ctx.input(|i| {
-                        i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::ArrowLeft)
-                    });
-                    if up {
-                        self.preview_index = (self.preview_index + 1).min(count - 1);
-                    }
-                    if down {
-                        self.preview_index = self.preview_index.saturating_sub(1);
-                    }
+        if self.view == View::Preview
+            && let Some(slice) = &self.slice
+        {
+            let count = slice.layers.len();
+            if count > 0 {
+                let up = ctx.input(|i| {
+                    i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::ArrowRight)
+                });
+                let down = ctx.input(|i| {
+                    i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::ArrowLeft)
+                });
+                if up {
+                    self.preview_index = (self.preview_index + 1).min(count - 1);
+                }
+                if down {
+                    self.preview_index = self.preview_index.saturating_sub(1);
                 }
             }
         }
@@ -1188,10 +1176,10 @@ impl eframe::App for AmberApp {
     }
 
     fn on_exit(&mut self, gl: Option<&glow::Context>) {
-        if let (Some(gl), Some(renderer)) = (gl, &self.renderer) {
-            if let Ok(gpu) = renderer.lock() {
-                gpu.destroy(gl);
-            }
+        if let (Some(gl), Some(renderer)) = (gl, &self.renderer)
+            && let Ok(gpu) = renderer.lock()
+        {
+            gpu.destroy(gl);
         }
     }
 
@@ -2192,13 +2180,13 @@ impl AmberApp {
                 "{picked_n} models selected. Right-click one for assemble, boolean, or the RERF grid."
             ));
         }
-        if let Selection::Object(id) = self.doc.selection {
-            if let Some(obj) = self.doc.object_mut(id) {
-                ui.horizontal(|ui| {
-                    ui.label("Name");
-                    ui.text_edit_singleline(&mut obj.name);
-                });
-            }
+        if let Selection::Object(id) = self.doc.selection
+            && let Some(obj) = self.doc.object_mut(id)
+        {
+            ui.horizontal(|ui| {
+                ui.label("Name");
+                ui.text_edit_singleline(&mut obj.name);
+            });
         }
         ui.add_space(6.0);
         self.model_actions(ui);
@@ -3502,10 +3490,11 @@ impl AmberApp {
             {
                 self.export_print(None);
             }
-            if slicing && ui.button("Cancel").clicked() {
-                if let Some(job) = &self.job {
-                    job.cancel.store(true, Ordering::Relaxed);
-                }
+            if slicing
+                && ui.button("Cancel").clicked()
+                && let Some(job) = &self.job
+            {
+                job.cancel.store(true, Ordering::Relaxed);
             }
         });
         if let Some(job) = &self.job {
@@ -3612,13 +3601,13 @@ impl AmberApp {
             egui::Color32::from_rgb(120, 156, 196),
         );
         let mut which = self.cut_drag;
-        if response.drag_started() || response.clicked() {
-            if let Some(pos) = response.interact_pointer_pos() {
-                let d_hi = (pos.y - y_hi).abs();
-                let d_lo = (pos.y - y_lo).abs();
-                which = Some(if d_hi <= d_lo { 1 } else { 0 });
-                self.cut_drag = which;
-            }
+        if (response.drag_started() || response.clicked())
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            let d_hi = (pos.y - y_hi).abs();
+            let d_lo = (pos.y - y_lo).abs();
+            which = Some(if d_hi <= d_lo { 1 } else { 0 });
+            self.cut_drag = which;
         }
         if !response.dragged() && !response.drag_started() {
             return false;
@@ -3822,14 +3811,14 @@ impl AmberApp {
                     let z = self.doc.object(id).map(|o| o.position.z).unwrap_or(0.0);
                     let (o0, d0) = self.camera.ray(prev_rel_x, prev_rel_y, aspect);
                     let (o1, d1) = self.camera.ray(rel_x, rel_y, aspect);
-                    if let (Some(a), Some(b)) = (hit_z(o0, d0, z), hit_z(o1, d1, z)) {
-                        if let Some(obj) = self.doc.object_mut(id) {
-                            obj.position.x += b.x - a.x;
-                            obj.position.y += b.y - a.y;
-                            if self.snap_mm {
-                                obj.position.x = obj.position.x.round();
-                                obj.position.y = obj.position.y.round();
-                            }
+                    if let (Some(a), Some(b)) = (hit_z(o0, d0, z), hit_z(o1, d1, z))
+                        && let Some(obj) = self.doc.object_mut(id)
+                    {
+                        obj.position.x += b.x - a.x;
+                        obj.position.y += b.y - a.y;
+                        if self.snap_mm {
+                            obj.position.x = obj.position.x.round();
+                            obj.position.y = obj.position.y.round();
                         }
                     }
                 }
@@ -3960,10 +3949,10 @@ impl AmberApp {
                         && point.z <= max.z + 1.5
                 })
         };
-        if let Some(id) = self.doc.edit_target() {
-            if contains(id) {
-                return Some(id);
-            }
+        if let Some(id) = self.doc.edit_target()
+            && contains(id)
+        {
+            return Some(id);
         }
         self.doc
             .objects
@@ -4007,12 +3996,13 @@ impl AmberApp {
             self.erase_at(origin, dir, !self.stroke_saved);
             return;
         }
-        if response.drag_started() && !self.gesture {
-            if let Some(id) = self.doc.support_near_ray(origin, dir, self.tip_pick_mm()) {
-                self.doc.selection = Selection::Support(id);
-                self.doc.remember_supports();
-                self.gesture = true;
-            }
+        if response.drag_started()
+            && !self.gesture
+            && let Some(id) = self.doc.support_near_ray(origin, dir, self.tip_pick_mm())
+        {
+            self.doc.selection = Selection::Support(id);
+            self.doc.remember_supports();
+            self.gesture = true;
         }
         if !self.gesture {
             return;
@@ -4182,7 +4172,7 @@ impl AmberApp {
             .unwrap_or_else(|| "Model".into());
         let mut close = false;
         let mut menu_rect = egui::Rect::NOTHING;
-        egui::Area::new(egui::Id::new("amber_part_menu"))
+        egui::Area::new(egui::Id::unique("amber_part_menu"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .show(ctx, |ui| {
@@ -4674,12 +4664,11 @@ impl AmberApp {
         ui.label("Go to");
         let mut text = format!("{}", self.preview_index + 1);
         let response = ui.add(egui::TextEdit::singleline(&mut text).desired_width(64.0));
-        if response.changed() {
-            if let Ok(n) = text.trim().parse::<usize>() {
-                if n >= 1 {
-                    self.preview_index = (n - 1).min(count - 1);
-                }
-            }
+        if response.changed()
+            && let Ok(n) = text.trim().parse::<usize>()
+            && n >= 1
+        {
+            self.preview_index = (n - 1).min(count - 1);
         }
         ui.label(format!("/ {count}"));
     }
@@ -4769,15 +4758,15 @@ impl AmberApp {
             if scroll.abs() > 0.0 {
                 factor *= (scroll * 0.0016).exp();
             }
-            if (factor - 1.0).abs() > 0.001 {
-                if let Some(pos) = response.hover_pos().or(ui.input(|i| i.pointer.hover_pos())) {
-                    let tx = (pos.x - rect.left()) * ppp;
-                    let ty = (pos.y - rect.top()) * ppp;
-                    let src = slice::source_at(center, zoom, tw, th, tx, ty);
-                    zoom = slice::clamp_preview_zoom(zoom * factor, fit);
-                    center = slice::center_keeping(src, zoom, tw, th, tx, ty);
-                    self.preview_zoom = zoom;
-                }
+            if (factor - 1.0).abs() > 0.001
+                && let Some(pos) = response.hover_pos().or(ui.input(|i| i.pointer.hover_pos()))
+            {
+                let tx = (pos.x - rect.left()) * ppp;
+                let ty = (pos.y - rect.top()) * ppp;
+                let src = slice::source_at(center, zoom, tw, th, tx, ty);
+                zoom = slice::clamp_preview_zoom(zoom * factor, fit);
+                center = slice::center_keeping(src, zoom, tw, th, tx, ty);
+                self.preview_zoom = zoom;
             }
         }
         if response.dragged() {
@@ -4812,31 +4801,29 @@ impl AmberApp {
                 || old.cx != stamp.cx
                 || old.cy != stamp.cy
         });
-        if stale {
-            if let Some(plate) = self.preview_plate.take() {
-                slice::preview_window(
-                    &plate.gray,
-                    plate.width,
-                    plate.height,
-                    tw,
-                    th,
-                    center,
-                    zoom,
-                    &plate.islands,
-                    &mut self.preview_pixels,
-                );
-                let image = egui::ColorImage::from_rgba_unmultiplied(
-                    [tw as usize, th as usize],
-                    &self.preview_pixels,
-                );
-                self.preview_tex = Some(ui.ctx().load_texture(
-                    "layer-preview",
-                    image,
-                    egui::TextureOptions::NEAREST,
-                ));
-                self.preview_stamp = Some(stamp);
-                self.preview_plate = Some(plate);
-            }
+        if stale && let Some(plate) = self.preview_plate.take() {
+            slice::preview_window(
+                &plate.gray,
+                plate.width,
+                plate.height,
+                tw,
+                th,
+                center,
+                zoom,
+                &plate.islands,
+                &mut self.preview_pixels,
+            );
+            let image = egui::ColorImage::from_rgba_unmultiplied(
+                [tw as usize, th as usize],
+                &self.preview_pixels,
+            );
+            self.preview_tex = Some(ui.ctx().load_texture(
+                "layer-preview",
+                image,
+                egui::TextureOptions::NEAREST,
+            ));
+            self.preview_stamp = Some(stamp);
+            self.preview_plate = Some(plate);
         }
         if let Some(tex) = &self.preview_tex {
             ui.painter().image(
@@ -4983,10 +4970,10 @@ fn sanitize_filename(name: &str, ext: &str) -> String {
             stem.truncate(stem.len() - suffix.len());
         }
     }
-    if let Some((left, _)) = stem.rsplit_once('.') {
-        if left.len() >= 3 {
-            stem = left.to_string();
-        }
+    if let Some((left, _)) = stem.rsplit_once('.')
+        && left.len() >= 3
+    {
+        stem = left.to_string();
     }
     stem.retain(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
     if stem.is_empty() {

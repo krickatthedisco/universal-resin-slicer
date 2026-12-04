@@ -260,7 +260,6 @@ fn write_machine(buf: &mut [u8], at: usize, machine: Machine) {
     put_f32(buf, at + 144, machine.size_z);
     put_u32(buf, at + 148, machine.file_version);
     put_u32(buf, at + 152, 6_506_241);
-    debug_assert_eq!(at + 156, at + 156);
 }
 
 fn rgb565_preview(gray224: &[u8]) -> Vec<u8> {
