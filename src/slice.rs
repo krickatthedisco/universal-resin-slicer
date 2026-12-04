@@ -5,11 +5,11 @@
 //! the printer's layer count. Blank layers under a floating part are kept:
 //! the Photon exposes layer 0 on the plate and then steps by the layer height.
 
-use crate::printer::{layer_motion, move_seconds, Machine, PrintSettings};
+use crate::printer::{Machine, PrintSettings, layer_motion, move_seconds};
 use rayon::prelude::*;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 #[derive(Clone, Debug)]
 pub struct Solid {
@@ -782,11 +782,7 @@ fn stitch_open_ends(segs: &mut Vec<([f32; 2], [f32; 2])>) {
                 }
             }
         }
-        if best < f32::MAX {
-            Some(best)
-        } else {
-            None
-        }
+        if best < f32::MAX { Some(best) } else { None }
     };
     let mut open = Vec::new();
     for (id, p) in ends.iter().copied().enumerate() {
@@ -1249,11 +1245,7 @@ fn paint_span(pixels: &mut [u8], width: i32, x0: i32, row: i32, s: f32, e: f32, 
         let pix_r = pix_l + 1.0;
         let v = if aa == 1 {
             let c = pix_l + 0.5;
-            if c >= s && c < e {
-                255
-            } else {
-                0
-            }
+            if c >= s && c < e { 255 } else { 0 }
         } else {
             let cover = (e.min(pix_r) - s.max(pix_l)).clamp(0.0, 1.0);
             let levels = aa as f32;
@@ -3143,11 +3135,7 @@ mod tests {
             for x in 8..40 {
                 let noisy = (15..28).contains(&x) && (15..28).contains(&y);
                 pixels[(y * 48 + x) as usize] = if noisy {
-                    if (x + y) % 3 == 0 {
-                        0
-                    } else {
-                        40
-                    }
+                    if (x + y) % 3 == 0 { 0 } else { 40 }
                 } else {
                     255
                 };

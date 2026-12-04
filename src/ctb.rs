@@ -4,8 +4,8 @@
 //! header, RLE7 layers, RLE15 previews, and an encryption key of zero. Printers
 //! that require the later encrypted container are not written this way.
 
-use crate::printer::{layer_motion, Machine, PrintSettings};
-use crate::slice::{decode_rle, Slice};
+use crate::printer::{Machine, PrintSettings, layer_motion};
+use crate::slice::{Slice, decode_rle};
 use std::path::Path;
 
 const MAGIC: u32 = 0x12FD_0086;

@@ -5,7 +5,7 @@
 //! own column to the bed. The overhang angle is measured from vertical: a
 //! higher angle keeps supports off of steeper walls.
 
-use crate::mesh::{face_normal, Mesh};
+use crate::mesh::{Mesh, face_normal};
 use glam::Vec3;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -1665,21 +1665,23 @@ mod tests {
             top_min < bed_min - 0.4,
             "45° wall should overhang the bed so a scraper can get under it, top {top_min} bed {bed_min}"
         );
-        assert!(support_raft(
-            &[Support {
-                id: 9,
-                object_id: 0,
-                x: 0.0,
-                y: 0.0,
-                z_top: 20.0,
-                z_base: 8.0,
-            }],
-            2.5,
-            1.0,
-            2.0,
-            30.0,
-        )
-        .is_none());
+        assert!(
+            support_raft(
+                &[Support {
+                    id: 9,
+                    object_id: 0,
+                    x: 0.0,
+                    y: 0.0,
+                    z_top: 20.0,
+                    z_base: 8.0,
+                }],
+                2.5,
+                1.0,
+                2.0,
+                30.0,
+            )
+            .is_none()
+        );
     }
 
     fn pillar_angles(mesh: &Mesh) -> usize {

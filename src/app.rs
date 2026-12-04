@@ -1,16 +1,15 @@
 //! Prepare and preview window.
 
 use crate::catalog;
-use crate::community;
 use crate::formats::{self, format_from_extension};
-use crate::mesh::{calibration_cube, overhang_bridge, BooleanOp};
+use crate::mesh::{BooleanOp, calibration_cube, overhang_bridge};
 use crate::plate::{self, PlateData};
 use crate::printer::{Machine, PrintFormat, PrintSettings};
 use crate::resins::{self, Resin, ResinProfile};
 use crate::scene::{Document, Selection, VolumeKind};
 use crate::shapes;
 use crate::slice::{self, Slice};
-use crate::supports::{SectionShape, PRESETS};
+use crate::supports::{PRESETS, SectionShape};
 use crate::viewport::{self, Camera, PlateFrame, PlateView, Renderer, ViewCache};
 use eframe::egui;
 use glam::Vec3;
@@ -1725,7 +1724,7 @@ impl AmberApp {
             let filter = self.resin_filter.to_ascii_lowercase();
             let machine_id = self.machine.id;
             let mut with_profile = std::collections::HashSet::new();
-            for profile in resins::PROFILES.iter().chain(community::PROFILES.iter()) {
+            for profile in resins::all_profiles() {
                 if profile.machine_id == machine_id {
                     with_profile.insert(profile.resin_id);
                 }
@@ -3263,7 +3262,7 @@ impl AmberApp {
         let resin_filter = self.resin_filter.to_ascii_lowercase();
         let only_profiled = self.only_profiled;
         let mut with_profile = std::collections::HashSet::new();
-        for profile in resins::PROFILES.iter().chain(community::PROFILES.iter()) {
+        for profile in resins::all_profiles() {
             if profile.machine_id == machine_id {
                 with_profile.insert(profile.resin_id);
             }
@@ -4950,11 +4949,7 @@ fn hit_z(origin: Vec3, dir: Vec3, z: f32) -> Option<Vec3> {
 
 fn nonzero(v: f32) -> f32 {
     if v.abs() < 0.01 {
-        if v.is_sign_negative() {
-            -0.01
-        } else {
-            0.01
-        }
+        if v.is_sign_negative() { -0.01 } else { 0.01 }
     } else {
         v
     }
@@ -5001,11 +4996,11 @@ fn default_export_name(doc: &Document, ext: &str) -> String {
 }
 
 fn resin_catalog() -> impl Iterator<Item = &'static Resin> {
-    resins::RESINS.iter().chain(community::EXTRA_RESINS.iter())
+    resins::all_resins()
 }
 
 fn find_resin(name: &str) -> Option<&'static Resin> {
-    resin_catalog().find(|resin| resin.name == name)
+    resins::find_name(name)
 }
 
 fn lookup_profile(
@@ -5014,7 +5009,6 @@ fn lookup_profile(
     layer_mm: f32,
 ) -> Option<&'static ResinProfile> {
     resins::profile_for(resin_id, machine_id, layer_mm)
-        .or_else(|| community::profile_for(resin_id, machine_id, layer_mm))
 }
 
 fn slice_eta(started: std::time::Instant, done: u32, total: u32) -> String {

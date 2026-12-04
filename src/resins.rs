@@ -1653,12 +1653,42 @@ pub const PROFILES: &[ResinProfile] = &[
     },
 ];
 
-pub fn find(id: &str) -> Option<&'static Resin> {
-    RESINS.iter().find(|r| r.id == id)
+/// Every bottle Amber knows: the hand-made table, the Elegoo sheet and the
+/// PrusaSlicer SLA presets.
+pub fn all_resins() -> impl Iterator<Item = &'static Resin> {
+    RESINS
+        .iter()
+        .chain(crate::community::EXTRA_RESINS.iter())
+        .chain(crate::prusa_sla::RESINS.iter())
 }
 
+/// Every published exposure row from every table.
+pub fn all_profiles() -> impl Iterator<Item = &'static ResinProfile> {
+    PROFILES
+        .iter()
+        .chain(crate::community::PROFILES.iter())
+        .chain(crate::prusa_sla::PROFILES.iter())
+}
+
+pub fn find(id: &str) -> Option<&'static Resin> {
+    all_resins().find(|r| r.id == id)
+}
+
+/// Looks a bottle up by id first, then by "Vendor Name", then by name alone.
+/// Several vendors sell a "Standard Grey", so the id is what settings keep.
 pub fn find_name(name: &str) -> Option<&'static Resin> {
-    RESINS.iter().find(|r| r.name == name)
+    find(name)
+        .or_else(|| all_resins().find(|r| label(r) == name))
+        .or_else(|| all_resins().find(|r| r.name == name))
+}
+
+/// The name shown in lists: vendor and bottle.
+pub fn label(resin: &Resin) -> String {
+    if resin.name.starts_with(resin.vendor) {
+        resin.name.to_string()
+    } else {
+        format!("{} {}", resin.vendor, resin.name)
+    }
 }
 
 /// Published profile for this resin on this printer, nearest layer height.
@@ -1667,14 +1697,24 @@ pub fn profile_for(
     machine_id: &str,
     layer_mm: f32,
 ) -> Option<&'static ResinProfile> {
-    PROFILES
-        .iter()
+    all_profiles()
         .filter(|p| p.resin_id == resin_id && p.machine_id == machine_id)
         .min_by(|a, b| {
             let da = (a.layer_mm - layer_mm).abs();
             let db = (b.layer_mm - layer_mm).abs();
             da.total_cmp(&db)
         })
+}
+
+/// Layer heights the tables list for this resin on this printer.
+pub fn layer_heights(resin_id: &str, machine_id: &str) -> Vec<f32> {
+    let mut out: Vec<f32> = all_profiles()
+        .filter(|p| p.resin_id == resin_id && p.machine_id == machine_id)
+        .map(|p| p.layer_mm)
+        .collect();
+    out.sort_by(f32::total_cmp);
+    out.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+    out
 }
 
 #[cfg(test)]
@@ -1688,5 +1728,43 @@ mod tests {
         assert!(profile_for("elegoo-standard-resin", "anycubic-photon-m3-max", 0.05).is_none());
         assert!(RESINS.len() > 80);
         assert!(RESINS.iter().any(|r| r.family == "Dental"));
+    }
+
+    #[test]
+    fn every_profile_points_at_a_known_resin_and_printer() {
+        let mut ids = std::collections::HashSet::new();
+        for r in all_resins() {
+            assert!(ids.insert(r.id), "duplicate resin id {}", r.id);
+            assert!(r.density_g_ml > 0.8 && r.density_g_ml < 2.5, "{}", r.id);
+        }
+        for p in all_profiles() {
+            assert!(find(p.resin_id).is_some(), "unknown resin {}", p.resin_id);
+            assert!(
+                crate::catalog::find(p.machine_id).is_some(),
+                "unknown printer {}",
+                p.machine_id
+            );
+            assert!(p.exposure_s > 0.0 && p.exposure_s < 200.0);
+            assert!(p.bottom_exposure_s >= p.exposure_s * 0.5);
+            assert!(p.layer_mm > 0.005 && p.layer_mm <= 0.2);
+        }
+        let p = profile_for(
+            "prusa-sla-prusament-resin-model-plus-rich-black",
+            "prusa-sl1s-speed",
+            0.05,
+        )
+        .unwrap();
+        assert!((p.exposure_s - 2.0).abs() < 1e-4);
+        assert!((p.bottom_exposure_s - 7.0).abs() < 1e-4);
+        assert_eq!(
+            layer_heights(
+                "prusa-sla-prusament-resin-model-plus-rich-black",
+                "prusa-sl1s-speed"
+            ),
+            vec![0.025, 0.05, 0.1]
+        );
+        // A name several vendors share resolves through the vendor label.
+        let grey = find_name("Elegoo Standard Grey").unwrap();
+        assert_eq!(grey.vendor, "Elegoo");
     }
 }

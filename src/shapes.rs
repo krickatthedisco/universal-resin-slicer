@@ -4,7 +4,7 @@
 //! STL. Exposure tests such as AmeraLabs Town and the Cones of Calibration
 //! are not bundled; their pages are linked from the menu.
 
-use crate::mesh::{box_mesh, mesh_from_stl_bytes, Mesh};
+use crate::mesh::{Mesh, box_mesh, mesh_from_stl_bytes};
 
 const TAU: f32 = std::f32::consts::TAU;
 

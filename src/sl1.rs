@@ -2,7 +2,7 @@
 //! Printers that do not read `.sl1` directly can open it in a converter.
 
 use crate::printer::{Machine, PrintSettings};
-use crate::slice::{decode_rle, Slice};
+use crate::slice::{Slice, decode_rle};
 use std::io::{Cursor, Write};
 use std::path::Path;
 use zip::write::SimpleFileOptions;
@@ -85,7 +85,7 @@ pub fn layer_png(rle: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String>
 mod tests {
     use super::*;
     use crate::mesh::box_mesh;
-    use crate::slice::{slice, Request, Solid};
+    use crate::slice::{Request, Solid, slice};
     use std::io::Read;
 
     #[test]

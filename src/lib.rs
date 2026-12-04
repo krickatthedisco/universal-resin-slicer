@@ -13,6 +13,7 @@ pub mod mesh;
 pub mod plate;
 pub mod pm3m;
 pub mod printer;
+pub mod prusa_sla;
 pub mod resins;
 pub mod scene;
 pub mod shapes;

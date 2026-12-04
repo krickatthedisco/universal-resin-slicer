@@ -3,6 +3,9 @@
 //! Build area and pixel grid come from manufacturer figures collected in the
 //! UVtools printer profiles (`PrusaSlicer/printer` in
 //! <https://github.com/sn4k3/UVtools>). Amber does not include that program.
+//! The Creality HALOT-X1, Elegoo Mars 3 Pro and Phrozen Sonic Mighty Revo 16K
+//! MAX come from the UVtools machine list and the makers' published panel
+//! figures (pixel count, pixel pitch, build height).
 //! Lift speeds in those notes are millimetres per minute and are stored here
 //! as millimetres per second. A Photon Workshop v516 file is written only when
 //! the profile says `FILEVERSION_516`. Every machine can also be saved as `.sl1`.
@@ -871,6 +874,28 @@ pub const PRINTERS: &[PrinterProfile] = &[
         retract_speed: 2.5,
     },
     PrinterProfile {
+        id: "creality-halot-x1",
+        name: "Creality HALOT-X1",
+        vendor: "Creality",
+        res_x: 15120,
+        res_y: 6230,
+        size_x: 211.68,
+        size_y: 118.37,
+        size_z: 200.0,
+        pixel_x_um: 14.0,
+        pixel_y_um: 19.0,
+        mirror_x: true,
+        mirror_y: false,
+        printer_extension: "cxdlpv4",
+        file_version: 0,
+        native_photon: false,
+        format_name: "CXDLPV4",
+        light_off_s: 2.0,
+        lift_mm: 6.0,
+        lift_speed: 1.333333,
+        retract_speed: 2.5,
+    },
+    PrinterProfile {
         id: "creality-halot-max-cl-133",
         name: "Creality Halot Max CL-133",
         vendor: "Creality",
@@ -1533,6 +1558,28 @@ pub const PRINTERS: &[PrinterProfile] = &[
     PrinterProfile {
         id: "elegoo-mars-3",
         name: "Elegoo Mars 3",
+        vendor: "Elegoo",
+        res_x: 4098,
+        res_y: 2560,
+        size_x: 143.43,
+        size_y: 89.6,
+        size_z: 175.0,
+        pixel_x_um: 35.0,
+        pixel_y_um: 35.0,
+        mirror_x: true,
+        mirror_y: false,
+        printer_extension: "encrypted",
+        file_version: 0,
+        native_photon: false,
+        format_name: "ENCRYPTED",
+        light_off_s: 2.5,
+        lift_mm: 5.0,
+        lift_speed: 1.666667,
+        retract_speed: 2.5,
+    },
+    PrinterProfile {
+        id: "elegoo-mars-3-pro",
+        name: "Elegoo Mars 3 Pro",
         vendor: "Elegoo",
         res_x: 4098,
         res_y: 2560,
@@ -2851,6 +2898,28 @@ pub const PRINTERS: &[PrinterProfile] = &[
         retract_speed: 2.5,
     },
     PrinterProfile {
+        id: "phrozen-sonic-mighty-revo-16k-max",
+        name: "Phrozen Sonic Mighty Revo 16K MAX",
+        vendor: "Phrozen",
+        res_x: 15120,
+        res_y: 6230,
+        size_x: 302.4,
+        size_y: 161.98,
+        size_z: 300.0,
+        pixel_x_um: 20.0,
+        pixel_y_um: 26.0,
+        mirror_x: true,
+        mirror_y: false,
+        printer_extension: "encrypted",
+        file_version: 0,
+        native_photon: false,
+        format_name: "ENCRYPTED",
+        light_off_s: 2.5,
+        lift_mm: 5.0,
+        lift_speed: 1.333333,
+        retract_speed: 2.5,
+    },
+    PrinterProfile {
         id: "phrozen-sonic-mini-4k",
         name: "Phrozen Sonic Mini 4K",
         vendor: "Phrozen",
@@ -3071,8 +3140,8 @@ pub const PRINTERS: &[PrinterProfile] = &[
         retract_speed: 1.083333,
     },
     PrinterProfile {
-        id: "uvtools-prusa-sl1",
-        name: "UVtools Prusa SL1",
+        id: "prusa-sl1",
+        name: "Prusa SL1",
         vendor: "Prusa",
         res_x: 1440,
         res_y: 2560,
@@ -3093,8 +3162,8 @@ pub const PRINTERS: &[PrinterProfile] = &[
         retract_speed: 2.0,
     },
     PrinterProfile {
-        id: "uvtools-prusa-sl1s-speed",
-        name: "UVtools Prusa SL1S SPEED",
+        id: "prusa-sl1s-speed",
+        name: "Prusa SL1S SPEED",
         vendor: "Prusa",
         res_x: 1620,
         res_y: 2560,
@@ -3403,6 +3472,12 @@ pub const PRINTERS: &[PrinterProfile] = &[
 ];
 
 pub fn find(id: &str) -> Option<&'static PrinterProfile> {
+    // Ids older builds saved before a printer was renamed.
+    let id = match id {
+        "uvtools-prusa-sl1" => "prusa-sl1",
+        "uvtools-prusa-sl1s-speed" => "prusa-sl1s-speed",
+        other => other,
+    };
     PRINTERS.iter().find(|p| p.id == id)
 }
 

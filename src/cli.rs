@@ -6,9 +6,9 @@ use crate::catalog;
 use crate::formats::{self, format_from_extension};
 use crate::printer::{Machine, PrintSettings};
 use crate::scene::Document;
-use crate::slice::{slice, Request};
+use crate::slice::{Request, slice};
 use crate::supports;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use std::path::PathBuf;
 
 pub fn run(args: &[String]) -> Result<()> {
@@ -121,7 +121,9 @@ pub fn run(args: &[String]) -> Result<()> {
     );
     let islands: usize = sliced.layers.iter().map(|l| l.islands.len()).sum();
     if islands > 0 {
-        println!("{islands} island regions. Open the prepare view and use Support islands, or pass --supports medium.");
+        println!(
+            "{islands} island regions. Open the prepare view and use Support islands, or pass --supports medium."
+        );
     }
     let _ = supports::PRESETS;
     Ok(())

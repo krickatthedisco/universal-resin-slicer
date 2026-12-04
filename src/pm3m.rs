@@ -5,7 +5,7 @@
 //! pw0Img run-length layer bitmaps. Layer records store each layer's thickness
 //! in millimetres, which for a uniform slice is the print's layer height.
 
-use crate::printer::{layer_motion, Machine, PrintSettings};
+use crate::printer::{Machine, PrintSettings, layer_motion};
 use crate::slice::Slice;
 use std::fs::File;
 use std::io::Write;
@@ -286,7 +286,7 @@ pub fn read_f32(buf: &[u8], at: usize) -> f32 {
 mod tests {
     use super::*;
     use crate::mesh::box_mesh;
-    use crate::slice::{slice, Request, Solid};
+    use crate::slice::{Request, Solid, slice};
 
     #[test]
     fn pm3m_header_describes_the_m3_max() {

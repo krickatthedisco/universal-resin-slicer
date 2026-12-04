@@ -42,7 +42,12 @@ impl Camera {
         let view = glam::camera::rh::view::look_at_mat4(self.eye(), self.target, Vec3::Z);
         let near = (self.distance * 0.008).clamp(0.15, 40.0);
         let far = near + self.distance * 6.0 + 2000.0;
-        let proj = glam::camera::rh::proj::opengl::perspective(40.0_f32.to_radians(), aspect.max(0.2), near, far);
+        let proj = glam::camera::rh::proj::opengl::perspective(
+            40.0_f32.to_radians(),
+            aspect.max(0.2),
+            near,
+            far,
+        );
         proj * view
     }
 
@@ -1511,7 +1516,7 @@ pub type SharedRenderer = Arc<std::sync::Mutex<Renderer>>;
 
 #[cfg(test)]
 mod tests {
-    use super::{local_tris, Camera};
+    use super::{Camera, local_tris};
     use glam::Vec3;
 
     #[test]

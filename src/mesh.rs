@@ -1,6 +1,6 @@
 //! Triangle meshes, STL/OBJ import, and a few built-in calibration shapes.
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{Result, anyhow, bail};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
@@ -1374,11 +1374,13 @@ mod tests {
         near(&union, 1500.0);
         near(&difference, 500.0);
         near(&intersection, 64.0);
-        assert!(mesh_boolean(
-            &a,
-            &box_mesh([20.0, 0.0, 0.0], [24.0, 4.0, 4.0]),
-            BooleanOp::Intersection
-        )
-        .is_none());
+        assert!(
+            mesh_boolean(
+                &a,
+                &box_mesh([20.0, 0.0, 0.0], [24.0, 4.0, 4.0]),
+                BooleanOp::Intersection
+            )
+            .is_none()
+        );
     }
 }

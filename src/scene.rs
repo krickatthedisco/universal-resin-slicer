@@ -1,6 +1,6 @@
 //! The plate: models, supports, drain holes, and the edits the prepare view applies.
 
-use crate::mesh::{face_normal, load_mesh, mesh_boolean, BooleanOp, Mesh};
+use crate::mesh::{BooleanOp, Mesh, face_normal, load_mesh, mesh_boolean};
 use crate::slice::{Drain, Hollow, Solid};
 use crate::supports::{self, Support, SupportStyle};
 use anyhow::Result;
@@ -1116,7 +1116,9 @@ impl Document {
         let rows = ((plate_y - gap) / (d + gap)).floor().max(1.0) as i32;
         let total = (cols * rows) as usize;
         if total <= 1 {
-            return Err("Only one copy fits. Scale it down or use Layout if several models are already on the plate.");
+            return Err(
+                "Only one copy fits. Scale it down or use Layout if several models are already on the plate.",
+            );
         }
         let Some(origin) = self.object(id).cloned() else {
             return Err("That model is gone.");
@@ -2488,7 +2490,7 @@ mod tests {
     #[test]
     fn a_negative_cuts_only_its_own_assembly() {
         use crate::printer::{Machine, PrintSettings};
-        use crate::slice::{slice, Request};
+        use crate::slice::{Request, slice};
         let mut doc = Document::new();
         let block = doc.add_mesh(
             "block".into(),

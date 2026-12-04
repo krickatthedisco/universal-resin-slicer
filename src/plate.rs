@@ -8,7 +8,7 @@ use crate::mesh::Mesh;
 use crate::printer::PrintSettings;
 use crate::scene::{DrainHole, ModelSupport, Object, VolumeKind};
 use crate::supports::Support;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use glam::Vec3;
 use std::io::{Read, Write};
 use std::path::Path;
