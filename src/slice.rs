@@ -19,6 +19,12 @@ pub struct Solid {
     /// Cuts pixels out of the positive solid that was just rasterized.
     /// Negatives are stored immediately after that solid.
     pub negative: bool,
+    /// Every shell winds one way, outward, with at most a few cracks:
+    /// supports, rafts, and models that [`crate::mesh::Mesh::orient`] could
+    /// make consistent. These are filled with the non-zero winding rule, so
+    /// overlapping bodies stay solid and only a loop wound the other way is
+    /// a hole. Other meshes keep the forgiving even-odd fill.
+    pub watertight: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -580,6 +586,11 @@ impl Sweep {
 }
 
 fn raster_solid(solid: &Solid, z: f32, machine: Machine, aa: u8, tris: &[u32]) -> Image {
+    if solid.watertight {
+        let mut segs = clip_tris_oriented(solid, z, machine, tris);
+        stitch_oriented(&mut segs);
+        return fill_nonzero(&segs, machine, aa);
+    }
     let mut segs = clip_tris(solid, z, machine, tris);
     stitch_open_ends(&mut segs);
     // Each closed outline is filled on its own. An outline that sits inside
@@ -963,15 +974,259 @@ fn from_px(x: f32, y: f32, machine: Machine) -> [f32; 2] {
 /// a flat face then emits that edge, and the face itself does not emit it a
 /// second time. Treating the hit as "on the plane, drop it" left a missing
 /// scanline whenever a vertex sat on the layer.
+/// Cut segments that keep the triangle's facing: walking from the first
+/// point to the second, the outside of the shell is on the right (in plate
+/// millimetres, before any mirror). A mirror flips every loop the same way,
+/// so the non-zero rule is unaffected.
+fn clip_tris_oriented(
+    solid: &Solid,
+    z: f32,
+    machine: Machine,
+    tris: &[u32],
+) -> Vec<([f32; 2], [f32; 2])> {
+    let verts = &solid.vertices;
+    let indices = &solid.indices;
+    let one = |ti: u32| -> Option<([f32; 2], [f32; 2])> {
+        let base = ti as usize * 3;
+        if base + 2 >= indices.len() {
+            return None;
+        }
+        let a = *verts.get(indices[base] as usize)?;
+        let b = *verts.get(indices[base + 1] as usize)?;
+        let c = *verts.get(indices[base + 2] as usize)?;
+        let (mut p, mut q) = clip_triangle(a, b, c, z)?;
+        // Face normal (x, y) only; z does not matter for the cut direction.
+        let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let nx = e1[1] * e2[2] - e1[2] * e2[1];
+        let ny = e1[2] * e2[0] - e1[0] * e2[2];
+        // Up × n is the direction that keeps the outside on the right.
+        let want = [-ny, nx];
+        if (q[0] - p[0]) * want[0] + (q[1] - p[1]) * want[1] < 0.0 {
+            std::mem::swap(&mut p, &mut q);
+        }
+        let p0 = to_px(p, machine);
+        let p1 = to_px(q, machine);
+        if (p0[0] - p1[0]).abs() + (p0[1] - p1[1]).abs() > 1e-6 {
+            Some((p0, p1))
+        } else {
+            None
+        }
+    };
+    let nested = rayon::current_thread_index().is_some();
+    if !nested && tris.len() >= 4096 {
+        tris.par_iter().copied().filter_map(one).collect()
+    } else {
+        tris.iter().copied().filter_map(one).collect()
+    }
+}
+
+/// Bridge the loose ends of an oriented outline. Where a crack in the mesh
+/// leaves an outline open, the end of one run is joined to the nearest start
+/// of another within a few pixels, keeping the direction of travel, so every
+/// row still winds back to zero.
+fn stitch_oriented(segs: &mut Vec<([f32; 2], [f32; 2])>) {
+    const GAP: f32 = 2.5;
+    if segs.len() < 2 || segs.len() > 2_000_000 {
+        return;
+    }
+    let q = |p: [f32; 2]| ((p[0] * 256.0).round() as i64, (p[1] * 256.0).round() as i64);
+    // Starts minus ends at each point: positive is a start nothing leads
+    // into, negative an end nothing leaves.
+    let mut net: HashMap<(i64, i64), (i32, [f32; 2])> = HashMap::with_capacity(segs.len());
+    for (a, b) in segs.iter() {
+        net.entry(q(*a)).or_insert((0, *a)).0 += 1;
+        net.entry(q(*b)).or_insert((0, *b)).0 -= 1;
+    }
+    let mut ends: Vec<[f32; 2]> = Vec::new();
+    let mut starts: Vec<[f32; 2]> = Vec::new();
+    for (count, p) in net.values() {
+        for _ in 0..count.unsigned_abs().min(4) {
+            if *count < 0 {
+                ends.push(*p);
+            } else {
+                starts.push(*p);
+            }
+        }
+    }
+    if ends.is_empty() || starts.is_empty() || ends.len() > 20_000 {
+        return;
+    }
+    let cell = GAP;
+    let key = |p: [f32; 2]| ((p[0] / cell).floor() as i32, (p[1] / cell).floor() as i32);
+    let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    for (i, p) in starts.iter().enumerate() {
+        grid.entry(key(*p)).or_default().push(i);
+    }
+    // Shortest bridges first, so two cracks next to each other pair up right.
+    let mut pairs: Vec<(f32, usize, usize)> = Vec::new();
+    for (e, p) in ends.iter().enumerate() {
+        let (cx, cy) = key(*p);
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                if let Some(list) = grid.get(&(cx + dx, cy + dy)) {
+                    for &s in list {
+                        let t = starts[s];
+                        let d2 = (p[0] - t[0]).powi(2) + (p[1] - t[1]).powi(2);
+                        if d2 <= GAP * GAP {
+                            pairs.push((d2, e, s));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut end_used = vec![false; ends.len()];
+    let mut start_used = vec![false; starts.len()];
+    for (_, e, s) in pairs {
+        if end_used[e] || start_used[s] {
+            continue;
+        }
+        end_used[e] = true;
+        start_used[s] = true;
+        if ends[e] != starts[s] {
+            segs.push((ends[e], starts[s]));
+        }
+    }
+}
+
+/// Scanline fill by winding number: a pixel is lit when the oriented loops
+/// around it do not cancel out. Shells that overlap stay one solid.
+fn fill_nonzero(segs: &[([f32; 2], [f32; 2])], machine: Machine, aa: u8) -> Image {
+    if segs.len() < 2 {
+        return Image::empty();
+    }
+    let mut min_x = f32::MAX;
+    let mut min_y = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut max_y = f32::MIN;
+    for (a, b) in segs {
+        min_x = min_x.min(a[0]).min(b[0]);
+        min_y = min_y.min(a[1]).min(b[1]);
+        max_x = max_x.max(a[0]).max(b[0]);
+        max_y = max_y.max(a[1]).max(b[1]);
+    }
+    let x0 = (min_x.floor() as i32 - 2).clamp(0, machine.res_x as i32);
+    let y0 = (min_y.floor() as i32 - 2).clamp(0, machine.res_y as i32);
+    let x1 = (max_x.ceil() as i32 + 3).clamp(0, machine.res_x as i32);
+    let y1 = (max_y.ceil() as i32 + 3).clamp(0, machine.res_y as i32);
+    if x1 <= x0 || y1 <= y0 {
+        return Image::empty();
+    }
+    let width = x1 - x0;
+    let height = y1 - y0;
+    let mut pixels = vec![0u8; (width * height) as usize];
+    let aa = match aa {
+        2 => 2,
+        4 => 4,
+        8 => 8,
+        _ => 1,
+    };
+    #[derive(Clone, Copy)]
+    struct Edge {
+        ax: f32,
+        ay: f32,
+        bx: f32,
+        by: f32,
+        y_lo: f32,
+        y_hi: f32,
+        wind: i32,
+    }
+    let y0f = y0 as f32;
+    let mut buckets: Vec<Vec<Edge>> = vec![Vec::new(); height as usize];
+    for (a, b) in segs {
+        let y_lo = a[1].min(b[1]);
+        let y_hi = a[1].max(b[1]);
+        if y_hi - y_lo < 1e-8 {
+            continue;
+        }
+        let mut row = ((y_lo - y0f - 0.5).ceil() as i32).max(0);
+        if row >= height {
+            continue;
+        }
+        if y0f + row as f32 + 0.5 < y_lo {
+            row += 1;
+        }
+        if row >= height || y0f + row as f32 + 0.5 >= y_hi {
+            continue;
+        }
+        buckets[row as usize].push(Edge {
+            ax: a[0],
+            ay: a[1],
+            bx: b[0],
+            by: b[1],
+            y_lo,
+            y_hi,
+            wind: if b[1] > a[1] { 1 } else { -1 },
+        });
+    }
+    let mut active: Vec<Edge> = Vec::new();
+    let mut hits: Vec<(f32, i32)> = Vec::new();
+    for row in 0..height {
+        let y = y0f + row as f32 + 0.5;
+        active.retain(|e| y >= e.y_lo && y < e.y_hi);
+        for edge in &buckets[row as usize] {
+            if y >= edge.y_lo && y < edge.y_hi {
+                active.push(*edge);
+            }
+        }
+        if active.len() < 2 {
+            continue;
+        }
+        hits.clear();
+        for edge in &active {
+            let t = (y - edge.ay) / (edge.by - edge.ay);
+            hits.push((edge.ax + t * (edge.bx - edge.ax), edge.wind));
+        }
+        hits.sort_by(|p, q| p.0.total_cmp(&q.0));
+        let balance: i32 = hits.iter().map(|h| h.1).sum();
+        if balance != 0 {
+            // An outline this row crosses is still open. Pair the crossings
+            // instead, which is what the forgiving fill would do.
+            let mut i = 0;
+            while i + 1 < hits.len() {
+                paint_span(&mut pixels, width, x0, row, hits[i].0, hits[i + 1].0, aa);
+                i += 2;
+            }
+            continue;
+        }
+        let mut winding = 0i32;
+        let mut start = 0.0f32;
+        for &(x, wind) in &hits {
+            let was = winding != 0;
+            winding += wind;
+            let now = winding != 0;
+            if !was && now {
+                start = x;
+            } else if was && !now {
+                paint_span(&mut pixels, width, x0, row, start, x, aa);
+            }
+        }
+    }
+    Image {
+        x0,
+        y0,
+        width,
+        height,
+        pixels,
+    }
+}
+
 fn clip_triangle(v0: [f32; 3], v1: [f32; 3], v2: [f32; 3], z: f32) -> Option<([f32; 2], [f32; 2])> {
     let vs = [v0, v1, v2];
     let above = |v: [f32; 3]| v[2] >= z;
     let mut pts = Vec::with_capacity(3);
     for i in 0..3 {
-        let a = vs[i];
-        let b = vs[(i + 1) % 3];
+        let mut a = vs[i];
+        let mut b = vs[(i + 1) % 3];
         if above(a) == above(b) {
             continue;
+        }
+        // Interpolate from the same end in both faces that share this edge,
+        // so their cut points are bit for bit the same and the outline closes.
+        if (b[2], b[0], b[1]) < (a[2], a[0], a[1]) {
+            std::mem::swap(&mut a, &mut b);
         }
         let denom = b[2] - a[2];
         if denom.abs() < 1e-12 {
@@ -1350,6 +1605,7 @@ fn shrink_solids(solids: &[Solid], settings: &PrintSettings) -> Option<Vec<Solid
                     indices: solid.indices.clone(),
                     hollow,
                     negative: solid.negative,
+                    watertight: false,
                 }
             })
             .collect(),
@@ -2844,6 +3100,7 @@ mod tests {
             indices: mesh.indices,
             hollow: None,
             negative: false,
+            watertight: false,
         };
         let sweep = Sweep::build(&solid);
         let mut sweep = sweep;
@@ -2872,6 +3129,7 @@ mod tests {
             indices: mesh.indices,
             hollow: None,
             negative: false,
+            watertight: false,
         };
         let sweep = Sweep::build(&solid);
         let mut sweep = sweep;
@@ -2897,6 +3155,7 @@ mod tests {
             indices: mesh.indices,
             hollow: None,
             negative: false,
+            watertight: false,
         };
         let mut settings = PrintSettings::default();
         settings.layer_mm = 0.5;
@@ -2935,6 +3194,7 @@ mod tests {
             indices: mesh.indices,
             hollow: None,
             negative: false,
+            watertight: false,
         };
         let mut settings = PrintSettings::default();
         settings.layer_mm = 0.5;
@@ -2991,6 +3251,7 @@ mod tests {
             indices: mesh.indices,
             hollow: None,
             negative: false,
+            watertight: false,
         };
         let mut settings = PrintSettings::default();
         settings.layer_mm = h;
@@ -3054,6 +3315,7 @@ mod tests {
             indices,
             hollow: None,
             negative: false,
+            watertight: false,
         };
         let mut settings = PrintSettings::default();
         settings.layer_mm = 0.05;
@@ -3085,6 +3347,7 @@ mod tests {
             indices: mesh.indices.clone(),
             hollow: None,
             negative: false,
+            watertight: false,
         };
         let hollowed = Solid {
             vertices: mesh.vertices,
@@ -3100,6 +3363,7 @@ mod tests {
                 z_max: 10.0,
             }),
             negative: false,
+            watertight: false,
         };
         let mut settings = PrintSettings::default();
         settings.layer_mm = 1.0;
@@ -3178,6 +3442,7 @@ mod tests {
                 z_max: 10.0,
             }),
             negative: false,
+            watertight: false,
         };
         let mut open = PrintSettings::default();
         open.layer_mm = 0.2;
@@ -3230,6 +3495,90 @@ mod tests {
         );
     }
 
+    fn generated(mesh: crate::mesh::Mesh) -> Solid {
+        assert!(mesh.signed_volume_mm3() > 0.0, "test shell is inside out");
+        Solid {
+            vertices: mesh.vertices,
+            indices: mesh.indices,
+            hollow: None,
+            negative: false,
+            watertight: true,
+        }
+    }
+
+    fn layer_at(slice: &Slice, z: f32) -> &Layer {
+        slice
+            .layers
+            .iter()
+            .find(|l| l.z_top_mm - l.thickness_mm <= z && z < l.z_top_mm)
+            .unwrap()
+    }
+
+    #[test]
+    fn overlapping_generated_shells_stay_solid() {
+        // A pillar standing in a wider foot and a bar crossing the foot. The
+        // even-odd fill punched every overlap out of a support forest.
+        let mut mesh = box_mesh([0.0, 0.0, 0.0], [10.0, 10.0, 4.0]);
+        mesh.append(&box_mesh([3.0, 3.0, 0.0], [7.0, 7.0, 8.0]));
+        mesh.append(&box_mesh([5.0, 1.0, 1.0], [15.0, 4.0, 3.0]));
+        let mut settings = PrintSettings::default();
+        settings.layer_mm = 0.5;
+        settings.anti_alias = 1;
+        let machine = machine_no_flip();
+        let sliced = slice(Request {
+            solids: &[generated(mesh)],
+            drains: &[],
+            machine,
+            settings: &settings,
+            cancel: None,
+            progress: None,
+        })
+        .unwrap();
+        let px = machine.pixel_mm() * machine.pixel_mm_y();
+        for (z, area) in [(2.1, 100.0 + 15.0), (6.1, 16.0)] {
+            let got = layer_at(&sliced, z).nonzero as f32 * px;
+            assert!(
+                (got - area).abs() / area < 0.03,
+                "z {z}: {got} mm² vs {area}"
+            );
+        }
+        let islands: usize = sliced.layers.iter().map(|l| l.islands.len()).sum();
+        assert_eq!(islands, 0);
+    }
+
+    #[test]
+    fn a_reversed_inner_shell_is_a_hole_in_a_generated_solid() {
+        let mut mesh = box_mesh([0.0, 0.0, 0.0], [10.0, 10.0, 4.0]);
+        let mut inner = box_mesh([3.0, 3.0, 1.0], [7.0, 7.0, 3.0]);
+        inner.flip_winding();
+        mesh.append(&inner);
+        let solid = Solid {
+            vertices: mesh.vertices,
+            indices: mesh.indices,
+            hollow: None,
+            negative: false,
+            watertight: true,
+        };
+        let mut settings = PrintSettings::default();
+        settings.layer_mm = 0.5;
+        settings.anti_alias = 1;
+        let machine = machine_no_flip();
+        let sliced = slice(Request {
+            solids: &[solid],
+            drains: &[],
+            machine,
+            settings: &settings,
+            cancel: None,
+            progress: None,
+        })
+        .unwrap();
+        let px = machine.pixel_mm() * machine.pixel_mm_y();
+        let got = layer_at(&sliced, 2.1).nonzero as f32 * px;
+        assert!((got - 84.0).abs() < 2.5, "{got} mm²");
+        let got = layer_at(&sliced, 0.5).nonzero as f32 * px;
+        assert!((got - 100.0).abs() < 2.5, "{got} mm²");
+    }
+
     #[test]
     fn floating_block_is_an_island_and_a_bed_block_is_not() {
         let bed = box_mesh([0.0, 0.0, 0.0], [8.0, 8.0, 2.0]);
@@ -3241,6 +3590,7 @@ mod tests {
             indices: mesh.indices,
             hollow: None,
             negative: false,
+            watertight: false,
         };
         let mut settings = PrintSettings::default();
         settings.layer_mm = 1.0;
@@ -3284,6 +3634,7 @@ mod tests {
             indices,
             hollow: None,
             negative: false,
+            watertight: false,
         };
         let mut settings = PrintSettings::default();
         settings.layer_mm = 0.2;
@@ -3377,6 +3728,7 @@ mod tests {
             indices: mesh.indices,
             hollow: None,
             negative: false,
+            watertight: false,
         };
         let mut plain = PrintSettings::default();
         plain.layer_mm = 0.5;

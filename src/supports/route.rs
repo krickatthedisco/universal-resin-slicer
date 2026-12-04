@@ -162,6 +162,56 @@ enum NeckResult {
     Blocked,
 }
 
+/// True when a neck from the contact `p` along `d` for `len` misses the
+/// model. Near the contact only the thin tip has to fit, since it may sit in
+/// a recess or beside a wall, so the test radius grows toward the knee.
+fn neck_clear(bvh: &Bvh, p: Vec3, n: Vec3, d: Vec3, len: f32, dims: &TipDims) -> bool {
+    let facing = d.dot(n).max(0.25);
+    let knee_r = dims.r_knee * 0.85 + 0.1;
+    let pieces = [
+        (0.0, 0.4, dims.r_contact.max(dims.r_top * 0.6)),
+        (0.4, 0.75, (dims.r_top + knee_r) * 0.5),
+        (0.75, 1.0, knee_r),
+    ];
+    let mut first = len;
+    for (f0, f1, r) in pieces {
+        // A piece starts where it has left the surface by its own radius,
+        // so the face the tip touches does not count against it.
+        let t0 = (f0 * len).max((r + 0.05) / facing);
+        let t1 = f1 * len;
+        if t1 <= t0 {
+            continue;
+        }
+        first = first.min(t0);
+        if !bvh.segment_clear(p + d * t0, p + d * t1, r) {
+            return false;
+        }
+    }
+    // The stretch next to the contact that no piece covered must not cross
+    // the model either.
+    !bvh.ray_any(p + d * 0.02, d, (first - 0.02).max(0.0))
+}
+
+/// Ways a tip can leave the surface, best first: along its tilted normal,
+/// straight down, then a fan of other leans.
+fn neck_directions(n: Vec3, st: &SupportStyle) -> Vec<Vec3> {
+    let pref = tip_direction(n, st.tip_tilt_deg);
+    let mut fan = Vec::with_capacity(26);
+    let tilt = st.tip_tilt_deg.clamp(10.0, 70.0);
+    for lean in [tilt * 0.5, tilt, (tilt + 15.0).min(70.0)] {
+        let (s, c) = lean.to_radians().sin_cos();
+        for k in 0..8 {
+            let az = k as f32 / 8.0 * std::f32::consts::TAU;
+            fan.push(Vec3::new(s * az.cos(), s * az.sin(), -c));
+        }
+    }
+    fan.sort_by(|a, b| b.dot(pref).total_cmp(&a.dot(pref)));
+    let mut dirs = vec![pref, -Vec3::Z];
+    dirs.extend(fan);
+    dirs.retain(|d| d.dot(n) >= 0.2 && d.z <= -0.2);
+    dirs
+}
+
 fn neck(tip: &TipIn, bvh: &Bvh, st: &SupportStyle, bed_z: f32) -> NeckResult {
     let dims = tip_dims(st, tip.size);
     let p = tip.pos;
@@ -174,17 +224,6 @@ fn neck(tip: &TipIn, bvh: &Bvh, st: &SupportStyle, bed_z: f32) -> NeckResult {
     } else {
         -Vec3::Z
     };
-    let check_r = dims.r_knee * 0.85 + 0.1;
-    let clear = |d: Vec3, knee: Vec3| -> bool {
-        // Start the test where the neck has left the surface by its radius.
-        let facing = d.dot(n).max(0.3);
-        let offset = (check_r + 0.12) / facing;
-        let len = (knee - p).length();
-        if offset >= len * 0.9 {
-            return true;
-        }
-        bvh.segment_clear(p + d * offset, knee, check_r)
-    };
     let contact = |d: Vec3| Contact {
         support: tip.id,
         surface: p,
@@ -194,14 +233,27 @@ fn neck(tip: &TipIn, bvh: &Bvh, st: &SupportStyle, bed_z: f32) -> NeckResult {
         depth: st.contact_depth,
         ball: st.ball,
     };
+    let dirs = neck_directions(n, st);
     if avail > dims.len * 0.6 + 1.2 {
-        for d in [tip_direction(n, st.tip_tilt_deg), -Vec3::Z] {
-            for scale in [1.0, 0.6] {
-                let knee = p + d * dims.len * scale;
-                if knee.z < bed_z + 1.0 {
+        // Room to maneuver around the knee: enough that a branch or trunk
+        // can leave it without brushing the model.
+        let want = dims.r_knee + st.clearance_mm * 0.75;
+        let mut fallback: Option<(f32, Vec3, Vec3)> = None;
+        for &d in &dirs {
+            for scale in [1.0, 0.65, 0.4] {
+                let len = dims.len * scale;
+                let knee = p + d * len;
+                if knee.z < bed_z + 1.0 || !neck_clear(bvh, p, n, d, len, &dims) {
                     continue;
                 }
-                if clear(d, knee) {
+                let room = bvh
+                    .closest_point(knee, want)
+                    .map(|(dist, ..)| dist)
+                    .unwrap_or(want);
+                if room >= want * 0.999 {
+                    if bvh.inside(knee) {
+                        continue;
+                    }
                     return NeckResult::Ok(Neck {
                         contact: contact(d),
                         knee,
@@ -210,21 +262,57 @@ fn neck(tip: &TipIn, bvh: &Bvh, st: &SupportStyle, bed_z: f32) -> NeckResult {
                         stub: false,
                     });
                 }
+                if fallback.is_none_or(|(best, ..)| room > best) {
+                    fallback = Some((room, d, knee));
+                }
+                // A shorter neck along the same line has even less room.
+                break;
+            }
+        }
+        if let Some((_, d, knee)) = fallback {
+            if !bvh.inside(knee) {
+                return NeckResult::Ok(Neck {
+                    contact: contact(d),
+                    knee,
+                    r_top: dims.r_top,
+                    r_knee: dims.r_knee,
+                    stub: false,
+                });
             }
         }
     }
-    // Too low for a tree, or nothing else fits: straight down to the plate.
-    let knee = Vec3::new(p.x, p.y, bed_z);
-    if avail < dims.len + 3.0 && clear(-Vec3::Z, knee) {
-        return NeckResult::Ok(Neck {
-            contact: contact(-Vec3::Z),
-            knee,
-            r_top: dims.r_top,
-            r_knee: dims.r_knee,
-            stub: true,
-        });
+    // Too low for a tree, or nothing else fits: a stub to the plate.
+    for &d in &dirs {
+        let len = avail / -d.z;
+        if len > dims.len + 3.0 && d != -Vec3::Z {
+            // A long leaning stub would print as an unsupported overhang.
+            continue;
+        }
+        if neck_clear(bvh, p, n, d, len, &dims) {
+            return NeckResult::Ok(Neck {
+                contact: contact(d),
+                knee: p + d * len,
+                r_top: dims.r_top,
+                r_knee: dims.r_knee,
+                stub: true,
+            });
+        }
     }
     NeckResult::Blocked
+}
+
+/// Clearance test for a branch or trunk leaving a node. A knee may hug the
+/// surface it supports closer than the full clearance, so the first stretch
+/// only has to clear the radius; the rest keeps the full gap.
+fn path_clear(bvh: &Bvh, a: Vec3, b: Vec3, r: f32, clearance: f32) -> bool {
+    let len = (b - a).length();
+    if len < 1e-5 {
+        return true;
+    }
+    let d = (b - a) / len;
+    let ease = (r + clearance * 2.0).min(len * 0.5);
+    bvh.segment_clear(a, a + d * ease, r * 0.9 + 0.04)
+        && bvh.segment_clear(a + d * ease, b, r + clearance)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -473,7 +561,7 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
             for &(_, to_pillar, target, j) in options.iter().take(6) {
                 if to_pillar {
                     let rq = weight_radius(trunk_r, pillars[target as usize].weight + wa);
-                    if !bvh.segment_clear(a, j, ra.max(rq * 0.8) + clearance) {
+                    if !path_clear(bvh, a, j, ra.max(rq * 0.8), clearance) {
                         continue;
                     }
                     let pq = &mut pillars[target as usize];
@@ -490,7 +578,7 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
                             part: Part::Branch,
                         },
                     ));
-                    owned_joints.push((id, j, (ra * 1.15).min(pq.r * 1.05)));
+                    owned_joints.push((id, j, (ra * 1.1).min(pq.r)));
                     // A joined pillar always stands, so this node is grounded.
                     nodes[ia].fate = Fate::Pillar;
                     done = true;
@@ -502,10 +590,10 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
                 let w = wa + nodes[ib].weight;
                 let rj = weight_radius(trunk_r, w).max(ra).max(rb);
                 let at_b = (j - b).length_squared() < 1e-8;
-                if !bvh.segment_clear(a, j, ra.max(rj * 0.8) + clearance) {
+                if !path_clear(bvh, a, j, ra.max(rj * 0.8), clearance) {
                     continue;
                 }
-                if !at_b && !bvh.segment_clear(b, j, rb.max(rj * 0.8) + clearance) {
+                if !at_b && !path_clear(bvh, b, j, rb.max(rj * 0.8), clearance) {
                     continue;
                 }
                 if at_b {
@@ -558,7 +646,7 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
                             part: Part::Branch,
                         },
                     ));
-                    owned_joints.push((jid, j, rj * 1.05));
+                    owned_joints.push((jid, j, rj));
                     nodes[ia].fate = Fate::Into(jid);
                     nodes[ib].fate = Fate::Into(jid);
                     node_grid.insert(jid, j.x, j.y);
@@ -572,28 +660,11 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
             }
         }
 
-        // Straight down.
+        // Straight down, then a step aside to the nearest clear column. If
+        // neither fits with the full clearance, try again with a smaller gap
+        // before resting on the model: a pillar close to the model is easier
+        // to clean up than a mark on a finished surface.
         let rt = weight_radius(trunk_r, wa).max(ra);
-        let ground = Vec3::new(a.x, a.y, floor);
-        if bvh.segment_clear(a, ground, rt + clearance) {
-            let q = pillars.len() as u32;
-            pillars.push(Pillar {
-                x: a.x,
-                y: a.y,
-                top: a.z,
-                bottom: floor,
-                weight: wa,
-                on_model: false,
-                landing: ground,
-                r: rt,
-            });
-            pillar_grid.insert(q, a.x, a.y);
-            owned_joints.push((id, a, rt));
-            nodes[ia].fate = Fate::Pillar;
-            continue;
-        }
-
-        // Step aside to the nearest clear column.
         let outward = {
             let v = Vec2::new(a.x - center.x, a.y - center.y);
             if v.length() > 1e-4 {
@@ -602,62 +673,58 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
                 Vec2::X
             }
         };
-        let mut stepped = None;
-        let max_step = reach.max(8.0) * 1.5;
-        let mut dist = 0.8f32;
-        'search: while dist <= max_step {
-            let zs = a.z - dist / k;
-            if zs < floor + foot_h + 0.5 {
+        let mut landed = false;
+        for gap in [clearance, clearance * 0.4] {
+            let ground = Vec3::new(a.x, a.y, floor);
+            if path_clear(bvh, a, ground, rt, gap) {
+                let q = pillars.len() as u32;
+                pillars.push(Pillar {
+                    x: a.x,
+                    y: a.y,
+                    top: a.z,
+                    bottom: floor,
+                    weight: wa,
+                    on_model: false,
+                    landing: ground,
+                    r: rt,
+                });
+                pillar_grid.insert(q, a.x, a.y);
+                owned_joints.push((id, a, rt));
+                nodes[ia].fate = Fate::Pillar;
+                landed = true;
                 break;
             }
-            let mut dirs: Vec<Vec2> = (0..16)
-                .map(|i| {
-                    let t = i as f32 / 16.0 * std::f32::consts::TAU;
-                    Vec2::new(t.cos(), t.sin())
-                })
-                .collect();
-            dirs.sort_by(|x, y| y.dot(outward).total_cmp(&x.dot(outward)));
-            for dir in dirs {
-                let s = Vec3::new(a.x + dir.x * dist, a.y + dir.y * dist, zs);
-                if bvh.ray_any(s, -Vec3::Z, s.z - floor + 0.01) {
-                    continue;
-                }
-                if !bvh.segment_clear(s, Vec3::new(s.x, s.y, floor), rt + clearance) {
-                    continue;
-                }
-                if !bvh.segment_clear(a, s, ra.max(rt * 0.8) + clearance) {
-                    continue;
-                }
-                stepped = Some(s);
-                break 'search;
+            if let Some(s) = side_step(bvh, a, ra, rt, gap, outward, k, floor, foot_h, reach) {
+                nodes[ia].branch = Some(owned.len());
+                owned.push((
+                    id,
+                    Seg {
+                        a,
+                        ra,
+                        b: s,
+                        rb: rt,
+                        part: Part::Branch,
+                    },
+                ));
+                owned_joints.push((id, s, rt));
+                let q = pillars.len() as u32;
+                pillars.push(Pillar {
+                    x: s.x,
+                    y: s.y,
+                    top: s.z,
+                    bottom: floor,
+                    weight: wa,
+                    on_model: false,
+                    landing: Vec3::new(s.x, s.y, floor),
+                    r: rt,
+                });
+                pillar_grid.insert(q, s.x, s.y);
+                nodes[ia].fate = Fate::Pillar;
+                landed = true;
+                break;
             }
-            dist += 0.8;
         }
-        if let Some(s) = stepped {
-            owned.push((
-                id,
-                Seg {
-                    a,
-                    ra,
-                    b: s,
-                    rb: rt,
-                    part: Part::Branch,
-                },
-            ));
-            owned_joints.push((id, s, rt * 1.05));
-            let q = pillars.len() as u32;
-            pillars.push(Pillar {
-                x: s.x,
-                y: s.y,
-                top: s.z,
-                bottom: floor,
-                weight: wa,
-                on_model: false,
-                landing: Vec3::new(s.x, s.y, floor),
-                r: rt,
-            });
-            pillar_grid.insert(q, s.x, s.y);
-            nodes[ia].fate = Fate::Pillar;
+        if landed {
             continue;
         }
 
@@ -680,7 +747,7 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
                         r: r_model,
                     });
                     pillar_grid.insert(q, a.x, a.y);
-                    owned_joints.push((id, a, r_model));
+                    owned_joints.push((id, a, r_model.max(ra)));
                     nodes[ia].fate = Fate::Pillar;
                     continue;
                 }
@@ -843,6 +910,54 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
         brace(&pillars, bvh, &st, p, &mut forest);
     }
     forest
+}
+
+/// The nearest point beside `a`, reachable by a branch that leans no more
+/// than the branch angle, from which a trunk drops clear to the plate.
+/// Directions away from the model's middle are tried first.
+#[allow(clippy::too_many_arguments)]
+fn side_step(
+    bvh: &Bvh,
+    a: Vec3,
+    ra: f32,
+    rt: f32,
+    gap: f32,
+    outward: Vec2,
+    k: f32,
+    floor: f32,
+    foot_h: f32,
+    reach: f32,
+) -> Option<Vec3> {
+    let mut dirs: Vec<Vec2> = (0..16)
+        .map(|i| {
+            let t = i as f32 / 16.0 * std::f32::consts::TAU;
+            Vec2::new(t.cos(), t.sin())
+        })
+        .collect();
+    dirs.sort_by(|x, y| y.dot(outward).total_cmp(&x.dot(outward)));
+    let max_step = reach.max(8.0) * 1.5;
+    let mut dist = 0.8f32;
+    while dist <= max_step {
+        let zs = a.z - dist / k;
+        if zs < floor + foot_h + 0.5 {
+            return None;
+        }
+        for dir in &dirs {
+            let s = Vec3::new(a.x + dir.x * dist, a.y + dir.y * dist, zs);
+            if bvh.ray_any(s, -Vec3::Z, s.z - floor + 0.01) {
+                continue;
+            }
+            if !bvh.segment_clear(s, Vec3::new(s.x, s.y, floor), rt + gap) {
+                continue;
+            }
+            if !path_clear(bvh, a, s, ra.max(rt * 0.8), gap) {
+                continue;
+            }
+            return Some(s);
+        }
+        dist += 0.8;
+    }
+    None
 }
 
 fn brace(pillars: &[Pillar], bvh: &Bvh, st: &SupportStyle, p: &RouteParams, forest: &mut Forest) {

@@ -1,10 +1,89 @@
 //! Triangle meshes, STL/OBJ import, and a few built-in calibration shapes.
 
 use anyhow::{Result, anyhow, bail};
+use rayon::prelude::*;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
+
+/// What [`Mesh::orient`] found and fixed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Health {
+    /// Edges with a face on one side only: holes in the surface.
+    pub open_edges: usize,
+    /// Edges shared by three or more faces.
+    pub nonmanifold_edges: usize,
+    /// Faces turned to match their neighbours (or, from [`Mesh::health`],
+    /// edges whose two faces disagree).
+    pub flipped: usize,
+    /// Zero-area and repeated faces that were dropped.
+    pub removed: usize,
+    pub shells: usize,
+}
+
+impl Health {
+    /// Every edge joins exactly two faces.
+    pub fn closed(&self) -> bool {
+        self.open_edges == 0 && self.nonmanifold_edges == 0
+    }
+
+    /// Wound one way throughout, with no more than a few cracks for the
+    /// slicer to bridge: safe for the non-zero fill. `edges` is the number
+    /// of edges in the mesh, about one and a half per face.
+    pub fn fills_by_winding(&self, edges: usize) -> bool {
+        self.flipped == 0 && self.open_edges <= (edges / 400).max(64)
+    }
+}
+
+/// One side of one face: the undirected edge as `lo << 32 | hi`, and the
+/// face and side packed as `face << 2 | side`.
+#[derive(Clone, Copy)]
+struct EdgeRef {
+    key: u64,
+    face_side: u32,
+}
+
+impl EdgeRef {
+    fn face(self) -> u32 {
+        self.face_side >> 2
+    }
+    fn side(self) -> usize {
+        (self.face_side & 3) as usize
+    }
+}
+
+/// Möller–Trumbore, front or back face, hits strictly ahead of `o`.
+fn ray_hits_triangle(o: [f32; 3], d: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> bool {
+    let sub = |p: [f32; 3], q: [f32; 3]| [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
+    let cross = |p: [f32; 3], q: [f32; 3]| {
+        [
+            p[1] * q[2] - p[2] * q[1],
+            p[2] * q[0] - p[0] * q[2],
+            p[0] * q[1] - p[1] * q[0],
+        ]
+    };
+    let dot = |p: [f32; 3], q: [f32; 3]| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+    let e1 = sub(b, a);
+    let e2 = sub(c, a);
+    let pv = cross(d, e2);
+    let det = dot(e1, pv);
+    if det.abs() < 1e-12 {
+        return false;
+    }
+    let inv = 1.0 / det;
+    let tv = sub(o, a);
+    let u = dot(tv, pv) * inv;
+    if !(0.0..=1.0).contains(&u) {
+        return false;
+    }
+    let qv = cross(tv, e1);
+    let v = dot(d, qv) * inv;
+    if v < 0.0 || u + v > 1.0 {
+        return false;
+    }
+    dot(e2, qv) * inv > 1e-6
+}
 
 #[derive(Clone, Debug)]
 pub struct Mesh {
@@ -47,12 +126,361 @@ impl Mesh {
         self.signed_volume_mm3().abs()
     }
 
-    /// Flip the whole shell if it is inside out, then weld duplicate corners.
-    pub fn repair(&mut self) {
-        if self.signed_volume_mm3() < 0.0 {
-            self.flip_winding();
-        }
+    /// Weld duplicate corners, then wind every shell outward.
+    pub fn repair(&mut self) -> Health {
         self.weld(1e-4);
+        self.orient()
+    }
+
+    /// Make every shell wind one way, outward, so the slicer can fill it
+    /// with the non-zero rule: overlapping bodies then print as one solid
+    /// instead of cancelling, and a few flipped faces in a sculpt no longer
+    /// open stripes in a layer.
+    ///
+    /// Faces are joined across edges that exactly two faces share. Inside
+    /// one shell the winding most faces already had wins. A shell that is
+    /// not inside another is turned to face out; a shell inside another
+    /// keeps its winding relative to it, so a cavity stays a cavity.
+    /// Zero-area faces and repeated faces are dropped; a face repeated with
+    /// the opposite winding is an internal wall, and both copies go.
+    pub fn orient(&mut self) -> Health {
+        let mut health = Health::default();
+        let n_before = self.indices.len() / 3;
+        self.drop_bad_faces();
+        health.removed = n_before - self.indices.len() / 3;
+        let n = self.indices.len() / 3;
+        if n == 0 {
+            return health;
+        }
+        let edges = self.sorted_edges();
+        // Neighbour across each side of each face, when exactly two faces
+        // share that edge.
+        let mut across: Vec<[u32; 3]> = vec![[u32::MAX; 3]; n];
+        let mut i = 0;
+        while i < edges.len() {
+            let mut j = i + 1;
+            while j < edges.len() && edges[j].key == edges[i].key {
+                j += 1;
+            }
+            match j - i {
+                1 => health.open_edges += 1,
+                2 => {
+                    let (a, b) = (edges[i], edges[i + 1]);
+                    across[a.face() as usize][a.side()] = b.face();
+                    across[b.face() as usize][b.side()] = a.face();
+                }
+                _ => health.nonmanifold_edges += 1,
+            }
+            i = j;
+        }
+        // Walk each shell from a seed face, turning neighbours to agree.
+        let mut flip = vec![false; n];
+        let mut shell = vec![u32::MAX; n];
+        let mut shells: Vec<Vec<u32>> = Vec::new();
+        let mut queue = Vec::new();
+        for seed in 0..n {
+            if shell[seed] != u32::MAX {
+                continue;
+            }
+            let id = shells.len() as u32;
+            shell[seed] = id;
+            queue.clear();
+            queue.push(seed as u32);
+            let mut members = Vec::new();
+            while let Some(f) = queue.pop() {
+                let f = f as usize;
+                members.push(f as u32);
+                for side in 0..3 {
+                    let g = across[f][side];
+                    if g == u32::MAX {
+                        continue;
+                    }
+                    let g = g as usize;
+                    // Agree when the shared edge runs the other way in g.
+                    let (u, v) = self.side(f, side, flip[f]);
+                    let runs_same = self.has_directed_edge(g, u, v);
+                    let want_flip = if runs_same { !flip[g] } else { flip[g] };
+                    if shell[g] == u32::MAX {
+                        shell[g] = id;
+                        flip[g] = want_flip;
+                        queue.push(g as u32);
+                    }
+                }
+            }
+            // Keep the winding most faces of this shell came with.
+            let turned = members.iter().filter(|&&f| flip[f as usize]).count();
+            if turned * 2 > members.len() {
+                for &f in &members {
+                    flip[f as usize] = !flip[f as usize];
+                }
+            }
+            shells.push(members);
+        }
+        health.shells = shells.len();
+        for (f, turn) in flip.iter().enumerate() {
+            if *turn {
+                self.indices.swap(f * 3 + 1, f * 3 + 2);
+                health.flipped += 1;
+            }
+        }
+        // Outermost shells face out. A nested shell turns with its container.
+        let volumes: Vec<f32> = shells.iter().map(|m| self.shell_volume(m)).collect();
+        let parents = self.shell_parents(&shells);
+        let mut turn_shell = vec![false; shells.len()];
+        let mut order: Vec<usize> = (0..shells.len()).collect();
+        // Parents before children: a parent always encloses more volume.
+        order.sort_by(|&a, &b| volumes[b].abs().total_cmp(&volumes[a].abs()));
+        for &s in &order {
+            turn_shell[s] = match parents[s] {
+                None => volumes[s] < 0.0,
+                Some(p) => turn_shell[p],
+            };
+        }
+        for (s, members) in shells.iter().enumerate() {
+            if turn_shell[s] {
+                for &f in members {
+                    self.indices.swap(f as usize * 3 + 1, f as usize * 3 + 2);
+                }
+            }
+        }
+        health
+    }
+
+    /// Edge soundness without changing anything.
+    pub fn health(&self) -> Health {
+        let mut health = Health::default();
+        let edges = self.sorted_edges();
+        let mut i = 0;
+        while i < edges.len() {
+            let mut j = i + 1;
+            while j < edges.len() && edges[j].key == edges[i].key {
+                j += 1;
+            }
+            match j - i {
+                1 => health.open_edges += 1,
+                2 => {
+                    // Two faces must run the shared edge in opposite directions.
+                    if self.forward(edges[i]) == self.forward(edges[i + 1]) {
+                        health.flipped += 1;
+                    }
+                }
+                _ => health.nonmanifold_edges += 1,
+            }
+            i = j;
+        }
+        health
+    }
+
+    fn drop_bad_faces(&mut self) {
+        let nv = self.vertices.len() as u32;
+        let tris: Vec<[u32; 3]> = self
+            .indices
+            .chunks_exact(3)
+            .map(|t| [t[0], t[1], t[2]])
+            .filter(|&[a, b, c]| {
+                if a == b || b == c || a == c || a >= nv || b >= nv || c >= nv {
+                    return false;
+                }
+                let pa = self.vertices[a as usize];
+                let pb = self.vertices[b as usize];
+                let pc = self.vertices[c as usize];
+                let e1 = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+                let e2 = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
+                let cx = e1[1] * e2[2] - e1[2] * e2[1];
+                let cy = e1[2] * e2[0] - e1[0] * e2[2];
+                let cz = e1[0] * e2[1] - e1[1] * e2[0];
+                cx * cx + cy * cy + cz * cz > 1e-24
+            })
+            .collect();
+        // Repeated corner sets sort next to each other.
+        let mut order: Vec<u32> = (0..tris.len() as u32).collect();
+        let sorted = |t: [u32; 3]| {
+            let mut k = t;
+            k.sort_unstable();
+            k
+        };
+        order.par_sort_unstable_by_key(|&i| (sorted(tris[i as usize]), i));
+        let mut keep = vec![true; tris.len()];
+        let mut i = 0;
+        while i < order.len() {
+            let key = sorted(tris[order[i] as usize]);
+            let mut j = i + 1;
+            while j < order.len() && sorted(tris[order[j] as usize]) == key {
+                j += 1;
+            }
+            if j - i > 1 {
+                // Copies that wind the same way are one face. A pair that
+                // winds opposite ways is a wall between two bodies: drop it.
+                let first = tris[order[i] as usize];
+                let rot = [
+                    [first[0], first[1], first[2]],
+                    [first[1], first[2], first[0]],
+                    [first[2], first[0], first[1]],
+                ];
+                let same = order[i + 1..j]
+                    .iter()
+                    .filter(|&&k| rot.contains(&tris[k as usize]))
+                    .count();
+                let other = (j - i - 1) - same;
+                for &k in &order[i + 1..j] {
+                    keep[k as usize] = false;
+                }
+                if other > 0 {
+                    keep[order[i] as usize] = false;
+                }
+            }
+            i = j;
+        }
+        self.indices = tris
+            .iter()
+            .zip(&keep)
+            .filter(|(_, k)| **k)
+            .flat_map(|(t, _)| *t)
+            .collect();
+    }
+
+    fn sorted_edges(&self) -> Vec<EdgeRef> {
+        let mut edges: Vec<EdgeRef> = Vec::with_capacity(self.indices.len());
+        for (f, t) in self.indices.chunks_exact(3).enumerate() {
+            for side in 0..3 {
+                let u = t[side];
+                let v = t[(side + 1) % 3];
+                let (lo, hi) = if u < v { (u, v) } else { (v, u) };
+                edges.push(EdgeRef {
+                    key: (lo as u64) << 32 | hi as u64,
+                    face_side: (f as u32) << 2 | side as u32,
+                });
+            }
+        }
+        edges.par_sort_unstable_by_key(|e| e.key);
+        edges
+    }
+
+    /// The face runs this edge from its lower vertex index to the higher.
+    fn forward(&self, e: EdgeRef) -> bool {
+        let f = e.face() as usize;
+        let t = &self.indices[f * 3..f * 3 + 3];
+        t[e.side()] < t[(e.side() + 1) % 3]
+    }
+
+    /// The `side`th edge of face `f` as it runs once `flip` is applied.
+    fn side(&self, f: usize, side: usize, flip: bool) -> (u32, u32) {
+        let t = &self.indices[f * 3..f * 3 + 3];
+        let (u, v) = (t[side], t[(side + 1) % 3]);
+        if flip { (v, u) } else { (u, v) }
+    }
+
+    /// Face `g`, as stored, has the directed edge `u → v`.
+    fn has_directed_edge(&self, g: usize, u: u32, v: u32) -> bool {
+        let t = &self.indices[g * 3..g * 3 + 3];
+        (0..3).any(|k| t[k] == u && t[(k + 1) % 3] == v)
+    }
+
+    fn shell_volume(&self, faces: &[u32]) -> f32 {
+        let mut acc = 0.0f64;
+        for &f in faces {
+            let t = &self.indices[f as usize * 3..f as usize * 3 + 3];
+            let a = self.vertices[t[0] as usize];
+            let b = self.vertices[t[1] as usize];
+            let c = self.vertices[t[2] as usize];
+            acc += (a[0] as f64) * ((b[1] as f64) * (c[2] as f64) - (b[2] as f64) * (c[1] as f64))
+                - (a[1] as f64) * ((b[0] as f64) * (c[2] as f64) - (b[2] as f64) * (c[0] as f64))
+                + (a[2] as f64) * ((b[0] as f64) * (c[1] as f64) - (b[1] as f64) * (c[0] as f64));
+        }
+        (acc / 6.0) as f32
+    }
+
+    /// The smallest other shell that wholly encloses each shell, if any.
+    fn shell_parents(&self, shells: &[Vec<u32>]) -> Vec<Option<usize>> {
+        let mut parents = vec![None; shells.len()];
+        if shells.len() < 2 {
+            return parents;
+        }
+        let boxes: Vec<([f32; 3], [f32; 3])> = shells
+            .iter()
+            .map(|faces| {
+                let mut lo = [f32::MAX; 3];
+                let mut hi = [f32::MIN; 3];
+                for &f in faces {
+                    for k in 0..3 {
+                        let v = self.vertices[self.indices[f as usize * 3 + k] as usize];
+                        for a in 0..3 {
+                            lo[a] = lo[a].min(v[a]);
+                            hi[a] = hi[a].max(v[a]);
+                        }
+                    }
+                }
+                (lo, hi)
+            })
+            .collect();
+        let size =
+            |b: &([f32; 3], [f32; 3])| (b.1[0] - b.0[0]) * (b.1[1] - b.0[1]) * (b.1[2] - b.0[2]);
+        // Too many shells (a scan in fragments) would make this quadratic;
+        // fragments that big are left as they are.
+        if shells.len() > 400 {
+            return parents;
+        }
+        for s in 0..shells.len() {
+            let probes = self.shell_probes(&shells[s]);
+            let mut best: Option<(f32, usize)> = None;
+            for t in 0..shells.len() {
+                if t == s {
+                    continue;
+                }
+                let (lo, hi) = boxes[t];
+                let (slo, shi) = boxes[s];
+                if (0..3).any(|a| slo[a] < lo[a] || shi[a] > hi[a]) {
+                    continue;
+                }
+                if !probes.iter().all(|p| self.inside_faces(*p, &shells[t])) {
+                    continue;
+                }
+                let sz = size(&boxes[t]);
+                if best.is_none_or(|(b, _)| sz < b) {
+                    best = Some((sz, t));
+                }
+            }
+            parents[s] = best.map(|(_, t)| t);
+        }
+        parents
+    }
+
+    /// A few corners of a shell, spread over its faces.
+    fn shell_probes(&self, faces: &[u32]) -> Vec<[f32; 3]> {
+        let step = (faces.len() / 5).max(1);
+        faces
+            .iter()
+            .step_by(step)
+            .take(5)
+            .map(|&f| {
+                let t = &self.indices[f as usize * 3..f as usize * 3 + 3];
+                let a = self.vertices[t[0] as usize];
+                let b = self.vertices[t[1] as usize];
+                let c = self.vertices[t[2] as usize];
+                [
+                    (a[0] + b[0] + c[0]) / 3.0,
+                    (a[1] + b[1] + c[1]) / 3.0,
+                    (a[2] + b[2] + c[2]) / 3.0,
+                ]
+            })
+            .collect()
+    }
+
+    /// Ray parity of `p` against one shell, along a slightly skewed axis so
+    /// the ray does not run along an edge of a box-like part.
+    fn inside_faces(&self, p: [f32; 3], faces: &[u32]) -> bool {
+        let d = [0.000_123_f32, 0.000_371, 1.0];
+        let mut crossings = 0u32;
+        for &f in faces {
+            let t = &self.indices[f as usize * 3..f as usize * 3 + 3];
+            let a = self.vertices[t[0] as usize];
+            let b = self.vertices[t[1] as usize];
+            let c = self.vertices[t[2] as usize];
+            if ray_hits_triangle(p, d, a, b, c) {
+                crossings += 1;
+            }
+        }
+        crossings % 2 == 1
     }
 
     pub fn flip_winding(&mut self) {
@@ -487,6 +915,7 @@ pub fn load_meshes(path: &Path) -> Result<Vec<(String, Mesh)>> {
     }
     for (_, mesh) in &mut meshes {
         mesh.weld(1e-4);
+        mesh.orient();
     }
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
     for (name, _) in &mut meshes {
@@ -538,6 +967,7 @@ pub fn mesh_from_stl_bytes(bytes: &[u8]) -> Result<Mesh> {
         if count > 0 && expected == bytes.len() {
             let mut mesh = parse_stl_binary(bytes, count)?;
             mesh.weld(1e-4);
+            mesh.orient();
             return Ok(mesh);
         }
     }
@@ -1235,6 +1665,84 @@ fn add_quad(mesh: &mut Mesh, a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3])
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn closed_and_out(m: &Mesh) -> bool {
+        let h = m.health();
+        h.closed() && h.flipped == 0 && m.signed_volume_mm3() > 0.0
+    }
+
+    #[test]
+    fn orient_turns_stray_faces_and_inside_out_shells() {
+        let mut m = box_mesh([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+        m.weld(1e-4);
+        // Flip three faces, then the whole mesh.
+        for f in [0usize, 3, 7] {
+            m.indices.swap(f * 3 + 1, f * 3 + 2);
+        }
+        assert!(m.health().flipped > 0);
+        let before = m.clone();
+        let h = m.orient();
+        assert_eq!(h.flipped, 3);
+        assert!(closed_and_out(&m));
+        let mut inside_out = before;
+        inside_out.flip_winding();
+        inside_out.orient();
+        assert!(closed_and_out(&inside_out));
+    }
+
+    #[test]
+    fn orient_keeps_a_cavity_and_unions_bodies() {
+        // A hollow box: the inner shell faces in and must stay that way.
+        let mut m = box_mesh([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+        let mut cavity = box_mesh([3.0, 3.0, 3.0], [7.0, 7.0, 7.0]);
+        cavity.flip_winding();
+        m.append(&cavity);
+        m.weld(1e-4);
+        // Even with every face of the file reversed.
+        m.flip_winding();
+        let h = m.orient();
+        assert_eq!(h.shells, 2);
+        assert!(h.closed());
+        let vol = m.signed_volume_mm3();
+        assert!((vol - (1000.0 - 64.0)).abs() < 1.0, "{vol}");
+        // A second body that is inside out on its own turns to face out.
+        let mut two = box_mesh([0.0, 0.0, 0.0], [4.0, 4.0, 4.0]);
+        let mut other = box_mesh([10.0, 0.0, 0.0], [14.0, 4.0, 4.0]);
+        other.flip_winding();
+        two.append(&other);
+        two.weld(1e-4);
+        two.orient();
+        assert!((two.signed_volume_mm3() - 128.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn orient_drops_repeats_and_internal_walls() {
+        let mut m = box_mesh([0.0, 0.0, 0.0], [4.0, 4.0, 4.0]);
+        m.weld(1e-4);
+        let extra: Vec<u32> = m.indices[0..3].to_vec();
+        m.indices.extend_from_slice(&extra);
+        let h = m.orient();
+        assert_eq!(h.removed, 1);
+        assert!(closed_and_out(&m));
+        // A face and its mirror image cancel out.
+        let mut wall = box_mesh([0.0, 0.0, 0.0], [4.0, 4.0, 4.0]);
+        wall.weld(1e-4);
+        let t = [wall.indices[0], wall.indices[1], wall.indices[2]];
+        wall.indices.extend_from_slice(&[t[0], t[2], t[1]]);
+        let h = wall.orient();
+        assert_eq!(h.removed, 2);
+        assert!(!h.closed());
+    }
+
+    #[test]
+    fn an_open_mesh_is_reported_open() {
+        let mut m = box_mesh([0.0, 0.0, 0.0], [4.0, 4.0, 4.0]);
+        m.weld(1e-4);
+        m.indices.truncate(m.indices.len() - 3);
+        let h = m.orient();
+        assert!(!h.closed());
+        assert_eq!(h.open_edges, 3);
+    }
 
     #[test]
     fn cube_volume_is_one_millilitre_per_centimetre() {

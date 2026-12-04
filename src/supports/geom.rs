@@ -20,6 +20,21 @@ pub fn section_ring(section: SectionShape, round_seg: usize) -> (usize, f32) {
     }
 }
 
+/// A faceted ball that contains the true sphere of `radius`, so a joint
+/// always swallows the end caps of the shafts that meet in it.
+pub fn ball(center: Vec3, radius: f32, stacks: usize, slices: usize) -> Mesh {
+    let stacks = stacks.max(2);
+    let slices = slices.max(3);
+    let half_lat = std::f32::consts::PI / (2.0 * stacks as f32);
+    let half_lon = std::f32::consts::PI / slices as f32;
+    sphere(
+        center,
+        radius / (half_lat.cos() * half_lon.cos()),
+        stacks,
+        slices,
+    )
+}
+
 pub fn sphere(center: Vec3, radius: f32, stacks: usize, slices: usize) -> Mesh {
     let stacks = stacks.max(2);
     let slices = slices.max(3);

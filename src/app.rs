@@ -2429,10 +2429,7 @@ impl AmberApp {
                 self.invalidate_slice();
             }
             if ui.button("Repair").clicked() {
-                self.doc.repair(id);
-                self.invalidate_slice();
-                self.status =
-                    "Welded duplicate corners and flipped the shell if it was inside out.".into();
+                self.repair_model(id);
             }
         });
     }
@@ -2622,9 +2619,36 @@ impl AmberApp {
                 self.apply_mirror(id, 2);
             }
         });
-        ui.label(
-            "Mirroring flips a scale axis. Repair afterwards if the shell comes out inside out.",
-        );
+        ui.label("Mirroring flips a scale axis. The faces are turned back the right way for you.");
+    }
+
+    fn repair_model(&mut self, id: u64) {
+        let Some(h) = self.doc.repair(id) else {
+            return;
+        };
+        self.invalidate_slice();
+        let mut fixed = Vec::new();
+        if h.flipped > 0 {
+            fixed.push(format!("turned {} faces the right way", h.flipped));
+        }
+        if h.removed > 0 {
+            fixed.push(format!("removed {} broken or repeated faces", h.removed));
+        }
+        let head = if fixed.is_empty() {
+            "Nothing needed fixing".to_string()
+        } else {
+            let mut text = fixed.join(" and ");
+            text[..1].make_ascii_uppercase();
+            text
+        };
+        self.status = if h.closed() {
+            format!("{head}. The model is watertight.")
+        } else {
+            format!(
+                "{head}. {} open and {} tangled edges are left; Amber still slices it, using the forgiving fill.",
+                h.open_edges, h.nonmanifold_edges
+            )
+        };
     }
 
     fn apply_mirror(&mut self, id: u64, axis: usize) {
@@ -4466,10 +4490,7 @@ impl AmberApp {
             close = true;
         }
         if click(ui, "Repair") {
-            self.doc.repair(id);
-            self.invalidate_slice();
-            self.status =
-                "Welded duplicate corners and flipped the shell if it was inside out.".into();
+            self.repair_model(id);
             close = true;
         }
         if click(ui, "Flip normals") {

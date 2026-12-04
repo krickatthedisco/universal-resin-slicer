@@ -296,6 +296,7 @@ mod tests {
             indices: mesh.indices,
             hollow: None,
             negative: false,
+            watertight: false,
         };
         let settings = PrintSettings::default();
         let mut machine = Machine::photon_m3_max();

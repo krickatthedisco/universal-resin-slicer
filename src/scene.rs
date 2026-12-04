@@ -25,6 +25,10 @@ pub fn next_mesh_rev() -> u64 {
 /// cannot reach them.
 pub const UP_FACING: f32 = 0.35;
 
+/// A face with another surface this close beneath it is inside the model
+/// (two bodies of one file touching) or in a slot no tip fits into.
+const BURIED_GAP_MM: f32 = 0.1;
+
 /// What happened when a tip was placed by hand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AddTip {
@@ -54,6 +58,8 @@ pub struct Routed {
 struct Caches {
     shapes: HashMap<u64, Shape>,
     routes: HashMap<u64, Arc<Routed>>,
+    /// Whether each object's mesh is closed, keyed by `mesh_rev`.
+    closed: HashMap<u64, (u64, bool)>,
 }
 
 fn shape_key(obj: &Object) -> u64 {
@@ -314,6 +320,7 @@ impl Document {
         let mut cache = self.cache.borrow_mut();
         cache.shapes.retain(|id, _| live.contains(id));
         cache.routes.retain(|id, _| live.contains(id));
+        cache.closed.retain(|id, _| live.contains(id));
     }
 
     /// A move, rotate, or scale. The sculpt's vertex buffer can stay put.
@@ -551,8 +558,30 @@ impl Document {
 
     pub fn world_mesh(obj: &Object) -> Mesh {
         let mat = Self::matrix(obj);
-        obj.mesh
-            .transformed(|p| mat.transform_point3(Vec3::from_array(p)).to_array())
+        let mut mesh = obj
+            .mesh
+            .transformed(|p| mat.transform_point3(Vec3::from_array(p)).to_array());
+        // A mirror turns the shell inside out; wind it back so faces still
+        // point away from the resin.
+        if mat.determinant() < 0.0 {
+            mesh.flip_winding();
+        }
+        mesh
+    }
+
+    /// The model's mesh winds one way with at most a few cracks, so the
+    /// slicer can use the exact non-zero fill for it.
+    pub fn mesh_closed(&self, obj: &Object) -> bool {
+        let mut cache = self.cache.borrow_mut();
+        if let Some(&(rev, closed)) = cache.closed.get(&obj.id) {
+            if rev == obj.mesh_rev {
+                return closed;
+            }
+        }
+        let edges = obj.mesh.indices.len() / 2;
+        let closed = obj.mesh.health().fills_by_winding(edges);
+        cache.closed.insert(obj.id, (obj.mesh_rev, closed));
+        closed
     }
 
     pub fn world_bounds(obj: &Object) -> Option<(Vec3, Vec3)> {
@@ -1179,13 +1208,13 @@ impl Document {
         self.drop_object(id);
     }
 
-    pub fn repair(&mut self, id: u64) {
-        if let Some(obj) = self.object_mut(id) {
-            obj.mesh.repair();
-            obj.mesh_rev = next_mesh_rev();
-            cache_bounds(obj);
-        }
+    pub fn repair(&mut self, id: u64) -> Option<crate::mesh::Health> {
+        let obj = self.object_mut(id)?;
+        let health = obj.mesh.repair();
+        obj.mesh_rev = next_mesh_rev();
+        cache_bounds(obj);
         self.touch();
+        Some(health)
     }
 
     pub fn auto_orient_all(&mut self) {
@@ -1405,7 +1434,9 @@ impl Document {
             .map(|s| self.support_world(s).0)
             .collect();
         let topo = self.topology(obj);
+        let (_, bvh) = self.shape(obj);
         let spots = supports::detect::candidates(&topo, &profile.style, 0.0);
+        let spots = supports::detect::drop_buried(spots, &bvh, BURIED_GAP_MM);
         let picked = supports::detect::select(&spots, &kept);
         let mat = Self::matrix(obj);
         let mut fresh = Vec::with_capacity(picked.len());
@@ -1873,7 +1904,9 @@ impl Document {
             .map(|s| self.support_world(s).0)
             .collect();
         let topo = self.topology(obj);
+        let (_, bvh) = self.shape(obj);
         let spots = supports::detect::candidates(&topo, &obj.support.style, 0.0);
+        let spots = supports::detect::drop_buried(spots, &bvh, BURIED_GAP_MM);
         supports::detect::select(&spots, &have)
     }
 
@@ -2003,10 +2036,12 @@ impl Document {
                 .collect();
             let mut positive = Mesh::empty();
             let mut hollow_from = None;
+            let mut closed = true;
             for member in &members {
                 if member.kind == VolumeKind::Negative {
                     continue;
                 }
+                closed &= self.mesh_closed(member);
                 if hollow_from.is_none() && member.hollow {
                     hollow_from = Some((member.wall_mm, member.bottom_cap_mm, member.top_cap_mm));
                 }
@@ -2031,6 +2066,7 @@ impl Document {
                 indices: positive.indices,
                 hollow,
                 negative: false,
+                watertight: closed,
             });
             for member in &members {
                 if member.kind != VolumeKind::Negative {
@@ -2042,6 +2078,7 @@ impl Document {
                     indices: world.indices,
                     hollow: None,
                     negative: true,
+                    watertight: self.mesh_closed(member),
                 });
             }
         }
@@ -2052,6 +2089,7 @@ impl Document {
                 indices: raft.indices,
                 hollow: None,
                 negative: false,
+                watertight: true,
             });
         }
         if forest.triangle_count() > 0 {
@@ -2060,6 +2098,7 @@ impl Document {
                 indices: forest.indices,
                 hollow: None,
                 negative: false,
+                watertight: true,
             });
         }
         solids
@@ -2451,6 +2490,78 @@ fn overhang_score(mesh: &Mesh, rotation: Quat, angle: f32) -> f32 {
 mod tests {
     use super::*;
     use crate::mesh::box_mesh;
+
+    /// Supports for `mesh` with a preset, then a real slice. Returns the
+    /// number of tips, the tips that could not be routed, and the islands
+    /// the slicer still finds.
+    fn supported_slice(mesh: Mesh, preset: usize, layer: f32) -> (usize, usize, usize) {
+        let mut doc = Document::new();
+        let id = doc.add_mesh("part".into(), mesh);
+        doc.center_on_plate(id, 120.0, 80.0);
+        doc.drop_object(id);
+        doc.set_preset(preset);
+        assert!(doc.add_auto_supports(), "no supports were added");
+        let failed = doc
+            .routed_forests()
+            .iter()
+            .map(|(_, r)| r.forest.failed.len())
+            .sum();
+        let mut settings = crate::printer::PrintSettings::default();
+        settings.layer_mm = layer;
+        let solids = doc.solids();
+        let sliced = crate::slice::slice(crate::slice::Request {
+            solids: &solids,
+            drains: &[],
+            machine: crate::printer::Machine::photon_m3_max(),
+            settings: &settings,
+            cancel: None,
+            progress: None,
+        })
+        .unwrap();
+        let islands = sliced.layers.iter().map(|l| l.islands.len()).sum();
+        (doc.supports.len(), failed, islands)
+    }
+
+    /// Quarter turn about X, which keeps the winding.
+    fn lay_down(mut mesh: Mesh) -> Mesh {
+        for v in &mut mesh.vertices {
+            *v = [v[0], -v[2], v[1]];
+        }
+        mesh
+    }
+
+    #[test]
+    fn supported_shapes_slice_without_islands() {
+        let cases = [
+            ("ball", crate::shapes::sphere(6.0)),
+            ("ring", crate::shapes::torus(9.0, 2.5)),
+            ("log", lay_down(crate::shapes::cylinder(4.0, 16.0))),
+            ("bridge", crate::mesh::overhang_bridge(60.0, 40.0)),
+        ];
+        for (name, mesh) in cases {
+            for preset in [0, 1, 2] {
+                let (tips, failed, islands) = supported_slice(mesh.clone(), preset, 0.1);
+                assert!(tips > 0, "{name}/{preset}: no tips");
+                assert_eq!(failed, 0, "{name}/{preset}: {failed} of {tips} tips failed");
+                assert_eq!(islands, 0, "{name}/{preset}: {islands} islands left");
+            }
+        }
+    }
+
+    /// The bundled Benchy at full resolution. Slow in a debug build, so run
+    /// it with `cargo test --release -- --ignored`.
+    #[test]
+    #[ignore]
+    fn a_supported_benchy_has_no_islands() {
+        for preset in 0..supports::PRESETS.len() {
+            let (tips, failed, islands) = supported_slice(crate::shapes::benchy(), preset, 0.05);
+            assert!(
+                failed * 50 <= tips,
+                "preset {preset}: {failed} of {tips} failed"
+            );
+            assert_eq!(islands, 0, "preset {preset}");
+        }
+    }
 
     #[test]
     fn cut_keeps_two_pieces_and_undo_restores_one() {

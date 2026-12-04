@@ -106,6 +106,7 @@ mod tests {
             indices: mesh.indices,
             hollow: None,
             negative: false,
+            watertight: false,
         };
         let mut settings = crate::printer::PrintSettings::default();
         settings.layer_mm = 0.5;

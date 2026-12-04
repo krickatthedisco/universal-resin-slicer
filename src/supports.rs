@@ -23,7 +23,7 @@ pub use raft::support_raft;
 pub use route::{Forest, Part, RouteParams, TipIn};
 
 use crate::mesh::Mesh;
-use geom::{shaft, sphere, tapered};
+use geom::{ball, section_ring, shaft, sphere, tapered};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
@@ -286,7 +286,7 @@ impl SupportStyle {
             tip_len_mm: fin(self.tip_len_mm, 0.4, 8.0, 2.4),
             trunk_mm: fin(self.trunk_mm, 0.3, 5.0, 1.2),
             section: self.section,
-            branch_deg: fin(self.branch_deg, 10.0, 70.0, 45.0),
+            branch_deg: fin(self.branch_deg, 10.0, 50.0, 45.0),
             cluster_mm: fin(self.cluster_mm, 1.5, 20.0, 7.0),
             foot_mm: fin(self.foot_mm, 0.2, 3.0, 0.8),
             foot_diam_mm: if !self.foot_diam_mm.is_finite() || self.foot_diam_mm <= 0.05 {
@@ -522,8 +522,11 @@ impl Forest {
                 Part::Brace => parts.braces.append(&piece),
             }
         }
+        // A joint must contain the corners of every cap that ends in it, or
+        // a corner hangs below the ball and prints as a speck in mid-air.
+        let (_, corner) = section_ring(section, 10);
         for &(at, r) in &self.joints {
-            parts.branches.append(&sphere(at, r, 4, 6));
+            parts.branches.append(&ball(at, r * corner * 1.02, 6, 12));
         }
         for f in &self.feet {
             parts
@@ -623,6 +626,90 @@ mod tests {
         b.mode = SupportMode::Pillars;
         assert_ne!(a.fingerprint(), b.fingerprint());
         assert_eq!(a.fingerprint(), PRESETS[1].style.fingerprint());
+    }
+
+    /// Directed edges that are not matched by the same edge running the
+    /// other way, with points merged to 0.1 µm. Zero means every piece is a
+    /// closed, consistently wound shell.
+    fn open_edges(m: &Mesh) -> usize {
+        use std::collections::HashMap;
+        let q = |v: [f32; 3]| {
+            (
+                (v[0] * 1e4).round() as i64,
+                (v[1] * 1e4).round() as i64,
+                (v[2] * 1e4).round() as i64,
+            )
+        };
+        let mut count: HashMap<_, i32> = HashMap::new();
+        for t in m.indices.chunks_exact(3) {
+            for k in 0..3 {
+                let a = q(m.vertices[t[k] as usize]);
+                let b = q(m.vertices[t[(k + 1) % 3] as usize]);
+                if a == b {
+                    continue;
+                }
+                *count.entry((a, b)).or_default() += 1;
+                *count.entry((b, a)).or_default() -= 1;
+            }
+        }
+        count.values().filter(|v| **v != 0).count()
+    }
+
+    #[test]
+    fn every_support_piece_is_a_closed_outward_shell() {
+        let style = PRESETS[1].style;
+        let check = |m: &Mesh, what: &str| {
+            assert!(m.triangle_count() > 0, "{what} is empty");
+            assert_eq!(open_edges(m), 0, "{what} has open or flipped edges");
+            assert!(m.signed_volume_mm3() > 0.0, "{what} is inside out");
+        };
+        for section in [
+            SectionShape::Hexagon,
+            SectionShape::Round,
+            SectionShape::Square,
+        ] {
+            let a = Vec3::new(1.0, 2.0, 9.0);
+            let b = Vec3::new(3.0, 1.0, 4.0);
+            check(&shaft(a, 0.4, b, 0.7, section, 10), "shaft");
+            for ball_tip in [false, true] {
+                let c = route::Contact {
+                    support: 1,
+                    surface: a,
+                    dir: (b - a).normalize(),
+                    r_contact: 0.2,
+                    r_neck: 0.25,
+                    depth: 0.3,
+                    ball: ball_tip,
+                };
+                check(&contact_mesh(&c, section), "contact");
+            }
+        }
+        check(&geom::ball(Vec3::new(1.0, 1.0, 1.0), 0.6, 6, 12), "joint");
+        let raft = support_raft(&[(0.0, 0.0), (6.0, 1.0), (20.0, 20.0)], 2.5, 1.0, 2.0, 30.0)
+            .expect("raft");
+        check(&raft, "raft");
+        let preview = tip_preview(Vec3::new(1.0, 1.0, 5.0), -Vec3::Z, TipSize::Normal, &style);
+        assert_eq!(open_edges(&preview), 0, "tip preview");
+    }
+
+    #[test]
+    fn joints_swallow_the_corners_of_the_caps_that_meet_in_them() {
+        // A ball's facets sit inside its nominal radius and a hexagon's
+        // corners stick out past its own. The joint must still contain them.
+        let style = PRESETS[1].style;
+        let (seg, corner) = geom::section_ring(style.section, 10);
+        assert_eq!(seg, 6);
+        let r = 0.5;
+        let joint = geom::ball(Vec3::ZERO, r * corner * 1.02, 6, 12);
+        let bvh = crate::bvh::Bvh::build(&joint.vertices, &joint.indices);
+        for i in 0..24 {
+            let t = i as f32 / 24.0 * std::f32::consts::TAU;
+            for tilt in [0.0f32, 0.6, 1.2] {
+                let p =
+                    Vec3::new(t.cos() * tilt.cos(), t.sin() * tilt.cos(), tilt.sin()) * r * corner;
+                assert!(bvh.inside(p * 0.999), "cap corner {p} pokes out");
+            }
+        }
     }
 
     #[test]

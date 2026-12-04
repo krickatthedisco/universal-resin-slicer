@@ -18,6 +18,7 @@
 //! tips that matter most are placed first and the rest fill around them.
 
 use super::{SupportStyle, needs_support};
+use crate::bvh::Bvh;
 use crate::mesh::Mesh;
 use glam::Vec3;
 use std::collections::HashMap;
@@ -278,11 +279,13 @@ pub fn candidates(topo: &Topology, style: &SupportStyle, bed_z: f32) -> Vec<Spot
                 da.total_cmp(&db)
             })
             .unwrap_or(v0 as u32);
+        // Every separate minimum starts its own region in mid-air, so only a
+        // tip practically on top of it makes it redundant.
         out.push(Spot {
             pos: topo.verts[pick as usize],
             normal: n,
             reason: Reason::Island,
-            radius: spacing * 0.35,
+            radius: (spacing * 0.2).clamp(0.5, 1.0),
         });
     }
 
@@ -307,7 +310,10 @@ pub fn candidates(topo: &Topology, style: &SupportStyle, bed_z: f32) -> Vec<Spot
             }
             let nf = topo.normals[f];
             let ng = topo.normals[g as usize];
-            if nf.z > -0.05 || ng.z > -0.05 {
+            // The solid hangs above the edge: neither face looks up and
+            // together they look down. One face may be a vertical wall (a
+            // lip or a blade); the edge is still the lowest line there.
+            if nf.z > 0.1 || ng.z > 0.1 || (nf + ng).z > -0.04 {
                 continue;
             }
             let rises = |face: usize| -> bool {
@@ -469,6 +475,28 @@ fn rand01(seed: &mut u32) -> f32 {
 
 /// Thin `spots` to the ones not already covered by `existing` tips or by
 /// each other, most important first. Returns the spots to add.
+/// Drops spots on faces that the mesh itself covers from below: the inside
+/// faces where two bodies of one file touch (a post under a beam, a part
+/// resting on a base), and slots thinner than `gap`. Nothing can be printed
+/// there and nothing needs to be.
+pub fn drop_buried(spots: Vec<Spot>, bvh: &Bvh, gap: f32) -> Vec<Spot> {
+    use rayon::prelude::*;
+    spots
+        .into_par_iter()
+        .filter(|s| {
+            let n = s.normal.normalize_or_zero();
+            if n == Vec3::ZERO {
+                return true;
+            }
+            // Start just inside, so a face lying exactly on this one is seen.
+            let back = 0.01;
+            let mut hits = Vec::new();
+            bvh.ray_all(s.pos - n * back, n, back + gap, &mut hits);
+            !hits.iter().any(|h| h.normal.dot(n) < -0.2)
+        })
+        .collect()
+}
+
 pub fn select(spots: &[Spot], existing: &[Vec3]) -> Vec<Spot> {
     let mut order: Vec<usize> = (0..spots.len()).collect();
     order.sort_by(|&a, &b| {
