@@ -20,6 +20,12 @@ pub enum PrintFormat {
     CtbEncrypted,
     /// Elegoo `.goo`.
     Goo,
+    /// Chitubox `.cbddlp`, and the original Anycubic Photon's `.photon`.
+    Cbddlp,
+    /// Phrozen `.phz` (Sonic Mini).
+    Phz,
+    /// Voxelab `.fdg` (Polaris, Proxima, Ceres).
+    Fdg,
     /// NovaMaker and Creation Workshop `.cws` (Nova3D, Wanhao D7).
     Cws,
     /// Creality HALOT `.cxdlp`, version 2 or 3.
@@ -38,12 +44,15 @@ pub enum PrintFormat {
 
 impl PrintFormat {
     /// Every container Amber writes, in the order the export menu lists them.
-    pub const ALL: [PrintFormat; 12] = [
+    pub const ALL: [PrintFormat; 15] = [
         Self::Photon,
         Self::AnycubicZip,
         Self::Ctb,
         Self::CtbEncrypted,
         Self::Goo,
+        Self::Cbddlp,
+        Self::Phz,
+        Self::Fdg,
         Self::Cws,
         Self::Cxdlp,
         Self::CxdlpV4,
@@ -60,6 +69,9 @@ impl PrintFormat {
             Self::Ctb => "Chitubox CTB",
             Self::CtbEncrypted => "Chitubox CTB (encrypted)",
             Self::Goo => "Elegoo GOO",
+            Self::Cbddlp => "Chitubox CBDDLP / Photon",
+            Self::Phz => "Phrozen PHZ",
+            Self::Fdg => "Voxelab FDG",
             Self::Cws => "NovaMaker / Creation Workshop CWS",
             Self::Cxdlp => "Creality CXDLP",
             Self::CxdlpV4 => "Creality CXDLP v4",
@@ -128,6 +140,9 @@ impl Machine {
                     profile.file_version
                 }
                 "ENCRYPTED" => 4,
+                "PHOTON" | "CBDDLP" if (1..=2).contains(&profile.file_version) => {
+                    profile.file_version
+                }
                 _ => 3,
             },
             photon_version: if native {
@@ -161,6 +176,9 @@ impl Machine {
             "CTB" | "GKTWO" => PrintFormat::Ctb,
             "ENCRYPTED" => PrintFormat::CtbEncrypted,
             "GOO" => PrintFormat::Goo,
+            "PHOTON" | "CBDDLP" => PrintFormat::Cbddlp,
+            "PHZ" => PrintFormat::Phz,
+            "FDG" => PrintFormat::Fdg,
             "PM4U" | "PM7" | "PM7M" | "PWSZ" | "PP1" | "PP1M" => PrintFormat::AnycubicZip,
             "CXDLP" => PrintFormat::Cxdlp,
             "CXDLPV4" => PrintFormat::CxdlpV4,
@@ -191,6 +209,15 @@ impl Machine {
             }
             PrintFormat::Ctb | PrintFormat::CtbEncrypted => "ctb",
             PrintFormat::Goo => "goo",
+            PrintFormat::Cbddlp => {
+                if self.printer_extension == "photon" {
+                    "photon"
+                } else {
+                    "cbddlp"
+                }
+            }
+            PrintFormat::Phz => "phz",
+            PrintFormat::Fdg => "fdg",
             PrintFormat::Cws => "cws",
             PrintFormat::Cxdlp => "cxdlp",
             PrintFormat::CxdlpV4 => "cxdlpv4",
@@ -217,6 +244,9 @@ impl Machine {
             PrintFormat::Ctb => matches!(self.format_name, "CTB" | "GKTWO"),
             PrintFormat::CtbEncrypted => self.format_name == "ENCRYPTED",
             PrintFormat::Goo => self.format_name == "GOO",
+            PrintFormat::Cbddlp => matches!(self.format_name, "PHOTON" | "CBDDLP"),
+            PrintFormat::Phz => self.format_name == "PHZ",
+            PrintFormat::Fdg => self.format_name == "FDG",
             PrintFormat::Cws => matches!(self.format_name, "CWS" | "RGB" | "XML"),
             PrintFormat::Cxdlp => self.format_name == "CXDLP",
             PrintFormat::CxdlpV4 => self.format_name == "CXDLPV4",
@@ -233,6 +263,9 @@ impl Machine {
     pub fn ctb_kind(self, format: PrintFormat) -> CtbKind {
         if format == PrintFormat::CtbEncrypted {
             return CtbKind::Encrypted(self.ctb_version.clamp(4, 5));
+        }
+        if format == PrintFormat::Cbddlp {
+            return CtbKind::Cbddlp(self.ctb_version.clamp(1, 2));
         }
         if self.format_name == "GKTWO" {
             return CtbKind::GkTwo;

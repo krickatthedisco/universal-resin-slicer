@@ -18,6 +18,7 @@ pub mod gcode_zip;
 pub mod goo;
 pub mod mesh;
 pub mod photon;
+pub mod phz;
 pub mod plate;
 pub mod printer;
 pub mod prusa_sla;

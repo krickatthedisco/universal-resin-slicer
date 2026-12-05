@@ -8,6 +8,7 @@ use crate::cxdlp::{write_cxdlp, write_cxdlp_v4};
 use crate::gcode_zip::{Flavor, write_gcode_zip};
 use crate::goo::write_goo;
 use crate::photon::{self, write_photon};
+use crate::phz;
 use crate::printer::{Machine, PrintFormat, PrintSettings};
 use crate::sl1::write_sl1;
 use crate::slice::Slice;
@@ -29,9 +30,11 @@ pub fn write_print(
             machine.photon_file_version(),
         ),
         PrintFormat::AnycubicZip => write_anycubic_zip(path, slice, machine, settings),
-        PrintFormat::Ctb | PrintFormat::CtbEncrypted => {
+        PrintFormat::Ctb | PrintFormat::CtbEncrypted | PrintFormat::Cbddlp => {
             write_ctb(path, slice, machine, settings, machine.ctb_kind(format))
         }
+        PrintFormat::Phz => phz::write(path, slice, machine, settings, phz::Kind::Phz),
+        PrintFormat::Fdg => phz::write(path, slice, machine, settings, phz::Kind::Fdg),
         PrintFormat::Goo => write_goo(path, slice, machine, settings),
         PrintFormat::Cws => write_cws(path, slice, machine, settings),
         PrintFormat::Cxdlp => write_cxdlp(
@@ -77,6 +80,9 @@ pub fn format_from_extension(ext: &str) -> Option<PrintFormat> {
         "sl1" => Some(PrintFormat::Sl1),
         "ctb" => Some(PrintFormat::Ctb),
         "goo" => Some(PrintFormat::Goo),
+        "cbddlp" | "photon" => Some(PrintFormat::Cbddlp),
+        "phz" => Some(PrintFormat::Phz),
+        "fdg" => Some(PrintFormat::Fdg),
         "cxdlp" => Some(PrintFormat::Cxdlp),
         "cxdlpv4" => Some(PrintFormat::CxdlpV4),
         "zip" => Some(PrintFormat::ChituZip),
@@ -97,7 +103,7 @@ pub fn describe(machine: Machine, format: PrintFormat) -> String {
         )
     } else if machine.reads_format(format) {
         let flavour = match format {
-            PrintFormat::Ctb | PrintFormat::CtbEncrypted => {
+            PrintFormat::Ctb | PrintFormat::CtbEncrypted | PrintFormat::Cbddlp => {
                 format!(" ({})", machine.ctb_kind(format).label())
             }
             PrintFormat::Photon => format!(" (version {})", machine.photon_file_version()),

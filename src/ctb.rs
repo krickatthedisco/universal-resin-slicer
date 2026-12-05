@@ -7,8 +7,11 @@
 //! * Encrypted CTB (magic `0x12FD0107`), which newer Chitu boards require.
 //!   The settings block is AES-256-CBC encrypted, a checksum is signed with
 //!   the same key, and every layer is XORed with a keystream.
+//! * CBDDLP (magic `0x12FD0019`), also the original Anycubic Photon's
+//!   `.photon`: one-bit layers, with anti-aliasing stored as one bit plane
+//!   per gray threshold.
 //!
-//! Layer pixels are 7-bit gray runs. Field layouts follow the community notes
+//! CTB layer pixels are 7-bit gray runs. Field layouts follow the community notes
 //! on the format (Catibo, UVtools). The key, IV and notices are fixed parts of
 //! the format that every reading printer expects.
 
@@ -22,6 +25,7 @@ use sha2::{Digest, Sha256};
 use std::io::{self, BufWriter, Cursor, Seek, SeekFrom, Write};
 use std::path::Path;
 
+const MAGIC_CBDDLP: u32 = 0x12FD_0019;
 const MAGIC_CTB: u32 = 0x12FD_0086;
 const MAGIC_CTB_V4: u32 = 0x12FD_0106;
 const MAGIC_GKTWO: u32 = 0xFF22_0810;
@@ -68,6 +72,8 @@ pub enum CtbKind {
     GkTwo,
     /// The signed container, version 4 or 5.
     Encrypted(u32),
+    /// CBDDLP or `.photon`, version 1 or 2.
+    Cbddlp(u32),
 }
 
 impl CtbKind {
@@ -76,6 +82,7 @@ impl CtbKind {
             Self::Classic(v) => v.clamp(2, 5),
             Self::GkTwo => 4,
             Self::Encrypted(v) => v.clamp(4, 5),
+            Self::Cbddlp(v) => v.clamp(1, 2),
         }
     }
 
@@ -84,6 +91,7 @@ impl CtbKind {
             Self::Classic(_) => format!("CTB v{}", self.version()),
             Self::GkTwo => "CTB v4 (GKtwo)".into(),
             Self::Encrypted(_) => format!("encrypted CTB v{}", self.version()),
+            Self::Cbddlp(_) => format!("CBDDLP v{}", self.version()),
         }
     }
 }
@@ -129,6 +137,7 @@ fn encode_into<W: Write + Seek>(
     let mut out = Out { w, pos: 0 };
     match kind {
         CtbKind::Encrypted(_) => write_encrypted(&mut out, &job),
+        CtbKind::Cbddlp(_) => write_cbddlp(&mut out, &job),
         _ => write_classic(&mut out, &job),
     }
 }
@@ -487,6 +496,158 @@ fn write_classic<W: Write + Seek>(out: &mut Out<W>, job: &Job) -> io::Result<()>
         .u32(0x64, 0)
         .u32(0x68, slicer_at)
         .u32(0x6C, SLICER_INFO as u32);
+    out.patch(0, &head.0)
+}
+
+/// Gray threshold of each CBDDLP bit plane: a pixel is lit in a plane when
+/// it is at least this bright. A reader adds the planes back up.
+pub(crate) fn plane_thresholds(planes: u32) -> Vec<u8> {
+    if planes <= 1 {
+        return vec![127];
+    }
+    (0..planes)
+        .map(|b| ((256 / planes * b) as i32 - 1) as u8)
+        .collect()
+}
+
+/// One bit plane: every byte holds up to 125 pixels in its low seven bits
+/// and whether they are lit in its top bit.
+pub(crate) fn bit_plane(rle: &[u8], threshold: u8) -> Vec<u8> {
+    fn push(out: &mut Vec<u8>, on: bool, mut n: usize) {
+        let flag = if on { 0x80 } else { 0 };
+        while n > 0 {
+            let take = n.min(125);
+            out.push(take as u8 | flag);
+            n -= take;
+        }
+    }
+    let mut out = Vec::new();
+    let (mut lit, mut count) = (false, 0usize);
+    for (gray, len) in rle_runs(rle) {
+        let on = gray >= threshold;
+        if on != lit && count > 0 {
+            push(&mut out, lit, count);
+            count = 0;
+        }
+        lit = on;
+        count += len;
+    }
+    push(&mut out, lit, count);
+    out
+}
+
+fn write_cbddlp<W: Write + Seek>(out: &mut Out<W>, job: &Job) -> io::Result<()> {
+    let v = job.version;
+    let s = &job.s;
+    let n = job.slice.layers.len();
+    // Version 1 has a single plane; version 2 one per anti-aliasing level.
+    let planes = if v >= 2 {
+        u32::from(s.anti_alias).clamp(1, 16)
+    } else {
+        1
+    };
+    let thresholds = plane_thresholds(planes);
+
+    out.put(&[0; HEADER])?;
+    let (large, small) = previews(&job.slice.thumbnail);
+    let large_at = put_preview(out, &large, 400, 300, PREVIEW)?;
+    let small_at = put_preview(out, &small, 200, 125, PREVIEW)?;
+
+    let params_at = if v >= 2 {
+        let at = out.here32()?;
+        let mut params = Rec::new(PRINT_PARAMS);
+        params
+            .f32(0, job.bottom.lift_mm)
+            .f32(4, job.bottom.lift_speed)
+            .f32(8, job.normal.lift_mm)
+            .f32(12, job.normal.lift_speed)
+            .f32(16, job.normal.retract_speed)
+            .f32(20, job.slice.cured_ml)
+            .f32(24, job.slice.weight_g)
+            .f32(28, job.cost())
+            .f32(32, job.waits.light_off)
+            .f32(36, job.waits.light_off)
+            .u32(40, s.bottom_layers);
+        out.put(&params.0)?;
+        at
+    } else {
+        0
+    };
+
+    // One table of layers per plane, plane after plane.
+    let table_at = out.here32()?;
+    let defs = n * planes as usize;
+    out.put(&vec![0; LAYER_DEF * defs])?;
+    let mut table = vec![0u8; LAYER_DEF * defs];
+    // Identical planes, such as empty ones, share their data.
+    let mut seen: std::collections::HashMap<[u8; 32], (u64, u32)> =
+        std::collections::HashMap::new();
+    let layers = &job.slice.layers;
+    let batch = (rayon::current_num_threads() * 4).max(8);
+    for start in (0..n).step_by(batch) {
+        let end = (start + batch).min(n);
+        let encoded: Vec<Vec<Vec<u8>>> = layers[start..end]
+            .par_iter()
+            .map(|layer| {
+                thresholds
+                    .iter()
+                    .map(|&t| bit_plane(&layer.rle, t))
+                    .collect()
+            })
+            .collect();
+        for (k, blobs) in encoded.iter().enumerate() {
+            let i = start + k;
+            let layer = &layers[i];
+            for (plane, blob) in blobs.iter().enumerate() {
+                let key: [u8; 32] = Sha256::digest(blob).into();
+                let (at, size) = match seen.get(&key) {
+                    Some(&found) => found,
+                    None => {
+                        let at = out.put(blob)?;
+                        seen.insert(key, (at, blob.len() as u32));
+                        (at, blob.len() as u32)
+                    }
+                };
+                let mut def = Rec::new(LAYER_DEF);
+                def.f32(0, layer.z_top_mm)
+                    .f32(4, layer.exposure_s)
+                    .f32(8, job.waits.light_off)
+                    .u32(12, (at % PAGE) as u32)
+                    .u32(16, size)
+                    .u32(20, (at / PAGE) as u32)
+                    .u32(24, LAYER_DEF as u32);
+                let slot = (plane * n + i) * LAYER_DEF;
+                table[slot..slot + LAYER_DEF].copy_from_slice(&def.0);
+            }
+        }
+    }
+    out.patch(table_at as u64, &table)?;
+
+    let mut head = Rec::new(HEADER);
+    head.u32(0x00, MAGIC_CBDDLP)
+        .u32(0x04, v)
+        .f32(0x08, job.machine.size_x)
+        .f32(0x0C, job.machine.size_y)
+        .f32(0x10, job.machine.size_z)
+        .f32(0x1C, job.total_height())
+        .f32(0x20, s.layer_mm)
+        .f32(0x24, s.exposure_s)
+        .f32(0x28, s.bottom_exposure_s)
+        .f32(0x2C, job.waits.light_off)
+        .u32(0x30, s.bottom_layers)
+        .u32(0x34, job.machine.res_x)
+        .u32(0x38, job.machine.res_y)
+        .u32(0x3C, large_at)
+        .u32(0x40, table_at)
+        .u32(0x44, n as u32)
+        .u32(0x48, small_at)
+        .u32(0x4C, job.slice.seconds)
+        .u32(0x50, job.projector())
+        .u32(0x54, params_at)
+        .u32(0x58, PRINT_PARAMS as u32)
+        .u32(0x5C, planes)
+        .u16(0x60, 255)
+        .u16(0x62, 255);
     out.patch(0, &head.0)
 }
 
@@ -1130,6 +1291,77 @@ pub(crate) mod tests {
             layers.push(decode_rle7(&bytes[data..data + size], rx * ry));
         }
         (version, layers, exposures)
+    }
+
+    /// Sum a CBDDLP layer's bit planes back to gray, the way readers do.
+    fn read_cbddlp(bytes: &[u8]) -> (u32, u32, Vec<Vec<u8>>) {
+        assert_eq!(rd32(bytes, 0), MAGIC_CBDDLP);
+        let (w, h) = (rd32(bytes, 0x34) as usize, rd32(bytes, 0x38) as usize);
+        let table = rd32(bytes, 0x40) as usize;
+        let n = rd32(bytes, 0x44) as usize;
+        let planes = rd32(bytes, 0x5C) as usize;
+        let mut layers = vec![vec![0u8; w * h]; n];
+        for plane in 0..planes {
+            for (i, counts) in layers.iter_mut().enumerate() {
+                let def = table + (plane * n + i) * LAYER_DEF;
+                assert_eq!(rd32(bytes, def + 24), LAYER_DEF as u32);
+                let (at, size) = (
+                    rd32(bytes, def + 12) as usize,
+                    rd32(bytes, def + 16) as usize,
+                );
+                let mut p = 0;
+                for &b in &bytes[at..at + size] {
+                    let reps = (b & 0x7F) as usize;
+                    assert!(reps > 0 && p + reps <= w * h, "plane runs fit the image");
+                    if b & 0x80 != 0 {
+                        counts[p..p + reps].iter_mut().for_each(|c| *c += 1);
+                    }
+                    p += reps;
+                }
+                assert_eq!(p, w * h, "a plane covers every pixel");
+            }
+        }
+        let step = 256 / planes;
+        for counts in &mut layers {
+            for c in counts.iter_mut() {
+                *c = (*c as usize * step).saturating_sub(1) as u8;
+            }
+        }
+        (rd32(bytes, 4), planes as u32, layers)
+    }
+
+    #[test]
+    fn cbddlp_planes_add_up_to_each_layer() {
+        let (slice, images) = sample_slice();
+        let m = machine(64, 40);
+        for (version, aa, planes) in [(2, 4u8, 4u32), (2, 1, 1), (1, 8, 1)] {
+            let s = PrintSettings {
+                anti_alias: aa,
+                ..settings()
+            };
+            let bytes = encode_ctb(&slice, m, &s, CtbKind::Cbddlp(version)).unwrap();
+            let (v, got_planes, layers) = read_cbddlp(&bytes);
+            assert_eq!((v, got_planes), (version, planes));
+            assert_eq!(rd32(&bytes, 0x68), 0, "no slicer block");
+            assert_eq!(rd32(&bytes, 0x64), 0, "plain layers");
+            assert_eq!(
+                rd32(&bytes, 0x54) == 0,
+                version == 1,
+                "print parameters from v2"
+            );
+            let thresholds = plane_thresholds(planes);
+            for (got, img) in layers.iter().zip(&images) {
+                let want: Vec<u8> = img
+                    .iter()
+                    .map(|&g| {
+                        let lit = thresholds.iter().filter(|&&t| g >= t).count();
+                        (lit * (256 / planes as usize)).saturating_sub(1) as u8
+                    })
+                    .collect();
+                assert_eq!(got, &want, "v{version} aa{aa}");
+            }
+        }
+        assert_eq!(plane_thresholds(4), vec![255, 63, 127, 191]);
     }
 
     #[test]
