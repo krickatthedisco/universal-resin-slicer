@@ -31,6 +31,7 @@ pub mod shapes;
 pub mod sl1;
 pub mod slice;
 pub mod supports;
+pub mod svgx;
 pub mod thumbs;
 pub mod viewport;
 

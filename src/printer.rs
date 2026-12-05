@@ -44,11 +44,13 @@ pub enum PrintFormat {
     Sl1,
     /// Peopoly `.osf` (Phenom Forge, Phenom XXL V2).
     Osf,
+    /// FlashForge `.svgx`: vector outlines (Hunter, Explorer MAX, Foto).
+    Svgx,
 }
 
 impl PrintFormat {
     /// Every container Amber writes, in the order the export menu lists them.
-    pub const ALL: [PrintFormat; 17] = [
+    pub const ALL: [PrintFormat; 18] = [
         Self::Photon,
         Self::AnycubicZip,
         Self::Ctb,
@@ -66,6 +68,7 @@ impl PrintFormat {
         Self::KlipperZip,
         Self::Sl1,
         Self::Osf,
+        Self::Svgx,
     ];
 
     pub fn label(self) -> &'static str {
@@ -87,6 +90,7 @@ impl PrintFormat {
             Self::KlipperZip => "Klipper ZIP",
             Self::Sl1 => "Prusa SL1",
             Self::Osf => "Peopoly OSF",
+            Self::Svgx => "FlashForge SVGX",
         }
     }
 }
@@ -197,6 +201,7 @@ impl Machine {
             "CWS" | "RGB" | "XML" => PrintFormat::Cws,
             "NANODLP" => PrintFormat::NanoDlp,
             "OSF" => PrintFormat::Osf,
+            "SVGX" => PrintFormat::Svgx,
             _ => PrintFormat::Sl1,
         }
     }
@@ -242,6 +247,7 @@ impl Machine {
             PrintFormat::ChituZip | PrintFormat::KlipperZip => "zip",
             PrintFormat::Sl1 => "sl1",
             PrintFormat::Osf => "osf",
+            PrintFormat::Svgx => "svgx",
         }
     }
 
@@ -271,6 +277,7 @@ impl Machine {
             PrintFormat::Sl1 => self.format_name == "SL1",
             PrintFormat::NanoDlp => self.format_name == "NANODLP",
             PrintFormat::Osf => self.format_name == "OSF",
+            PrintFormat::Svgx => self.format_name == "SVGX",
         }
     }
 

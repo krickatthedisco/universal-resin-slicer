@@ -15,6 +15,7 @@ use crate::phz;
 use crate::printer::{Machine, PrintFormat, PrintSettings};
 use crate::sl1::write_sl1;
 use crate::slice::Slice;
+use crate::svgx;
 use std::path::Path;
 
 pub fn write_print(
@@ -54,6 +55,7 @@ pub fn write_print(
         PrintFormat::KlipperZip => write_gcode_zip(path, slice, machine, settings, Flavor::Klipper),
         PrintFormat::Sl1 => write_sl1(path, slice, machine, settings),
         PrintFormat::Osf => osf::write_osf(path, slice, machine, settings),
+        PrintFormat::Svgx => svgx::write_svgx(path, slice, machine, settings),
     }
 }
 
@@ -91,6 +93,7 @@ pub fn format_from_extension(ext: &str) -> Option<PrintFormat> {
         "cws" => Some(PrintFormat::Cws),
         "nanodlp" => Some(PrintFormat::NanoDlp),
         "osf" => Some(PrintFormat::Osf),
+        "svgx" => Some(PrintFormat::Svgx),
         other if photon::EXTENSIONS.contains(&other) => Some(PrintFormat::Photon),
         other if lgs::EXTENSIONS.contains(&other) => Some(PrintFormat::Lgs),
         other if anycubic_zip::EXTENSIONS.contains(&other) => Some(PrintFormat::AnycubicZip),
