@@ -49,9 +49,25 @@ struct Shape {
 /// A model's support forest, routed and meshed.
 pub struct Routed {
     pub key: u64,
+    /// The tips and settings, without the model's place on the plate.
+    pub tips_key: u64,
+    /// Model to plate when this forest was routed. A live drag moves the
+    /// old forest by `now * matrix⁻¹` instead of routing it every frame.
+    pub matrix: Mat4,
     pub forest: supports::Forest,
     pub parts: supports::SupportParts,
     pub raft: Option<Mesh>,
+}
+
+/// Counts for the support panel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SupportStats {
+    pub tips: usize,
+    pub manual: usize,
+    /// Tips with no way down to the plate. They print nothing.
+    pub failed: usize,
+    /// Tips whose trunk stands on the model.
+    pub on_model: usize,
 }
 
 #[derive(Default)]
@@ -1152,13 +1168,7 @@ impl Document {
                 }
             }
             Selection::Support(id) => {
-                self.push_undo(Undo::Supports {
-                    list: self.supports.clone(),
-                    lifted: Vec::new(),
-                });
-                self.supports.retain(|s| s.id != id);
-                self.selection = Selection::None;
-                self.touch();
+                self.delete_support(id);
             }
             Selection::Drain(id) => {
                 self.push_undo(Undo::Drains(self.drains.clone()));
@@ -1767,15 +1777,12 @@ impl Document {
         topo
     }
 
-    fn routed(&self, obj: &Object) -> Arc<Routed> {
-        let mine: Vec<&Support> = self
-            .supports
-            .iter()
-            .filter(|s| s.object_id == obj.id)
-            .collect();
+    /// Hash of a model's tips and support settings, without its place on the plate.
+    fn tips_key(&self, obj: &Object, mine: &[&Support]) -> u64 {
         let profile = obj.support;
         let mut h = supports::Fnv::new();
-        h.u64(shape_key(obj));
+        h.u64(obj.id);
+        h.u64(obj.mesh_rev);
         h.u64(profile.style.fingerprint());
         h.u64(profile.platform_only as u64);
         h.u64(profile.raft as u64);
@@ -1785,7 +1792,7 @@ impl Document {
         h.u64(profile.braces_on as u64);
         h.f32(profile.brace_dist);
         h.f32(profile.brace_angle);
-        for s in &mine {
+        for s in mine {
             h.u64(s.id);
             h.f32(s.x);
             h.f32(s.y);
@@ -1794,7 +1801,57 @@ impl Document {
             h.u64(s.tip as u64);
             h.u64(s.local as u64);
         }
-        let key = h.finish();
+        h.finish()
+    }
+
+    fn route_keys(&self, obj: &Object) -> (u64, u64) {
+        let mine: Vec<&Support> = self
+            .supports
+            .iter()
+            .filter(|s| s.object_id == obj.id)
+            .collect();
+        let tips_key = self.tips_key(obj, &mine);
+        let mut h = supports::Fnv::new();
+        h.u64(shape_key(obj));
+        h.u64(tips_key);
+        (h.finish(), tips_key)
+    }
+
+    /// The forest to draw for one model. While `live` (a drag in progress),
+    /// a forest routed for the same tips is reused and moved with the model,
+    /// so the view keeps up. Returns the forest and the matrix that moves it.
+    pub fn routed_view(&self, obj: &Object, live: bool) -> Option<(Arc<Routed>, Mat4)> {
+        if !self.supports.iter().any(|s| s.object_id == obj.id) {
+            return None;
+        }
+        let (key, tips_key) = self.route_keys(obj);
+        if let Some(entry) = self.cache.borrow().routes.get(&obj.id) {
+            if entry.key == key {
+                return Some((Arc::clone(entry), Mat4::IDENTITY));
+            }
+            let all_local = self
+                .supports
+                .iter()
+                .filter(|s| s.object_id == obj.id)
+                .all(|s| s.local);
+            if live && all_local && entry.tips_key == tips_key {
+                let delta = Self::matrix(obj) * entry.matrix.inverse();
+                if delta.is_finite() {
+                    return Some((Arc::clone(entry), delta));
+                }
+            }
+        }
+        Some((self.routed(obj), Mat4::IDENTITY))
+    }
+
+    fn routed(&self, obj: &Object) -> Arc<Routed> {
+        let mine: Vec<&Support> = self
+            .supports
+            .iter()
+            .filter(|s| s.object_id == obj.id)
+            .collect();
+        let profile = obj.support;
+        let (key, tips_key) = self.route_keys(obj);
         if let Some(entry) = self.cache.borrow().routes.get(&obj.id)
             && entry.key == key
         {
@@ -1850,6 +1907,8 @@ impl Document {
         };
         let entry = Arc::new(Routed {
             key,
+            tips_key,
+            matrix: Self::matrix(obj),
             forest,
             parts,
             raft,
@@ -1881,6 +1940,84 @@ impl Document {
             }
         }
         out
+    }
+
+    /// Tip counts for one model.
+    pub fn support_stats(&self, id: u64) -> SupportStats {
+        let Some(obj) = self.object(id) else {
+            return SupportStats::default();
+        };
+        let mut stats = SupportStats::default();
+        for s in self.supports.iter().filter(|s| s.object_id == id) {
+            stats.tips += 1;
+            stats.manual += s.manual as usize;
+        }
+        if stats.tips > 0 {
+            let routed = self.routed(obj);
+            stats.failed = routed.forest.failed.len();
+            stats.on_model = routed.forest.on_model.len();
+        }
+        stats
+    }
+
+    /// The failed tips of one model, in the order they were placed.
+    pub fn failed_tips_of(&self, id: u64) -> Vec<u64> {
+        let Some(obj) = self.object(id) else {
+            return Vec::new();
+        };
+        if !self.supports.iter().any(|s| s.object_id == id) {
+            return Vec::new();
+        }
+        let failed: HashSet<u64> = self.routed(obj).forest.failed.iter().copied().collect();
+        self.supports
+            .iter()
+            .filter(|s| s.object_id == id && failed.contains(&s.id))
+            .map(|s| s.id)
+            .collect()
+    }
+
+    /// Remove one tip, with undo. The model that owned it stays selected.
+    pub fn delete_support(&mut self, id: u64) -> bool {
+        let Some(owner) = self
+            .supports
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.object_id)
+        else {
+            return false;
+        };
+        self.push_undo(Undo::Supports {
+            list: self.supports.clone(),
+            lifted: Vec::new(),
+        });
+        self.supports.retain(|s| s.id != id);
+        if matches!(self.selection, Selection::Support(sid) if sid == id)
+            || self.selection == Selection::None
+        {
+            self.selection = Selection::Object(owner);
+        }
+        self.touch();
+        true
+    }
+
+    /// Remove the tips of one model that have no way down. Returns how many went.
+    pub fn remove_failed_supports(&mut self, id: u64) -> usize {
+        let doomed: HashSet<u64> = self.failed_tips_of(id).into_iter().collect();
+        if doomed.is_empty() {
+            return 0;
+        }
+        self.push_undo(Undo::Supports {
+            list: self.supports.clone(),
+            lifted: Vec::new(),
+        });
+        self.supports.retain(|s| !doomed.contains(&s.id));
+        if let Selection::Support(sid) = self.selection
+            && doomed.contains(&sid)
+        {
+            self.selection = Selection::Object(id);
+        }
+        self.touch();
+        doomed.len()
     }
 
     /// Places on one model that still want a tip, in plate coordinates.
@@ -2994,5 +3131,96 @@ mod tests {
             assert!(max.x - min.x < 40.0, "crossed a column");
             assert!(max.y - min.y < 40.0, "crossed a row");
         }
+    }
+
+    fn supported_ball() -> (Document, u64) {
+        let mut doc = Document::new();
+        let id = doc.add_mesh("ball".into(), crate::shapes::sphere(6.0));
+        doc.center_on_plate(id, 120.0, 80.0);
+        doc.drop_object(id);
+        assert!(doc.add_auto_supports());
+        (doc, id)
+    }
+
+    #[test]
+    fn a_dragged_model_carries_its_old_forest_until_the_drag_ends() {
+        let (mut doc, id) = supported_ball();
+        let obj = doc.object(id).unwrap().clone();
+        let (before, delta) = doc.routed_view(&obj, false).unwrap();
+        assert_eq!(delta, Mat4::IDENTITY);
+        doc.object_mut(id).unwrap().position.x += 7.0;
+        doc.touch_xform();
+        let moved = doc.object(id).unwrap().clone();
+        let (live, delta) = doc.routed_view(&moved, true).unwrap();
+        assert!(Arc::ptr_eq(&before, &live), "a live drag routed again");
+        let shift = delta.transform_point3(Vec3::ZERO);
+        assert!((shift - Vec3::new(7.0, 0.0, 0.0)).length() < 1e-3, "{shift:?}");
+        let (settled, delta) = doc.routed_view(&moved, false).unwrap();
+        assert!(!Arc::ptr_eq(&before, &settled), "the drag ended without routing");
+        assert_eq!(delta, Mat4::IDENTITY);
+        // The new forest really sits under the moved ball.
+        let x = |r: &Routed| r.forest.contacts.iter().map(|c| c.surface.x).sum::<f32>()
+            / r.forest.contacts.len().max(1) as f32;
+        assert!((x(&settled) - x(&before) - 7.0).abs() < 0.05);
+        // A changed tip is never drawn from the old forest, even mid-drag.
+        let sid = doc.supports.iter().find(|s| s.object_id == id).unwrap().id;
+        doc.set_tip_size(sid, TipSize::Strong);
+        doc.object_mut(id).unwrap().position.x += 3.0;
+        let again = doc.object(id).unwrap().clone();
+        let (fresh, delta) = doc.routed_view(&again, true).unwrap();
+        assert!(!Arc::ptr_eq(&settled, &fresh));
+        assert_eq!(delta, Mat4::IDENTITY);
+    }
+
+    #[test]
+    fn deleting_one_tip_keeps_its_model_selected_and_undoes() {
+        let (mut doc, id) = supported_ball();
+        let count = doc.supports.len();
+        let sid = doc.supports[0].id;
+        doc.selection = Selection::Support(sid);
+        doc.delete_selection();
+        assert_eq!(doc.supports.len(), count - 1);
+        assert_eq!(doc.selection, Selection::Object(id));
+        assert_eq!(doc.edit_target(), Some(id));
+        assert!(doc.undo());
+        assert_eq!(doc.supports.len(), count);
+        assert!(doc.delete_support(sid));
+        assert!(!doc.delete_support(sid), "a tip was deleted twice");
+    }
+
+    #[test]
+    fn stats_count_tips_and_failed_tips_can_be_cleared() {
+        let (mut doc, id) = supported_ball();
+        let stats = doc.support_stats(id);
+        assert_eq!(stats.tips, doc.supports.len());
+        assert_eq!(stats.manual, 0);
+        assert_eq!(stats.failed, 0);
+        assert_eq!(doc.remove_failed_supports(id), 0);
+        // A tip on the ceiling of a sealed cavity can only land on the
+        // cavity floor, which is the model. To the bed only, it fails.
+        let mut doc = Document::new();
+        let mut mesh = box_mesh([0.0, 0.0, 0.0], [20.0, 20.0, 20.0]);
+        let mut cavity = box_mesh([3.0, 3.0, 3.0], [17.0, 17.0, 17.0]);
+        cavity.flip_winding();
+        mesh.append(&cavity);
+        let cid = doc.add_mesh("box".into(), mesh);
+        doc.center_on_plate(cid, 120.0, 80.0);
+        doc.object_mut(cid).unwrap().support.platform_only = true;
+        let (min, max) = Document::world_bounds(doc.object(cid).unwrap()).unwrap();
+        let centre = (min + max) * 0.5;
+        let ceiling = Vec3::new(centre.x, centre.y, min.z + 16.9);
+        let placed = doc.add_support_at(ceiling, cid);
+        assert!(matches!(placed, AddTip::Added(_)), "{placed:?}");
+        let floor = doc.add_support_at(Vec3::new(centre.x, centre.y, min.z + 3.1), cid);
+        assert_eq!(floor, AddTip::FacesUp, "the cavity floor faces up");
+        let stats = doc.support_stats(cid);
+        assert_eq!((stats.tips, stats.manual, stats.failed), (1, 1, 1));
+        assert_eq!(doc.remove_failed_supports(cid), 1);
+        assert!(doc.supports.is_empty());
+        assert!(doc.undo());
+        doc.object_mut(cid).unwrap().support.platform_only = false;
+        doc.touch();
+        let stats = doc.support_stats(cid);
+        assert_eq!((stats.failed, stats.on_model), (0, 1));
     }
 }

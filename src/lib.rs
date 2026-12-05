@@ -32,9 +32,14 @@ pub fn start() -> anyhow::Result<()> {
         || args.first().map(String::as_str) == Some("--version")
     {
         println!("Amber {VERSION}");
-        println!("  amber                 open the window");
+        println!("  amber [files...]      open the window, with these models or .amber plates");
         println!("  amber slice <mesh> -o <file.pm3m> [--printer anycubic-photon-m3-max]");
         return Ok(());
     }
-    app::run().map_err(|err| anyhow::anyhow!("{err}"))
+    let files = args
+        .iter()
+        .filter(|arg| !arg.starts_with('-'))
+        .map(std::path::PathBuf::from)
+        .collect();
+    app::run(files).map_err(|err| anyhow::anyhow!("{err}"))
 }

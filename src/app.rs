@@ -9,7 +9,7 @@ use crate::resins::{self, Resin, ResinProfile};
 use crate::scene::{Document, Selection, VolumeKind};
 use crate::shapes;
 use crate::slice::{self, Slice};
-use crate::supports::{PRESETS, SectionShape};
+use crate::supports::{PRESETS, SectionShape, SupportMode, TipSize};
 use crate::viewport::{self, Camera, PlateFrame, PlateView, Renderer, ViewCache};
 use eframe::egui;
 use glam::Vec3;
@@ -193,6 +193,15 @@ struct PreviewPlate {
     islands: Vec<slice::Island>,
 }
 
+/// Support counts for the panel, refreshed when the plate's structure changes.
+struct SupportCache {
+    structure: u64,
+    id: u64,
+    stats: crate::scene::SupportStats,
+    /// Spots that still want a tip.
+    gaps: usize,
+}
+
 struct PreviewStamp {
     generation: u64,
     layer: usize,
@@ -285,6 +294,13 @@ pub struct AmberApp {
     light_scheme: Scheme,
     /// Shift-clicked models. Assemble and the booleans use this set.
     picked: HashSet<u64>,
+    /// The last plate frame moved a dragged model's old supports along.
+    frame_live: bool,
+    support_cache: Option<SupportCache>,
+    /// Which failed tip "Show next" visits.
+    failed_cursor: usize,
+    /// This left-drag started off any tip, so it orbits the view.
+    support_orbit: bool,
 }
 
 impl AmberApp {
@@ -451,6 +467,10 @@ impl AmberApp {
             dark_scheme,
             light_scheme,
             picked: HashSet::new(),
+            frame_live: false,
+            support_cache: None,
+            failed_cursor: 0,
+            support_orbit: false,
         }
     }
 
@@ -736,6 +756,18 @@ impl AmberApp {
                 self.view = View::Prepare;
             }
             Err(err) => self.status = err.to_string(),
+        }
+    }
+
+    /// Files named on the command line, or handed over by a file manager.
+    fn open_files(&mut self, files: Vec<PathBuf>) {
+        let before = self.doc.objects.len();
+        for path in files {
+            self.import_path(path);
+        }
+        if self.doc.objects.len() > before + 1 {
+            self.doc.auto_layout(self.machine.size_x, self.machine.size_y);
+            self.invalidate_slice();
         }
     }
 
@@ -1093,8 +1125,9 @@ impl AmberApp {
                     Selection::Support(id) => {
                         let tip = self.doc.supports.iter().find(|s| s.id == id).copied();
                         if let Some(tip) = tip {
-                            let x = tip.x + dx;
-                            let y = tip.y + dy;
+                            let (at, _) = self.doc.support_world(&tip);
+                            let x = at.x + dx;
+                            let y = at.y + dy;
                             if self.doc.tip_can_land(id, x, y) {
                                 self.doc.remember_supports();
                                 self.tip_field_for = None;
@@ -1130,6 +1163,117 @@ impl AmberApp {
                     self.preview_index = self.preview_index.saturating_sub(1);
                 }
             }
+        }
+        if self.view == View::Prepare && self.tool == Tool::Support {
+            self.support_keys(ctx);
+        }
+    }
+
+    /// 1, 2 and 3 pick the tip size, E the eraser, N the next problem tip.
+    fn support_keys(&mut self, ctx: &egui::Context) {
+        let plain = ctx.input(|i| !i.modifiers.command && !i.modifiers.alt);
+        if !plain {
+            return;
+        }
+        let pressed = |key: egui::Key| ctx.input(|i| i.key_pressed(key));
+        for (key, size) in [
+            (egui::Key::Num1, TipSize::Fine),
+            (egui::Key::Num2, TipSize::Normal),
+            (egui::Key::Num3, TipSize::Strong),
+        ] {
+            if pressed(key) {
+                self.pick_tip_size(size);
+            }
+        }
+        if pressed(egui::Key::E) {
+            self.erase_supports = !self.erase_supports;
+            self.status = if self.erase_supports {
+                "Eraser on. Click or drag across tips to remove them. E turns it off.".into()
+            } else {
+                "Eraser off. Click an underside to place a tip.".into()
+            };
+        }
+        if pressed(egui::Key::N)
+            && let Some(id) = self.doc.edit_target()
+        {
+            self.focus_next_failed(id);
+        }
+        if pressed(egui::Key::Escape) {
+            if self.erase_supports {
+                self.erase_supports = false;
+            } else if let Selection::Support(sid) = self.doc.selection {
+                let owner = self
+                    .doc
+                    .supports
+                    .iter()
+                    .find(|s| s.id == sid)
+                    .map(|s| s.object_id);
+                self.doc.selection = owner.map_or(Selection::None, Selection::Object);
+                self.doc.touch_xform();
+            }
+        }
+    }
+
+    /// Size for new tips, and for the selected tip if there is one.
+    fn pick_tip_size(&mut self, size: TipSize) {
+        self.doc.tip_size = size;
+        if let Selection::Support(id) = self.doc.selection {
+            let differs = self
+                .doc
+                .supports
+                .iter()
+                .any(|s| s.id == id && s.tip != size);
+            if differs {
+                self.doc.remember_supports();
+                self.doc.set_tip_size(id, size);
+                self.invalidate_slice();
+                self.status = format!("That tip is {} now. Undo puts it back.", size.label());
+                return;
+            }
+        }
+        self.status = format!("New tips will be {}.", size.label());
+    }
+
+    /// Aim the camera at a point on the model from outside it, along the
+    /// surface normal there. An underside is seen from below the bed, which
+    /// turns clear for it.
+    fn look_along(&mut self, at: Vec3, normal: Vec3) {
+        self.camera.target = at;
+        self.camera.distance = self.camera.distance.min(70.0);
+        let flat = Vec3::new(normal.x, normal.y, 0.0);
+        if flat.length() > 0.15 {
+            self.camera.yaw = normal.x.atan2(-normal.y).to_degrees();
+        }
+        let pitch = normal.z.clamp(-1.0, 1.0).asin().to_degrees();
+        self.camera.pitch = pitch.clamp(-70.0, 60.0);
+        if normal.z < -0.1 {
+            self.camera.pitch = self.camera.pitch.min(-25.0);
+        }
+    }
+
+    /// Select the next tip of this model that has no way down and look at it.
+    fn focus_next_failed(&mut self, id: u64) {
+        let failed = self.doc.failed_tips_of(id);
+        if failed.is_empty() {
+            self.status = if self.doc.supports.iter().any(|s| s.object_id == id) {
+                "Every tip on this model reaches the plate or the model.".into()
+            } else {
+                "This model has no tips yet.".into()
+            };
+            return;
+        }
+        let pick = failed[self.failed_cursor % failed.len()];
+        self.failed_cursor = (self.failed_cursor + 1) % failed.len();
+        if let Some(support) = self.doc.supports.iter().find(|s| s.id == pick).copied() {
+            let (at, normal) = self.doc.support_world(&support);
+            self.look_along(at, normal);
+            self.doc.selection = Selection::Support(pick);
+            self.doc.touch_xform();
+            self.status = format!(
+                "Problem tip {} of {}. Slide it to a spot with room below, or press Delete.",
+                (self.failed_cursor + failed.len() - 1) % failed.len() + 1,
+                failed.len()
+            );
         }
     }
 }
@@ -1191,6 +1335,7 @@ impl eframe::App for AmberApp {
         if !ctx.input(|i| i.pointer.primary_down() || i.pointer.secondary_down()) {
             self.gesture = false;
             self.stroke_saved = false;
+            self.support_orbit = false;
         }
         self.sync_islands();
         for file in ctx.input(|i| i.raw.dropped_files.clone()) {
@@ -1202,11 +1347,15 @@ impl eframe::App for AmberApp {
             }
             self.cuts_fit_gen = self.doc.changed;
         }
+        // While a model is dragged its supports ride along instead of being
+        // routed again every frame. They are routed once the drag ends.
+        let live = self.gesture && matches!(self.doc.selection, Selection::Object(_));
         if self.draw_gen != self.doc.changed
             || self.frame.is_none()
             || self.measure_drawn != self.measure_gen
             || self.view_drawn != self.view_rev
             || self.island_drawn != self.island_gen
+            || self.frame_live != live
         {
             let mut frame = self.view_cache.frame(
                 &self.doc,
@@ -1214,7 +1363,9 @@ impl eframe::App for AmberApp {
                 self.doc.selection,
                 &self.plate_view,
                 &self.hidden_models,
+                live,
             );
+            self.frame_live = live;
             self.paint_measure(&mut frame);
             self.paint_islands(&mut frame);
             frame.line_gen = frame
@@ -1546,7 +1697,7 @@ impl AmberApp {
             (
                 Tool::Support,
                 "Support",
-                "Click an underside to plant a support. Drag a tip to move it. Cut the view to reach a hidden surface. Orbit under the bed and the plate turns clear.",
+                "Generate supports, or click an underside to place a tip. Drag a tip to slide it, right-click it to remove it. 1 2 3 pick the tip size, E is the eraser. Orbit under the bed and the plate turns clear.",
             ),
             (
                 Tool::Measure,
@@ -1784,6 +1935,8 @@ impl AmberApp {
         ui.separator();
         let id = self.doc.edit_target();
         if let Some(id) = id {
+            self.simple_supports(ui, id);
+            ui.separator();
             if ui.button("Put it on the bed").clicked() {
                 self.doc.push_xform_undo(id);
                 self.doc.drop_object(id);
@@ -2260,27 +2413,103 @@ impl AmberApp {
     fn props_panel(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             if !self.workshop {
-                self.simple_panel(ui);
+                if self.tool == Tool::Select {
+                    self.simple_panel(ui);
+                    return;
+                }
+                // A tool picked on the left shows its own controls, even in Simple.
+                if ui.button("Back to the steps").clicked() {
+                    self.tool = Tool::Select;
+                }
+                ui.separator();
+                self.tool_panel(ui);
                 return;
             }
             self.model_list(ui);
             ui.separator();
-            match self.tool {
-                Tool::Select => self.select_ui(ui),
-                Tool::Move => self.move_ui(ui),
-                Tool::Rotate => self.rotate_ui(ui),
-                Tool::Scale => self.scale_ui(ui),
-                Tool::Mirror => self.mirror_ui(ui),
-                Tool::Hollow => self.hollow_ui(ui),
-                Tool::Drain => self.drain_ui(ui),
-                Tool::Support => self.support_ui(ui),
-                Tool::Measure => self.measure_ui(ui),
-            }
+            self.tool_panel(ui);
             ui.separator();
             egui::CollapsingHeader::new("Print settings")
                 .default_open(true)
                 .show(ui, |ui| self.slice_ui(ui));
         });
+    }
+
+    fn tool_panel(&mut self, ui: &mut egui::Ui) {
+        match self.tool {
+            Tool::Select => self.select_ui(ui),
+            Tool::Move => self.move_ui(ui),
+            Tool::Rotate => self.rotate_ui(ui),
+            Tool::Scale => self.scale_ui(ui),
+            Tool::Mirror => self.mirror_ui(ui),
+            Tool::Hollow => self.hollow_ui(ui),
+            Tool::Drain => self.drain_ui(ui),
+            Tool::Support => self.support_ui(ui),
+            Tool::Measure => self.measure_ui(ui),
+        }
+    }
+
+    /// The short support block on the Simple page.
+    fn simple_supports(&mut self, ui: &mut egui::Ui, id: u64) {
+        ui.strong("Supports");
+        let Some(mut profile) = self.doc.object(id).map(|obj| obj.support) else {
+            return;
+        };
+        let current = profile.preset.min(PRESETS.len() - 1);
+        let mut chosen = None;
+        ui.horizontal_wrapped(|ui| {
+            for (i, preset) in PRESETS.iter().enumerate() {
+                if ui
+                    .selectable_label(i == current, preset.name)
+                    .on_hover_text(preset.blurb)
+                    .clicked()
+                    && i != current
+                {
+                    chosen = Some(i);
+                }
+            }
+        });
+        if let Some(i) = chosen {
+            profile.preset = i;
+            profile.style = PRESETS[i].style;
+            self.write_support(id, profile);
+            if self.doc.supports.iter().any(|s| s.object_id == id && !s.manual) {
+                self.doc.add_auto_supports();
+            }
+            self.invalidate_slice();
+        }
+        let (stats, gaps) = self.support_numbers(id);
+        ui.horizontal_wrapped(|ui| {
+            let label = if stats.tips == 0 {
+                "Add supports"
+            } else {
+                "Generate again"
+            };
+            if ui.button(label).clicked() {
+                self.generate_supports();
+            }
+            if ui
+                .button("Edit by hand")
+                .on_hover_text("Opens the Support tool: click to place tips, drag to slide them, right-click to remove them.")
+                .clicked()
+            {
+                self.tool = Tool::Support;
+            }
+            if stats.tips > 0 && ui.button("Remove").clicked() && self.doc.clear_supports() {
+                self.invalidate_slice();
+                self.status = "Removed the supports. Undo puts them back.".into();
+            }
+        });
+        if stats.tips > 0 {
+            let mut line = format!("{} tips.", stats.tips);
+            if stats.failed > 0 {
+                line += &format!(" {} have no way down and show red.", stats.failed);
+            }
+            if gaps > 0 {
+                line += &format!(" {gaps} spots still need one.");
+            }
+            ui.label(line);
+        }
     }
 
     fn edit_vec(
@@ -2334,43 +2563,62 @@ impl AmberApp {
             self.tip_field_for = None;
             return;
         };
-        ui.label(
-            "X and Y move this tip and keep it on the model. Arrow keys do the same, 1 mm, or 0.1 mm with Shift.",
-        );
-        let mut x = support.x;
-        let mut y = support.y;
-        let mut started = false;
-        let mut changed = false;
-        ui.horizontal(|ui| {
-            ui.label("X");
-            let rx = ui.add(egui::DragValue::new(&mut x).speed(0.1).suffix(" mm"));
-            ui.label("Y");
-            let ry = ui.add(egui::DragValue::new(&mut y).speed(0.1).suffix(" mm"));
-            started = rx.drag_started() || ry.drag_started();
-            changed = rx.changed() || ry.changed();
-        });
-        ui.label(format!(
-            "Tip {:.1} mm up. Foot at {:.1} mm.",
-            support.z_top, support.z_base
-        ));
-        let moved = (x - support.x).abs() > 1e-4 || (y - support.y).abs() > 1e-4;
-        if (started || changed) && moved {
-            if self.doc.tip_can_land(id, x, y) {
-                if self.tip_field_for != Some(id) {
-                    self.doc.remember_supports();
-                    self.tip_field_for = Some(id);
-                }
-                let _ = self.doc.reseat_support(id, x, y);
-                self.invalidate_slice();
-            } else {
-                self.status = "That spot is off the model, so the tip stayed put.".into();
+        let (at, normal) = self.doc.support_world(&support);
+        let failed = self.doc.failed_tips_of(support.object_id).contains(&id);
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
+                ui.strong("Selected tip");
+                ui.label(if support.manual {
+                    "placed by hand"
+                } else {
+                    "automatic"
+                });
+            });
+            if failed {
+                ui.colored_label(
+                    egui::Color32::from_rgb(232, 96, 80),
+                    "No way down from here. Slide it to a spot with room below it, or delete it.",
+                );
             }
-        }
-        if ui.button("Delete this support").clicked() {
-            self.tip_field_for = None;
-            self.doc.delete_selection();
-            self.invalidate_slice();
-        }
+            let mut x = at.x;
+            let mut y = at.y;
+            let mut started = false;
+            let mut changed = false;
+            ui.horizontal(|ui| {
+                ui.label("X");
+                let rx = ui.add(egui::DragValue::new(&mut x).speed(0.05).suffix(" mm"));
+                ui.label("Y");
+                let ry = ui.add(egui::DragValue::new(&mut y).speed(0.05).suffix(" mm"));
+                started = rx.drag_started() || ry.drag_started();
+                changed = rx.changed() || ry.changed();
+            });
+            let lean = normal.dot(-Vec3::Z).clamp(-1.0, 1.0).acos().to_degrees();
+            ui.label(format!(
+                "Touches the model {:.2} mm above the bed. The surface there leans {lean:.0}° from facing straight down.",
+                at.z
+            ));
+            let moved = (x - at.x).abs() > 1e-4 || (y - at.y).abs() > 1e-4;
+            if (started || changed) && moved {
+                if self.doc.tip_can_land(id, x, y) {
+                    if self.tip_field_for != Some(id) {
+                        self.doc.remember_supports();
+                        self.tip_field_for = Some(id);
+                    }
+                    let _ = self.doc.reseat_support(id, x, y);
+                    self.invalidate_slice();
+                } else {
+                    self.status = "That spot is off the model, so the tip stayed put.".into();
+                }
+            }
+            ui.label("X and Y slide the tip along the model's underside. So do the arrow keys: 1 mm, or 0.1 mm with Shift.");
+            if ui.button("Delete this tip").clicked() {
+                self.tip_field_for = None;
+                if self.doc.delete_support(id) {
+                    self.invalidate_slice();
+                    self.status = "Removed that tip. Undo puts it back.".into();
+                }
+            }
+        });
     }
 
     fn select_ui(&mut self, ui: &mut egui::Ui) {
@@ -2866,60 +3114,353 @@ impl AmberApp {
         self.doc.touch();
     }
 
-    fn support_ui(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Support");
-        ui.label("Click an underside to plant a tip. Click a tip to select it, then drag it, type X and Y, or nudge it with the arrow keys. Every control here applies only to the selected model.");
-        if let Selection::Support(_) = self.doc.selection {
-            self.tip_fields(ui);
-            ui.separator();
+    /// Tip counts and open spots for one model, kept until the plate changes.
+    fn support_numbers(&mut self, id: u64) -> (crate::scene::SupportStats, usize) {
+        let fresh = self
+            .support_cache
+            .as_ref()
+            .is_some_and(|c| c.id == id && c.structure == self.doc.structure);
+        // A drag changes the plate every frame. Keep the last numbers until it ends.
+        if !fresh && (!self.gesture || self.support_cache.as_ref().is_none_or(|c| c.id != id)) {
+            let stats = self.doc.support_stats(id);
+            let gaps = self.doc.unsupported_spots(id).len();
+            self.support_cache = Some(SupportCache {
+                structure: self.doc.structure,
+                id,
+                stats,
+                gaps,
+            });
         }
-        if !self.island_marks.is_empty() && self.model_stamp() == self.island_stamp {
-            ui.label(format!(
-                "{} red marks are islands from the last slice. Click one to plant a support. They stay until a model moves.",
-                self.island_marks.len()
-            ));
-        }
-        ui.checkbox(&mut self.erase_supports, "Erase tips");
-        if self.erase_supports {
-            let _ = drag_f32(
-                ui,
-                "Erase radius",
-                &mut self.erase_mm,
-                0.05,
-                0.4,
-                20.0,
-                "mm",
-            );
-            ui.label("Click or drag across tips to remove them. Undo puts them back.");
-        }
-        self.section_controls(ui);
-        ui.add_space(4.0);
-        self.support_visibility(ui);
-        ui.separator();
+        self.support_cache
+            .as_ref()
+            .map(|c| (c.stats, c.gaps))
+            .unwrap_or_default()
+    }
+
+    /// Generate supports for the selected model with its own settings.
+    fn generate_supports(&mut self) {
         let Some(id) = self.doc.edit_target() else {
-            ui.label("Select a model first.");
+            self.status = "Select a model first. Supports are added only to that model.".into();
             return;
         };
-        let Some(mut profile) = self.doc.object(id).map(|obj| obj.support) else {
+        self.doc.sync_defaults_from(id);
+        if self.doc.add_auto_supports() {
+            self.invalidate_slice();
+            let (stats, gaps) = self.support_numbers(id);
+            self.status = if stats.failed > 0 {
+                format!(
+                    "Placed {} tips. {} have no way down and show red. Press N to visit them.",
+                    stats.tips, stats.failed
+                )
+            } else if gaps > 0 {
+                format!("Placed {} tips. {gaps} spots still want one.", stats.tips)
+            } else {
+                format!("Placed {} tips. Every overhang has one.", stats.tips)
+            };
+        } else {
+            self.status = "Nothing on this model needs a support.".into();
+        }
+    }
+
+    fn fill_gaps(&mut self) {
+        let n = self.doc.fill_support_gaps();
+        if n > 0 {
+            self.invalidate_slice();
+            self.status = format!("Added {n} tips where the model still needed them.");
+        } else {
+            self.status = "No gaps. Every spot that needs a tip has one.".into();
+        }
+    }
+
+    fn support_ui(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Supports");
+        let Some(id) = self.doc.edit_target() else {
+            ui.label("Click a model to support it. Each model keeps its own support settings.");
+            self.support_view_ui(ui);
             return;
         };
-        let mut preset = profile.preset.min(PRESETS.len() - 1);
-        let before = preset;
-        egui::ComboBox::from_label("Preset")
-            .selected_text(PRESETS[preset].name)
-            .show_ui(ui, |ui| {
-                for (i, preset_def) in PRESETS.iter().enumerate() {
-                    ui.selectable_value(&mut preset, i, preset_def.name);
+        let Some((mut profile, kind, name)) = self
+            .doc
+            .object(id)
+            .map(|obj| (obj.support, obj.kind, obj.name.clone()))
+        else {
+            return;
+        };
+        ui.label(egui::RichText::new(name).strong());
+        if kind == VolumeKind::Negative {
+            ui.label("This is a negative volume. It cuts resin out of its assembly, so it takes no supports.");
+            return;
+        }
+        let accent = egui::Color32::from_rgb(224, 122, 47);
+        let warn = egui::Color32::from_rgb(232, 120, 80);
+        let good = egui::Color32::from_rgb(120, 190, 120);
+
+        // Preset chips.
+        let current = profile.preset.min(PRESETS.len() - 1);
+        let mut chosen = None;
+        ui.horizontal_wrapped(|ui| {
+            for (i, preset) in PRESETS.iter().enumerate() {
+                if ui
+                    .selectable_label(i == current, preset.name)
+                    .on_hover_text(preset.blurb)
+                    .clicked()
+                {
+                    chosen = Some(i);
+                }
+            }
+        });
+        let custom = profile.style.sanitized() != PRESETS[current].style.sanitized();
+        if custom {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("{}, with your changes.", PRESETS[current].name))
+                        .weak(),
+                );
+                if ui.small_button("Reset").clicked() {
+                    chosen = Some(current);
                 }
             });
-        if preset != before {
-            profile.preset = preset;
-            profile.style = PRESETS[preset].style;
+        } else {
+            ui.label(egui::RichText::new(PRESETS[current].blurb).weak());
+        }
+        if let Some(i) = chosen {
+            profile.preset = i;
+            profile.style = PRESETS[i].style;
+            self.write_support(id, profile);
+            let has_auto = self.doc.supports.iter().any(|s| s.object_id == id && !s.manual);
+            if has_auto {
+                // Respace the automatic tips. Tips placed or moved by hand stay.
+                self.doc.add_auto_supports();
+            }
+            self.invalidate_slice();
+            self.status = format!("{} supports on this model.", PRESETS[i].name);
+        }
+
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            let generate = egui::Button::new(
+                egui::RichText::new("Generate supports")
+                    .strong()
+                    .color(egui::Color32::BLACK),
+            )
+            .fill(accent);
+            if ui
+                .add(generate)
+                .on_hover_text("Places tips on every island, downward edge and overhang of this model, then grows them into trees. Tips you placed or moved by hand stay.")
+                .clicked()
+            {
+                self.generate_supports();
+            }
+            if ui
+                .button("Fill gaps")
+                .on_hover_text("Adds tips only where this model still needs them. Every tip already there stays.")
+                .clicked()
+            {
+                self.fill_gaps();
+            }
+            ui.menu_button("Remove", |ui| {
+                if ui.button("Automatic tips").on_hover_text("Keeps the tips you placed or moved by hand.").clicked() {
+                    if self.doc.clear_auto_supports() {
+                        self.invalidate_slice();
+                        self.status = "Removed the automatic tips. Yours stay.".into();
+                    } else {
+                        self.status = "This model has no automatic tips.".into();
+                    }
+                    ui.close();
+                }
+                if ui.button("Every tip").clicked() {
+                    if self.doc.clear_supports() {
+                        self.invalidate_slice();
+                        self.status = "Removed every tip on this model. Undo puts them back.".into();
+                    } else {
+                        self.status = "This model has no supports.".into();
+                    }
+                    ui.close();
+                }
+            });
+        });
+        let mut lift = profile.lift_mm;
+        let mut platform_only = profile.platform_only;
+        let mut placement = false;
+        placement |= drag_f32(ui, "Lift above the bed", &mut lift, 0.05, 0.0, 40.0, "mm");
+        placement |= ui
+            .checkbox(&mut platform_only, "Only to the bed, never onto the model")
+            .on_hover_text("Trunks that cannot reach the bed are left off instead of standing on the model. Their tips show red.")
+            .changed();
+        if placement {
+            profile.lift_mm = lift;
+            profile.platform_only = platform_only;
             self.write_support(id, profile);
             self.invalidate_slice();
         }
+
+        // What the supports look like now.
+        let (stats, gaps) = self.support_numbers(id);
+        ui.add_space(2.0);
+        if stats.tips == 0 {
+            ui.label("No tips yet. Generate them, or click an underside to place one.");
+        } else {
+            let mut line = format!("{} tips", stats.tips);
+            if stats.manual > 0 {
+                line += &format!(" · {} by hand", stats.manual);
+            }
+            if stats.on_model > 0 {
+                line += &format!(" · {} stand on the model", stats.on_model);
+            }
+            ui.label(line);
+        }
+        if stats.failed > 0 {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    warn,
+                    format!(
+                        "{} {} no way down",
+                        stats.failed,
+                        if stats.failed == 1 { "tip has" } else { "tips have" }
+                    ),
+                );
+                if ui.small_button("Show next").on_hover_text("N").clicked() {
+                    self.focus_next_failed(id);
+                }
+                if ui.small_button("Remove them").clicked() {
+                    let n = self.doc.remove_failed_supports(id);
+                    if n > 0 {
+                        self.invalidate_slice();
+                        self.status = format!("Removed {n} tips that had no way down.");
+                    }
+                }
+            });
+            ui.label(egui::RichText::new("They are red and print nothing. Slide one to a spot with room below, or remove them.").weak());
+        }
+        if gaps > 0 {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    warn,
+                    format!(
+                        "{gaps} {} still need a tip",
+                        if gaps == 1 { "spot" } else { "spots" }
+                    ),
+                );
+                if ui.small_button("Fill gaps").clicked() {
+                    self.fill_gaps();
+                }
+            });
+        } else if stats.tips > 0 && stats.failed == 0 {
+            ui.colored_label(good, "Every island and overhang has a tip.");
+        }
+
+        ui.separator();
+        ui.strong("Edit by hand");
+        ui.horizontal(|ui| {
+            if ui
+                .selectable_label(!self.erase_supports, "Place and slide")
+                .clicked()
+            {
+                self.erase_supports = false;
+            }
+            if ui
+                .selectable_label(self.erase_supports, "Eraser")
+                .on_hover_text("E")
+                .clicked()
+            {
+                self.erase_supports = true;
+            }
+        });
+        if self.erase_supports {
+            let _ = drag_f32(ui, "Eraser size", &mut self.erase_mm, 0.05, 0.4, 20.0, "mm");
+            ui.label("Click or drag across tips to remove them. The red ball shows the reach. Undo puts them back.");
+        } else {
+            ui.horizontal(|ui| {
+                ui.label("Tip size");
+                for (n, size) in TipSize::ALL.iter().enumerate() {
+                    if ui
+                        .selectable_label(self.doc.tip_size == *size, size.label())
+                        .on_hover_text(format!("{}", n + 1))
+                        .clicked()
+                    {
+                        self.pick_tip_size(*size);
+                    }
+                }
+            });
+            ui.label("Click an underside to place a tip. The ghost under the pointer shows where it lands. Drag a tip to slide it. Right-click a tip to remove it. Left-drag anywhere else turns the view.");
+        }
+        ui.label(
+            egui::RichText::new(
+                "Keys: 1 2 3 tip size · E eraser · N next problem tip · Delete removes the selected tip · Esc lets go",
+            )
+            .weak(),
+        );
+        if let Selection::Support(_) = self.doc.selection {
+            self.tip_fields(ui);
+        }
+        let marks = !self.island_marks.is_empty() && self.model_stamp() == self.island_stamp;
+        if marks {
+            ui.label(format!(
+                "{} red crosses are islands from the last slice. Click one to plant a tip.",
+                self.island_marks.len()
+            ));
+        }
+        if self.slice.is_some()
+            && ui
+                .button("Support the islands from the last slice")
+                .on_hover_text("Plants a tip under every island the last slice found on this model.")
+                .clicked()
+        {
+            self.support_slice_islands();
+        }
+
+        ui.separator();
+        egui::CollapsingHeader::new("Shape of the supports")
+            .id_salt("support-shape")
+            .show(ui, |ui| self.support_shape_ui(ui, id, profile));
+        egui::CollapsingHeader::new("Raft and braces")
+            .id_salt("support-raft")
+            .show(ui, |ui| self.support_raft_ui(ui, id, profile));
+        egui::CollapsingHeader::new("View")
+            .id_salt("support-view")
+            .show(ui, |ui| self.support_view_ui(ui));
+    }
+
+    fn support_view_ui(&mut self, ui: &mut egui::Ui) {
+        self.section_controls(ui);
+        ui.add_space(4.0);
+        self.support_visibility(ui);
+    }
+
+    fn support_slice_islands(&mut self) {
+        let Some(slice) = &self.slice else {
+            self.status = "Slice once so Amber can see the islands.".into();
+            return;
+        };
+        let points: Vec<(f32, f32, f32)> = slice
+            .layers
+            .iter()
+            .flat_map(|layer| {
+                layer
+                    .islands
+                    .iter()
+                    .map(|island| (island.x_mm, island.y_mm, island.z_mm))
+            })
+            .collect();
+        let n = self.doc.add_island_supports(&points);
+        self.invalidate_slice();
+        self.status = if n == 0 {
+            "No islands from the last slice sit under the selected model.".into()
+        } else {
+            format!("Added {n} tips under this model's islands. Slice again to check.")
+        };
+        self.view = View::Prepare;
+    }
+
+    fn support_shape_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: u64,
+        mut profile: crate::scene::ModelSupport,
+    ) {
         let mut style = profile.style;
         let mut changed = false;
+        ui.label(egui::RichText::new("Where tips go. Generate again after changing these.").weak());
         changed |= drag_f32(
             ui,
             "Overhang angle",
@@ -2938,13 +3479,12 @@ impl AmberApp {
             12.0,
             "mm",
         );
-        changed |= ui.checkbox(&mut style.ball, "Ball contact").changed();
+        ui.label(egui::RichText::new("Faces leaning past the overhang angle from vertical get tips this far apart. Steep walls get them up to 60 % farther apart.").weak());
         ui.strong("Tip");
-        ui.label(if style.ball {
-            "Ball contact: a sphere bitten into the surface."
-        } else {
-            "Point contact: a cone bitten into the surface."
-        });
+        changed |= ui
+            .checkbox(&mut style.ball, "Ball contact")
+            .on_hover_text("A sphere bitten into the surface instead of a cone. Holds better on flat ceilings, leaves a bigger mark.")
+            .changed();
         changed |= drag_f32(
             ui,
             "Contact diameter",
@@ -2983,14 +3523,35 @@ impl AmberApp {
         );
         changed |= drag_f32(
             ui,
-            "Connection length",
+            "Tip length",
             &mut style.tip_len_mm,
             0.05,
             0.4,
             8.0,
             "mm",
         );
-        ui.strong("Middle");
+        changed |= drag_f32(
+            ui,
+            "Tip lean limit",
+            &mut style.tip_tilt_deg,
+            0.5,
+            0.0,
+            75.0,
+            "°",
+        );
+        ui.label(egui::RichText::new("Tips follow the surface normal, leaning at most this far from vertical. 0 keeps every tip straight up and down.").weak());
+        ui.strong("Trunks and branches");
+        let before_mode = style.mode;
+        ui.horizontal(|ui| {
+            for mode in [SupportMode::Tree, SupportMode::Pillars] {
+                ui.selectable_value(&mut style.mode, mode, mode.label());
+            }
+        });
+        changed |= style.mode != before_mode;
+        ui.label(egui::RichText::new(match style.mode {
+            SupportMode::Tree => "Tree: nearby tips merge into shared trunks. Less resin, fewer marks on the bed.",
+            SupportMode::Pillars => "Pillars: every tip gets its own trunk to the bed. Stiffer, more resin.",
+        }).weak());
         changed |= drag_f32(
             ui,
             "Trunk diameter",
@@ -3012,28 +3573,47 @@ impl AmberApp {
                     ui.selectable_value(&mut style.section, shape, shape.label());
                 }
             });
-        if style.section != before_shape {
-            changed = true;
-        }
-        ui.label("Hexagon is the usual pillar. The diameter is measured flat to flat.");
+        changed |= style.section != before_shape;
         changed |= drag_f32(
             ui,
             "Branch angle",
             &mut style.branch_deg,
             0.5,
             10.0,
-            75.0,
+            50.0,
             "°",
         );
         changed |= drag_f32(
             ui,
-            "Trunk spacing",
+            "Merge reach",
             &mut style.cluster_mm,
             0.1,
             1.5,
             20.0,
             "mm",
         );
+        let mut max_tips = style.max_tips_per_trunk;
+        if ui
+            .add(
+                egui::Slider::new(&mut max_tips, 1..=32)
+                    .text("Tips per trunk")
+                    .clamping(egui::SliderClamping::Always),
+            )
+            .changed()
+        {
+            style.max_tips_per_trunk = max_tips;
+            changed = true;
+        }
+        changed |= drag_f32(
+            ui,
+            "Clearance",
+            &mut style.clearance_mm,
+            0.02,
+            0.1,
+            5.0,
+            "mm",
+        );
+        ui.label(egui::RichText::new("Branch angle is the steepest lean off vertical. Merge reach is how far a branch goes sideways to join another. Clearance is the gap kept between the model and every branch and trunk.").weak());
         ui.strong("Foot");
         changed |= drag_f32(ui, "Foot height", &mut style.foot_mm, 0.02, 0.2, 3.0, "mm");
         let mut foot_diam = if style.foot_diam_mm > 0.05 {
@@ -3045,99 +3625,33 @@ impl AmberApp {
             style.foot_diam_mm = foot_diam;
             changed = true;
         }
-        changed |= drag_f32(
-            ui,
-            "Brace diameter",
-            &mut style.brace_mm,
-            0.01,
-            0.1,
-            2.0,
-            "mm",
-        );
-        let mut platform_only = profile.platform_only;
-        changed |= ui
-            .checkbox(&mut platform_only, "To the platform only")
-            .changed();
-        ui.label("Branch angle is the lean off vertical. Trunk spacing is how far apart tips must be before they get their own trunk.");
         if changed {
             profile.style = style.sanitized();
-            profile.platform_only = platform_only;
             self.write_support(id, profile);
             self.invalidate_slice();
         }
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Add supports").clicked() {
-                self.grow_supports(false);
-            }
-            if ui.button("To the bed").clicked() {
-                self.grow_supports(true);
-            }
-            if ui.button("Clear").clicked() {
-                if self.doc.clear_supports() {
-                    self.invalidate_slice();
-                    self.status = "Cleared supports on the selected model.".into();
-                } else {
-                    self.status = "That model has no supports.".into();
-                }
-            }
-        });
-        let mut lift = profile.lift_mm;
-        if drag_f32(ui, "Lift above bed", &mut lift, 0.05, 0.0, 40.0, "mm") {
-            profile.lift_mm = lift;
-            self.write_support(id, profile);
+    }
+
+    fn support_raft_ui(&mut self, ui: &mut egui::Ui, id: u64, mut profile: crate::scene::ModelSupport) {
+        let mut changed = false;
+        changed |= ui.checkbox(&mut profile.raft, "Skate raft").changed();
+        changed |= drag_f32(ui, "Raft thickness", &mut profile.raft_mm, 0.05, 0.2, 5.0, "mm");
+        changed |= drag_f32(ui, "Raft oversize", &mut profile.raft_margin, 0.05, 0.0, 20.0, "mm");
+        changed |= drag_f32(ui, "Raft wall angle", &mut profile.raft_angle, 0.5, 0.0, 70.0, "°");
+        ui.label(egui::RichText::new("Only under this model's trunks that reach the bed. Each foot gets a pad and nearby pads join into one skate. The top overhangs so a scraper gets under the lip.").weak());
+        changed |= ui.checkbox(&mut profile.braces_on, "Diagonal braces").changed();
+        let mut brace = profile.style.brace_mm;
+        if drag_f32(ui, "Brace diameter", &mut brace, 0.01, 0.1, 2.0, "mm") {
+            profile.style.brace_mm = brace;
+            profile.style = profile.style.sanitized();
+            changed = true;
         }
-        ui.label("Adding supports raises this model until its lowest point is this far above the bed. A second pass does not stack another lift. 0 leaves it where it is.");
-        let mut raft = profile.raft;
-        let mut braces = profile.braces_on;
-        let mut raft_mm = profile.raft_mm;
-        let mut raft_margin = profile.raft_margin;
-        let mut raft_angle = profile.raft_angle;
-        let mut brace_dist = profile.brace_dist;
-        let mut brace_angle = profile.brace_angle;
-        let mut raft_changed = false;
-        raft_changed |= ui.checkbox(&mut raft, "Skate raft").changed();
-        raft_changed |= drag_f32(ui, "Raft thickness", &mut raft_mm, 0.05, 0.2, 5.0, "mm");
-        raft_changed |= drag_f32(ui, "Raft oversize", &mut raft_margin, 0.05, 0.0, 20.0, "mm");
-        raft_changed |= drag_f32(ui, "Raft wall angle", &mut raft_angle, 0.5, 0.0, 70.0, "°");
-        ui.label("Off until you turn it on, and only under this model's supports that reach the bed. Each pillar gets a square pad. Nearby pads join into one skate. The top overhangs the plate so a scraper can get under the lip.");
-        raft_changed |= ui.checkbox(&mut braces, "Diagonal braces").changed();
-        raft_changed |= drag_f32(ui, "Brace angle", &mut brace_angle, 0.5, 15.0, 75.0, "°");
-        raft_changed |= drag_f32(ui, "Brace spacing", &mut brace_dist, 0.1, 2.0, 20.0, "mm");
-        ui.label("Braces join nearby trunks and rise at this angle to the bed. 45° is the usual lean. Spacing is the gap between brace layers and the farthest two trunks a brace will join.");
-        if raft_changed {
-            profile.raft = raft;
-            profile.raft_mm = raft_mm;
-            profile.raft_margin = raft_margin;
-            profile.raft_angle = raft_angle;
-            profile.braces_on = braces;
-            profile.brace_dist = brace_dist;
-            profile.brace_angle = brace_angle;
+        changed |= drag_f32(ui, "Brace angle", &mut profile.brace_angle, 0.5, 15.0, 75.0, "°");
+        changed |= drag_f32(ui, "Brace spacing", &mut profile.brace_dist, 0.1, 2.0, 20.0, "mm");
+        ui.label(egui::RichText::new("Braces join nearby trunks and rise at this angle. 45° is the usual lean. Spacing is the gap between brace levels and the farthest two trunks a brace joins.").weak());
+        if changed {
             self.write_support(id, profile);
             self.invalidate_slice();
-        }
-        if ui.button("Support islands from last slice").clicked() {
-            if let Some(slice) = &self.slice {
-                let points: Vec<(f32, f32, f32)> = slice
-                    .layers
-                    .iter()
-                    .flat_map(|layer| {
-                        layer
-                            .islands
-                            .iter()
-                            .map(|island| (island.x_mm, island.y_mm, island.z_mm))
-                    })
-                    .collect();
-                let n = self.doc.add_island_supports(&points);
-                self.invalidate_slice();
-                self.status = if n == 0 {
-                    "No islands from the last slice sit under the selected model.".into()
-                } else {
-                    format!("Added {n} supports under this model's islands. Slice again.")
-                };
-                self.view = View::Prepare;
-            } else {
-                self.status = "Slice once so Amber can see the islands.".into();
-            }
         }
     }
 
@@ -3659,12 +4173,7 @@ impl AmberApp {
                 && !select_move
                 && !shift)
         {
-            let d = response.drag_delta();
-            // Dragging right turns the plate to the right, the same way a
-            // grabbed model moves in Chitubox.
-            self.camera.yaw -= d.x * 0.4;
-            self.camera.pitch = (self.camera.pitch + d.y * 0.3).clamp(-80.0, 89.0);
-            self.part_menu = None;
+            self.orbit(response.drag_delta());
         }
         if response.dragged_by(egui::PointerButton::Middle)
             || (response.dragged_by(egui::PointerButton::Primary)
@@ -3683,7 +4192,21 @@ impl AmberApp {
             self.drag_support(&response);
         }
         if response.clicked_by(egui::PointerButton::Secondary) {
-            self.open_part_menu(&response);
+            let tip = if self.tool == Tool::Support {
+                self.pointer_ray(&response)
+                    .and_then(|(o, d)| self.doc.support_near_ray(o, d, self.tip_pick_mm()))
+            } else {
+                None
+            };
+            if let Some(id) = tip {
+                self.tip_field_for = None;
+                if self.doc.delete_support(id) {
+                    self.invalidate_slice();
+                    self.status = "Removed that tip. Undo puts it back.".into();
+                }
+            } else {
+                self.open_part_menu(&response);
+            }
         }
         if response.clicked_by(egui::PointerButton::Primary)
             && matches!(
@@ -3723,7 +4246,11 @@ impl AmberApp {
                 .unwrap_or(45.0)
         });
         let clip = self.view_clip();
-        let ghost = self.hole_ghost(&response);
+        let ghost = match self.tool {
+            Tool::Drain => self.hole_ghost(&response),
+            Tool::Support => self.support_ghost(&response),
+            _ => Vec::new(),
+        };
         let callback = egui::PaintCallback {
             rect,
             callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
@@ -3966,11 +4493,42 @@ impl AmberApp {
             self.status = "That island mark is not on a model.".into();
             return;
         };
-        self.doc.add_support_at(point, id);
-        self.invalidate_slice();
-        self.status =
-            "Planted a support on that island. The other red marks stay until a model moves or you slice again."
-                .into();
+        let result = self.doc.add_support_at(point, id);
+        self.report_tip(result);
+        if matches!(result, crate::scene::AddTip::Added(_)) {
+            self.status =
+                "Planted a tip on that island. The other red marks stay until a model moves or you slice again."
+                    .into();
+        }
+    }
+
+    fn report_tip(&mut self, result: crate::scene::AddTip) {
+        use crate::scene::AddTip;
+        match result {
+            AddTip::Added(id) => {
+                self.invalidate_slice();
+                let failed = self
+                    .doc
+                    .supports
+                    .iter()
+                    .find(|s| s.id == id)
+                    .is_some_and(|s| self.doc.failed_tips_of(s.object_id).contains(&id));
+                self.status = if failed {
+                    "Placed a tip, but it has no way down from there, so it is red. Slide it, or press Delete.".into()
+                } else {
+                    format!(
+                        "Placed a {} tip. Drag it to slide it. Right-click it to remove it.",
+                        self.doc.tip_size.label().to_lowercase()
+                    )
+                };
+            }
+            AddTip::FacesUp => {
+                self.status = "That surface faces up, so a tip from below cannot reach it. Orbit under the model, or cut the view.".into();
+            }
+            AddTip::Missed => {
+                self.status = "No model surface there.".into();
+            }
+        }
     }
 
     fn tip_pick_mm(&self) -> f32 {
@@ -3996,13 +4554,22 @@ impl AmberApp {
             self.erase_at(origin, dir, !self.stroke_saved);
             return;
         }
-        if response.drag_started()
-            && !self.gesture
-            && let Some(id) = self.doc.support_near_ray(origin, dir, self.tip_pick_mm())
-        {
-            self.doc.selection = Selection::Support(id);
-            self.doc.remember_supports();
-            self.gesture = true;
+        if response.drag_started() && !self.gesture && !self.support_orbit {
+            // Pick with the point where the button went down, not where the
+            // drag threshold was crossed.
+            let (o, d) = self.press_ray(response).unwrap_or((origin, dir));
+            if let Some(id) = self.doc.support_near_ray(o, d, self.tip_pick_mm()) {
+                self.doc.selection = Selection::Support(id);
+                self.doc.remember_supports();
+                self.gesture = true;
+                self.status = "Sliding the tip. Let go to keep it there. Undo puts it back.".into();
+            } else {
+                self.support_orbit = true;
+            }
+        }
+        if self.support_orbit {
+            self.orbit(response.drag_delta());
+            return;
         }
         if !self.gesture {
             return;
@@ -4024,6 +4591,26 @@ impl AmberApp {
         }
     }
 
+    fn orbit(&mut self, d: egui::Vec2) {
+        // Dragging right turns the plate to the right, the same way a
+        // grabbed model moves in Chitubox.
+        self.camera.yaw -= d.x * 0.4;
+        self.camera.pitch = (self.camera.pitch + d.y * 0.3).clamp(-80.0, 89.0);
+        self.part_menu = None;
+    }
+
+    fn press_ray(&self, response: &egui::Response) -> Option<(Vec3, Vec3)> {
+        let pointer = response.ctx.input(|i| i.pointer.press_origin())?;
+        Some(self.ray_at(response, pointer))
+    }
+
+    fn ray_at(&self, response: &egui::Response, pointer: egui::Pos2) -> (Vec3, Vec3) {
+        let rel_x = (pointer.x - response.rect.left()) / response.rect.width().max(1.0);
+        let rel_y = (pointer.y - response.rect.top()) / response.rect.height().max(1.0);
+        let aspect = (response.rect.width() / response.rect.height().max(1.0)).clamp(0.2, 5.0);
+        self.camera.ray(rel_x, rel_y, aspect)
+    }
+
     fn erase_at(&mut self, origin: Vec3, dir: Vec3, record_undo: bool) {
         let hit = self.visible_hit(origin, dir);
         let object_id = self.doc.edit_target().or_else(|| hit.map(|(id, _, _)| id));
@@ -4039,7 +4626,7 @@ impl AmberApp {
                 .supports
                 .iter()
                 .find(|s| s.id == id)
-                .map(|s| Vec3::new(s.x, s.y, s.z_top))
+                .map(|s| self.doc.support_world(s).0)
         });
         let Some(point) = point else {
             return;
@@ -4051,7 +4638,7 @@ impl AmberApp {
             .iter()
             .filter(|support| {
                 support.object_id == object_id
-                    && (Vec3::new(support.x, support.y, support.z_top) - point).length() <= limit
+                    && (self.doc.support_world(support).0 - point).length() <= limit
             })
             .count();
         if pending == 0 {
@@ -4103,6 +4690,64 @@ impl AmberApp {
         viewport::colored_tris(&mesh, [0.95, 0.72, 0.20])
     }
 
+    /// What a click would do, drawn under the pointer: the tip it would
+    /// place, the tip it would pick, or the eraser.
+    fn support_ghost(&self, response: &egui::Response) -> Vec<f32> {
+        if self.gesture || self.support_orbit || self.view != View::Prepare {
+            return Vec::new();
+        }
+        let Some(pos) = response.hover_pos() else {
+            return Vec::new();
+        };
+        let (origin, dir) = self.ray_at(response, pos);
+        let style_of = |id: u64| {
+            self.doc
+                .object(id)
+                .map(|obj| obj.support.style)
+                .unwrap_or(self.doc.style)
+        };
+        if self.erase_supports {
+            let point = self.visible_hit(origin, dir).map(|(_, p, _)| p).or_else(|| {
+                let id = self
+                    .doc
+                    .support_near_ray(origin, dir, self.erase_mm.max(self.tip_pick_mm()))?;
+                let s = self.doc.supports.iter().find(|s| s.id == id)?;
+                Some(self.doc.support_world(s).0)
+            });
+            let Some(point) = point else {
+                return Vec::new();
+            };
+            let ball = crate::shapes::uv_sphere(point.to_array(), self.erase_mm.max(0.2), 10, 20);
+            return viewport::colored_tris(&ball, [0.95, 0.30, 0.25]);
+        }
+        if let Some(id) = self.doc.support_near_ray(origin, dir, self.tip_pick_mm())
+            && let Some(support) = self.doc.supports.iter().find(|s| s.id == id)
+        {
+            let (at, normal) = self.doc.support_world(support);
+            let mut big = style_of(support.object_id);
+            big.contact_mm *= 1.5;
+            big.tip_upper_mm *= 1.3;
+            big.tip_lower_mm *= 1.3;
+            let mesh = crate::supports::tip_preview(at, normal, support.tip, &big);
+            return viewport::colored_tris(&mesh, [1.0, 0.92, 0.62]);
+        }
+        if let Some(point) = self.island_near(origin, dir) {
+            let style = self.model_under(point).map(style_of).unwrap_or(self.doc.style);
+            let mesh = crate::supports::tip_preview(point, -Vec3::Z, self.doc.tip_size, &style);
+            return viewport::colored_tris(&mesh, [0.98, 0.55, 0.30]);
+        }
+        let Some((id, point, normal)) = self.visible_hit(origin, dir) else {
+            return Vec::new();
+        };
+        if normal.z >= crate::scene::UP_FACING {
+            let r = (self.tip_pick_mm() * 0.25).clamp(0.3, 1.2);
+            let dot = crate::shapes::uv_sphere(point.to_array(), r, 6, 12);
+            return viewport::colored_tris(&dot, [0.85, 0.25, 0.22]);
+        }
+        let mesh = crate::supports::tip_preview(point, normal, self.doc.tip_size, &style_of(id));
+        viewport::colored_tris(&mesh, [0.98, 0.72, 0.32])
+    }
+
     fn visible_hit(&self, origin: Vec3, dir: Vec3) -> Option<(u64, Vec3, Vec3)> {
         self.doc
             .raycast_visible(origin, dir, &self.hidden_models, self.view_clip())
@@ -4135,6 +4780,7 @@ impl AmberApp {
                 ui.label("Ctrl+Z undo    Ctrl+Y redo    Ctrl+D duplicate    Delete remove");
                 ui.label("Ctrl+Enter slice    Ctrl+S save    F1 this page");
                 ui.label("On the plate, the arrow keys nudge the selected model by 1 mm (Shift is 0.1 mm). A selected tip moves the same way and stays on the model. F fits the camera. In the layer view, the arrows step through layers.");
+                ui.label("With Support: click an underside to place a tip, drag a tip to slide it, right-click a tip to remove it. 1, 2 and 3 pick Fine, Normal or Strong. E toggles the eraser. N jumps to the next tip that has no way down. Esc lets go of a tip.");
                 ui.separator();
                 ui.label("Amber is free. If it saves you a print, you can buy Tyler a coffee.");
                 let coffee = egui::Button::new(
@@ -4513,12 +5159,22 @@ impl AmberApp {
                     self.doc.selection = Selection::Support(id);
                     self.doc.touch_xform();
                     self.status =
-                        "Tip selected. Drag it to move the contact. Delete removes it.".into();
+                        "Tip selected. Drag it to slide it, 1 2 3 change its size, Delete removes it."
+                            .into();
                 } else if let Some(point) = self.island_near(origin, dir) {
                     self.plant_mark(point);
                 } else if let Some((id, point, _)) = self.visible_hit(origin, dir) {
-                    self.doc.add_support_at(point, id);
-                    self.invalidate_slice();
+                    let result = self.doc.add_support_at(point, id);
+                    self.report_tip(result);
+                } else if let Selection::Support(sid) = self.doc.selection {
+                    let owner = self
+                        .doc
+                        .supports
+                        .iter()
+                        .find(|s| s.id == sid)
+                        .map(|s| s.object_id);
+                    self.doc.selection = owner.map_or(Selection::None, Selection::Object);
+                    self.doc.touch_xform();
                 }
             }
             Tool::Drain => {
@@ -5229,7 +5885,7 @@ fn apply_theme(ctx: &egui::Context, mode: ThemeMode, scheme: Scheme) {
     ctx.set_visuals(visuals);
 }
 
-pub fn run() -> eframe::Result {
+pub fn run(files: Vec<PathBuf>) -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1440.0, 900.0])
@@ -5250,6 +5906,10 @@ pub fn run() -> eframe::Result {
     eframe::run_native(
         "Amber",
         options,
-        Box::new(|cc| Ok(Box::new(AmberApp::new(cc)))),
+        Box::new(move |cc| {
+            let mut app = AmberApp::new(cc);
+            app.open_files(files);
+            Ok(Box::new(app))
+        }),
     )
 }

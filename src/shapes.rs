@@ -201,7 +201,7 @@ pub fn seat(mesh: &mut Mesh) {
     mesh.translate([dx, dy, dz]);
 }
 
-fn uv_sphere(center: [f32; 3], radius: f32, stacks: usize, slices: usize) -> Mesh {
+pub fn uv_sphere(center: [f32; 3], radius: f32, stacks: usize, slices: usize) -> Mesh {
     let stacks = stacks.max(2);
     let slices = slices.max(3);
     let mut vertices = Vec::new();

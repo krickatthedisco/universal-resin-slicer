@@ -87,7 +87,8 @@ pub struct PlateFrame {
     pub lines: Vec<f32>,
     pub line_gen: u64,
     pub objects: Vec<ObjectFrame>,
-    pub rafts: Vec<RaftFrame>,
+    /// One per supported model: its forest, raft, and failed tips.
+    pub supports: Vec<SupportFrame>,
 }
 
 #[derive(Clone)]
@@ -104,8 +105,10 @@ pub struct ObjectFrame {
     pub assembly: u64,
 }
 
+/// A model's supports in plate coordinates from when they were routed.
+/// `model` moves them along while the model is dragged.
 #[derive(Clone)]
-pub struct RaftFrame {
+pub struct SupportFrame {
     pub id: u64,
     pub key: u64,
     pub model: Mat4,
@@ -200,6 +203,8 @@ pub struct ViewCache {
     bed: Arc<Vec<f32>>,
     grid_lines: Vec<f32>,
     locals: HashMap<(u64, u64), Arc<Vec<f32>>>,
+    /// Coloured support triangles per model, keyed by route and visible pieces.
+    support_tris: HashMap<u64, (u64, Arc<Vec<f32>>)>,
 }
 
 impl Default for ViewCache {
@@ -216,6 +221,7 @@ impl ViewCache {
             bed: Arc::new(Vec::new()),
             grid_lines: Vec::new(),
             locals: HashMap::new(),
+            support_tris: HashMap::new(),
         }
     }
 
@@ -226,6 +232,7 @@ impl ViewCache {
         selection: Selection,
         view: &PlateView,
         hidden: &HashSet<u64>,
+        live: bool,
     ) -> PlateFrame {
         let world_gen = world_stamp(doc.structure, plate, selection, view);
         if world_gen != self.world_gen {
@@ -234,44 +241,6 @@ impl ViewCache {
             let mut bed = Vec::new();
             push_bed(&mut bed, plate);
             push_plate_lines(&mut lines, plate);
-            let (rafts, parts) = doc.display_supports();
-            if view.rafts {
-                for raft in &rafts {
-                    push_mesh_flat(&mut tris, raft, [0.45, 0.38, 0.28]);
-                }
-            }
-            if view.contacts {
-                push_mesh_flat(&mut tris, &parts.contacts, [0.93, 0.62, 0.28]);
-            }
-            if view.necks {
-                push_mesh_flat(&mut tris, &parts.necks, [0.36, 0.70, 0.58]);
-            }
-            if view.trunks {
-                push_mesh_flat(&mut tris, &parts.trunks, [0.22, 0.55, 0.52]);
-            }
-            if view.feet {
-                push_mesh_flat(&mut tris, &parts.feet, [0.55, 0.42, 0.30]);
-            }
-            if view.branches {
-                push_mesh_flat(&mut tris, &parts.branches, [0.30, 0.58, 0.46]);
-            }
-            if view.braces {
-                push_mesh_flat(&mut tris, &parts.braces, [0.38, 0.50, 0.68]);
-            }
-            // Tips that found no way down are drawn red so they stand out.
-            let failed = doc.failed_supports();
-            for support in doc.supports.iter().filter(|s| failed.contains(&s.id)) {
-                let style = doc
-                    .object(support.object_id)
-                    .map(|obj| obj.support.style)
-                    .unwrap_or(doc.style);
-                let (pos, normal) = doc.support_world(support);
-                push_mesh_flat(
-                    &mut tris,
-                    &supports::tip_preview(pos, normal, support.tip, &style),
-                    [0.92, 0.22, 0.20],
-                );
-            }
             if let Selection::Support(id) = selection
                 && let Some(support) = doc.supports.iter().find(|s| s.id == id)
             {
@@ -370,6 +339,36 @@ impl ViewCache {
             }
         }
         self.locals.retain(|key, _| live_locals.contains(key));
+        let mut support_frames = Vec::new();
+        let mut supported = HashSet::new();
+        for obj in &doc.objects {
+            if hidden.contains(&obj.id) {
+                continue;
+            }
+            let Some((routed, delta)) = doc.routed_view(obj, live) else {
+                continue;
+            };
+            let key = routed
+                .key
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(view.piece_bits());
+            supported.insert(obj.id);
+            let tris = match self.support_tris.get(&obj.id) {
+                Some((k, tris)) if *k == key => Arc::clone(tris),
+                _ => {
+                    let tris = Arc::new(support_tris(doc, obj, &routed, view));
+                    self.support_tris.insert(obj.id, (key, Arc::clone(&tris)));
+                    tris
+                }
+            };
+            support_frames.push(SupportFrame {
+                id: obj.id,
+                key,
+                model: delta,
+                tris,
+            });
+        }
+        self.support_tris.retain(|id, _| supported.contains(id));
         if view.section {
             let mut lo = view.section_lo;
             let mut hi = view.section_z;
@@ -392,7 +391,7 @@ impl ViewCache {
             lines,
             line_gen: doc.changed,
             objects,
-            rafts: Vec::new(),
+            supports: support_frames,
         }
     }
 
@@ -408,6 +407,61 @@ impl ViewCache {
             push_line(lines, corners[i], corners[(i + 1) % 4], color);
         }
     }
+}
+
+/// One model's raft, support pieces and failed tips, coloured, in plate
+/// coordinates from when the forest was routed.
+fn support_tris(
+    doc: &Document,
+    obj: &crate::scene::Object,
+    routed: &crate::scene::Routed,
+    view: &PlateView,
+) -> Vec<f32> {
+    let mut tris = Vec::new();
+    if view.rafts
+        && let Some(raft) = &routed.raft
+    {
+        push_mesh_flat(&mut tris, raft, [0.45, 0.38, 0.28]);
+    }
+    let parts = &routed.parts;
+    if view.contacts {
+        push_mesh_flat(&mut tris, &parts.contacts, [0.93, 0.62, 0.28]);
+    }
+    if view.necks {
+        push_mesh_flat(&mut tris, &parts.necks, [0.36, 0.70, 0.58]);
+    }
+    if view.trunks {
+        push_mesh_flat(&mut tris, &parts.trunks, [0.22, 0.55, 0.52]);
+    }
+    if view.feet {
+        push_mesh_flat(&mut tris, &parts.feet, [0.55, 0.42, 0.30]);
+    }
+    if view.branches {
+        push_mesh_flat(&mut tris, &parts.branches, [0.30, 0.58, 0.46]);
+    }
+    if view.braces {
+        push_mesh_flat(&mut tris, &parts.braces, [0.38, 0.50, 0.68]);
+    }
+    // Tips that found no way down are drawn red so they stand out.
+    let failed: HashSet<u64> = routed.forest.failed.iter().copied().collect();
+    let style = obj.support.style;
+    for support in doc
+        .supports
+        .iter()
+        .filter(|s| s.object_id == obj.id && failed.contains(&s.id))
+    {
+        let (pos, normal) = if support.local {
+            crate::scene::to_world(routed.matrix, support.point(), support.normal())
+        } else {
+            (support.point(), support.normal())
+        };
+        push_mesh_flat(
+            &mut tris,
+            &supports::tip_preview(pos, normal, support.tip, &style),
+            [0.92, 0.22, 0.20],
+        );
+    }
+    tris
 }
 
 fn model_span(doc: &Document, hidden: &HashSet<u64>) -> Option<(f32, f32)> {
@@ -820,7 +874,7 @@ struct ObjectGpu {
     assembly: u64,
 }
 
-struct RaftGpu {
+struct SupportGpu {
     id: u64,
     key: u64,
     batches: Vec<Batch>,
@@ -855,7 +909,7 @@ pub struct Renderer {
     bed: MeshGpu,
     world_gen: u64,
     objects: Vec<ObjectGpu>,
-    rafts: Vec<RaftGpu>,
+    supports: Vec<SupportGpu>,
     line_vao: glow::VertexArray,
     line_vbo: glow::Buffer,
     line_verts: i32,
@@ -918,7 +972,7 @@ impl Renderer {
                 },
                 world_gen: u64::MAX,
                 objects: Vec::new(),
-                rafts: Vec::new(),
+                supports: Vec::new(),
                 line_vao,
                 line_vbo,
                 line_verts: 0,
@@ -956,7 +1010,7 @@ impl Renderer {
             self.line_gen = frame.line_gen;
         }
         self.sync_objects(gl, frame);
-        self.sync_rafts(gl, frame);
+        self.sync_supports(gl, frame);
     }
 
     fn sync_objects(&mut self, gl: &glow::Context, frame: &PlateFrame) {
@@ -1000,35 +1054,35 @@ impl Renderer {
         self.objects = next;
     }
 
-    fn sync_rafts(&mut self, gl: &glow::Context, frame: &PlateFrame) {
-        let mut next = Vec::with_capacity(frame.rafts.len());
-        for raft in &frame.rafts {
-            if raft.tris.is_empty() {
+    fn sync_supports(&mut self, gl: &glow::Context, frame: &PlateFrame) {
+        let mut next = Vec::with_capacity(frame.supports.len());
+        for piece in &frame.supports {
+            if piece.tris.is_empty() {
                 continue;
             }
-            if let Some(i) = self.rafts.iter().position(|gpu| gpu.id == raft.id) {
-                let mut gpu = self.rafts.swap_remove(i);
-                if gpu.key != raft.key {
-                    upload_mesh(gl, &mut gpu.batches, &raft.tris);
-                    gpu.key = raft.key;
+            if let Some(i) = self.supports.iter().position(|gpu| gpu.id == piece.id) {
+                let mut gpu = self.supports.swap_remove(i);
+                if gpu.key != piece.key {
+                    upload_mesh(gl, &mut gpu.batches, &piece.tris);
+                    gpu.key = piece.key;
                 }
-                gpu.model = raft.model;
+                gpu.model = piece.model;
                 next.push(gpu);
             } else {
                 let mut batches = Vec::new();
-                upload_mesh(gl, &mut batches, &raft.tris);
-                next.push(RaftGpu {
-                    id: raft.id,
-                    key: raft.key,
+                upload_mesh(gl, &mut batches, &piece.tris);
+                next.push(SupportGpu {
+                    id: piece.id,
+                    key: piece.key,
                     batches,
-                    model: raft.model,
+                    model: piece.model,
                 });
             }
         }
-        for gpu in &self.rafts {
+        for gpu in &self.supports {
             drop_batches(gl, &gpu.batches);
         }
-        self.rafts = next;
+        self.supports = next;
     }
 
     pub fn paint(
@@ -1089,9 +1143,8 @@ impl Renderer {
                 1.0,
                 vp,
             );
-            let raft_color = [0.45, 0.38, 0.28];
-            for raft in &self.rafts {
-                self.draw_solid(gl, &raft.batches, raft.model, raft_color, 0.0, 1.0, vp);
+            for piece in &self.supports {
+                self.draw_solid(gl, &piece.batches, piece.model, [1.0, 1.0, 1.0], 0.0, 1.0, vp);
             }
             if overhang_deg.is_some() {
                 gl.uniform_1_f32(self.locs.show_overhang.as_ref(), 1.0);
@@ -1414,8 +1467,8 @@ impl Renderer {
             for obj in &self.objects {
                 drop_batches(gl, &obj.batches);
             }
-            for raft in &self.rafts {
-                drop_batches(gl, &raft.batches);
+            for piece in &self.supports {
+                drop_batches(gl, &piece.batches);
             }
             drop_batches(gl, &self.ghost.batches);
             drop_batches(gl, &self.cap_quad.batches);
