@@ -924,7 +924,7 @@ pub(crate) mod tests {
     }
 
     /// A pw0 layer from a gray image, the way the slicer stores it.
-    fn pw0(gray: &[u8]) -> Vec<u8> {
+    pub(crate) fn pw0(gray: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         let mut i = 0;
         while i < gray.len() {

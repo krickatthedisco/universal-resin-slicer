@@ -3,6 +3,7 @@
 
 pub const VERSION: &str = "0.2.8";
 
+pub mod anycubic_zip;
 pub mod app;
 pub mod archive;
 pub mod bvh;

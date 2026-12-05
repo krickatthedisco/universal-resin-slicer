@@ -2695,6 +2695,117 @@ pub fn for_each_row(rle: &[u8], width: u32, height: u32, mut f: impl FnMut(u32, 
     }
 }
 
+/// The separate lit parts of one layer: parts touch at an edge or a corner.
+/// Areas are gray-weighted pixels, so a half-lit edge pixel counts a half.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Parts {
+    pub count: u32,
+    pub largest_px: f64,
+    pub lit_px: f64,
+}
+
+/// Count a layer's parts and measure them, as stored in its runs.
+///
+/// Works on the runs, never on pixels: each row's lit spans are joined to
+/// the spans they touch in the row above with a union-find.
+pub fn rle_parts(rle: &[u8], width: u32) -> Parts {
+    let w = width.max(1) as usize;
+    let mut parent: Vec<u32> = Vec::new();
+    // Summed gray of each part, kept at its root.
+    let mut size: Vec<u64> = Vec::new();
+    // Lit spans of the row above and of this row: start, end (exclusive), label.
+    let mut above: Vec<(usize, usize, u32)> = Vec::new();
+    let mut here: Vec<(usize, usize, u32)> = Vec::new();
+    let mut row = 0usize;
+    let mut first = 0usize; // first span above that can still touch
+    let mut pos = 0usize;
+
+    fn root(parent: &mut [u32], mut a: u32) -> u32 {
+        while parent[a as usize] != a {
+            let up = parent[parent[a as usize] as usize];
+            parent[a as usize] = up;
+            a = up;
+        }
+        a
+    }
+
+    for (gray, len) in rle_runs(rle) {
+        if gray == 0 {
+            pos += len;
+            continue;
+        }
+        let end = pos + len;
+        let mut start = pos;
+        while start < end {
+            let r = start / w;
+            if r != row {
+                if r == row + 1 {
+                    std::mem::swap(&mut above, &mut here);
+                } else {
+                    above.clear();
+                }
+                here.clear();
+                row = r;
+                first = 0;
+            }
+            let x0 = start - r * w;
+            let x1 = (end - r * w).min(w);
+            start = r * w + x1;
+            let weight = (x1 - x0) as u64 * gray as u64;
+            let label = match here.last_mut() {
+                // Touches the span just before it in this row: grow that one.
+                Some(last) if last.1 == x0 => {
+                    last.1 = x1;
+                    let top = root(&mut parent, last.2);
+                    size[top as usize] += weight;
+                    last.2
+                }
+                _ => {
+                    let label = parent.len() as u32;
+                    parent.push(label);
+                    size.push(weight);
+                    here.push((x0, x1, label));
+                    label
+                }
+            };
+            while first < above.len() && above[first].1 < x0 {
+                first += 1;
+            }
+            let mut k = first;
+            while k < above.len() && above[k].0 <= x1 {
+                let a = root(&mut parent, label);
+                let b = root(&mut parent, above[k].2);
+                if a != b {
+                    let (big, small) = if size[a as usize] >= size[b as usize] {
+                        (a, b)
+                    } else {
+                        (b, a)
+                    };
+                    parent[small as usize] = big;
+                    size[big as usize] += size[small as usize];
+                }
+                k += 1;
+            }
+        }
+        pos = end;
+    }
+    let mut count = 0;
+    let mut largest = 0;
+    let mut lit = 0;
+    for i in 0..parent.len() {
+        if parent[i] == i as u32 {
+            count += 1;
+            largest = largest.max(size[i]);
+            lit += size[i];
+        }
+    }
+    Parts {
+        count,
+        largest_px: largest as f64 / 255.0,
+        lit_px: lit as f64 / 255.0,
+    }
+}
+
 /// The lit pixel rectangle of one RLE layer, `[x0, y0, x1, y1]` inclusive.
 pub fn rle_bounds(rle: &[u8], width: u32) -> Option<[u32; 4]> {
     let w = width as usize;
@@ -3115,6 +3226,89 @@ mod tests {
         let mut m = Machine::photon_m3_max();
         m.rotate_180 = false;
         m
+    }
+
+    /// Parts by flood fill over pixels, 8-connected, with the largest one's
+    /// summed gray.
+    fn parts_by_flood(img: &[u8], w: usize, h: usize) -> (u32, u64) {
+        let mut seen = vec![false; w * h];
+        let (mut count, mut largest) = (0, 0);
+        for start in 0..w * h {
+            if img[start] == 0 || seen[start] {
+                continue;
+            }
+            count += 1;
+            let mut size = 0;
+            let mut stack = vec![start];
+            seen[start] = true;
+            while let Some(p) = stack.pop() {
+                size += img[p] as u64;
+                let (x, y) = ((p % w) as i32, (p / w) as i32);
+                for (dx, dy) in [
+                    (-1, -1),
+                    (0, -1),
+                    (1, -1),
+                    (-1, 0),
+                    (1, 0),
+                    (-1, 1),
+                    (0, 1),
+                    (1, 1),
+                ] {
+                    let (nx, ny) = (x + dx, y + dy);
+                    if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                        continue;
+                    }
+                    let q = ny as usize * w + nx as usize;
+                    if img[q] != 0 && !seen[q] {
+                        seen[q] = true;
+                        stack.push(q);
+                    }
+                }
+            }
+            largest = largest.max(size);
+        }
+        (count, largest)
+    }
+
+    #[test]
+    fn parts_from_runs_match_a_flood_fill() {
+        let (w, h) = (37usize, 23usize);
+        let mut seed = 12345u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 8
+        };
+        for round in 0..300 {
+            let density = (round % 9) * 10 + 5;
+            let img: Vec<u8> = (0..w * h)
+                .map(|_| {
+                    if next() % 100 < density {
+                        [255u8, 0x88, 0x11][next() as usize % 3]
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+            let rle = crate::ctb::tests::pw0(&img);
+            let (count, largest) = parts_by_flood(&img, w, h);
+            let lit = img.iter().map(|&g| g as u64).sum::<u64>() as f64 / 255.0;
+            let parts = rle_parts(&rle, w as u32);
+            assert_eq!(
+                (parts.count, parts.largest_px, parts.lit_px),
+                (count, largest as f64 / 255.0, lit),
+                "round {round}"
+            );
+        }
+        // Whole rows lit in one run, a gap, and an empty layer.
+        let mut img = vec![0u8; w * h];
+        img[2 * w..5 * w].fill(255);
+        img[9 * w + 3] = 255;
+        let rle = crate::ctb::tests::pw0(&img);
+        let parts = rle_parts(&rle, w as u32);
+        assert_eq!((parts.count, parts.largest_px), (2, 3.0 * w as f64));
+        assert_eq!(parts.lit_px, 3.0 * w as f64 + 1.0);
+        let empty = rle_parts(&crate::ctb::tests::pw0(&vec![0; w * h]), w as u32);
+        assert_eq!((empty.count, empty.largest_px, empty.lit_px), (0, 0.0, 0.0));
     }
 
     fn tiny_machine() -> Machine {

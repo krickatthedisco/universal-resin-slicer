@@ -18,7 +18,7 @@
 
 use crate::ctb::{preview_rle15, rle7_from_runs};
 use crate::printer::{Machine, PrintSettings, layer_motion};
-use crate::slice::{Slice, for_each_row, rle_bounds, rle_runs};
+use crate::slice::{Slice, for_each_row, rle_bounds, rle_parts, rle_runs};
 use crate::thumbs;
 use rayon::prelude::*;
 use std::io::{self, BufWriter, Write};
@@ -119,10 +119,17 @@ fn short(v: f32) -> String {
     crate::archive::num(v, 3)
 }
 
-/// Area (mm² × 1000) the printer reads per layer. Amber records the layer's
-/// whole lit area, never less than its largest part.
-fn layer_area(lit: u32, machine: Machine) -> u32 {
-    (lit as f64 * machine.pixel_mm() as f64 * machine.pixel_mm_y() as f64 * 1000.0).round() as u32
+/// Area of each layer's largest part in mm² × 1000, as the printer reads it.
+fn largest_areas(slice: &Slice, machine: Machine) -> Vec<u32> {
+    let pixel = machine.pixel_mm() as f64 * machine.pixel_mm_y() as f64;
+    slice
+        .layers
+        .par_iter()
+        .map(|layer| {
+            let largest = rle_parts(&layer.rle, slice.width).largest_px;
+            (largest * pixel * 1000.0).round() as u32
+        })
+        .collect()
 }
 
 pub fn write_cxdlp(
@@ -204,8 +211,9 @@ pub fn encode_cxdlp(
     }
 
     // Per-layer areas, then the version-3 block.
-    for layer in &slice.layers {
-        out.extend_from_slice(&layer_area(layer.nonzero, machine).to_be_bytes());
+    let areas = largest_areas(slice, machine);
+    for area in &areas {
+        out.extend_from_slice(&area.to_be_bytes());
     }
     out.extend_from_slice(&BREAK);
     if version >= 3 {
@@ -232,10 +240,11 @@ pub fn encode_cxdlp(
         let end = (start + batch).min(n);
         let blobs: Vec<Vec<u8>> = slice.layers[start..end]
             .par_iter()
-            .map(|layer| {
+            .zip(&areas[start..end])
+            .map(|(layer, area)| {
                 let lines = column_lines(&layer.rle, slice.width, slice.height);
                 let mut blob = Vec::with_capacity(lines.len() + 10);
-                blob.extend_from_slice(&layer_area(layer.nonzero, machine).to_be_bytes());
+                blob.extend_from_slice(&area.to_be_bytes());
                 blob.extend_from_slice(&((lines.len() / 6) as u32).to_be_bytes());
                 blob.extend_from_slice(&lines);
                 blob.extend_from_slice(&BREAK);
@@ -488,6 +497,7 @@ pub fn encode_cxdlp_v4(
     let defs_at = out.len();
     out[addr_layer_defs..addr_layer_defs + 4].copy_from_slice(&(defs_at as u32).to_le_bytes());
     out.resize(defs_at + V4_LAYER_DEF * n, 0);
+    let areas = largest_areas(slice, machine);
     let pixels = slice.width as usize * slice.height as usize;
     let batch = (rayon::current_num_threads() * 4).max(8);
     for start in (0..n).step_by(batch) {
@@ -531,7 +541,7 @@ pub fn encode_cxdlp_v4(
             le32(&mut rec, (image.len() + V4_LAYER_EX) as u32);
             le32(&mut rec, 0); // data type: image
             le32(&mut rec, 0);
-            le32(&mut rec, layer_area(layer.nonzero, machine));
+            le32(&mut rec, areas[i]);
             le32(&mut rec, 0);
             le32(&mut rec, 0);
             out[def..def + V4_LAYER_DEF].copy_from_slice(&rec);

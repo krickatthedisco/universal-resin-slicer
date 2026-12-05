@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 pub enum PrintFormat {
     /// Anycubic Photon Workshop (`.pwmx`, `.pm3m`, `.pm5s` and the rest).
     Photon,
+    /// Anycubic's zip of settings and layer images (`.pm7`, `.pwsz`, `.pp1`
+    /// and the rest).
+    AnycubicZip,
     /// Chitubox `.ctb`, versions 2 to 5 (and UniFormation's GKtwo variant).
     Ctb,
     /// The signed Chitubox `.ctb` newer Chitu boards require.
@@ -33,8 +36,9 @@ pub enum PrintFormat {
 
 impl PrintFormat {
     /// Every container Amber writes, in the order the export menu lists them.
-    pub const ALL: [PrintFormat; 10] = [
+    pub const ALL: [PrintFormat; 11] = [
         Self::Photon,
+        Self::AnycubicZip,
         Self::Ctb,
         Self::CtbEncrypted,
         Self::Goo,
@@ -49,6 +53,7 @@ impl PrintFormat {
     pub fn label(self) -> &'static str {
         match self {
             Self::Photon => "Anycubic Photon Workshop",
+            Self::AnycubicZip => "Anycubic ZIP (M7, P1, Mono 4 Ultra)",
             Self::Ctb => "Chitubox CTB",
             Self::CtbEncrypted => "Chitubox CTB (encrypted)",
             Self::Goo => "Elegoo GOO",
@@ -152,6 +157,7 @@ impl Machine {
             "CTB" | "GKTWO" => PrintFormat::Ctb,
             "ENCRYPTED" => PrintFormat::CtbEncrypted,
             "GOO" => PrintFormat::Goo,
+            "PM4U" | "PM7" | "PM7M" | "PWSZ" | "PP1" | "PP1M" => PrintFormat::AnycubicZip,
             "CXDLP" => PrintFormat::Cxdlp,
             "CXDLPV4" => PrintFormat::CxdlpV4,
             "ZIP" => PrintFormat::ChituZip,
@@ -169,6 +175,13 @@ impl Machine {
                     self.printer_extension
                 } else {
                     "pm3m"
+                }
+            }
+            PrintFormat::AnycubicZip => {
+                if crate::anycubic_zip::EXTENSIONS.contains(&self.printer_extension) {
+                    self.printer_extension
+                } else {
+                    "pwsz"
                 }
             }
             PrintFormat::Ctb | PrintFormat::CtbEncrypted => "ctb",
@@ -189,6 +202,12 @@ impl Machine {
     pub fn reads_format(self, format: PrintFormat) -> bool {
         match format {
             PrintFormat::Photon => self.native_photon,
+            PrintFormat::AnycubicZip => {
+                matches!(
+                    self.format_name,
+                    "PM4U" | "PM7" | "PM7M" | "PWSZ" | "PP1" | "PP1M"
+                )
+            }
             PrintFormat::Ctb => matches!(self.format_name, "CTB" | "GKTWO"),
             PrintFormat::CtbEncrypted => self.format_name == "ENCRYPTED",
             PrintFormat::Goo => self.format_name == "GOO",
