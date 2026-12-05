@@ -42,8 +42,8 @@ pub enum PrintFormat {
     KlipperZip,
     /// Prusa `.sl1` zip of PNG layers.
     Sl1,
-    /// Numbered PNG layers in a zip. Used for `.cws`, `.zip`, and NanoDLP.
-    PngZip,
+    /// Peopoly `.osf` (Phenom Forge, Phenom XXL V2).
+    Osf,
 }
 
 impl PrintFormat {
@@ -65,7 +65,7 @@ impl PrintFormat {
         Self::ChituZip,
         Self::KlipperZip,
         Self::Sl1,
-        Self::PngZip,
+        Self::Osf,
     ];
 
     pub fn label(self) -> &'static str {
@@ -86,7 +86,7 @@ impl PrintFormat {
             Self::ChituZip => "Chitubox ZIP",
             Self::KlipperZip => "Klipper ZIP",
             Self::Sl1 => "Prusa SL1",
-            Self::PngZip => "Layer PNG zip",
+            Self::Osf => "Peopoly OSF",
         }
     }
 }
@@ -196,7 +196,7 @@ impl Machine {
             "SL1" => PrintFormat::Sl1,
             "CWS" | "RGB" | "XML" => PrintFormat::Cws,
             "NANODLP" => PrintFormat::NanoDlp,
-            "OSF" => PrintFormat::PngZip,
+            "OSF" => PrintFormat::Osf,
             _ => PrintFormat::Sl1,
         }
     }
@@ -241,10 +241,7 @@ impl Machine {
             PrintFormat::CxdlpV4 => "cxdlpv4",
             PrintFormat::ChituZip | PrintFormat::KlipperZip => "zip",
             PrintFormat::Sl1 => "sl1",
-            PrintFormat::PngZip => match self.printer_extension {
-                "osf" => self.printer_extension,
-                _ => "zip",
-            },
+            PrintFormat::Osf => "osf",
         }
     }
 
@@ -273,7 +270,7 @@ impl Machine {
             PrintFormat::KlipperZip => self.format_name == "KLIPPER",
             PrintFormat::Sl1 => self.format_name == "SL1",
             PrintFormat::NanoDlp => self.format_name == "NANODLP",
-            PrintFormat::PngZip => self.format_name == "OSF",
+            PrintFormat::Osf => self.format_name == "OSF",
         }
     }
 

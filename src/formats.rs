@@ -9,6 +9,7 @@ use crate::gcode_zip::{Flavor, write_gcode_zip};
 use crate::goo::write_goo;
 use crate::lgs;
 use crate::nanodlp;
+use crate::osf;
 use crate::photon::{self, write_photon};
 use crate::phz;
 use crate::printer::{Machine, PrintFormat, PrintSettings};
@@ -51,7 +52,8 @@ pub fn write_print(
         PrintFormat::CxdlpV4 => write_cxdlp_v4(path, slice, machine, settings),
         PrintFormat::ChituZip => write_gcode_zip(path, slice, machine, settings, Flavor::Chitubox),
         PrintFormat::KlipperZip => write_gcode_zip(path, slice, machine, settings, Flavor::Klipper),
-        PrintFormat::Sl1 | PrintFormat::PngZip => write_sl1(path, slice, machine, settings),
+        PrintFormat::Sl1 => write_sl1(path, slice, machine, settings),
+        PrintFormat::Osf => osf::write_osf(path, slice, machine, settings),
     }
 }
 
@@ -65,11 +67,7 @@ pub fn format_for_path(path: &Path, chosen: PrintFormat) -> PrintFormat {
         .to_ascii_lowercase();
     let shared: &[PrintFormat] = match ext.as_str() {
         "ctb" => &[PrintFormat::Ctb, PrintFormat::CtbEncrypted],
-        "zip" => &[
-            PrintFormat::ChituZip,
-            PrintFormat::KlipperZip,
-            PrintFormat::PngZip,
-        ],
+        "zip" => &[PrintFormat::ChituZip, PrintFormat::KlipperZip],
         _ => &[],
     };
     if shared.contains(&chosen) {
@@ -92,7 +90,7 @@ pub fn format_from_extension(ext: &str) -> Option<PrintFormat> {
         "zip" => Some(PrintFormat::ChituZip),
         "cws" => Some(PrintFormat::Cws),
         "nanodlp" => Some(PrintFormat::NanoDlp),
-        "osf" => Some(PrintFormat::PngZip),
+        "osf" => Some(PrintFormat::Osf),
         other if photon::EXTENSIONS.contains(&other) => Some(PrintFormat::Photon),
         other if lgs::EXTENSIONS.contains(&other) => Some(PrintFormat::Lgs),
         other if anycubic_zip::EXTENSIONS.contains(&other) => Some(PrintFormat::AnycubicZip),
@@ -102,12 +100,7 @@ pub fn format_from_extension(ext: &str) -> Option<PrintFormat> {
 
 pub fn describe(machine: Machine, format: PrintFormat) -> String {
     let ext = machine.format_extension(format);
-    if format == PrintFormat::PngZip && machine.reads_format(format) {
-        format!(
-            "A zip of one PNG per layer, saved as .{ext} for {}.",
-            machine.name
-        )
-    } else if machine.reads_format(format) {
+    if machine.reads_format(format) {
         let flavour = match format {
             PrintFormat::Ctb | PrintFormat::CtbEncrypted | PrintFormat::Cbddlp => {
                 format!(" ({})", machine.ctb_kind(format).label())
@@ -120,7 +113,7 @@ pub fn describe(machine: Machine, format: PrintFormat) -> String {
             "{} reads .{ext}{flavour} directly. Copy it to a USB stick and print from the machine.",
             machine.name
         )
-    } else if format == PrintFormat::Sl1 || format == PrintFormat::PngZip {
+    } else if format == PrintFormat::Sl1 {
         format!(
             "{} reads .{} ({}), which Amber does not encode. This .{ext} is an open layer stack.",
             machine.name, machine.printer_extension, machine.format_name
