@@ -2,6 +2,7 @@
 //! Amber can encode.
 
 use crate::ctb::write_ctb;
+use crate::goo::write_goo;
 use crate::pm3m::write_pm3m;
 use crate::printer::{Machine, PrintFormat, PrintSettings};
 use crate::sl1::write_sl1;
@@ -24,6 +25,7 @@ pub fn write_print(
         PrintFormat::Ctb | PrintFormat::CtbEncrypted => {
             write_ctb(path, slice, machine, settings, machine.ctb_kind(format))
         }
+        PrintFormat::Goo => write_goo(path, slice, machine, settings),
         PrintFormat::Sl1 | PrintFormat::PngZip => write_sl1(path, slice, machine, settings),
     }
 }
@@ -47,6 +49,7 @@ pub fn format_from_extension(ext: &str) -> Option<PrintFormat> {
     match ext.as_str() {
         "sl1" => Some(PrintFormat::Sl1),
         "ctb" => Some(PrintFormat::Ctb),
+        "goo" => Some(PrintFormat::Goo),
         "zip" | "cws" | "nanodlp" | "rgb" | "osf" => Some(PrintFormat::PngZip),
         "pm3m" | "pm3" | "pwma" | "pwms" | "pmsq" | "pwmb" | "pwmx" | "pwmo" | "dlp" => {
             Some(PrintFormat::Photon516)

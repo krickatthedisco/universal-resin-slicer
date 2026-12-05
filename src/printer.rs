@@ -14,6 +14,8 @@ pub enum PrintFormat {
     Ctb,
     /// The signed Chitubox `.ctb` newer Chitu boards require.
     CtbEncrypted,
+    /// Elegoo `.goo`.
+    Goo,
     /// Prusa `.sl1` zip of PNG layers.
     Sl1,
     /// Numbered PNG layers in a zip. Used for `.cws`, `.zip`, and NanoDLP.
@@ -26,6 +28,7 @@ impl PrintFormat {
             Self::Photon516 => "Photon Workshop v516",
             Self::Ctb => "Chitubox CTB",
             Self::CtbEncrypted => "Chitubox CTB (encrypted)",
+            Self::Goo => "Elegoo GOO",
             Self::Sl1 => "Prusa SL1",
             Self::PngZip => "Layer PNG zip",
         }
@@ -103,6 +106,7 @@ impl Machine {
         match self.format_name {
             "CTB" | "GKTWO" => PrintFormat::Ctb,
             "ENCRYPTED" => PrintFormat::CtbEncrypted,
+            "GOO" => PrintFormat::Goo,
             "SL1" => PrintFormat::Sl1,
             "ZIP" | "CWS" | "NANODLP" | "RGB" | "OSF" => PrintFormat::PngZip,
             _ => PrintFormat::Sl1,
@@ -119,6 +123,7 @@ impl Machine {
                 }
             }
             PrintFormat::Ctb | PrintFormat::CtbEncrypted => "ctb",
+            PrintFormat::Goo => "goo",
             PrintFormat::Sl1 => "sl1",
             PrintFormat::PngZip => match self.printer_extension {
                 "cws" | "zip" | "nanodlp" | "rgb" | "osf" => self.printer_extension,
@@ -134,6 +139,7 @@ impl Machine {
             PrintFormat::Photon516 => self.native_photon,
             PrintFormat::Ctb => matches!(self.format_name, "CTB" | "GKTWO"),
             PrintFormat::CtbEncrypted => self.format_name == "ENCRYPTED",
+            PrintFormat::Goo => self.format_name == "GOO",
             PrintFormat::Sl1 => self.format_name == "SL1",
             PrintFormat::PngZip => {
                 matches!(self.format_name, "ZIP" | "CWS" | "NANODLP" | "RGB" | "OSF")

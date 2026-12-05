@@ -14,6 +14,7 @@
 
 use crate::printer::{Machine, PrintSettings, layer_motion};
 use crate::slice::{Slice, rle_runs};
+use crate::thumbs;
 use aes::Aes256;
 use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
 use rayon::prelude::*;
@@ -684,40 +685,13 @@ fn previews(thumbnail: &[u8]) -> (Vec<u8>, Vec<u8>) {
     )
 }
 
-/// Scale the gray silhouette with bilinear filtering and tint it amber on a
-/// dark ground, so the model reads clearly on the printer's screen.
+/// The slice picture fitted to `dw`×`dh` and packed as RGB565 runs.
 fn preview_rle15(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
-    let sample = |x: f32, y: f32| -> f32 {
-        if src.len() < (sw * sh) as usize {
-            return 0.0;
-        }
-        let x = x.clamp(0.0, (sw - 1) as f32);
-        let y = y.clamp(0.0, (sh - 1) as f32);
-        let (x0, y0) = (x.floor() as u32, y.floor() as u32);
-        let (x1, y1) = ((x0 + 1).min(sw - 1), (y0 + 1).min(sh - 1));
-        let (fx, fy) = (x - x0 as f32, y - y0 as f32);
-        let at = |x: u32, y: u32| src[(y * sw + x) as usize] as f32;
-        let top = at(x0, y0) * (1.0 - fx) + at(x1, y0) * fx;
-        let bottom = at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx;
-        top * (1.0 - fy) + bottom * fy
-    };
-    let ground = [24.0f32, 26.0, 30.0];
-    let amber = [255.0f32, 176.0, 48.0];
-    let mut pixels = Vec::with_capacity((dw * dh) as usize);
-    for y in 0..dh {
-        for x in 0..dw {
-            let sx = (x as f32 + 0.5) * sw as f32 / dw as f32 - 0.5;
-            let sy = (y as f32 + 0.5) * sh as f32 / dh as f32 - 0.5;
-            let t = sample(sx, sy) / 255.0;
-            let c = |i: usize| (ground[i] + (amber[i] - ground[i]) * t).round() as u16;
-            pixels.push(rgb565(c(0), c(1), c(2)));
-        }
-    }
+    let pixels: Vec<u16> = thumbs::fit_rgb(src, sw, sh, dw, dh)
+        .into_iter()
+        .map(thumbs::rgb565)
+        .collect();
     encode_rle15(&pixels)
-}
-
-fn rgb565(r: u16, g: u16, b: u16) -> u16 {
-    ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
 }
 
 /// Bit 5 marks a run; the next word holds `0x3000 | (count - 1)`. Bit 5 is

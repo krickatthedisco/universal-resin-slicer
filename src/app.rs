@@ -615,6 +615,7 @@ impl AmberApp {
             3 => PrintFormat::Sl1,
             4 => PrintFormat::PngZip,
             5 => PrintFormat::CtbEncrypted,
+            6 => PrintFormat::Goo,
             _ => self.machine.default_format(),
         }
     }
@@ -643,6 +644,7 @@ impl AmberApp {
                 ui.selectable_value(&mut pick, 1, PrintFormat::Photon516.label());
                 ui.selectable_value(&mut pick, 2, PrintFormat::Ctb.label());
                 ui.selectable_value(&mut pick, 5, PrintFormat::CtbEncrypted.label());
+                ui.selectable_value(&mut pick, 6, PrintFormat::Goo.label());
                 ui.selectable_value(&mut pick, 3, PrintFormat::Sl1.label());
                 ui.selectable_value(&mut pick, 4, PrintFormat::PngZip.label());
             });
@@ -716,6 +718,7 @@ impl AmberApp {
             PrintFormat::Photon516,
             PrintFormat::Ctb,
             PrintFormat::CtbEncrypted,
+            PrintFormat::Goo,
             PrintFormat::Sl1,
             PrintFormat::PngZip,
         ] {

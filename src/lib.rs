@@ -10,6 +10,7 @@ pub mod cli;
 pub mod community;
 pub mod ctb;
 pub mod formats;
+pub mod goo;
 pub mod mesh;
 pub mod plate;
 pub mod pm3m;
@@ -21,6 +22,7 @@ pub mod shapes;
 pub mod sl1;
 pub mod slice;
 pub mod supports;
+pub mod thumbs;
 pub mod viewport;
 
 pub fn start() -> anyhow::Result<()> {
