@@ -2701,6 +2701,7 @@ pub fn for_each_row(rle: &[u8], width: u32, height: u32, mut f: impl FnMut(u32, 
 pub struct Parts {
     pub count: u32,
     pub largest_px: f64,
+    pub smallest_px: f64,
     pub lit_px: f64,
 }
 
@@ -2791,17 +2792,24 @@ pub fn rle_parts(rle: &[u8], width: u32) -> Parts {
     }
     let mut count = 0;
     let mut largest = 0;
+    let mut smallest = u64::MAX;
     let mut lit = 0;
     for i in 0..parent.len() {
         if parent[i] == i as u32 {
             count += 1;
             largest = largest.max(size[i]);
+            smallest = smallest.min(size[i]);
             lit += size[i];
         }
     }
     Parts {
         count,
         largest_px: largest as f64 / 255.0,
+        smallest_px: if count == 0 {
+            0.0
+        } else {
+            smallest as f64 / 255.0
+        },
         lit_px: lit as f64 / 255.0,
     }
 }
@@ -3230,9 +3238,9 @@ mod tests {
 
     /// Parts by flood fill over pixels, 8-connected, with the largest one's
     /// summed gray.
-    fn parts_by_flood(img: &[u8], w: usize, h: usize) -> (u32, u64) {
+    fn parts_by_flood(img: &[u8], w: usize, h: usize) -> (u32, u64, u64) {
         let mut seen = vec![false; w * h];
-        let (mut count, mut largest) = (0, 0);
+        let (mut count, mut largest, mut smallest) = (0, 0, u64::MAX);
         for start in 0..w * h {
             if img[start] == 0 || seen[start] {
                 continue;
@@ -3266,8 +3274,9 @@ mod tests {
                 }
             }
             largest = largest.max(size);
+            smallest = smallest.min(size);
         }
-        (count, largest)
+        (count, largest, if count == 0 { 0 } else { smallest })
     }
 
     #[test]
@@ -3290,12 +3299,17 @@ mod tests {
                 })
                 .collect();
             let rle = crate::ctb::tests::pw0(&img);
-            let (count, largest) = parts_by_flood(&img, w, h);
+            let (count, largest, smallest) = parts_by_flood(&img, w, h);
             let lit = img.iter().map(|&g| g as u64).sum::<u64>() as f64 / 255.0;
             let parts = rle_parts(&rle, w as u32);
             assert_eq!(
-                (parts.count, parts.largest_px, parts.lit_px),
-                (count, largest as f64 / 255.0, lit),
+                (
+                    parts.count,
+                    parts.largest_px,
+                    parts.smallest_px,
+                    parts.lit_px
+                ),
+                (count, largest as f64 / 255.0, smallest as f64 / 255.0, lit),
                 "round {round}"
             );
         }
@@ -3305,7 +3319,10 @@ mod tests {
         img[9 * w + 3] = 255;
         let rle = crate::ctb::tests::pw0(&img);
         let parts = rle_parts(&rle, w as u32);
-        assert_eq!((parts.count, parts.largest_px), (2, 3.0 * w as f64));
+        assert_eq!(
+            (parts.count, parts.largest_px, parts.smallest_px),
+            (2, 3.0 * w as f64, 1.0)
+        );
         assert_eq!(parts.lit_px, 3.0 * w as f64 + 1.0);
         let empty = rle_parts(&crate::ctb::tests::pw0(&vec![0; w * h]), w as u32);
         assert_eq!((empty.count, empty.largest_px, empty.lit_px), (0, 0.0, 0.0));

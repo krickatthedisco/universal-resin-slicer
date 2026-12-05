@@ -18,6 +18,7 @@ pub mod gcode_zip;
 pub mod goo;
 pub mod lgs;
 pub mod mesh;
+pub mod nanodlp;
 pub mod photon;
 pub mod phz;
 pub mod plate;

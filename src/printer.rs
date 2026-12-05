@@ -28,6 +28,8 @@ pub enum PrintFormat {
     Fdg,
     /// Longer Orange `.lgs`, `.lgs30`, `.lgs120` and `.lgs4k`.
     Lgs,
+    /// NanoDLP plate archive (Concepts3D Athena).
+    NanoDlp,
     /// NovaMaker and Creation Workshop `.cws` (Nova3D, Wanhao D7).
     Cws,
     /// Creality HALOT `.cxdlp`, version 2 or 3.
@@ -46,7 +48,7 @@ pub enum PrintFormat {
 
 impl PrintFormat {
     /// Every container Amber writes, in the order the export menu lists them.
-    pub const ALL: [PrintFormat; 16] = [
+    pub const ALL: [PrintFormat; 17] = [
         Self::Photon,
         Self::AnycubicZip,
         Self::Ctb,
@@ -56,6 +58,7 @@ impl PrintFormat {
         Self::Phz,
         Self::Fdg,
         Self::Lgs,
+        Self::NanoDlp,
         Self::Cws,
         Self::Cxdlp,
         Self::CxdlpV4,
@@ -76,6 +79,7 @@ impl PrintFormat {
             Self::Phz => "Phrozen PHZ",
             Self::Fdg => "Voxelab FDG",
             Self::Lgs => "Longer LGS",
+            Self::NanoDlp => "NanoDLP plate",
             Self::Cws => "NovaMaker / Creation Workshop CWS",
             Self::Cxdlp => "Creality CXDLP",
             Self::CxdlpV4 => "Creality CXDLP v4",
@@ -191,7 +195,8 @@ impl Machine {
             "KLIPPER" => PrintFormat::KlipperZip,
             "SL1" => PrintFormat::Sl1,
             "CWS" | "RGB" | "XML" => PrintFormat::Cws,
-            "NANODLP" | "OSF" => PrintFormat::PngZip,
+            "NANODLP" => PrintFormat::NanoDlp,
+            "OSF" => PrintFormat::PngZip,
             _ => PrintFormat::Sl1,
         }
     }
@@ -230,13 +235,14 @@ impl Machine {
                     "lgs"
                 }
             }
+            PrintFormat::NanoDlp => "nanodlp",
             PrintFormat::Cws => "cws",
             PrintFormat::Cxdlp => "cxdlp",
             PrintFormat::CxdlpV4 => "cxdlpv4",
             PrintFormat::ChituZip | PrintFormat::KlipperZip => "zip",
             PrintFormat::Sl1 => "sl1",
             PrintFormat::PngZip => match self.printer_extension {
-                "nanodlp" | "osf" => self.printer_extension,
+                "osf" => self.printer_extension,
                 _ => "zip",
             },
         }
@@ -266,7 +272,8 @@ impl Machine {
             PrintFormat::ChituZip => self.format_name == "ZIP",
             PrintFormat::KlipperZip => self.format_name == "KLIPPER",
             PrintFormat::Sl1 => self.format_name == "SL1",
-            PrintFormat::PngZip => matches!(self.format_name, "NANODLP" | "OSF"),
+            PrintFormat::NanoDlp => self.format_name == "NANODLP",
+            PrintFormat::PngZip => self.format_name == "OSF",
         }
     }
 
