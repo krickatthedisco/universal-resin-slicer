@@ -349,13 +349,12 @@ mod tests {
         assert_eq!(data[last], !sum, "checksum");
         let mut out = Vec::with_capacity(n);
         let mut i = 1;
-        let mut color = 0u8;
         while i < last {
             let b0 = data[i];
             let kind = b0 >> 6;
             assert_ne!(kind, 2, "the encoder never writes difference runs");
             let mut j = i + 1;
-            color = match kind {
+            let color = match kind {
                 0 => 0,
                 3 => 255,
                 _ => {
