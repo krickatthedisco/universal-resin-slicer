@@ -20,6 +20,8 @@ pub enum PrintFormat {
     CtbEncrypted,
     /// Elegoo `.goo`.
     Goo,
+    /// NovaMaker and Creation Workshop `.cws` (Nova3D, Wanhao D7).
+    Cws,
     /// Creality HALOT `.cxdlp`, version 2 or 3.
     Cxdlp,
     /// Creality `.cxdlpv4` (HALOT Mage, Mage Pro, X1).
@@ -36,12 +38,13 @@ pub enum PrintFormat {
 
 impl PrintFormat {
     /// Every container Amber writes, in the order the export menu lists them.
-    pub const ALL: [PrintFormat; 11] = [
+    pub const ALL: [PrintFormat; 12] = [
         Self::Photon,
         Self::AnycubicZip,
         Self::Ctb,
         Self::CtbEncrypted,
         Self::Goo,
+        Self::Cws,
         Self::Cxdlp,
         Self::CxdlpV4,
         Self::ChituZip,
@@ -57,6 +60,7 @@ impl PrintFormat {
             Self::Ctb => "Chitubox CTB",
             Self::CtbEncrypted => "Chitubox CTB (encrypted)",
             Self::Goo => "Elegoo GOO",
+            Self::Cws => "NovaMaker / Creation Workshop CWS",
             Self::Cxdlp => "Creality CXDLP",
             Self::CxdlpV4 => "Creality CXDLP v4",
             Self::ChituZip => "Chitubox ZIP",
@@ -163,7 +167,8 @@ impl Machine {
             "ZIP" => PrintFormat::ChituZip,
             "KLIPPER" => PrintFormat::KlipperZip,
             "SL1" => PrintFormat::Sl1,
-            "CWS" | "NANODLP" | "RGB" | "OSF" => PrintFormat::PngZip,
+            "CWS" | "RGB" | "XML" => PrintFormat::Cws,
+            "NANODLP" | "OSF" => PrintFormat::PngZip,
             _ => PrintFormat::Sl1,
         }
     }
@@ -186,12 +191,13 @@ impl Machine {
             }
             PrintFormat::Ctb | PrintFormat::CtbEncrypted => "ctb",
             PrintFormat::Goo => "goo",
+            PrintFormat::Cws => "cws",
             PrintFormat::Cxdlp => "cxdlp",
             PrintFormat::CxdlpV4 => "cxdlpv4",
             PrintFormat::ChituZip | PrintFormat::KlipperZip => "zip",
             PrintFormat::Sl1 => "sl1",
             PrintFormat::PngZip => match self.printer_extension {
-                "cws" | "nanodlp" | "rgb" | "osf" => self.printer_extension,
+                "nanodlp" | "osf" => self.printer_extension,
                 _ => "zip",
             },
         }
@@ -211,14 +217,13 @@ impl Machine {
             PrintFormat::Ctb => matches!(self.format_name, "CTB" | "GKTWO"),
             PrintFormat::CtbEncrypted => self.format_name == "ENCRYPTED",
             PrintFormat::Goo => self.format_name == "GOO",
+            PrintFormat::Cws => matches!(self.format_name, "CWS" | "RGB" | "XML"),
             PrintFormat::Cxdlp => self.format_name == "CXDLP",
             PrintFormat::CxdlpV4 => self.format_name == "CXDLPV4",
             PrintFormat::ChituZip => self.format_name == "ZIP",
             PrintFormat::KlipperZip => self.format_name == "KLIPPER",
             PrintFormat::Sl1 => self.format_name == "SL1",
-            PrintFormat::PngZip => {
-                matches!(self.format_name, "CWS" | "NANODLP" | "RGB" | "OSF")
-            }
+            PrintFormat::PngZip => matches!(self.format_name, "NANODLP" | "OSF"),
         }
     }
 

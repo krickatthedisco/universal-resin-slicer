@@ -40,6 +40,9 @@ pub enum PngKind {
     /// 24-bit RGB with the gray copied to all three channels. Some boards
     /// only read color PNGs.
     Rgb,
+    /// 32-bit RGBA, gray in the color channels and opaque (Creation
+    /// Workshop).
+    Rgba,
     /// Three printer pixels packed into one PNG pixel, left to right as red,
     /// green, blue: monochrome panels driven as color ones (UniFormation
     /// GKone, Concepts3D Athena). The PNG is a third as wide.
@@ -54,6 +57,7 @@ pub fn layer_png(rle: &[u8], width: u32, height: u32, kind: PngKind) -> io::Resu
     let (png_w, color, bpp) = match kind {
         PngKind::Gray => (width, png::ColorType::Grayscale, 1usize),
         PngKind::Rgb => (width, png::ColorType::Rgb, 3),
+        PngKind::Rgba => (width, png::ColorType::Rgba, 4),
         PngKind::PackedRgb | PngKind::PackedBgr => (width.div_ceil(3), png::ColorType::Rgb, 3),
     };
     let mut buf = Vec::new();
@@ -75,6 +79,12 @@ pub fn layer_png(rle: &[u8], width: u32, height: u32, kind: PngKind) -> io::Resu
                 PngKind::Rgb => {
                     for (px, g) in out_row.chunks_exact_mut(3).zip(row) {
                         px.fill(*g);
+                    }
+                    stream.write_all(&out_row)
+                }
+                PngKind::Rgba => {
+                    for (px, g) in out_row.chunks_exact_mut(4).zip(row) {
+                        px.copy_from_slice(&[*g, *g, *g, 255]);
                     }
                     stream.write_all(&out_row)
                 }
@@ -217,6 +227,14 @@ mod tests {
                 &layer_png(&layer.rle, slice.width, slice.height, PngKind::Rgb).unwrap(),
             );
             assert!(rgb.chunks_exact(3).zip(img).all(|(px, g)| px == [*g; 3]));
+            let (_, rgba) = decode_png(
+                &layer_png(&layer.rle, slice.width, slice.height, PngKind::Rgba).unwrap(),
+            );
+            assert!(
+                rgba.chunks_exact(4)
+                    .zip(img)
+                    .all(|(px, g)| px == [*g, *g, *g, 255])
+            );
             let (info, packed) = decode_png(
                 &layer_png(&layer.rle, slice.width, slice.height, PngKind::PackedRgb).unwrap(),
             );

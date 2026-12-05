@@ -1,0 +1,492 @@
+//! `.cws` zips for NovaMaker (Nova3D) printers and Creation Workshop:
+//!
+//! * NovaMaker: `slice.conf`, layer PNGs named `Amber000.png`, ... and a
+//!   G-code script. Nova3D's monochrome panels driven as color ones (Bene4
+//!   Mono, Bene5, Elfin2 Mono SE, Whale) take three pixels per PNG pixel,
+//!   blue first.
+//! * Creation Workshop (Wanhao D7): `manifest.xml` listing the layers, the
+//!   `.slicing` build profile, opaque RGBA layer PNGs and the same script.
+//!
+//! The script uses relative Z moves and Creation Workshop's comment
+//! commands: `;<Slice> n` shows a layer, `;<Delay> ms` waits.
+//!
+//! Layout as documented by UVtools.
+
+use crate::archive::{self, PngKind, num};
+use crate::printer::{Machine, PrintSettings, layer_motion};
+use crate::slice::Slice;
+use std::fmt::Write as _;
+use std::io::{self, BufWriter, Seek, Write};
+use std::path::Path;
+use zip::ZipWriter;
+
+/// Name of the script and prefix of the layer images. It must not end in a
+/// digit, or the layer number would run into it.
+const JOB: &str = "Amber";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flavor {
+    /// NovaMaker `slice.conf` and 8-bit gray layers.
+    NovaMaker,
+    /// NovaMaker with three pixels packed in each PNG pixel.
+    NovaMakerRgb,
+    /// Creation Workshop manifest and RGBA layers.
+    CreationWorkshop,
+}
+
+impl Flavor {
+    pub fn for_machine(machine: Machine) -> Self {
+        match machine.format_name {
+            "RGB" => Self::NovaMakerRgb,
+            "XML" => Self::CreationWorkshop,
+            _ => Self::NovaMaker,
+        }
+    }
+
+    fn png(self) -> PngKind {
+        match self {
+            Self::NovaMaker => PngKind::Gray,
+            Self::NovaMakerRgb => PngKind::PackedBgr,
+            Self::CreationWorkshop => PngKind::Rgba,
+        }
+    }
+}
+
+pub fn write_cws(
+    path: &Path,
+    slice: &Slice,
+    machine: Machine,
+    settings: &PrintSettings,
+) -> io::Result<()> {
+    let file = std::fs::File::create(path)?;
+    let mut out = BufWriter::with_capacity(1 << 20, file);
+    encode_into(
+        &mut out,
+        slice,
+        machine,
+        settings,
+        Flavor::for_machine(machine),
+    )?;
+    out.flush()
+}
+
+pub fn encode_cws(
+    slice: &Slice,
+    machine: Machine,
+    settings: &PrintSettings,
+    flavor: Flavor,
+) -> io::Result<Vec<u8>> {
+    let mut out = io::Cursor::new(Vec::new());
+    encode_into(&mut out, slice, machine, settings, flavor)?;
+    Ok(out.into_inner())
+}
+
+/// `Amber000.png`: zero-padded to the digits of the layer count.
+fn layer_name(index: usize, count: usize) -> String {
+    let digits = count.to_string().len();
+    format!("{JOB}{index:0digits$}.png")
+}
+
+fn encode_into<W: Write + Seek>(
+    w: &mut W,
+    slice: &Slice,
+    machine: Machine,
+    settings: &PrintSettings,
+    flavor: Flavor,
+) -> io::Result<()> {
+    let n = slice.layers.len();
+    if n == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "nothing to export",
+        ));
+    }
+    if flavor == Flavor::NovaMakerRgb && !slice.width.is_multiple_of(3) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "this printer packs three pixels into one, so its width must be a multiple of 3, not {}",
+                slice.width
+            ),
+        ));
+    }
+    let s = settings.sanitized();
+    let mut zip = ZipWriter::new(w);
+    match flavor {
+        Flavor::NovaMaker | Flavor::NovaMakerRgb => {
+            archive::write_text(
+                &mut zip,
+                "slice.conf",
+                slice_conf(slice, machine, &s).as_bytes(),
+            )?;
+        }
+        Flavor::CreationWorkshop => {
+            archive::write_text(&mut zip, "manifest.xml", manifest(n).as_bytes())?;
+            archive::write_text(
+                &mut zip,
+                &format!("{JOB}.slicing"),
+                build_config(machine, &s).as_bytes(),
+            )?;
+        }
+    }
+    archive::write_layers(&mut zip, slice, flavor.png(), |i| layer_name(i, n))?;
+    archive::write_text(
+        &mut zip,
+        &format!("{JOB}.gcode"),
+        gcode(slice, machine, &s).as_bytes(),
+    )?;
+    zip.finish()?;
+    Ok(())
+}
+
+/// NovaMaker's settings: one `name = value` per line, names padded to 24.
+fn slice_conf(slice: &Slice, machine: Machine, s: &PrintSettings) -> String {
+    let wait = s.light_off_s + s.rest_before_s;
+    let lines: [(&str, String); 14] = [
+        ("xppm", num(1.0 / machine.pixel_mm(), 4)),
+        ("yppm", num(1.0 / machine.pixel_mm_y(), 4)),
+        ("xres", machine.res_x.to_string()),
+        ("yres", machine.res_y.to_string()),
+        ("thickness", num(s.layer_mm, 4)),
+        ("layers_num", slice.layers.len().to_string()),
+        ("head_layers_num", s.bottom_layers.to_string()),
+        ("layers_expo_ms", ms(s.exposure_s)),
+        ("head_layers_expo_ms", ms(s.bottom_exposure_s)),
+        ("wait_before_expo_ms", ms(wait)),
+        ("lift_distance", num(s.lift_mm, 2)),
+        ("lift_up_speed", num(s.lift_speed * 60.0, 2)),
+        ("lift_down_speed", num(s.retract_speed * 60.0, 2)),
+        ("lift_when_finished", "80".into()),
+    ];
+    let mut out = format!(
+        "# Amber {} {}\n# conf version 1.0\n\n",
+        crate::VERSION,
+        std::env::consts::ARCH
+    );
+    for (key, value) in lines {
+        let _ = writeln!(out, "{key:<24}= {value}");
+    }
+    out
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn manifest(count: usize) -> String {
+    let mut out = String::from(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<manifest FileVersion=\"1\">\n  <Slices>\n",
+    );
+    for i in 0..count {
+        let _ = writeln!(
+            out,
+            "    <Slice>\n      <name>{}</name>\n    </Slice>",
+            layer_name(i, count)
+        );
+    }
+    let _ = write!(
+        out,
+        "  </Slices>\n  <SliceProfile>\n    <name>{JOB}.slicing</name>\n  </SliceProfile>\n  <GCode>\n    <name>{JOB}.gcode</name>\n  </GCode>\n</manifest>\n"
+    );
+    out
+}
+
+/// Creation Workshop's build profile. The G-code templates are what
+/// Creation Workshop would run if it re-sliced; this zip carries its own
+/// script.
+fn build_config(machine: Machine, s: &PrintSettings) -> String {
+    let wait = s.light_off_s + s.rest_before_s;
+    let header = "G21 ; Set units to be mm\nG91 ; Relative positioning\nM17 ; Enable motors";
+    let footer = "M106 S0 ; UV off\nG4 P0 ; Wait for the last lift\nG1 Z40.0 F150.0 ; Lift clear of the resin\nG4 P0 ; Sync\nM18 ; Disable motors\n;<Completed>";
+    let lift = "G1 Z($ZLiftDist * $ZDir) F{$CURSLICE < $NumFirstLayers?$ZBottomLiftRate:$ZLiftRate}\nG4 P0 ; Wait for the lift\n;<Delay> %d$TopTime\nG1 Z(($LayerThickness-$ZLiftDist) * $ZDir) F$ZRetractRate";
+    let layer = ";<Slice> %d$CURSLICE\nM106 S255 ; UV on\n;{$CURSLICE < $NumFirstLayers?<Delay> %d$FirstLayerTime:<Delay> %d$LayerTime}\nM106 S0 ; UV off\n;<Slice> Blank\n;<Delay> %d$BlankTime";
+    let fields: Vec<(&str, String)> = vec![
+        ("DotsPermmX", num(1.0 / machine.pixel_mm(), 4)),
+        ("DotsPermmY", num(1.0 / machine.pixel_mm_y(), 4)),
+        ("XResolution", machine.res_x.to_string()),
+        ("YResolution", machine.res_y.to_string()),
+        ("BlankTime", ms(wait)),
+        ("TopTime", ms(s.rest_after_lift_s)),
+        ("PlatformTemp", "75".into()),
+        ("ExportSVG", "0".into()),
+        ("Export", "False".into()),
+        ("ExportPNG", "False".into()),
+        ("CalcSliceSize", "False".into()),
+        ("XOffset", "0".into()),
+        ("YOffset", "0".into()),
+        ("Direction", "Bottom_Up".into()),
+        ("LiftDistance", num(s.lift_mm, 2)),
+        ("SlideTiltValue", "0".into()),
+        ("SettleTime", ms(wait)),
+        (
+            "AntiAliasing",
+            if s.anti_alias > 1 { "True" } else { "False" }.into(),
+        ),
+        ("UseMainLiftGCode", "False".into()),
+        ("AntiAliasingValue", s.anti_alias.to_string()),
+        ("LiftFeedRate", num(s.lift_speed * 60.0, 2)),
+        ("BottomLiftFeedRate", num(s.bottom_lift_speed * 60.0, 2)),
+        ("LiftRetractRate", num(s.retract_speed * 60.0, 2)),
+        ("ExportOption", "ZIP".into()),
+        ("RenderOutlines", "False".into()),
+        ("OutlineWidth_Inset", "2".into()),
+        ("OutlineWidth_Outset", "0".into()),
+        ("FlipX", "False".into()),
+        ("FlipY", "False".into()),
+        ("Notes", format!("Exported by Amber {}", crate::VERSION)),
+        ("GCodeHeader", header.into()),
+        ("GCodeFooter", footer.into()),
+        ("GCodeLift", lift.into()),
+        ("GCodeLayer", layer.into()),
+        ("MinTestExposure", "5000".into()),
+        ("TestExposureStep", "100".into()),
+        ("ExportPreview", "None".into()),
+        ("UseMask", "False".into()),
+        ("MaskFilename", "False".into()),
+    ];
+    let mut out = String::from(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<SliceBuildConfig FileVersion=\"2\">\n",
+    );
+    for (key, value) in fields {
+        let _ = writeln!(out, "  <{key}>{}</{key}>", xml_escape(&value));
+    }
+    out.push_str("</SliceBuildConfig>\n");
+    out
+}
+
+fn ms(seconds: f32) -> String {
+    num((seconds.max(0.0) * 1000.0).round(), 0)
+}
+
+/// Time for a move plus the 0.75 s settle Creation Workshop scripts allow.
+fn move_ms(mm: f32, mm_per_s: f32) -> String {
+    let seconds = 0.75
+        + if mm > 0.0 && mm_per_s > 0.0 {
+            mm / mm_per_s
+        } else {
+            0.0
+        };
+    ms((seconds * 100.0).round() / 100.0)
+}
+
+/// The whole script: relative moves, `;<Slice>` to show each layer and
+/// `;<Delay>` waits. A delay written with a leading zero is the time the
+/// move before it takes.
+pub fn gcode(slice: &Slice, machine: Machine, s: &PrintSettings) -> String {
+    let before_cure = s.light_off_s + s.rest_before_s;
+    let mut g = String::with_capacity(420 * slice.layers.len() + 1024);
+    let _ = writeln!(g, "; Generated by Amber {}", crate::VERSION);
+    g.push_str(";START_GCODE_BEGIN\n");
+    g.push_str("G21;Set units to be mm\n");
+    g.push_str("G91;Partial positioning\n");
+    g.push_str("M106 S0;Turn LED OFF\n");
+    g.push_str("M17;Enable motors\n");
+    g.push_str("G28 Z0;Home Z\n");
+    g.push_str("G4 P0;Sync movements\n");
+    g.push_str(";END_GCODE_BEGIN\n\n");
+
+    let mut last_z = 0.0f32;
+    let mut last_lift = (0.0f32, 1.0f32);
+    for (i, layer) in slice.layers.iter().enumerate() {
+        let (exposure, lift, up, down) = layer_motion(s, layer.index);
+        let z = layer.z_top_mm;
+        let _ = writeln!(g, ";LAYER_START:{i}\n;PositionZ:{}mm", num(z, 3));
+        let _ = writeln!(g, ";<Slice> {i}");
+        if lift > 0.0 {
+            let _ = writeln!(
+                g,
+                "G1 Z{} F{};Z Lift (1)",
+                num(z - last_z + lift, 3),
+                num(up * 60.0, 2)
+            );
+            let _ = writeln!(g, ";<Delay> 0{}", move_ms(lift, up));
+            g.push_str("G4 P0;Sync movements\n");
+            if s.rest_after_lift_s > 0.0 {
+                let _ = writeln!(g, ";<Delay> {}", ms(s.rest_after_lift_s));
+            }
+            let _ = writeln!(
+                g,
+                "G1 Z-{} F{};Retract (1)",
+                num(lift, 3),
+                num(down * 60.0, 2)
+            );
+            let _ = writeln!(g, ";<Delay> 0{}", move_ms(lift, down));
+            g.push_str("G4 P0;Sync movements\n");
+        } else if z != last_z {
+            let _ = writeln!(
+                g,
+                "G1 Z{} F{};Move Z",
+                num(z - last_z, 3),
+                num(up * 60.0, 2)
+            );
+        }
+        let _ = writeln!(g, ";<Delay> {}", ms(before_cure));
+        g.push_str("M106 S255;Turn LED ON\n");
+        let _ = writeln!(g, ";<Delay> {}", ms(exposure));
+        g.push_str("M106 S0;Turn LED OFF\n");
+        g.push_str(";LAYER_END\n\n");
+        last_z = z;
+        last_lift = (lift, up);
+    }
+
+    // End: lift clear of the vat, then park at the top.
+    g.push_str(";START_GCODE_END\n");
+    g.push_str("M106 S0;Turn LED OFF\n");
+    if last_z < machine.size_z {
+        let top = (last_z + last_lift.0.max(4.0)).min(machine.size_z);
+        let lift = top - last_z;
+        let _ = writeln!(
+            g,
+            "G1 Z{} F{};Z Lift (1)",
+            num(lift, 3),
+            num(last_lift.1 * 60.0, 2)
+        );
+        let _ = writeln!(g, ";<Delay> 0{}", move_ms(lift, last_lift.1));
+        g.push_str("G4 P0;Sync movements\n");
+        if top < machine.size_z {
+            let fastest = s
+                .lift_speed
+                .max(s.retract_speed)
+                .max(s.bottom_lift_speed)
+                .max(s.bottom_retract_speed);
+            let rest = machine.size_z - top;
+            let _ = writeln!(g, "G1 Z{} F{};Move Z", num(rest, 3), num(fastest * 60.0, 2));
+            let _ = writeln!(g, ";<Delay> 0{}", move_ms(rest + lift, fastest));
+            g.push_str("G4 P0;Sync movements\n");
+        }
+    }
+    g.push_str("M18;Disable motors\n");
+    g.push_str(";END_GCODE_END\n;<Completed>\n");
+    g
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ctb::tests::sample_slice;
+    use std::io::Read;
+
+    fn machine(id: &str, res_x: u32) -> Machine {
+        let mut m = Machine::from_profile(crate::catalog::find(id).unwrap());
+        m.res_x = res_x;
+        m.res_y = 40;
+        m
+    }
+
+    fn read(zip: &mut zip::ZipArchive<io::Cursor<Vec<u8>>>, name: &str) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        zip.by_name(name).unwrap().read_to_end(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn decode(png_bytes: &[u8]) -> (png::OutputInfo, Vec<u8>) {
+        let decoder = png::Decoder::new(io::Cursor::new(png_bytes));
+        let mut reader = decoder.read_info().unwrap();
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        (info, buf)
+    }
+
+    #[test]
+    fn novamaker_zip_has_conf_layers_and_script() {
+        let (slice, images) = sample_slice();
+        let m = machine("nova3d-bene4", 64);
+        assert_eq!(Flavor::for_machine(m), Flavor::NovaMaker);
+        let bytes = encode_cws(&slice, m, &PrintSettings::default(), Flavor::NovaMaker).unwrap();
+        let mut zip = zip::ZipArchive::new(io::Cursor::new(bytes)).unwrap();
+        let conf = String::from_utf8(read(&mut zip, "slice.conf")).unwrap();
+        assert!(conf.contains("\nlayers_num              = 3\n"), "{conf}");
+        assert!(conf.contains("\nxres                    = 64\n"));
+        for (i, img) in images.iter().enumerate() {
+            let (info, px) = decode(&read(&mut zip, &format!("Amber{i}.png")));
+            assert_eq!((info.width, info.height), (64, 40));
+            assert_eq!(&px, img);
+        }
+        let script = String::from_utf8(read(&mut zip, "Amber.gcode")).unwrap();
+        assert_eq!(script.matches(";<Slice> ").count(), 3);
+        assert_eq!(script.matches("M106 S255").count(), 3);
+        assert!(script.contains("G91;"));
+        assert!(script.trim_end().ends_with(";<Completed>"));
+    }
+
+    #[test]
+    fn relative_moves_add_up_to_each_layer() {
+        let (slice, _) = sample_slice();
+        let m = machine("nova3d-bene4", 64);
+        let script = gcode(&slice, m, &PrintSettings::default().sanitized());
+        let mut z = 0.0f32;
+        let mut layer = 0;
+        for line in script.lines() {
+            if let Some(rest) = line.strip_prefix("G1 Z") {
+                z += rest.split(' ').next().unwrap().parse::<f32>().unwrap();
+            }
+            if line == ";LAYER_END" {
+                assert!(
+                    (z - slice.layers[layer].z_top_mm).abs() < 1e-4,
+                    "layer {layer} at {z}"
+                );
+                layer += 1;
+            }
+        }
+        assert_eq!(layer, 3);
+        assert!(z <= m.size_z + 1e-3);
+    }
+
+    #[test]
+    fn packed_rgb_layers_hold_three_pixels_each() {
+        let (slice, images) = sample_slice();
+        let m = machine("nova3d-bene4-mono", 64);
+        assert_eq!(Flavor::for_machine(m), Flavor::NovaMakerRgb);
+        // 64 is not a multiple of 3.
+        assert!(encode_cws(&slice, m, &PrintSettings::default(), Flavor::NovaMakerRgb).is_err());
+        let mut sliced = slice.clone();
+        sliced.width = 63;
+        let img: Vec<u8> = images[0]
+            .chunks(64)
+            .flat_map(|row| row[..63].to_vec())
+            .collect();
+        sliced.layers[0].rle = crate::ctb::tests::pw0(&img);
+        sliced.layers.truncate(1);
+        let bytes = encode_cws(
+            &sliced,
+            machine("nova3d-bene4-mono", 63),
+            &PrintSettings::default(),
+            Flavor::NovaMakerRgb,
+        )
+        .unwrap();
+        let mut zip = zip::ZipArchive::new(io::Cursor::new(bytes)).unwrap();
+        let (info, px) = decode(&read(&mut zip, "Amber0.png"));
+        assert_eq!(info.width, 21);
+        for (packed, row) in px.chunks(63).zip(img.chunks(63)) {
+            for (p, r) in packed.chunks(3).zip(row.chunks(3)) {
+                assert_eq!([p[2], p[1], p[0]], [r[0], r[1], r[2]]);
+            }
+        }
+    }
+
+    #[test]
+    fn creation_workshop_zip_lists_its_layers() {
+        let (slice, _) = sample_slice();
+        let m = machine("wanhao-d7", 64);
+        assert_eq!(Flavor::for_machine(m), Flavor::CreationWorkshop);
+        let bytes = encode_cws(
+            &slice,
+            m,
+            &PrintSettings::default(),
+            Flavor::CreationWorkshop,
+        )
+        .unwrap();
+        let mut zip = zip::ZipArchive::new(io::Cursor::new(bytes)).unwrap();
+        let manifest = String::from_utf8(read(&mut zip, "manifest.xml")).unwrap();
+        assert_eq!(manifest.matches("<Slice>").count(), 3);
+        assert!(manifest.contains("<name>Amber2.png</name>"));
+        let config = String::from_utf8(read(&mut zip, "Amber.slicing")).unwrap();
+        assert!(config.contains("<XResolution>64</XResolution>"));
+        assert!(config.contains("&lt;Slice&gt;"));
+        let (info, _) = decode(&read(&mut zip, "Amber1.png"));
+        assert_eq!(info.color_type, png::ColorType::Rgba);
+    }
+}

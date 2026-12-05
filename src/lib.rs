@@ -11,6 +11,7 @@ pub mod catalog;
 pub mod cli;
 pub mod community;
 pub mod ctb;
+pub mod cws;
 pub mod cxdlp;
 pub mod formats;
 pub mod gcode_zip;
