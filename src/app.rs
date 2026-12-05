@@ -610,7 +610,7 @@ impl AmberApp {
 
     fn chosen_format(&self) -> PrintFormat {
         match self.export_as {
-            1 => PrintFormat::Photon516,
+            1 => PrintFormat::Photon,
             2 => PrintFormat::Ctb,
             3 => PrintFormat::Sl1,
             4 => PrintFormat::PngZip,
@@ -641,7 +641,7 @@ impl AmberApp {
             .selected_text(selected)
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut pick, 0, format!("{} (this printer)", auto.label()));
-                ui.selectable_value(&mut pick, 1, PrintFormat::Photon516.label());
+                ui.selectable_value(&mut pick, 1, PrintFormat::Photon.label());
                 ui.selectable_value(&mut pick, 2, PrintFormat::Ctb.label());
                 ui.selectable_value(&mut pick, 5, PrintFormat::CtbEncrypted.label());
                 ui.selectable_value(&mut pick, 6, PrintFormat::Goo.label());
@@ -654,6 +654,36 @@ impl AmberApp {
             self.set_export_ext(ext);
         }
         self.ctb_version_combo(ui);
+        self.photon_version_combo(ui);
+    }
+
+    /// Photon Workshop suffixes accept one to four container versions.
+    /// Older firmware lists only the older ones.
+    fn photon_version_combo(&mut self, ui: &mut egui::Ui) {
+        if self.chosen_format() != PrintFormat::Photon || !self.machine.native_photon {
+            return;
+        }
+        let ext = self.machine.format_extension(PrintFormat::Photon);
+        let versions = crate::photon::versions_for_extension(ext);
+        if versions.len() < 2 {
+            return;
+        }
+        let current = self.machine.photon_file_version();
+        let mut pick = current;
+        egui::ComboBox::from_label("Photon file version")
+            .selected_text(format!("v{current}"))
+            .show_ui(ui, |ui| {
+                for &v in versions {
+                    ui.selectable_value(&mut pick, v, format!("v{v}"));
+                }
+            })
+            .response
+            .on_hover_text(
+                "Newer printer firmware reads the newest version. Pick an older one if the printer does not list the file.",
+            );
+        if pick != current {
+            self.machine.photon_version = pick;
+        }
     }
 
     /// Chitu boards differ in which CTB version they list. The catalog picks
@@ -689,7 +719,7 @@ impl AmberApp {
                 "If the printer does not list the file, try the version its own slicer writes.",
             );
         if pick != current.version() {
-            self.machine.file_version = pick;
+            self.machine.ctb_version = pick;
         }
     }
 
@@ -705,7 +735,7 @@ impl AmberApp {
         let chosen = force.unwrap_or_else(|| self.chosen_format());
         let ext = self.machine.format_extension(chosen);
         let name = sanitize_filename(&self.export_name, ext);
-        if chosen == PrintFormat::Photon516 && name.len() > 24 {
+        if chosen == PrintFormat::Photon && name.len() > 24 {
             self.status = format!(
                 "Keep the file name short. {} skips very long names on the USB stick.",
                 self.machine.name
@@ -715,7 +745,7 @@ impl AmberApp {
         let mut seen: Vec<&str> = Vec::new();
         for format in [
             chosen,
-            PrintFormat::Photon516,
+            PrintFormat::Photon,
             PrintFormat::Ctb,
             PrintFormat::CtbEncrypted,
             PrintFormat::Goo,

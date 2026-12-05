@@ -2,14 +2,15 @@
 
 use crate::catalog::{self, PrinterProfile};
 use crate::ctb::CtbKind;
+use crate::photon;
 use serde::{Deserialize, Serialize};
 
 /// A file Amber can actually write. The printer's own suffix is used when
 /// that container is the one the machine reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrintFormat {
-    /// Photon Workshop v516 (`.pm3m` and the other v516 suffixes).
-    Photon516,
+    /// Anycubic Photon Workshop (`.pwmx`, `.pm3m`, `.pm5s` and the rest).
+    Photon,
     /// Chitubox `.ctb`, versions 2 to 5 (and UniFormation's GKtwo variant).
     Ctb,
     /// The signed Chitubox `.ctb` newer Chitu boards require.
@@ -25,7 +26,7 @@ pub enum PrintFormat {
 impl PrintFormat {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Photon516 => "Photon Workshop v516",
+            Self::Photon => "Anycubic Photon Workshop",
             Self::Ctb => "Chitubox CTB",
             Self::CtbEncrypted => "Chitubox CTB (encrypted)",
             Self::Goo => "Elegoo GOO",
@@ -47,7 +48,11 @@ pub struct Machine {
     pub extension: &'static str,
     pub printer_extension: &'static str,
     pub format_name: &'static str,
-    pub file_version: u32,
+    /// CTB version to write: the catalog's for a Chitu printer, else 3.
+    pub ctb_version: u32,
+    /// Photon Workshop version to write: the catalog's for an Anycubic
+    /// printer, else 516.
+    pub photon_version: u32,
     pub native_photon: bool,
     pub size_x: f32,
     pub size_y: f32,
@@ -81,7 +86,18 @@ impl Machine {
             extension: "sl1",
             printer_extension: profile.printer_extension,
             format_name: profile.format_name,
-            file_version: if native { 516 } else { profile.file_version },
+            ctb_version: match profile.format_name {
+                "CTB" | "GKTWO" | "ENCRYPTED" if (2..=5).contains(&profile.file_version) => {
+                    profile.file_version
+                }
+                "ENCRYPTED" => 4,
+                _ => 3,
+            },
+            photon_version: if native {
+                photon::fit_version(profile.printer_extension, profile.file_version)
+            } else {
+                516
+            },
             native_photon: native,
             size_x: profile.size_x,
             size_y: profile.size_y,
@@ -101,7 +117,7 @@ impl Machine {
     /// The container this printer should get unless the user picks another.
     pub fn default_format(self) -> PrintFormat {
         if self.native_photon {
-            return PrintFormat::Photon516;
+            return PrintFormat::Photon;
         }
         match self.format_name {
             "CTB" | "GKTWO" => PrintFormat::Ctb,
@@ -115,7 +131,7 @@ impl Machine {
 
     pub fn format_extension(self, format: PrintFormat) -> &'static str {
         match format {
-            PrintFormat::Photon516 => {
+            PrintFormat::Photon => {
                 if self.native_photon {
                     self.printer_extension
                 } else {
@@ -136,7 +152,7 @@ impl Machine {
     /// A fallback `.sl1` for a printer that wants another file is not that file.
     pub fn reads_format(self, format: PrintFormat) -> bool {
         match format {
-            PrintFormat::Photon516 => self.native_photon,
+            PrintFormat::Photon => self.native_photon,
             PrintFormat::Ctb => matches!(self.format_name, "CTB" | "GKTWO"),
             PrintFormat::CtbEncrypted => self.format_name == "ENCRYPTED",
             PrintFormat::Goo => self.format_name == "GOO",
@@ -151,23 +167,21 @@ impl Machine {
     /// Chitu printer; any other printer gets the widely read version 3, or
     /// encrypted version 4.
     pub fn ctb_kind(self, format: PrintFormat) -> CtbKind {
-        let chitu = matches!(self.format_name, "CTB" | "GKTWO" | "ENCRYPTED");
-        let version = if chitu { self.file_version } else { 0 };
         if format == PrintFormat::CtbEncrypted {
-            return CtbKind::Encrypted(if (4..=5).contains(&version) {
-                version
-            } else {
-                4
-            });
+            return CtbKind::Encrypted(self.ctb_version.clamp(4, 5));
         }
         if self.format_name == "GKTWO" {
             return CtbKind::GkTwo;
         }
-        CtbKind::Classic(if (2..=5).contains(&version) {
-            version
-        } else {
-            3
-        })
+        CtbKind::Classic(self.ctb_version.clamp(2, 5))
+    }
+
+    /// The Photon Workshop version a file with this machine's suffix gets.
+    pub fn photon_file_version(self) -> u32 {
+        photon::fit_version(
+            self.format_extension(PrintFormat::Photon),
+            self.photon_version,
+        )
     }
 
     pub fn pixel_mm(self) -> f32 {

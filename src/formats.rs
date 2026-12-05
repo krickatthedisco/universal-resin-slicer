@@ -3,7 +3,7 @@
 
 use crate::ctb::write_ctb;
 use crate::goo::write_goo;
-use crate::pm3m::write_pm3m;
+use crate::photon::{self, write_photon};
 use crate::printer::{Machine, PrintFormat, PrintSettings};
 use crate::sl1::write_sl1;
 use crate::slice::Slice;
@@ -17,10 +17,8 @@ pub fn write_print(
     format: PrintFormat,
 ) -> std::io::Result<()> {
     match format {
-        PrintFormat::Photon516 => {
-            let mut machine = machine;
-            machine.file_version = 516;
-            write_pm3m(path, slice, machine, settings)
+        PrintFormat::Photon => {
+            write_photon(path, slice, machine, settings, machine.photon_file_version())
         }
         PrintFormat::Ctb | PrintFormat::CtbEncrypted => {
             write_ctb(path, slice, machine, settings, machine.ctb_kind(format))
@@ -51,9 +49,7 @@ pub fn format_from_extension(ext: &str) -> Option<PrintFormat> {
         "ctb" => Some(PrintFormat::Ctb),
         "goo" => Some(PrintFormat::Goo),
         "zip" | "cws" | "nanodlp" | "rgb" | "osf" => Some(PrintFormat::PngZip),
-        "pm3m" | "pm3" | "pwma" | "pwms" | "pmsq" | "pwmb" | "pwmx" | "pwmo" | "dlp" => {
-            Some(PrintFormat::Photon516)
-        }
+        other if photon::EXTENSIONS.contains(&other) => Some(PrintFormat::Photon),
         _ => None,
     }
 }
@@ -70,6 +66,7 @@ pub fn describe(machine: Machine, format: PrintFormat) -> String {
             PrintFormat::Ctb | PrintFormat::CtbEncrypted => {
                 format!(" ({})", machine.ctb_kind(format).label())
             }
+            PrintFormat::Photon => format!(" (version {})", machine.photon_file_version()),
             _ => String::new(),
         };
         format!(

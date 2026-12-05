@@ -13,7 +13,7 @@ pub mod formats;
 pub mod goo;
 pub mod mesh;
 pub mod plate;
-pub mod pm3m;
+pub mod photon;
 pub mod printer;
 pub mod prusa_sla;
 pub mod resins;
