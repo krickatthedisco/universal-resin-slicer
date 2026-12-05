@@ -26,6 +26,8 @@ pub enum PrintFormat {
     Phz,
     /// Voxelab `.fdg` (Polaris, Proxima, Ceres).
     Fdg,
+    /// Longer Orange `.lgs`, `.lgs30`, `.lgs120` and `.lgs4k`.
+    Lgs,
     /// NovaMaker and Creation Workshop `.cws` (Nova3D, Wanhao D7).
     Cws,
     /// Creality HALOT `.cxdlp`, version 2 or 3.
@@ -44,7 +46,7 @@ pub enum PrintFormat {
 
 impl PrintFormat {
     /// Every container Amber writes, in the order the export menu lists them.
-    pub const ALL: [PrintFormat; 15] = [
+    pub const ALL: [PrintFormat; 16] = [
         Self::Photon,
         Self::AnycubicZip,
         Self::Ctb,
@@ -53,6 +55,7 @@ impl PrintFormat {
         Self::Cbddlp,
         Self::Phz,
         Self::Fdg,
+        Self::Lgs,
         Self::Cws,
         Self::Cxdlp,
         Self::CxdlpV4,
@@ -72,6 +75,7 @@ impl PrintFormat {
             Self::Cbddlp => "Chitubox CBDDLP / Photon",
             Self::Phz => "Phrozen PHZ",
             Self::Fdg => "Voxelab FDG",
+            Self::Lgs => "Longer LGS",
             Self::Cws => "NovaMaker / Creation Workshop CWS",
             Self::Cxdlp => "Creality CXDLP",
             Self::CxdlpV4 => "Creality CXDLP v4",
@@ -179,6 +183,7 @@ impl Machine {
             "PHOTON" | "CBDDLP" => PrintFormat::Cbddlp,
             "PHZ" => PrintFormat::Phz,
             "FDG" => PrintFormat::Fdg,
+            "LGS" | "LGS30" | "LGS120" | "LGS4K" => PrintFormat::Lgs,
             "PM4U" | "PM7" | "PM7M" | "PWSZ" | "PP1" | "PP1M" => PrintFormat::AnycubicZip,
             "CXDLP" => PrintFormat::Cxdlp,
             "CXDLPV4" => PrintFormat::CxdlpV4,
@@ -218,6 +223,13 @@ impl Machine {
             }
             PrintFormat::Phz => "phz",
             PrintFormat::Fdg => "fdg",
+            PrintFormat::Lgs => {
+                if crate::lgs::EXTENSIONS.contains(&self.printer_extension) {
+                    self.printer_extension
+                } else {
+                    "lgs"
+                }
+            }
             PrintFormat::Cws => "cws",
             PrintFormat::Cxdlp => "cxdlp",
             PrintFormat::CxdlpV4 => "cxdlpv4",
@@ -247,6 +259,7 @@ impl Machine {
             PrintFormat::Cbddlp => matches!(self.format_name, "PHOTON" | "CBDDLP"),
             PrintFormat::Phz => self.format_name == "PHZ",
             PrintFormat::Fdg => self.format_name == "FDG",
+            PrintFormat::Lgs => matches!(self.format_name, "LGS" | "LGS30" | "LGS120" | "LGS4K"),
             PrintFormat::Cws => matches!(self.format_name, "CWS" | "RGB" | "XML"),
             PrintFormat::Cxdlp => self.format_name == "CXDLP",
             PrintFormat::CxdlpV4 => self.format_name == "CXDLPV4",

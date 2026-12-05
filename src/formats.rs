@@ -7,6 +7,7 @@ use crate::cws::write_cws;
 use crate::cxdlp::{write_cxdlp, write_cxdlp_v4};
 use crate::gcode_zip::{Flavor, write_gcode_zip};
 use crate::goo::write_goo;
+use crate::lgs;
 use crate::photon::{self, write_photon};
 use crate::phz;
 use crate::printer::{Machine, PrintFormat, PrintSettings};
@@ -35,6 +36,7 @@ pub fn write_print(
         }
         PrintFormat::Phz => phz::write(path, slice, machine, settings, phz::Kind::Phz),
         PrintFormat::Fdg => phz::write(path, slice, machine, settings, phz::Kind::Fdg),
+        PrintFormat::Lgs => lgs::write_lgs(path, slice, machine, settings),
         PrintFormat::Goo => write_goo(path, slice, machine, settings),
         PrintFormat::Cws => write_cws(path, slice, machine, settings),
         PrintFormat::Cxdlp => write_cxdlp(
@@ -89,6 +91,7 @@ pub fn format_from_extension(ext: &str) -> Option<PrintFormat> {
         "cws" => Some(PrintFormat::Cws),
         "nanodlp" | "osf" => Some(PrintFormat::PngZip),
         other if photon::EXTENSIONS.contains(&other) => Some(PrintFormat::Photon),
+        other if lgs::EXTENSIONS.contains(&other) => Some(PrintFormat::Lgs),
         other if anycubic_zip::EXTENSIONS.contains(&other) => Some(PrintFormat::AnycubicZip),
         _ => None,
     }
