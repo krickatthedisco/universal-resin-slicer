@@ -17,6 +17,10 @@ pub enum PrintFormat {
     CtbEncrypted,
     /// Elegoo `.goo`.
     Goo,
+    /// Chitubox `.zip`: `run.gcode` and numbered PNG layers.
+    ChituZip,
+    /// Klipper `.zip`: a G-code script calling MSLA macros, and PNG layers.
+    KlipperZip,
     /// Prusa `.sl1` zip of PNG layers.
     Sl1,
     /// Numbered PNG layers in a zip. Used for `.cws`, `.zip`, and NanoDLP.
@@ -24,12 +28,26 @@ pub enum PrintFormat {
 }
 
 impl PrintFormat {
+    /// Every container Amber writes, in the order the export menu lists them.
+    pub const ALL: [PrintFormat; 8] = [
+        Self::Photon,
+        Self::Ctb,
+        Self::CtbEncrypted,
+        Self::Goo,
+        Self::ChituZip,
+        Self::KlipperZip,
+        Self::Sl1,
+        Self::PngZip,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Photon => "Anycubic Photon Workshop",
             Self::Ctb => "Chitubox CTB",
             Self::CtbEncrypted => "Chitubox CTB (encrypted)",
             Self::Goo => "Elegoo GOO",
+            Self::ChituZip => "Chitubox ZIP",
+            Self::KlipperZip => "Klipper ZIP",
             Self::Sl1 => "Prusa SL1",
             Self::PngZip => "Layer PNG zip",
         }
@@ -123,8 +141,10 @@ impl Machine {
             "CTB" | "GKTWO" => PrintFormat::Ctb,
             "ENCRYPTED" => PrintFormat::CtbEncrypted,
             "GOO" => PrintFormat::Goo,
+            "ZIP" => PrintFormat::ChituZip,
+            "KLIPPER" => PrintFormat::KlipperZip,
             "SL1" => PrintFormat::Sl1,
-            "ZIP" | "CWS" | "NANODLP" | "RGB" | "OSF" => PrintFormat::PngZip,
+            "CWS" | "NANODLP" | "RGB" | "OSF" => PrintFormat::PngZip,
             _ => PrintFormat::Sl1,
         }
     }
@@ -140,9 +160,10 @@ impl Machine {
             }
             PrintFormat::Ctb | PrintFormat::CtbEncrypted => "ctb",
             PrintFormat::Goo => "goo",
+            PrintFormat::ChituZip | PrintFormat::KlipperZip => "zip",
             PrintFormat::Sl1 => "sl1",
             PrintFormat::PngZip => match self.printer_extension {
-                "cws" | "zip" | "nanodlp" | "rgb" | "osf" => self.printer_extension,
+                "cws" | "nanodlp" | "rgb" | "osf" => self.printer_extension,
                 _ => "zip",
             },
         }
@@ -156,9 +177,11 @@ impl Machine {
             PrintFormat::Ctb => matches!(self.format_name, "CTB" | "GKTWO"),
             PrintFormat::CtbEncrypted => self.format_name == "ENCRYPTED",
             PrintFormat::Goo => self.format_name == "GOO",
+            PrintFormat::ChituZip => self.format_name == "ZIP",
+            PrintFormat::KlipperZip => self.format_name == "KLIPPER",
             PrintFormat::Sl1 => self.format_name == "SL1",
             PrintFormat::PngZip => {
-                matches!(self.format_name, "ZIP" | "CWS" | "NANODLP" | "RGB" | "OSF")
+                matches!(self.format_name, "CWS" | "NANODLP" | "RGB" | "OSF")
             }
         }
     }

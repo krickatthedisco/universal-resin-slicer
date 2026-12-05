@@ -276,7 +276,8 @@ pub struct AmberApp {
     tip_field_for: Option<u64>,
     plate_view: PlateView,
     /// 0 follows the printer. 1 photon, 2 ctb, 3 sl1, 4 png zip.
-    export_as: u8,
+    /// The container picked in the export panel; `None` follows the printer.
+    export_as: Option<PrintFormat>,
     /// The user has moved a cut handle, so loading a model does not reset it.
     cuts_custom: bool,
     /// Which cut handle is being dragged. 0 is the bottom, 1 is the top.
@@ -455,7 +456,7 @@ impl AmberApp {
             stroke_saved: false,
             tip_field_for: None,
             plate_view,
-            export_as: 0,
+            export_as: None,
             cuts_custom: false,
             cut_drag: None,
             cuts_fit_gen: 0,
@@ -609,15 +610,8 @@ impl AmberApp {
     }
 
     fn chosen_format(&self) -> PrintFormat {
-        match self.export_as {
-            1 => PrintFormat::Photon,
-            2 => PrintFormat::Ctb,
-            3 => PrintFormat::Sl1,
-            4 => PrintFormat::PngZip,
-            5 => PrintFormat::CtbEncrypted,
-            6 => PrintFormat::Goo,
-            _ => self.machine.default_format(),
-        }
+        self.export_as
+            .unwrap_or_else(|| self.machine.default_format())
     }
 
     fn set_export_ext(&mut self, ext: &str) {
@@ -632,21 +626,17 @@ impl AmberApp {
     fn format_combo(&mut self, ui: &mut egui::Ui) {
         let auto = self.machine.default_format();
         let mut pick = self.export_as;
-        let selected = if self.export_as == 0 {
-            format!("{} (this printer)", auto.label())
-        } else {
-            self.chosen_format().label().to_string()
+        let selected = match self.export_as {
+            None => format!("{} (this printer)", auto.label()),
+            Some(format) => format.label().to_string(),
         };
         egui::ComboBox::from_label("File format")
             .selected_text(selected)
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut pick, 0, format!("{} (this printer)", auto.label()));
-                ui.selectable_value(&mut pick, 1, PrintFormat::Photon.label());
-                ui.selectable_value(&mut pick, 2, PrintFormat::Ctb.label());
-                ui.selectable_value(&mut pick, 5, PrintFormat::CtbEncrypted.label());
-                ui.selectable_value(&mut pick, 6, PrintFormat::Goo.label());
-                ui.selectable_value(&mut pick, 3, PrintFormat::Sl1.label());
-                ui.selectable_value(&mut pick, 4, PrintFormat::PngZip.label());
+                ui.selectable_value(&mut pick, None, format!("{} (this printer)", auto.label()));
+                for format in PrintFormat::ALL {
+                    ui.selectable_value(&mut pick, Some(format), format.label());
+                }
             });
         if pick != self.export_as {
             self.export_as = pick;
@@ -743,15 +733,7 @@ impl AmberApp {
         }
         let mut dialog = rfd::FileDialog::new().set_file_name(&name);
         let mut seen: Vec<&str> = Vec::new();
-        for format in [
-            chosen,
-            PrintFormat::Photon,
-            PrintFormat::Ctb,
-            PrintFormat::CtbEncrypted,
-            PrintFormat::Goo,
-            PrintFormat::Sl1,
-            PrintFormat::PngZip,
-        ] {
+        for format in std::iter::once(chosen).chain(PrintFormat::ALL) {
             let filter_ext = self.machine.format_extension(format);
             if seen.contains(&filter_ext) {
                 continue;
@@ -914,7 +896,7 @@ impl AmberApp {
             let mirror_x = data.mirror_x;
             let mirror_y = data.mirror_y;
             self.machine = Machine::from_profile(profile);
-            self.export_as = 0;
+            self.export_as = None;
             self.machine.rotate_180 = rotate;
             self.machine.mirror_x = mirror_x;
             self.machine.mirror_y = mirror_y;
@@ -3796,7 +3778,7 @@ impl AmberApp {
             return;
         };
         self.machine = Machine::from_profile(profile);
-        self.export_as = 0;
+        self.export_as = None;
         self.settings.light_off_s = profile.light_off_s;
         self.settings.lift_mm = profile.lift_mm.max(1.0);
         self.settings.lift_speed = profile.lift_speed;

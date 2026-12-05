@@ -3243,7 +3243,7 @@ pub const PRINTERS: &[PrinterProfile] = &[
         printer_extension: "zip",
         file_version: 0,
         native_photon: false,
-        format_name: "ZIP",
+        format_name: "KLIPPER",
         light_off_s: 2.0,
         lift_mm: 4.0,
         lift_speed: 8.0,

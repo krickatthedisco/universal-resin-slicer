@@ -4,12 +4,14 @@
 pub const VERSION: &str = "0.2.8";
 
 pub mod app;
+pub mod archive;
 pub mod bvh;
 pub mod catalog;
 pub mod cli;
 pub mod community;
 pub mod ctb;
 pub mod formats;
+pub mod gcode_zip;
 pub mod goo;
 pub mod mesh;
 pub mod plate;

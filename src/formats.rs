@@ -2,6 +2,7 @@
 //! Amber can encode.
 
 use crate::ctb::write_ctb;
+use crate::gcode_zip::{Flavor, write_gcode_zip};
 use crate::goo::write_goo;
 use crate::photon::{self, write_photon};
 use crate::printer::{Machine, PrintFormat, PrintSettings};
@@ -24,22 +25,33 @@ pub fn write_print(
             write_ctb(path, slice, machine, settings, machine.ctb_kind(format))
         }
         PrintFormat::Goo => write_goo(path, slice, machine, settings),
+        PrintFormat::ChituZip => write_gcode_zip(path, slice, machine, settings, Flavor::Chitubox),
+        PrintFormat::KlipperZip => write_gcode_zip(path, slice, machine, settings, Flavor::Klipper),
         PrintFormat::Sl1 | PrintFormat::PngZip => write_sl1(path, slice, machine, settings),
     }
 }
 
-/// The container for a path the user typed. A `.ctb` keeps the flavour that
-/// was picked, since both CTB containers share the suffix.
+/// The container for a path the user typed. A suffix several containers
+/// share (`.ctb`, `.zip`) keeps the one that was picked.
 pub fn format_for_path(path: &Path, chosen: PrintFormat) -> PrintFormat {
-    let named = path
+    let ext = path
         .extension()
         .and_then(|ext| ext.to_str())
-        .and_then(format_from_extension);
-    match named {
-        Some(PrintFormat::Ctb) if chosen == PrintFormat::CtbEncrypted => chosen,
-        Some(format) => format,
-        None => chosen,
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let shared: &[PrintFormat] = match ext.as_str() {
+        "ctb" => &[PrintFormat::Ctb, PrintFormat::CtbEncrypted],
+        "zip" => &[
+            PrintFormat::ChituZip,
+            PrintFormat::KlipperZip,
+            PrintFormat::PngZip,
+        ],
+        _ => &[],
+    };
+    if shared.contains(&chosen) {
+        return chosen;
     }
+    format_from_extension(&ext).unwrap_or(chosen)
 }
 
 pub fn format_from_extension(ext: &str) -> Option<PrintFormat> {
@@ -48,7 +60,8 @@ pub fn format_from_extension(ext: &str) -> Option<PrintFormat> {
         "sl1" => Some(PrintFormat::Sl1),
         "ctb" => Some(PrintFormat::Ctb),
         "goo" => Some(PrintFormat::Goo),
-        "zip" | "cws" | "nanodlp" | "rgb" | "osf" => Some(PrintFormat::PngZip),
+        "zip" => Some(PrintFormat::ChituZip),
+        "cws" | "nanodlp" | "rgb" | "osf" => Some(PrintFormat::PngZip),
         other if photon::EXTENSIONS.contains(&other) => Some(PrintFormat::Photon),
         _ => None,
     }

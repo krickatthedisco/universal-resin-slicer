@@ -2657,6 +2657,43 @@ fn push_pw0(out: &mut Vec<u8>, color: u8, mut len: usize) {
     }
 }
 
+/// The lit pixel rectangle of one RLE layer, `[x0, y0, x1, y1]` inclusive.
+pub fn rle_bounds(rle: &[u8], width: u32) -> Option<[u32; 4]> {
+    let w = width as usize;
+    if w == 0 {
+        return None;
+    }
+    let mut bounds: Option<[usize; 4]> = None;
+    let mut p = 0usize;
+    for (gray, len) in rle_runs(rle) {
+        if gray > 0 && len > 0 {
+            let (y0, y1) = (p / w, (p + len - 1) / w);
+            let (x0, x1) = if y0 == y1 {
+                (p % w, (p + len - 1) % w)
+            } else {
+                (0, w - 1)
+            };
+            let b = bounds.get_or_insert([x0, y0, x1, y1]);
+            b[0] = b[0].min(x0);
+            b[1] = b[1].min(y0);
+            b[2] = b[2].max(x1);
+            b[3] = b[3].max(y1);
+        }
+        p += len;
+    }
+    bounds.map(|b| b.map(|v| v as u32))
+}
+
+impl Slice {
+    /// The lit pixel rectangle over every layer, `[x0, y0, x1, y1]` inclusive.
+    pub fn lit_bounds(&self) -> Option<[u32; 4]> {
+        self.layers
+            .iter()
+            .filter_map(|layer| rle_bounds(&layer.rle, self.width))
+            .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
+    }
+}
+
 /// Walk a layer's runs as `(gray, length)` without building the bitmap.
 /// Writers for other containers re-encode from this, so a 16K layer never
 /// needs a full-size buffer. A truncated stream simply ends.

@@ -453,28 +453,7 @@ fn rgb565_le(thumbnail: &[u8], w: u32, h: u32) -> Vec<u8> {
 
 /// The lit area in millimetres, centred on the screen as Workshop expects.
 fn model_bounds(slice: &Slice, machine: Machine) -> [f32; 4] {
-    let w = slice.width as usize;
-    let mut bounds: Option<[usize; 4]> = None;
-    for layer in &slice.layers {
-        let mut p = 0usize;
-        for (gray, len) in rle_runs(&layer.rle) {
-            if gray > 0 && len > 0 && w > 0 {
-                let (y0, y1) = (p / w, (p + len - 1) / w);
-                let (x0, x1) = if y0 == y1 {
-                    (p % w, (p + len - 1) % w)
-                } else {
-                    (0, w - 1)
-                };
-                let b = bounds.get_or_insert([x0, y0, x1, y1]);
-                b[0] = b[0].min(x0);
-                b[1] = b[1].min(y0);
-                b[2] = b[2].max(x1);
-                b[3] = b[3].max(y1);
-            }
-            p += len;
-        }
-    }
-    let Some([x0, y0, x1, y1]) = bounds else {
+    let Some([x0, y0, x1, y1]) = slice.lit_bounds() else {
         return [0.0; 4];
     };
     let (px, py) = (machine.pixel_mm(), machine.pixel_mm_y());
