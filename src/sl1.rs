@@ -21,10 +21,7 @@ pub fn write_sl1(
     machine: Machine,
     settings: &PrintSettings,
 ) -> io::Result<()> {
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("print");
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("print");
     let file = std::fs::File::create(path)?;
     let mut out = BufWriter::with_capacity(1 << 20, file);
     encode_into(&mut out, slice, machine, settings, stem)?;
@@ -90,7 +87,9 @@ fn encode_into<W: Write + Seek>(
         )?;
         zip.write_all(&archive::preview_png(slice, tw, th)?)?;
     }
-    archive::write_layers(&mut zip, slice, PngKind::Gray, |i| format!("{job}{i:05}.png"))?;
+    archive::write_layers(&mut zip, slice, PngKind::Gray, |i| {
+        format!("{job}{i:05}.png")
+    })?;
     zip.finish()?;
     Ok(())
 }
@@ -169,7 +168,10 @@ fn prusaslicer_ini(machine: Machine, settings: &PrintSettings) -> String {
         ("faded_layers", s.transition_layers.to_string()),
         ("material_print_speed", "fast".into()),
         ("sla_material_settings_id", one_line(&s.resin)),
-        ("sla_print_settings_id", format!("{} Amber", num(s.layer_mm, 3))),
+        (
+            "sla_print_settings_id",
+            format!("{} Amber", num(s.layer_mm, 3)),
+        ),
         ("material_density", num(s.density_g_ml, 3)),
     ];
     let mut out = String::new();
@@ -211,8 +213,7 @@ mod tests {
     #[test]
     fn sl1_archive_names_layers_after_the_job() {
         let (slice, images) = sample_slice();
-        let bytes =
-            encode_sl1(&slice, machine(), &PrintSettings::default(), "My Boat").unwrap();
+        let bytes = encode_sl1(&slice, machine(), &PrintSettings::default(), "My Boat").unwrap();
         let mut zip = zip::ZipArchive::new(io::Cursor::new(bytes)).unwrap();
         let mut ini = String::new();
         zip.by_name("config.ini")

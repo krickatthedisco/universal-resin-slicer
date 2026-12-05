@@ -686,7 +686,7 @@ fn previews(thumbnail: &[u8]) -> (Vec<u8>, Vec<u8>) {
 }
 
 /// The slice picture fitted to `dw`×`dh` and packed as RGB565 runs.
-fn preview_rle15(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+pub(crate) fn preview_rle15(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
     let pixels: Vec<u16> = thumbs::fit_rgb(src, sw, sh, dw, dh)
         .into_iter()
         .map(thumbs::rgb565)
@@ -722,7 +722,7 @@ fn encode_rle15(pixels: &[u16]) -> Vec<u8> {
 
 /// Re-encode Amber's layer runs as CTB 7-bit runs. A run byte has the gray in
 /// its low 7 bits and the high bit set when a length follows.
-fn rle7_from_runs(runs: impl Iterator<Item = (u8, usize)>, pixels: usize) -> Vec<u8> {
+pub(crate) fn rle7_from_runs(runs: impl Iterator<Item = (u8, usize)>, pixels: usize) -> Vec<u8> {
     let mut out = Vec::new();
     let mut current: Option<(u8, usize)> = None;
     let mut seen = 0usize;
@@ -1019,7 +1019,7 @@ pub(crate) mod tests {
         m
     }
 
-    fn expect_gray(img: &[u8]) -> Vec<u8> {
+    pub(crate) fn expect_gray(img: &[u8]) -> Vec<u8> {
         img.iter()
             .map(|&g| if g >> 1 == 0 { 0 } else { ((g >> 1) << 1) | 1 })
             .collect()

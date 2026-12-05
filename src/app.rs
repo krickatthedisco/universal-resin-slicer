@@ -645,6 +645,29 @@ impl AmberApp {
         }
         self.ctb_version_combo(ui);
         self.photon_version_combo(ui);
+        self.cxdlp_version_combo(ui);
+    }
+
+    /// HALOT firmware from 2022 on reads version 3; the first HALOT One
+    /// firmware only version 2.
+    fn cxdlp_version_combo(&mut self, ui: &mut egui::Ui) {
+        if self.chosen_format() != PrintFormat::Cxdlp {
+            return;
+        }
+        let current = self.machine.cxdlp_version.clamp(2, 3);
+        let mut pick = current;
+        egui::ComboBox::from_label("CXDLP version")
+            .selected_text(format!("v{current}"))
+            .show_ui(ui, |ui| {
+                for v in [2, 3] {
+                    ui.selectable_value(&mut pick, v, format!("v{v}"));
+                }
+            })
+            .response
+            .on_hover_text("If the printer does not list the file, update its firmware or try v2.");
+        if pick != current {
+            self.machine.cxdlp_version = pick;
+        }
     }
 
     /// Photon Workshop suffixes accept one to four container versions.

@@ -260,8 +260,11 @@ fn encode_into<W: Write + Seek>(
     }
     if version >= 516 {
         extra_at = pos32(w)?;
-        let (bottom_lift, bottom_up, bottom_down) =
-            (s.bottom_lift_mm, s.bottom_lift_speed, s.bottom_retract_speed);
+        let (bottom_lift, bottom_up, bottom_down) = (
+            s.bottom_lift_mm,
+            s.bottom_lift_speed,
+            s.bottom_retract_speed,
+        );
         let (lift, up, down) = (s.lift_mm, s.lift_speed, s.retract_speed);
         let mut e = Le::new();
         // Photon Workshop writes 24 here although the block is longer.

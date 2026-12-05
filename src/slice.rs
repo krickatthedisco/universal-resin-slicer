@@ -2657,6 +2657,44 @@ fn push_pw0(out: &mut Vec<u8>, color: u8, mut len: usize) {
     }
 }
 
+/// Call `f(y, row)` for every row of a layer, rebuilding one row at a time
+/// from the runs. A short stream ends in black; extra runs are ignored.
+pub fn for_each_row(rle: &[u8], width: u32, height: u32, mut f: impl FnMut(u32, &[u8])) {
+    let w = width as usize;
+    if w == 0 {
+        return;
+    }
+    let mut row = vec![0u8; w];
+    let mut filled = 0usize;
+    let mut y = 0u32;
+    for (gray, mut len) in rle_runs(rle) {
+        while len > 0 && y < height {
+            let take = len.min(w - filled);
+            row[filled..filled + take].fill(gray);
+            filled += take;
+            len -= take;
+            if filled == w {
+                f(y, &row);
+                y += 1;
+                filled = 0;
+            }
+        }
+        if y >= height {
+            return;
+        }
+    }
+    if y < height {
+        row[filled..].fill(0);
+        f(y, &row);
+        y += 1;
+        row.fill(0);
+        while y < height {
+            f(y, &row);
+            y += 1;
+        }
+    }
+}
+
 /// The lit pixel rectangle of one RLE layer, `[x0, y0, x1, y1]` inclusive.
 pub fn rle_bounds(rle: &[u8], width: u32) -> Option<[u32; 4]> {
     let w = width as usize;
@@ -2690,7 +2728,14 @@ impl Slice {
         self.layers
             .iter()
             .filter_map(|layer| rle_bounds(&layer.rle, self.width))
-            .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
+            .reduce(|a, b| {
+                [
+                    a[0].min(b[0]),
+                    a[1].min(b[1]),
+                    a[2].max(b[2]),
+                    a[3].max(b[3]),
+                ]
+            })
     }
 }
 

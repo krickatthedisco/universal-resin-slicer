@@ -2,6 +2,7 @@
 //! Amber can encode.
 
 use crate::ctb::write_ctb;
+use crate::cxdlp::{write_cxdlp, write_cxdlp_v4};
 use crate::gcode_zip::{Flavor, write_gcode_zip};
 use crate::goo::write_goo;
 use crate::photon::{self, write_photon};
@@ -18,13 +19,25 @@ pub fn write_print(
     format: PrintFormat,
 ) -> std::io::Result<()> {
     match format {
-        PrintFormat::Photon => {
-            write_photon(path, slice, machine, settings, machine.photon_file_version())
-        }
+        PrintFormat::Photon => write_photon(
+            path,
+            slice,
+            machine,
+            settings,
+            machine.photon_file_version(),
+        ),
         PrintFormat::Ctb | PrintFormat::CtbEncrypted => {
             write_ctb(path, slice, machine, settings, machine.ctb_kind(format))
         }
         PrintFormat::Goo => write_goo(path, slice, machine, settings),
+        PrintFormat::Cxdlp => write_cxdlp(
+            path,
+            slice,
+            machine,
+            settings,
+            machine.cxdlp_version.clamp(2, 3) as u16,
+        ),
+        PrintFormat::CxdlpV4 => write_cxdlp_v4(path, slice, machine, settings),
         PrintFormat::ChituZip => write_gcode_zip(path, slice, machine, settings, Flavor::Chitubox),
         PrintFormat::KlipperZip => write_gcode_zip(path, slice, machine, settings, Flavor::Klipper),
         PrintFormat::Sl1 | PrintFormat::PngZip => write_sl1(path, slice, machine, settings),
@@ -60,6 +73,8 @@ pub fn format_from_extension(ext: &str) -> Option<PrintFormat> {
         "sl1" => Some(PrintFormat::Sl1),
         "ctb" => Some(PrintFormat::Ctb),
         "goo" => Some(PrintFormat::Goo),
+        "cxdlp" => Some(PrintFormat::Cxdlp),
+        "cxdlpv4" => Some(PrintFormat::CxdlpV4),
         "zip" => Some(PrintFormat::ChituZip),
         "cws" | "nanodlp" | "rgb" | "osf" => Some(PrintFormat::PngZip),
         other if photon::EXTENSIONS.contains(&other) => Some(PrintFormat::Photon),
@@ -80,6 +95,7 @@ pub fn describe(machine: Machine, format: PrintFormat) -> String {
                 format!(" ({})", machine.ctb_kind(format).label())
             }
             PrintFormat::Photon => format!(" (version {})", machine.photon_file_version()),
+            PrintFormat::Cxdlp => format!(" (version {})", machine.cxdlp_version.clamp(2, 3)),
             _ => String::new(),
         };
         format!(

@@ -17,6 +17,10 @@ pub enum PrintFormat {
     CtbEncrypted,
     /// Elegoo `.goo`.
     Goo,
+    /// Creality HALOT `.cxdlp`, version 2 or 3.
+    Cxdlp,
+    /// Creality `.cxdlpv4` (HALOT Mage, Mage Pro, X1).
+    CxdlpV4,
     /// Chitubox `.zip`: `run.gcode` and numbered PNG layers.
     ChituZip,
     /// Klipper `.zip`: a G-code script calling MSLA macros, and PNG layers.
@@ -29,11 +33,13 @@ pub enum PrintFormat {
 
 impl PrintFormat {
     /// Every container Amber writes, in the order the export menu lists them.
-    pub const ALL: [PrintFormat; 8] = [
+    pub const ALL: [PrintFormat; 10] = [
         Self::Photon,
         Self::Ctb,
         Self::CtbEncrypted,
         Self::Goo,
+        Self::Cxdlp,
+        Self::CxdlpV4,
         Self::ChituZip,
         Self::KlipperZip,
         Self::Sl1,
@@ -46,6 +52,8 @@ impl PrintFormat {
             Self::Ctb => "Chitubox CTB",
             Self::CtbEncrypted => "Chitubox CTB (encrypted)",
             Self::Goo => "Elegoo GOO",
+            Self::Cxdlp => "Creality CXDLP",
+            Self::CxdlpV4 => "Creality CXDLP v4",
             Self::ChituZip => "Chitubox ZIP",
             Self::KlipperZip => "Klipper ZIP",
             Self::Sl1 => "Prusa SL1",
@@ -71,6 +79,8 @@ pub struct Machine {
     /// Photon Workshop version to write: the catalog's for an Anycubic
     /// printer, else 516.
     pub photon_version: u32,
+    /// CXDLP version to write, 2 or 3.
+    pub cxdlp_version: u32,
     pub native_photon: bool,
     pub size_x: f32,
     pub size_y: f32,
@@ -116,6 +126,7 @@ impl Machine {
             } else {
                 516
             },
+            cxdlp_version: 3,
             native_photon: native,
             size_x: profile.size_x,
             size_y: profile.size_y,
@@ -141,6 +152,8 @@ impl Machine {
             "CTB" | "GKTWO" => PrintFormat::Ctb,
             "ENCRYPTED" => PrintFormat::CtbEncrypted,
             "GOO" => PrintFormat::Goo,
+            "CXDLP" => PrintFormat::Cxdlp,
+            "CXDLPV4" => PrintFormat::CxdlpV4,
             "ZIP" => PrintFormat::ChituZip,
             "KLIPPER" => PrintFormat::KlipperZip,
             "SL1" => PrintFormat::Sl1,
@@ -160,6 +173,8 @@ impl Machine {
             }
             PrintFormat::Ctb | PrintFormat::CtbEncrypted => "ctb",
             PrintFormat::Goo => "goo",
+            PrintFormat::Cxdlp => "cxdlp",
+            PrintFormat::CxdlpV4 => "cxdlpv4",
             PrintFormat::ChituZip | PrintFormat::KlipperZip => "zip",
             PrintFormat::Sl1 => "sl1",
             PrintFormat::PngZip => match self.printer_extension {
@@ -177,6 +192,8 @@ impl Machine {
             PrintFormat::Ctb => matches!(self.format_name, "CTB" | "GKTWO"),
             PrintFormat::CtbEncrypted => self.format_name == "ENCRYPTED",
             PrintFormat::Goo => self.format_name == "GOO",
+            PrintFormat::Cxdlp => self.format_name == "CXDLP",
+            PrintFormat::CxdlpV4 => self.format_name == "CXDLPV4",
             PrintFormat::ChituZip => self.format_name == "ZIP",
             PrintFormat::KlipperZip => self.format_name == "KLIPPER",
             PrintFormat::Sl1 => self.format_name == "SL1",

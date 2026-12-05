@@ -430,13 +430,16 @@ fn klipper_header(
         ("BottomLightPWM", "255".into()),
         ("LightPWM", "255".into()),
         ("AntiAliasing", s.anti_alias.to_string()),
-        (
-            "BoundingRectanglePx",
-            format!("{px0},{py0},{pw},{ph}"),
-        ),
+        ("BoundingRectanglePx", format!("{px0},{py0},{pw},{ph}")),
         (
             "BoundingRectangleMm",
-            format!("{},{},{},{}", num(bx, 3), num(by, 3), num(bw, 3), num(bh, 3)),
+            format!(
+                "{},{},{},{}",
+                num(bx, 3),
+                num(by, 3),
+                num(bw, 3),
+                num(bh, 3)
+            ),
         ),
     ];
     for (key, value) in lines {
@@ -535,7 +538,10 @@ mod tests {
         assert!(layer0[4].starts_with(&format!("G0 Z{} F", num(z, 3))));
         assert_eq!(
             layer0[5],
-            format!("G4 P{};Wait before cure", ms(s.light_off_s + s.rest_before_s))
+            format!(
+                "G4 P{};Wait before cure",
+                ms(s.light_off_s + s.rest_before_s)
+            )
         );
         assert_eq!(
             layer0[7],
