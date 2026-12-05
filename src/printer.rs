@@ -46,11 +46,13 @@ pub enum PrintFormat {
     Osf,
     /// FlashForge `.svgx`: vector outlines (Hunter, Explorer MAX, Foto).
     Svgx,
+    /// Anet `.n4` and `.n7`.
+    Anet,
 }
 
 impl PrintFormat {
     /// Every container Amber writes, in the order the export menu lists them.
-    pub const ALL: [PrintFormat; 18] = [
+    pub const ALL: [PrintFormat; 19] = [
         Self::Photon,
         Self::AnycubicZip,
         Self::Ctb,
@@ -69,6 +71,7 @@ impl PrintFormat {
         Self::Sl1,
         Self::Osf,
         Self::Svgx,
+        Self::Anet,
     ];
 
     pub fn label(self) -> &'static str {
@@ -91,6 +94,7 @@ impl PrintFormat {
             Self::Sl1 => "Prusa SL1",
             Self::Osf => "Peopoly OSF",
             Self::Svgx => "FlashForge SVGX",
+            Self::Anet => "Anet N4 / N7",
         }
     }
 }
@@ -202,6 +206,7 @@ impl Machine {
             "NANODLP" => PrintFormat::NanoDlp,
             "OSF" => PrintFormat::Osf,
             "SVGX" => PrintFormat::Svgx,
+            "N4" | "N7" => PrintFormat::Anet,
             _ => PrintFormat::Sl1,
         }
     }
@@ -248,6 +253,13 @@ impl Machine {
             PrintFormat::Sl1 => "sl1",
             PrintFormat::Osf => "osf",
             PrintFormat::Svgx => "svgx",
+            PrintFormat::Anet => {
+                if crate::anet::EXTENSIONS.contains(&self.printer_extension) {
+                    self.printer_extension
+                } else {
+                    "n7"
+                }
+            }
         }
     }
 
@@ -278,6 +290,7 @@ impl Machine {
             PrintFormat::NanoDlp => self.format_name == "NANODLP",
             PrintFormat::Osf => self.format_name == "OSF",
             PrintFormat::Svgx => self.format_name == "SVGX",
+            PrintFormat::Anet => matches!(self.format_name, "N4" | "N7"),
         }
     }
 

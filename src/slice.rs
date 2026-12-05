@@ -2816,6 +2816,12 @@ pub fn rle_parts(rle: &[u8], width: u32) -> Parts {
 
 /// The lit pixel rectangle of one RLE layer, `[x0, y0, x1, y1]` inclusive.
 pub fn rle_bounds(rle: &[u8], width: u32) -> Option<[u32; 4]> {
+    rle_bounds_from(rle, width, 1)
+}
+
+/// The rectangle of pixels at least `min_gray`, `[x0, y0, x1, y1]`
+/// inclusive: what a writer without gray prints.
+pub fn rle_bounds_from(rle: &[u8], width: u32, min_gray: u8) -> Option<[u32; 4]> {
     let w = width as usize;
     if w == 0 {
         return None;
@@ -2823,7 +2829,7 @@ pub fn rle_bounds(rle: &[u8], width: u32) -> Option<[u32; 4]> {
     let mut bounds: Option<[usize; 4]> = None;
     let mut p = 0usize;
     for (gray, len) in rle_runs(rle) {
-        if gray > 0 && len > 0 {
+        if gray >= min_gray.max(1) && len > 0 {
             let (y0, y1) = (p / w, (p + len - 1) / w);
             let (x0, x1) = if y0 == y1 {
                 (p % w, (p + len - 1) % w)

@@ -1,6 +1,7 @@
 //! Pick the file a printer should receive, and write one of the containers
 //! Amber can encode.
 
+use crate::anet;
 use crate::anycubic_zip::{self, write_anycubic_zip};
 use crate::ctb::write_ctb;
 use crate::cws::write_cws;
@@ -56,6 +57,7 @@ pub fn write_print(
         PrintFormat::Sl1 => write_sl1(path, slice, machine, settings),
         PrintFormat::Osf => osf::write_osf(path, slice, machine, settings),
         PrintFormat::Svgx => svgx::write_svgx(path, slice, machine, settings),
+        PrintFormat::Anet => anet::write_anet(path, slice, machine, settings),
     }
 }
 
@@ -94,6 +96,7 @@ pub fn format_from_extension(ext: &str) -> Option<PrintFormat> {
         "nanodlp" => Some(PrintFormat::NanoDlp),
         "osf" => Some(PrintFormat::Osf),
         "svgx" => Some(PrintFormat::Svgx),
+        "n4" | "n7" => Some(PrintFormat::Anet),
         other if photon::EXTENSIONS.contains(&other) => Some(PrintFormat::Photon),
         other if lgs::EXTENSIONS.contains(&other) => Some(PrintFormat::Lgs),
         other if anycubic_zip::EXTENSIONS.contains(&other) => Some(PrintFormat::AnycubicZip),

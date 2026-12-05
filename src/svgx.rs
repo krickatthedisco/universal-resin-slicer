@@ -17,7 +17,7 @@
 
 use crate::archive::num;
 use crate::printer::{Machine, PrintSettings};
-use crate::slice::{Slice, rle_runs};
+use crate::slice::{Slice, rle_bounds_from, rle_runs};
 use crate::thumbs;
 use rayon::prelude::*;
 use std::fmt::Write as _;
@@ -420,37 +420,6 @@ fn layer_group(index: usize, rle: &[u8], width: u32, height: u32, screen: Screen
     g
 }
 
-/// The lit pixels' bounds `[x0, y0, x1, y1]`, inclusive.
-fn lit_bounds(rle: &[u8], width: u32, height: u32) -> Option<[u32; 4]> {
-    let w = width as usize;
-    let n = w * height as usize;
-    let mut bounds: Option<[u32; 4]> = None;
-    let mut p = 0usize;
-    for (gray, len) in rle_runs(rle) {
-        let end = (p + len).min(n);
-        if gray >= LIT && end > p {
-            let (y0, y1) = (p / w, (end - 1) / w);
-            let (x0, x1) = if y0 == y1 {
-                (p % w, (end - 1) % w)
-            } else {
-                (0, w - 1)
-            };
-            let b = [x0 as u32, y0 as u32, x1 as u32, y1 as u32];
-            bounds = Some(match bounds {
-                None => b,
-                Some(o) => [
-                    o[0].min(b[0]),
-                    o[1].min(b[1]),
-                    o[2].max(b[2]),
-                    o[3].max(b[3]),
-                ],
-            });
-        }
-        p = end;
-    }
-    bounds
-}
-
 fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -505,7 +474,7 @@ fn encode_into<W: Write>(
     let bounds = slice
         .layers
         .par_iter()
-        .filter_map(|l| lit_bounds(&l.rle, width, height))
+        .filter_map(|l| rle_bounds_from(&l.rle, width, LIT))
         .reduce_with(|a, b| {
             [
                 a[0].min(b[0]),
