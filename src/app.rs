@@ -1,7 +1,7 @@
 //! Prepare and preview window.
 
 use crate::catalog;
-use crate::formats::{self, format_from_extension};
+use crate::formats;
 use crate::mesh::{BooleanOp, calibration_cube, overhang_bridge};
 use crate::plate::{self, PlateData};
 use crate::printer::{Machine, PrintFormat, PrintSettings};
@@ -614,6 +614,7 @@ impl AmberApp {
             2 => PrintFormat::Ctb,
             3 => PrintFormat::Sl1,
             4 => PrintFormat::PngZip,
+            5 => PrintFormat::CtbEncrypted,
             _ => self.machine.default_format(),
         }
     }
@@ -641,6 +642,7 @@ impl AmberApp {
                 ui.selectable_value(&mut pick, 0, format!("{} (this printer)", auto.label()));
                 ui.selectable_value(&mut pick, 1, PrintFormat::Photon516.label());
                 ui.selectable_value(&mut pick, 2, PrintFormat::Ctb.label());
+                ui.selectable_value(&mut pick, 5, PrintFormat::CtbEncrypted.label());
                 ui.selectable_value(&mut pick, 3, PrintFormat::Sl1.label());
                 ui.selectable_value(&mut pick, 4, PrintFormat::PngZip.label());
             });
@@ -648,6 +650,44 @@ impl AmberApp {
             self.export_as = pick;
             let ext = self.machine.format_extension(self.chosen_format());
             self.set_export_ext(ext);
+        }
+        self.ctb_version_combo(ui);
+    }
+
+    /// Chitu boards differ in which CTB version they list. The catalog picks
+    /// one per printer; this lets a user follow their firmware instead.
+    fn ctb_version_combo(&mut self, ui: &mut egui::Ui) {
+        let format = self.chosen_format();
+        if !matches!(format, PrintFormat::Ctb | PrintFormat::CtbEncrypted)
+            || self.machine.format_name == "GKTWO"
+        {
+            return;
+        }
+        let versions: &[u32] = if format == PrintFormat::CtbEncrypted {
+            &[4, 5]
+        } else {
+            &[2, 3, 4, 5]
+        };
+        let current = self.machine.ctb_kind(format);
+        let mut pick = current.version();
+        egui::ComboBox::from_label("CTB version")
+            .selected_text(current.label())
+            .show_ui(ui, |ui| {
+                for &v in versions {
+                    let label = if format == PrintFormat::CtbEncrypted {
+                        format!("Encrypted v{v}")
+                    } else {
+                        format!("v{v}")
+                    };
+                    ui.selectable_value(&mut pick, v, label);
+                }
+            })
+            .response
+            .on_hover_text(
+                "If the printer does not list the file, try the version its own slicer writes.",
+            );
+        if pick != current.version() {
+            self.machine.file_version = pick;
         }
     }
 
@@ -675,6 +715,7 @@ impl AmberApp {
             chosen,
             PrintFormat::Photon516,
             PrintFormat::Ctb,
+            PrintFormat::CtbEncrypted,
             PrintFormat::Sl1,
             PrintFormat::PngZip,
         ] {
@@ -689,11 +730,7 @@ impl AmberApp {
         let Some(path) = dialog.save_file() else {
             return;
         };
-        let format = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .and_then(format_from_extension)
-            .unwrap_or(chosen);
+        let format = formats::format_for_path(&path, chosen);
         let written = formats::write_print(&path, slice, self.machine, &self.settings, format);
         match written {
             Ok(()) => {
@@ -766,7 +803,8 @@ impl AmberApp {
             self.import_path(path);
         }
         if self.doc.objects.len() > before + 1 {
-            self.doc.auto_layout(self.machine.size_x, self.machine.size_y);
+            self.doc
+                .auto_layout(self.machine.size_x, self.machine.size_y);
             self.invalidate_slice();
         }
     }
@@ -2473,7 +2511,12 @@ impl AmberApp {
             profile.preset = i;
             profile.style = PRESETS[i].style;
             self.write_support(id, profile);
-            if self.doc.supports.iter().any(|s| s.object_id == id && !s.manual) {
+            if self
+                .doc
+                .supports
+                .iter()
+                .any(|s| s.object_id == id && !s.manual)
+            {
                 self.doc.add_auto_supports();
             }
             self.invalidate_slice();
@@ -3227,7 +3270,11 @@ impl AmberApp {
             profile.preset = i;
             profile.style = PRESETS[i].style;
             self.write_support(id, profile);
-            let has_auto = self.doc.supports.iter().any(|s| s.object_id == id && !s.manual);
+            let has_auto = self
+                .doc
+                .supports
+                .iter()
+                .any(|s| s.object_id == id && !s.manual);
             if has_auto {
                 // Respace the automatic tips. Tips placed or moved by hand stay.
                 self.doc.add_auto_supports();
@@ -3316,7 +3363,11 @@ impl AmberApp {
                     format!(
                         "{} {} no way down",
                         stats.failed,
-                        if stats.failed == 1 { "tip has" } else { "tips have" }
+                        if stats.failed == 1 {
+                            "tip has"
+                        } else {
+                            "tips have"
+                        }
                     ),
                 );
                 if ui.small_button("Show next").on_hover_text("N").clicked() {
@@ -3403,7 +3454,9 @@ impl AmberApp {
         if self.slice.is_some()
             && ui
                 .button("Support the islands from the last slice")
-                .on_hover_text("Plants a tip under every island the last slice found on this model.")
+                .on_hover_text(
+                    "Plants a tip under every island the last slice found on this model.",
+                )
                 .clicked()
         {
             self.support_slice_islands();
@@ -3632,22 +3685,69 @@ impl AmberApp {
         }
     }
 
-    fn support_raft_ui(&mut self, ui: &mut egui::Ui, id: u64, mut profile: crate::scene::ModelSupport) {
+    fn support_raft_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: u64,
+        mut profile: crate::scene::ModelSupport,
+    ) {
         let mut changed = false;
         changed |= ui.checkbox(&mut profile.raft, "Skate raft").changed();
-        changed |= drag_f32(ui, "Raft thickness", &mut profile.raft_mm, 0.05, 0.2, 5.0, "mm");
-        changed |= drag_f32(ui, "Raft oversize", &mut profile.raft_margin, 0.05, 0.0, 20.0, "mm");
-        changed |= drag_f32(ui, "Raft wall angle", &mut profile.raft_angle, 0.5, 0.0, 70.0, "°");
+        changed |= drag_f32(
+            ui,
+            "Raft thickness",
+            &mut profile.raft_mm,
+            0.05,
+            0.2,
+            5.0,
+            "mm",
+        );
+        changed |= drag_f32(
+            ui,
+            "Raft oversize",
+            &mut profile.raft_margin,
+            0.05,
+            0.0,
+            20.0,
+            "mm",
+        );
+        changed |= drag_f32(
+            ui,
+            "Raft wall angle",
+            &mut profile.raft_angle,
+            0.5,
+            0.0,
+            70.0,
+            "°",
+        );
         ui.label(egui::RichText::new("Only under this model's trunks that reach the bed. Each foot gets a pad and nearby pads join into one skate. The top overhangs so a scraper gets under the lip.").weak());
-        changed |= ui.checkbox(&mut profile.braces_on, "Diagonal braces").changed();
+        changed |= ui
+            .checkbox(&mut profile.braces_on, "Diagonal braces")
+            .changed();
         let mut brace = profile.style.brace_mm;
         if drag_f32(ui, "Brace diameter", &mut brace, 0.01, 0.1, 2.0, "mm") {
             profile.style.brace_mm = brace;
             profile.style = profile.style.sanitized();
             changed = true;
         }
-        changed |= drag_f32(ui, "Brace angle", &mut profile.brace_angle, 0.5, 15.0, 75.0, "°");
-        changed |= drag_f32(ui, "Brace spacing", &mut profile.brace_dist, 0.1, 2.0, 20.0, "mm");
+        changed |= drag_f32(
+            ui,
+            "Brace angle",
+            &mut profile.brace_angle,
+            0.5,
+            15.0,
+            75.0,
+            "°",
+        );
+        changed |= drag_f32(
+            ui,
+            "Brace spacing",
+            &mut profile.brace_dist,
+            0.1,
+            2.0,
+            20.0,
+            "mm",
+        );
         ui.label(egui::RichText::new("Braces join nearby trunks and rise at this angle. 45° is the usual lean. Spacing is the gap between brace levels and the farthest two trunks a brace joins.").weak());
         if changed {
             self.write_support(id, profile);
@@ -4707,13 +4807,18 @@ impl AmberApp {
                 .unwrap_or(self.doc.style)
         };
         if self.erase_supports {
-            let point = self.visible_hit(origin, dir).map(|(_, p, _)| p).or_else(|| {
-                let id = self
-                    .doc
-                    .support_near_ray(origin, dir, self.erase_mm.max(self.tip_pick_mm()))?;
-                let s = self.doc.supports.iter().find(|s| s.id == id)?;
-                Some(self.doc.support_world(s).0)
-            });
+            let point = self
+                .visible_hit(origin, dir)
+                .map(|(_, p, _)| p)
+                .or_else(|| {
+                    let id = self.doc.support_near_ray(
+                        origin,
+                        dir,
+                        self.erase_mm.max(self.tip_pick_mm()),
+                    )?;
+                    let s = self.doc.supports.iter().find(|s| s.id == id)?;
+                    Some(self.doc.support_world(s).0)
+                });
             let Some(point) = point else {
                 return Vec::new();
             };
@@ -4732,7 +4837,10 @@ impl AmberApp {
             return viewport::colored_tris(&mesh, [1.0, 0.92, 0.62]);
         }
         if let Some(point) = self.island_near(origin, dir) {
-            let style = self.model_under(point).map(style_of).unwrap_or(self.doc.style);
+            let style = self
+                .model_under(point)
+                .map(style_of)
+                .unwrap_or(self.doc.style);
             let mesh = crate::supports::tip_preview(point, -Vec3::Z, self.doc.tip_size, &style);
             return viewport::colored_tris(&mesh, [0.98, 0.55, 0.30]);
         }

@@ -2657,6 +2657,37 @@ fn push_pw0(out: &mut Vec<u8>, color: u8, mut len: usize) {
     }
 }
 
+/// Walk a layer's runs as `(gray, length)` without building the bitmap.
+/// Writers for other containers re-encode from this, so a 16K layer never
+/// needs a full-size buffer. A truncated stream simply ends.
+pub fn rle_runs(rle: &[u8]) -> RleRuns<'_> {
+    RleRuns { rle, i: 0 }
+}
+
+pub struct RleRuns<'a> {
+    rle: &'a [u8],
+    i: usize,
+}
+
+impl Iterator for RleRuns<'_> {
+    type Item = (u8, usize);
+
+    fn next(&mut self) -> Option<(u8, usize)> {
+        let b = *self.rle.get(self.i)?;
+        let code = b >> 4;
+        let low = b & 0x0f;
+        if code == 0 || code == 0x0f {
+            let next = *self.rle.get(self.i + 1)?;
+            self.i += 2;
+            let reps = ((low as usize) << 8) | next as usize;
+            Some((if code == 0 { 0 } else { 255 }, reps))
+        } else {
+            self.i += 1;
+            Some(((code << 4) | code, low as usize))
+        }
+    }
+}
+
 pub fn decode_rle(rle: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
     let n = (width as usize)
         .checked_mul(height as usize)

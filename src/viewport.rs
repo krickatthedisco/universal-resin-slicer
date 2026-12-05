@@ -1144,7 +1144,15 @@ impl Renderer {
                 vp,
             );
             for piece in &self.supports {
-                self.draw_solid(gl, &piece.batches, piece.model, [1.0, 1.0, 1.0], 0.0, 1.0, vp);
+                self.draw_solid(
+                    gl,
+                    &piece.batches,
+                    piece.model,
+                    [1.0, 1.0, 1.0],
+                    0.0,
+                    1.0,
+                    vp,
+                );
             }
             if overhang_deg.is_some() {
                 gl.uniform_1_f32(self.locs.show_overhang.as_ref(), 1.0);

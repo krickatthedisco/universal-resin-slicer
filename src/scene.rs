@@ -3154,13 +3154,21 @@ mod tests {
         let (live, delta) = doc.routed_view(&moved, true).unwrap();
         assert!(Arc::ptr_eq(&before, &live), "a live drag routed again");
         let shift = delta.transform_point3(Vec3::ZERO);
-        assert!((shift - Vec3::new(7.0, 0.0, 0.0)).length() < 1e-3, "{shift:?}");
+        assert!(
+            (shift - Vec3::new(7.0, 0.0, 0.0)).length() < 1e-3,
+            "{shift:?}"
+        );
         let (settled, delta) = doc.routed_view(&moved, false).unwrap();
-        assert!(!Arc::ptr_eq(&before, &settled), "the drag ended without routing");
+        assert!(
+            !Arc::ptr_eq(&before, &settled),
+            "the drag ended without routing"
+        );
         assert_eq!(delta, Mat4::IDENTITY);
         // The new forest really sits under the moved ball.
-        let x = |r: &Routed| r.forest.contacts.iter().map(|c| c.surface.x).sum::<f32>()
-            / r.forest.contacts.len().max(1) as f32;
+        let x = |r: &Routed| {
+            r.forest.contacts.iter().map(|c| c.surface.x).sum::<f32>()
+                / r.forest.contacts.len().max(1) as f32
+        };
         assert!((x(&settled) - x(&before) - 7.0).abs() < 0.05);
         // A changed tip is never drawn from the old forest, even mid-drag.
         let sid = doc.supports.iter().find(|s| s.object_id == id).unwrap().id;

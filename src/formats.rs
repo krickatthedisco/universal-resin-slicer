@@ -21,8 +21,24 @@ pub fn write_print(
             machine.file_version = 516;
             write_pm3m(path, slice, machine, settings)
         }
-        PrintFormat::Ctb => write_ctb(path, slice, machine, settings),
+        PrintFormat::Ctb | PrintFormat::CtbEncrypted => {
+            write_ctb(path, slice, machine, settings, machine.ctb_kind(format))
+        }
         PrintFormat::Sl1 | PrintFormat::PngZip => write_sl1(path, slice, machine, settings),
+    }
+}
+
+/// The container for a path the user typed. A `.ctb` keeps the flavour that
+/// was picked, since both CTB containers share the suffix.
+pub fn format_for_path(path: &Path, chosen: PrintFormat) -> PrintFormat {
+    let named = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .and_then(format_from_extension);
+    match named {
+        Some(PrintFormat::Ctb) if chosen == PrintFormat::CtbEncrypted => chosen,
+        Some(format) => format,
+        None => chosen,
     }
 }
 
@@ -47,8 +63,14 @@ pub fn describe(machine: Machine, format: PrintFormat) -> String {
             machine.name
         )
     } else if machine.reads_format(format) {
+        let flavour = match format {
+            PrintFormat::Ctb | PrintFormat::CtbEncrypted => {
+                format!(" ({})", machine.ctb_kind(format).label())
+            }
+            _ => String::new(),
+        };
         format!(
-            "{} reads .{ext} directly. Copy it to a USB stick and print from the machine.",
+            "{} reads .{ext}{flavour} directly. Copy it to a USB stick and print from the machine.",
             machine.name
         )
     } else if format == PrintFormat::Sl1 || format == PrintFormat::PngZip {

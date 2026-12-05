@@ -1,6 +1,7 @@
 //! The selected printer and the exposure settings for the current job.
 
 use crate::catalog::{self, PrinterProfile};
+use crate::ctb::CtbKind;
 use serde::{Deserialize, Serialize};
 
 /// A file Amber can actually write. The printer's own suffix is used when
@@ -9,8 +10,10 @@ use serde::{Deserialize, Serialize};
 pub enum PrintFormat {
     /// Photon Workshop v516 (`.pm3m` and the other v516 suffixes).
     Photon516,
-    /// Unencrypted Chitubox `.ctb`.
+    /// Chitubox `.ctb`, versions 2 to 5 (and UniFormation's GKtwo variant).
     Ctb,
+    /// The signed Chitubox `.ctb` newer Chitu boards require.
+    CtbEncrypted,
     /// Prusa `.sl1` zip of PNG layers.
     Sl1,
     /// Numbered PNG layers in a zip. Used for `.cws`, `.zip`, and NanoDLP.
@@ -22,6 +25,7 @@ impl PrintFormat {
         match self {
             Self::Photon516 => "Photon Workshop v516",
             Self::Ctb => "Chitubox CTB",
+            Self::CtbEncrypted => "Chitubox CTB (encrypted)",
             Self::Sl1 => "Prusa SL1",
             Self::PngZip => "Layer PNG zip",
         }
@@ -97,7 +101,8 @@ impl Machine {
             return PrintFormat::Photon516;
         }
         match self.format_name {
-            "CTB" if self.file_version == 3 => PrintFormat::Ctb,
+            "CTB" | "GKTWO" => PrintFormat::Ctb,
+            "ENCRYPTED" => PrintFormat::CtbEncrypted,
             "SL1" => PrintFormat::Sl1,
             "ZIP" | "CWS" | "NANODLP" | "RGB" | "OSF" => PrintFormat::PngZip,
             _ => PrintFormat::Sl1,
@@ -113,7 +118,7 @@ impl Machine {
                     "pm3m"
                 }
             }
-            PrintFormat::Ctb => "ctb",
+            PrintFormat::Ctb | PrintFormat::CtbEncrypted => "ctb",
             PrintFormat::Sl1 => "sl1",
             PrintFormat::PngZip => match self.printer_extension {
                 "cws" | "zip" | "nanodlp" | "rgb" | "osf" => self.printer_extension,
@@ -123,16 +128,40 @@ impl Machine {
     }
 
     /// True when this container is the one the machine's own slicer writes.
-    /// A fallback `.sl1` for an encrypted printer is not that file.
+    /// A fallback `.sl1` for a printer that wants another file is not that file.
     pub fn reads_format(self, format: PrintFormat) -> bool {
         match format {
             PrintFormat::Photon516 => self.native_photon,
-            PrintFormat::Ctb => self.format_name == "CTB" && self.file_version == 3,
+            PrintFormat::Ctb => matches!(self.format_name, "CTB" | "GKTWO"),
+            PrintFormat::CtbEncrypted => self.format_name == "ENCRYPTED",
             PrintFormat::Sl1 => self.format_name == "SL1",
             PrintFormat::PngZip => {
                 matches!(self.format_name, "ZIP" | "CWS" | "NANODLP" | "RGB" | "OSF")
             }
         }
+    }
+
+    /// The CTB flavour to write. The catalog's file version picks it for a
+    /// Chitu printer; any other printer gets the widely read version 3, or
+    /// encrypted version 4.
+    pub fn ctb_kind(self, format: PrintFormat) -> CtbKind {
+        let chitu = matches!(self.format_name, "CTB" | "GKTWO" | "ENCRYPTED");
+        let version = if chitu { self.file_version } else { 0 };
+        if format == PrintFormat::CtbEncrypted {
+            return CtbKind::Encrypted(if (4..=5).contains(&version) {
+                version
+            } else {
+                4
+            });
+        }
+        if self.format_name == "GKTWO" {
+            return CtbKind::GkTwo;
+        }
+        CtbKind::Classic(if (2..=5).contains(&version) {
+            version
+        } else {
+            3
+        })
     }
 
     pub fn pixel_mm(self) -> f32 {
@@ -156,7 +185,8 @@ pub struct PrintSettings {
     /// Wait after the lift, before the cure. Added to the file's light-off.
     #[serde(default)]
     pub rest_before_s: f32,
-    /// Wait after the cure, before the lift. Added to the file's light-off.
+    /// Wait at the top of the lift, before the retract. Added to the
+    /// light-off in files that have no rest times of their own.
     #[serde(default)]
     pub rest_after_lift_s: f32,
     pub lift_mm: f32,

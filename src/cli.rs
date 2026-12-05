@@ -95,7 +95,7 @@ pub fn run(args: &[String]) -> Result<()> {
         .extension()
         .and_then(|ext| ext.to_str())
         .and_then(format_from_extension);
-    let format = asked.unwrap_or_else(|| machine.default_format());
+    let format = formats::format_for_path(&output, machine.default_format());
     let native_ext = machine.format_extension(format);
     formats::write_print(&output, &sliced, machine, &settings, format)?;
     if !machine.reads_format(format) {
