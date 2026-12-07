@@ -33,11 +33,18 @@ const V4_LAYER_DEF: usize = 40;
 const V4_LAYER_EX: usize = 44;
 
 /// The model code the firmware checks: `CL-89L` from "Creality Halot Lite
-/// CL-89L", `CT-005` from "Creality CT-005 Pro", `HALOT-X1` for the X1.
+/// CL-89L", `CT-005` from "Creality CT-005 Pro", `HALOT-X1` for the X1, and
+/// `R006` for the HALOT-MAGE S, the code its firmware accepts (Formware's
+/// profile thread). Larger X1 siblings use codes of their own, so only the
+/// X1 itself gets `HALOT-X1`.
 pub fn model_code(name: &str) -> String {
     let upper = name.to_ascii_uppercase();
-    if upper.replace([' ', '-'], "").contains("HALOTX1") {
+    let squashed = upper.replace([' ', '-'], "");
+    if squashed.ends_with("HALOTX1") {
         return "HALOT-X1".into();
+    }
+    if squashed.ends_with("HALOTMAGES") {
+        return "R006".into();
     }
     let bytes = upper.as_bytes();
     for i in 0..bytes.len().saturating_sub(2) {
@@ -579,6 +586,15 @@ mod tests {
         assert_eq!(model_code("Creality Halot Ray CL925"), "CL925");
         assert_eq!(model_code("Creality HALOT-X1"), "HALOT-X1");
         assert_eq!(model_code("Creality Halot Mage Pro CL-103"), "CL-103");
+        assert_eq!(model_code("Creality HALOT-MAGE S"), "R006");
+        assert_eq!(model_code("Creality Halot Mage CL-103L"), "CL-103L");
+        // Every HALOT in the catalog gets a real code, not its whole name.
+        for p in crate::catalog::PRINTERS {
+            if p.format_name.starts_with("CXDLP") {
+                let code = model_code(p.name);
+                assert!(code.len() <= 8 && !code.contains(' '), "{}: {code}", p.name);
+            }
+        }
     }
 
     #[test]

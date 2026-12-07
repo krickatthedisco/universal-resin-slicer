@@ -228,7 +228,14 @@ impl Machine {
                 }
             }
             PrintFormat::Ctb | PrintFormat::CtbEncrypted => "ctb",
-            PrintFormat::Goo => "goo",
+            PrintFormat::Goo => {
+                // The Sonic Mini 8K S reads GOO layers only under its own name.
+                if self.printer_extension == "prz" {
+                    "prz"
+                } else {
+                    "goo"
+                }
+            }
             PrintFormat::Cbddlp => {
                 if self.printer_extension == "photon" {
                     "photon"

@@ -85,7 +85,7 @@ pub fn format_from_extension(ext: &str) -> Option<PrintFormat> {
     match ext.as_str() {
         "sl1" => Some(PrintFormat::Sl1),
         "ctb" => Some(PrintFormat::Ctb),
-        "goo" => Some(PrintFormat::Goo),
+        "goo" | "prz" => Some(PrintFormat::Goo),
         "cbddlp" | "photon" => Some(PrintFormat::Cbddlp),
         "phz" => Some(PrintFormat::Phz),
         "fdg" => Some(PrintFormat::Fdg),
@@ -129,5 +129,35 @@ pub fn describe(machine: Machine, format: PrintFormat) -> String {
             "Wrote .{ext}. {} itself reads .{} ({}).",
             machine.name, machine.printer_extension, machine.format_name
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::PRINTERS;
+
+    /// Each printer's own file comes out under the suffix its firmware
+    /// lists, and saving to that suffix keeps the printer's container.
+    #[test]
+    fn every_printer_saves_under_the_name_it_reads() {
+        let mut checked = 0;
+        for p in PRINTERS {
+            let machine = Machine::from_profile(p);
+            let format = machine.default_format();
+            if !machine.reads_format(format) {
+                // A fallback for a container Amber does not write yet.
+                continue;
+            }
+            let ext = machine.format_extension(format);
+            let path = Path::new("print").with_extension(ext);
+            assert_eq!(format_for_path(&path, format), format, "{}", p.id);
+            assert_eq!(machine.extension, ext, "{}", p.id);
+            checked += 1;
+        }
+        assert!(checked > 150, "{checked}");
+        let mini = Machine::from_profile(crate::catalog::find("phrozen-sonic-mini-8k-s").unwrap());
+        assert_eq!(mini.extension, "prz");
+        assert_eq!(format_from_extension("PRZ"), Some(PrintFormat::Goo));
     }
 }
