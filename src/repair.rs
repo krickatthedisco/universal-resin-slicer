@@ -249,7 +249,7 @@ impl Mark {
             Mark::Tiny => [0.25, 0.85, 1.0],
             Mark::Hidden => [0.4, 0.55, 1.0],
             Mark::Crossing => [1.0, 0.25, 0.2],
-            Mark::Thin => [1.0, 0.6, 0.15],
+            Mark::Thin => [0.1, 0.8, 0.7],
         }
     }
 }
@@ -271,6 +271,44 @@ impl Marks {
         if let Some(t) = mesh.indices.get(f * 3..f * 3 + 3) {
             let p = |k: usize| Vec3::from_array(mesh.vertices[t[k] as usize]);
             self.faces.push(([p(0), p(1), p(2)], mark));
+        }
+    }
+
+    /// A box drawn round some faces, never smaller across than `least`,
+    /// so a speck too small to see on screen is still found.
+    fn ring(&mut self, mesh: &Mesh, faces: &[u32], least: f32, mark: Mark) {
+        let mut lo = Vec3::splat(f32::MAX);
+        let mut hi = Vec3::splat(f32::MIN);
+        for &f in faces {
+            for &v in mesh
+                .indices
+                .get(f as usize * 3..f as usize * 3 + 3)
+                .unwrap_or(&[])
+            {
+                let p = Vec3::from_array(mesh.vertices[v as usize]);
+                lo = lo.min(p);
+                hi = hi.max(p);
+            }
+        }
+        if lo.x > hi.x {
+            return;
+        }
+        let mid = (lo + hi) * 0.5;
+        let half = ((hi - lo) * 0.65).max(Vec3::splat(least * 0.5));
+        let corner = |i: usize| {
+            mid + half
+                * Vec3::new(
+                    if i & 1 == 0 { -1.0 } else { 1.0 },
+                    if i & 2 == 0 { -1.0 } else { 1.0 },
+                    if i & 4 == 0 { -1.0 } else { 1.0 },
+                )
+        };
+        for i in 0..8 {
+            for bit in [1, 2, 4] {
+                if i & bit == 0 {
+                    self.edges.push(([corner(i), corner(i | bit)], mark));
+                }
+            }
         }
     }
 }
@@ -310,6 +348,8 @@ impl Fix {
 #[derive(Clone, Debug)]
 pub struct Row {
     pub label: &'static str,
+    /// The label for one, in lower case.
+    pub one: &'static str,
     pub count: usize,
     pub detail: Option<String>,
     pub help: &'static str,
@@ -317,12 +357,24 @@ pub struct Row {
     pub mark: Option<Mark>,
 }
 
+impl Row {
+    /// The count and what of, as in "1 hole" or "3 doubled edges".
+    pub fn phrase(&self) -> String {
+        if self.count == 1 {
+            format!("1 {}", self.one)
+        } else {
+            format!("{} {}", self.count, self.label.to_lowercase())
+        }
+    }
+}
+
 impl Report {
     /// The problems found, in the order Fix all deals with them, then the
     /// hollows, which are kept.
     pub fn rows(&self) -> Vec<Row> {
-        let row = |label, count, help, fix, mark| Row {
+        let row = |(label, one), count, help, fix, mark| Row {
             label,
+            one,
             count,
             detail: None,
             help,
@@ -331,42 +383,42 @@ impl Report {
         };
         let mut rows = vec![
             row(
-                "Loose corners",
+                ("Loose corners", "loose corner"),
                 self.loose_corners,
                 "Faces that meet but do not share the corner there, so the edges between them read as open.",
                 Some(Fix::Tidy),
                 None,
             ),
             row(
-                "Broken faces",
+                ("Broken faces", "broken face"),
                 self.broken_faces,
                 "Faces with no area: two corners in one place, or all three in a line.",
                 Some(Fix::Tidy),
                 None,
             ),
             row(
-                "Repeated faces",
+                ("Repeated faces", "repeated face"),
                 self.repeated_faces,
                 "The same face more than once.",
                 Some(Fix::Tidy),
                 None,
             ),
             row(
-                "Inside walls",
+                ("Inside walls", "inside wall"),
                 self.internal_walls,
                 "Faces back to back: a wall inside the model that cancels the solid on both sides of it.",
                 Some(Fix::Tidy),
                 None,
             ),
             row(
-                "Doubled edges",
+                ("Doubled edges", "doubled edge"),
                 self.doubled_edges,
                 "Edges shared by three or more faces: a fin, or two parts touching along a line. Untangling pairs the faces so each part closes on its own.",
                 Some(Fix::Tidy),
                 Some(Mark::Doubled),
             ),
             row(
-                "Pinched corners",
+                ("Pinched corners", "pinched corner"),
                 self.pinched_corners,
                 "Two pieces of surface touching at one corner only. Untangling gives each its own corner.",
                 Some(Fix::Tidy),
@@ -374,7 +426,7 @@ impl Report {
             ),
         ];
         let mut turned = row(
-            "Faces turned the wrong way",
+            ("Faces turned the wrong way", "face turned the wrong way"),
             self.turned_faces,
             "Faces whose outside looks in. Layers are filled by which way faces look, so these print as holes or stripes.",
             Some(Fix::Turn),
@@ -389,7 +441,7 @@ impl Report {
         }
         rows.push(turned);
         let mut holes = row(
-            "Holes",
+            ("Holes", "hole"),
             self.holes.max(usize::from(self.open_edges > 0)),
             "Gaps in the surface. A layer through a hole has no inside, so it prints with streaks or missing walls.",
             Some(Fix::Holes),
@@ -405,21 +457,21 @@ impl Report {
         }
         rows.push(holes);
         rows.push(row(
-            "Tiny loose parts",
+            ("Tiny loose parts", "tiny loose part"),
             self.tiny_parts,
             "Specks far smaller than the model, or parts with no inside: scan noise and leftovers that would fall into the vat.",
             Some(Fix::Tiny),
             Some(Mark::Tiny),
         ));
         rows.push(row(
-            "Parts hidden inside others",
+            ("Parts hidden inside others", "part hidden inside another"),
             self.hidden_parts,
             "Parts wholly inside another part, facing the same way. They add nothing to the print.",
             Some(Fix::Hidden),
             Some(Mark::Hidden),
         ));
         let mut hollows = row(
-            "Hollows",
+            ("Hollows", "hollow"),
             self.hollows,
             "Spaces inside parts, faced inward. They are meant to be there and are kept.",
             None,
@@ -515,9 +567,13 @@ pub fn check(mesh: &Mesh, settings: &Settings) -> (Report, Marks) {
         marks.edges.push(([p(a), p(b)], Mark::Open));
     }
     // Parts are sorted as Fix all would find them: with holes closed.
+    // The patches are marked too, so a hole shows as a film across it.
     let before_patches = work.triangle_count();
     if !rims.is_empty() {
         close_holes(&mut work, false);
+        for f in before_patches..work.triangle_count() {
+            marks.face(&work, f, Mark::Open);
+        }
     }
     let parts = parts_of(&work);
     if !turned.is_empty() {
@@ -533,6 +589,9 @@ pub fn check(mesh: &Mesh, settings: &Settings) -> (Report, Marks) {
             .count();
     }
     let kinds = sort_parts(&work, &parts, settings.tiny_share);
+    let ring_size = work.bounds().map_or(1.0, |(lo, hi)| {
+        (Vec3::from_array(hi) - Vec3::from_array(lo)).length() * 0.03
+    });
     for (part, kind) in parts.iter().zip(&kinds) {
         let mark = match kind {
             PartKind::Solid => {
@@ -560,6 +619,9 @@ pub fn check(mesh: &Mesh, settings: &Settings) -> (Report, Marks) {
             {
                 marks.face(&work, f as usize, mark);
             }
+        }
+        if *kind == PartKind::Tiny {
+            marks.ring(&work, &part.faces, ring_size, Mark::Tiny);
         }
     }
     report.volume_mm3 = work.signed_volume_mm3().abs();
@@ -1780,6 +1842,9 @@ pub fn thin_faces(
     let mirrored = scale.x * scale.y * scale.z < 0.0;
     let bvh = Bvh::build(&scaled.vertices, &scaled.indices);
     let nudge = 1e-4f32;
+    let touch = 0.005f32;
+    /// How far the side rays lean from straight in.
+    const TILT: f32 = 25.0 * std::f32::consts::PI / 180.0;
     let found: Vec<Option<f32>> = (0..scaled.triangle_count())
         .into_par_iter()
         .map(|f| {
@@ -1797,9 +1862,24 @@ pub fn thin_faces(
                 n = -n;
             }
             let start = (a + b + c) / 3.0 - n * nudge;
-            let hit = bvh.raycast(start, -n, limit_mm)?;
-            // The wall opposite faces away from this one.
-            (hit.normal.dot(n) < -0.1).then_some(hit.t + nudge)
+            // The wall opposite faces away from this one. Surfaces closer
+            // than `touch` cross or touch here: the crossing check has them.
+            let across = |dir: Vec3, reach: f32| {
+                bvh.raycast(start, dir, reach)
+                    .filter(|hit| hit.normal.dot(n) < -0.1 && hit.t + nudge > touch)
+                    .map(|hit| hit.t + nudge)
+            };
+            let t = across(-n, limit_mm)?;
+            // Rays leaning out to the sides must mostly agree, so a sharp
+            // edge, where only the straight ray meets the far face soon,
+            // is not taken for a thin wall.
+            let (u, v) = n.any_orthonormal_pair();
+            let (sin, cos) = TILT.sin_cos();
+            let agree = [u, -u, v, -v]
+                .into_iter()
+                .filter(|&side| across(-n * cos + side * sin, limit_mm / cos).is_some())
+                .count();
+            (agree >= 2).then_some(t)
         })
         .collect();
     if cancel.is_some_and(CancelToken::is_cancelled) {
@@ -2161,8 +2241,19 @@ pub fn rebuild_solid(
         return Err("Stopped".into());
     }
     // Far fewer faces, all within a quarter step of the rebuilt surface.
+    // Merging leaves slivers along straight edges; those are mended, and
+    // the simpler mesh is kept only if it is still sound.
     match csg::Solid::from_mesh(&out).and_then(|s| s.simplify((step * 0.25) as f32)) {
-        Ok(solid) if !solid.is_empty() => Ok(solid.to_mesh()),
+        Ok(solid) if !solid.is_empty() => {
+            let mut simpler = solid.to_mesh();
+            simpler.drop_bad_faces();
+            drop_unused_corners(&mut simpler);
+            if check(&simpler, &Settings::default()).0.sound() {
+                Ok(simpler)
+            } else {
+                Ok(out)
+            }
+        }
         _ => Ok(out),
     }
 }
@@ -2698,6 +2789,16 @@ mod tests {
         let v = out.volume_mm3();
         assert!((v - 1875.0).abs() < 60.0, "{v}");
         assert_eq!(crossing_faces(&out, None).map(|f| f.len()), Some(0));
+        assert_eq!(report(&out).parts, 1);
+        // Nothing left for a check to find, slivers from merging included.
+        assert!(report(&out).sound(), "{:?}", report(&out));
+        // The same for whole boxes overlapping at the usual detail.
+        let whole = joined(&[
+            box_mesh([0.0, 0.0, 0.0], [20.0, 20.0, 20.0]),
+            box_mesh([10.0, 10.0, 10.0], [30.0, 30.0, 30.0]),
+        ]);
+        let out = rebuild_solid(&whole, 128, None).unwrap();
+        assert!(report(&out).sound(), "{:?}", report(&out));
         assert_eq!(report(&out).parts, 1);
     }
 

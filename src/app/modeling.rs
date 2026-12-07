@@ -9,7 +9,7 @@ use crate::scene::CutKeep;
 use glam::{Quat, Vec2};
 
 /// What a finished job does to the app, on the main thread.
-type Finish = Box<dyn FnOnce(&mut AmberApp) + Send>;
+pub(super) type Finish = Box<dyn FnOnce(&mut AmberApp) + Send>;
 
 /// A change to the models being worked out off the main thread.
 pub(super) struct ShapeJob {
@@ -89,7 +89,7 @@ impl AmberApp {
 
     /// Works something out in the background. `work` gets a token that
     /// stops the kernel early, and returns what to do with the answer.
-    fn start_shape_job(
+    pub(super) fn start_shape_job(
         &mut self,
         what: &str,
         work: impl FnOnce(&CancelToken) -> Result<Finish, String> + Send + 'static,
@@ -174,7 +174,7 @@ impl AmberApp {
     }
 
     /// Adds what happened to tips to the status line.
-    fn note_lost_tips(&mut self, gone: usize) {
+    pub(super) fn note_lost_tips(&mut self, gone: usize) {
         if gone > 0 {
             let s = if gone == 1 { "" } else { "s" };
             self.status = format!(
@@ -186,7 +186,7 @@ impl AmberApp {
 
     /// The model the Design tools work on: the selection, or the model
     /// under selected lettering.
-    fn design_target(&self) -> Option<u64> {
+    pub(super) fn design_target(&self) -> Option<u64> {
         self.doc.edit_target().map(|id| self.doc.owner(id))
     }
 
@@ -866,106 +866,7 @@ impl AmberApp {
     // -----------------------------------------------------------------------
     // Mesh
 
-    pub(super) fn mesh_ui(&mut self, ui: &mut egui::Ui) {
-        use egui_phosphor::regular as icon;
-        ui.heading(format!("{}  Mesh", icon::WRENCH));
-        let Some(id) = self.design_target() else {
-            ui.label("Click a model to tidy, simplify or smooth its mesh.");
-            return;
-        };
-        let Some(obj) = self.doc.object(id) else {
-            return;
-        };
-        let health = obj.mesh.health();
-        let triangles = obj.mesh.triangle_count();
-        let ml = obj.mesh.volume_mm3() * obj.scale.x * obj.scale.y * obj.scale.z / 1000.0;
-        ui.label(format!("{triangles} triangles · {ml:.2} ml"));
-        if health.closed() {
-            ui.label(egui::RichText::new("Closed all round: ready for every tool.").weak());
-        } else {
-            ui.colored_label(
-                egui::Color32::from_rgb(230, 150, 60),
-                format!(
-                    "{} open and {} doubled edges. Repair closes what it can.",
-                    health.open_edges, health.nonmanifold_edges
-                ),
-            );
-        }
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .button("Repair")
-                .on_hover_text("Joins loose corners, closes holes in the surface and turns every face outward.")
-                .clicked()
-            {
-                self.repair_model(id);
-            }
-            if ui.button("Turn inside out").on_hover_text("Flips every face: for a model that reads as a hole.").clicked() {
-                self.doc.flip_normals(id);
-                self.invalidate_slice();
-            }
-        });
-        ui.separator();
-        ui.strong("Simplify");
-        ui.add(
-            egui::Slider::new(&mut self.cad.simplify_mm, 0.005..=1.0).update_while_editing(false)
-                .logarithmic(true)
-                .text("stay within")
-                .suffix(" mm")
-                .max_decimals(3),
-        )
-        .on_hover_text("Every point of the surface stays this close to where it was. 0.02 mm is finer than a layer; 0.2 mm loses small detail.");
-        if ui
-            .button(format!("{}  Simplify", icon::ARROWS_IN))
-            .on_hover_text(
-                "Fewer triangles where they add nothing: a lighter file and a quicker slice.",
-            )
-            .clicked()
-        {
-            self.run_local_edit(id, MeshEdit::Simplify(self.cad.simplify_mm));
-        }
-        ui.separator();
-        ui.strong("Smooth");
-        let mut steps = self.cad.smooth_steps;
-        ui.add(
-            egui::Slider::new(&mut steps, 2..=6)
-                .update_while_editing(false)
-                .text("finer by"),
-        );
-        self.cad.smooth_steps = steps;
-        ui.add(
-            egui::Slider::new(&mut self.cad.sharp_deg, 0.0..=180.0)
-                .update_while_editing(false)
-                .text("keep edges sharper than")
-                .suffix("°")
-                .max_decimals(0),
-        );
-        if ui
-            .button(format!("{}  Smooth", icon::WAVE_SINE))
-            .on_hover_text("Rounds a faceted model into smooth curves. The surface still passes through every corner.")
-            .clicked()
-        {
-            self.run_local_edit(id, MeshEdit::Smooth(self.cad.smooth_steps, self.cad.sharp_deg));
-        }
-        ui.separator();
-        if ui
-            .button(format!("{}  Wrap in a hull", icon::CUBE_TRANSPARENT))
-            .on_hover_text("The tightest convex shape round the model: a quick solid stand-in, or a base to cut from.")
-            .clicked()
-        {
-            self.run_local_edit(id, MeshEdit::Hull);
-        }
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.label("Mirror");
-            for (axis, name) in ["X", "Y", "Z"].into_iter().enumerate() {
-                if ui.button(name).clicked() {
-                    self.apply_mirror(id, axis);
-                }
-            }
-        });
-    }
-
-    fn run_local_edit(&mut self, id: u64, edit: MeshEdit) {
+    pub(super) fn run_local_edit(&mut self, id: u64, edit: MeshEdit) {
         let Some(obj) = self.doc.object(id) else {
             return;
         };
@@ -1088,7 +989,7 @@ impl AmberApp {
 
 /// A change to one model's own mesh.
 #[derive(Clone, Copy)]
-enum MeshEdit {
+pub(super) enum MeshEdit {
     Simplify(f32),
     Smooth(u32, f32),
     Hull,

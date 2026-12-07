@@ -1,6 +1,7 @@
 //! Prepare, design and preview window.
 
 mod design;
+mod fixing;
 mod modeling;
 
 use crate::catalog;
@@ -16,7 +17,7 @@ use crate::shapes;
 use crate::slice::{self, Slice};
 use crate::supports::{PRESETS, SectionShape, SupportMode, TipSize};
 use crate::texture;
-use crate::viewport::{self, Camera, PlateFrame, PlateView, Renderer, ViewCache};
+use crate::viewport::{self, Camera, MarkFrame, PlateFrame, PlateView, Renderer, ViewCache};
 use eframe::egui;
 use glam::Vec3;
 use glow::HasContext;
@@ -391,6 +392,8 @@ pub struct AmberApp {
     measure_gen: u64,
     /// The Cut, Drill and Mesh tools, and the job they run.
     cad: modeling::Cad,
+    /// The Mesh tool's checks, their marks, and its settings.
+    fixing: fixing::MeshCheck,
     measure_drawn: u64,
     /// Round a dragged move to whole millimetres.
     snap_mm: bool,
@@ -645,6 +648,7 @@ impl AmberApp {
             measure_b: None,
             measure_gen: 0,
             cad: modeling::Cad::default(),
+            fixing: fixing::MeshCheck::default(),
             measure_drawn: 0,
             snap_mm: false,
             erase_supports: false,
@@ -1132,6 +1136,7 @@ impl AmberApp {
                 self.remember_recent(&path);
                 self.status = format!("Imported {}", path.display());
                 self.view = View::Prepare;
+                self.check_opened(id);
             }
             Err(err) => self.status = err.to_string(),
         }
@@ -1749,6 +1754,7 @@ impl eframe::App for AmberApp {
         self.poll_job(&ctx);
         self.poll_export(&ctx);
         self.poll_shape_job(&ctx);
+        self.poll_mesh_check(&ctx);
         self.handle_keys(&ctx);
         self.fit_paint_action();
         if !ctx.input(|i| i.pointer.primary_down() || i.pointer.secondary_down()) {
@@ -4196,39 +4202,6 @@ impl AmberApp {
         ui.label("Mirroring flips a scale axis. The faces are turned back the right way for you.");
     }
 
-    fn repair_model(&mut self, id: u64) {
-        let Some(h) = self.doc.repair(id) else {
-            return;
-        };
-        self.invalidate_slice();
-        let mut fixed = Vec::new();
-        if h.closed_holes > 0 {
-            let s = if h.closed_holes == 1 { "" } else { "s" };
-            fixed.push(format!("closed {} hole{s}", h.closed_holes));
-        }
-        if h.flipped > 0 {
-            fixed.push(format!("turned {} faces the right way", h.flipped));
-        }
-        if h.removed > 0 {
-            fixed.push(format!("removed {} broken or repeated faces", h.removed));
-        }
-        let head = if fixed.is_empty() {
-            "Nothing needed fixing".to_string()
-        } else {
-            let mut text = fixed.join(" and ");
-            text[..1].make_ascii_uppercase();
-            text
-        };
-        self.status = if h.closed() {
-            format!("{head}. The model is watertight. Undo puts it back as it was.")
-        } else {
-            format!(
-                "{head}. {} open and {} tangled edges are left; Amber still slices it, using the forgiving fill.",
-                h.open_edges, h.nonmanifold_edges
-            )
-        };
-    }
-
     fn apply_mirror(&mut self, id: u64, axis: usize) {
         if self.keep_original {
             if let Some(copy) = self.doc.duplicate_mesh_only(id) {
@@ -6075,6 +6048,7 @@ impl AmberApp {
             Tool::Cut if self.view == View::Design && !self.shaping() => self.cad.ghost.clone(),
             _ => Vec::new(),
         };
+        let marks = self.mesh_marks();
         let callback = egui::PaintCallback {
             rect,
             callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
@@ -6094,7 +6068,21 @@ impl AmberApp {
                 if let Some(frame) = &frame {
                     gpu.sync(gl, frame);
                 }
-                gpu.paint(gl, &camera, aspect, overhang, clip, None, ghost.as_slice());
+                // Mark lines are set in points; the renderer works in pixels.
+                let marks = marks.as_ref().map(|m| MarkFrame {
+                    line_px: m.line_px * info.pixels_per_point,
+                    ..m.clone()
+                });
+                gpu.paint(
+                    gl,
+                    &camera,
+                    aspect,
+                    overhang,
+                    clip,
+                    None,
+                    ghost.as_slice(),
+                    marks.as_ref(),
+                );
             })),
         };
         ui.painter().add(callback);

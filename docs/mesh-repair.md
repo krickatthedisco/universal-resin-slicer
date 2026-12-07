@@ -70,7 +70,10 @@ combine, hollow, texture) that needs an exact inside.
   background, with progress and Stop.
 - C6. Thin walls are found by measuring from each face straight into the
   part to the wall opposite, against a threshold the user sets (0.4 mm by
-  default), and reported with the thinnest wall found.
+  default), and reported with the thinnest wall found. Four more rays,
+  leaning 25° to each side, must mostly agree before a face counts, and
+  surfaces closer than 0.005 mm are left to the overlap check: without
+  these, folds in #3DBenchy read as walls 0.00 mm thick.
 - C7. Opening a model runs the quick part of the check; a model with
   problems gets a status message that says what is wrong and where to fix
   it. Opening also does the fixes that never change the shape: corners in
@@ -83,6 +86,13 @@ combine, hollow, texture) that needs an exact inside.
   doubled edges as coloured lines; flipped, overlapping, thin and tiny-part
   faces as coloured faces; each kind has its own colour, named in the
   panel.
+- S1a. Lines are drawn a few pixels wide whatever the driver allows for GL
+  lines, so a rim on a dense mesh is not lost among the faces.
+- S1b. Each hole is also filled with a see-through film in its colour,
+  the patch Close would add, so a hole is seen at once and so is how it
+  will close.
+- S1c. A tiny part gets a box round it no smaller than 3% of the model, so
+  a speck too small to see on screen is still found.
 - S2. Marks show through the model faintly, so problems on the far side are
   not missed.
 - S3. Marks go away when the model changes, and the check reruns.
@@ -127,7 +137,9 @@ combine, hollow, texture) that needs an exact inside.
   builds a new closed surface through it, then simplifies it within a
   fraction of the grid step. It fixes anything (overlaps, holes, tangles)
   at the cost of re-meshing; the detail is the user's choice and the panel
-  says how fine that is in millimetres.
+  says how fine that is in millimetres. The simplified result has its
+  slivers mended and is kept only if it checks sound; otherwise the
+  unsimplified surface is kept.
 - F9. Turn inside out flips every face, for a model that is wrong as a
   whole.
 - F10. Every fix is one undo step, says what it changed in the status line
@@ -170,7 +182,7 @@ combine, hollow, texture) that needs an exact inside.
 | A cube inside a cube wound the same way: one hidden part, removed. | F1 |
 | Two overlapping cubes: overlaps found; joined, one closed part with the union's volume. | C5, F7 |
 | A plate 0.2 mm thick is thin, a 5 mm cube is not. | C6 |
-| Rebuild as one solid turns two overlapping open boxes into one closed part of about the right volume. | F8 |
+| Rebuild as one solid turns two overlapping open boxes into one closed part of about the right volume, and its result checks sound. | F8 |
 | A clean model goes through Fix all unchanged. | F10 |
 | A cube closed by a face with no area is mended and stays closed. | F2a |
 | Every built-in primitive checks sound. | C1 |

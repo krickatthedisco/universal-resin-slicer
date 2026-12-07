@@ -120,6 +120,64 @@ pub struct ObjectFrame {
     pub overlay: Option<(u64, Arc<Vec<f32>>)>,
 }
 
+/// Problems the mesh check found on one model, drawn over it in its own
+/// frame: coloured faces, and lines along edges and round corners. They
+/// show faintly through the model too, so the far side is not missed.
+#[derive(Clone)]
+pub struct MarkFrame {
+    /// Changes whenever the marks do; the upload is kept until then.
+    pub key: u64,
+    pub model: Mat4,
+    /// Faces, as three corners of position, normal and colour each.
+    pub tris: Arc<Vec<f32>>,
+    /// Lines, as two ends of position and colour each.
+    pub lines: Arc<Vec<f32>>,
+    /// How wide the lines are drawn, in screen pixels.
+    pub line_px: f32,
+}
+
+/// One marked face, for [`MarkFrame::tris`].
+pub fn push_mark_face(buf: &mut Vec<f32>, corners: [Vec3; 3], color: [f32; 3]) {
+    let n = (corners[1] - corners[0])
+        .cross(corners[2] - corners[0])
+        .normalize_or_zero()
+        .to_array();
+    for p in corners {
+        push_vert(buf, p.to_array(), n, color);
+    }
+}
+
+/// Floats per corner of a wide line: both ends, which end and side, colour.
+const WIDE_FLOATS: i32 = 11;
+
+/// Turns lines (two ends of position and colour) into the corners of
+/// strips for [`WIDE_LINE_VERT`], six to a line.
+fn wide_lines(lines: &[f32]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(lines.len() / 12 * 6 * WIDE_FLOATS as usize);
+    for line in lines.chunks_exact(12) {
+        let (from, to, color) = (&line[0..3], &line[6..9], &line[3..6]);
+        for (end, side) in [
+            (0.0, -1.0),
+            (0.0, 1.0),
+            (1.0, 1.0),
+            (0.0, -1.0),
+            (1.0, 1.0),
+            (1.0, -1.0),
+        ] {
+            out.extend_from_slice(from);
+            out.extend_from_slice(to);
+            out.extend_from_slice(&[end, side]);
+            out.extend_from_slice(color);
+        }
+    }
+    out
+}
+
+/// One marked line, for [`MarkFrame::lines`].
+pub fn push_mark_line(buf: &mut Vec<f32>, a: Vec3, b: Vec3, color: [f32; 3]) {
+    push_line(buf, a.to_array(), b.to_array(), color);
+}
+
 /// A model's supports in plate coordinates from when they were routed.
 /// `model` moves them along while the model is dragged.
 #[derive(Clone)]
@@ -938,10 +996,45 @@ const LINE_VERT: &str = r#"
 layout(location = 0) in vec3 a_pos;
 layout(location = 1) in vec3 a_col;
 uniform mat4 u_mvp;
+uniform float u_depth_bias;
 out vec3 v_col;
 void main() {
     v_col = a_col;
     gl_Position = u_mvp * vec4(a_pos, 1.0);
+    gl_Position.z -= u_depth_bias * gl_Position.w;
+}
+"#;
+
+/// Lines drawn as strips a set number of pixels wide: GL lines are one
+/// pixel on most drivers. Each segment is two triangles; every corner
+/// knows both ends, which end it sits at, and which side.
+const WIDE_LINE_VERT: &str = r#"
+layout(location = 0) in vec3 a_from;
+layout(location = 1) in vec3 a_to;
+layout(location = 2) in vec2 a_end;
+layout(location = 3) in vec3 a_col;
+uniform mat4 u_mvp;
+uniform float u_depth_bias;
+uniform vec2 u_px;
+uniform float u_width;
+out vec3 v_col;
+void main() {
+    v_col = a_col;
+    vec4 from = u_mvp * vec4(a_from, 1.0);
+    vec4 to = u_mvp * vec4(a_to, 1.0);
+    from.w = max(from.w, 1e-5);
+    to.w = max(to.w, 1e-5);
+    vec2 dir = to.xy / to.w * u_px - from.xy / from.w * u_px;
+    float len = length(dir);
+    dir = len > 1e-6 ? dir / len : vec2(1.0, 0.0);
+    vec2 across = vec2(-dir.y, dir.x);
+    bool at_to = a_end.x > 0.5;
+    vec4 p = at_to ? to : from;
+    // Half the width to each side, and past each end so corners close.
+    vec2 shift = (across * a_end.y + dir * (at_to ? 1.0 : -1.0)) * u_width / u_px;
+    p.xy += shift * p.w;
+    p.z -= u_depth_bias * p.w;
+    gl_Position = p;
 }
 "#;
 
@@ -1045,6 +1138,12 @@ pub struct Renderer {
     sheet_program: glow::Program,
     locs: SolidLocs,
     line_mvp: Option<glow::UniformLocation>,
+    line_bias: Option<glow::UniformLocation>,
+    wide_program: glow::Program,
+    wide_mvp: Option<glow::UniformLocation>,
+    wide_bias: Option<glow::UniformLocation>,
+    wide_px: Option<glow::UniformLocation>,
+    wide_width: Option<glow::UniformLocation>,
     sheet_mvp: Option<glow::UniformLocation>,
     world: MeshGpu,
     bed: MeshGpu,
@@ -1060,6 +1159,12 @@ pub struct Renderer {
     sheet_tex: glow::Texture,
     sheet_key: u64,
     ghost: MeshGpu,
+    /// The mesh check's marks: faces, their lines, and the key uploaded.
+    marks: MeshGpu,
+    mark_vao: glow::VertexArray,
+    mark_vbo: glow::Buffer,
+    mark_verts: i32,
+    marks_key: u64,
     /// One huge quad on Z = 0. A cut draws it where the stencil says the
     /// model was sliced, so the face is a single polygon instead of strips.
     cap_quad: MeshGpu,
@@ -1070,6 +1175,7 @@ impl Renderer {
         unsafe {
             let program = link(gl, VERT, FRAG)?;
             let line_program = link(gl, LINE_VERT, LINE_FRAG)?;
+            let wide_program = link(gl, WIDE_LINE_VERT, LINE_FRAG)?;
             let sheet_program = link(gl, SHEET_VERT, SHEET_FRAG)?;
             let locs = SolidLocs {
                 mvp: gl.get_uniform_location(program, "u_mvp"),
@@ -1089,6 +1195,13 @@ impl Renderer {
                 depth_bias: gl.get_uniform_location(program, "u_depth_bias"),
             };
             let line_mvp = gl.get_uniform_location(line_program, "u_mvp");
+            let line_bias = gl.get_uniform_location(line_program, "u_depth_bias");
+            let wide_mvp = gl.get_uniform_location(wide_program, "u_mvp");
+            let wide_bias = gl.get_uniform_location(wide_program, "u_depth_bias");
+            let wide_px = gl.get_uniform_location(wide_program, "u_px");
+            let wide_width = gl.get_uniform_location(wide_program, "u_width");
+            let mark_vao = gl.create_vertex_array().map_err(|e| e.to_string())?;
+            let mark_vbo = gl.create_buffer().map_err(|e| e.to_string())?;
             let sheet_mvp = gl.get_uniform_location(sheet_program, "u_mvp");
             let line_vao = gl.create_vertex_array().map_err(|e| e.to_string())?;
             let line_vbo = gl.create_buffer().map_err(|e| e.to_string())?;
@@ -1105,6 +1218,12 @@ impl Renderer {
                 sheet_program,
                 locs,
                 line_mvp,
+                line_bias,
+                wide_program,
+                wide_mvp,
+                wide_bias,
+                wide_px,
+                wide_width,
                 sheet_mvp,
                 world: MeshGpu {
                     batches: Vec::new(),
@@ -1126,6 +1245,13 @@ impl Renderer {
                 ghost: MeshGpu {
                     batches: Vec::new(),
                 },
+                marks: MeshGpu {
+                    batches: Vec::new(),
+                },
+                mark_vao,
+                mark_vbo,
+                mark_verts: 0,
+                marks_key: 0,
                 cap_quad,
             })
         }
@@ -1242,7 +1368,9 @@ impl Renderer {
         clip: Option<(f32, f32)>,
         sheet: Option<&LayerSheet>,
         ghost: &[f32],
+        marks: Option<&MarkFrame>,
     ) {
+        self.sync_marks(gl, marks);
         unsafe {
             let vp = camera.view_proj(aspect);
             let eye = camera.eye();
@@ -1333,6 +1461,30 @@ impl Renderer {
                 gl.disable(glow::BLEND);
                 gl.uniform_1_f32(self.locs.depth_bias.as_ref(), 0.0);
             }
+            if let Some(marks) = marks
+                && !self.marks.batches.is_empty()
+            {
+                // On the surface, then faintly through whatever is in front.
+                gl.uniform_1_f32(self.locs.depth_bias.as_ref(), 2.4e-5);
+                gl.enable(glow::BLEND);
+                gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+                gl.depth_mask(false);
+                self.draw_solid(
+                    gl,
+                    &self.marks.batches,
+                    marks.model,
+                    [1.0; 3],
+                    0.0,
+                    0.85,
+                    vp,
+                );
+                gl.depth_func(glow::GREATER);
+                self.draw_solid(gl, &self.marks.batches, marks.model, [1.0; 3], 0.0, 0.3, vp);
+                gl.depth_func(glow::LEQUAL);
+                gl.depth_mask(true);
+                gl.disable(glow::BLEND);
+                gl.uniform_1_f32(self.locs.depth_bias.as_ref(), 0.0);
+            }
             let mut any_negative = false;
             for obj in &self.objects {
                 if obj.negative {
@@ -1415,8 +1567,37 @@ impl Renderer {
 
             gl.use_program(Some(self.line_program));
             gl.uniform_matrix_4_f32_slice(self.line_mvp.as_ref(), false, vp.as_ref());
+            gl.uniform_1_f32(self.line_bias.as_ref(), 0.0);
             gl.bind_vertex_array(Some(self.line_vao));
             gl.draw_arrays(glow::LINES, 0, self.line_verts);
+            if let Some(marks) = marks
+                && self.mark_verts > 0
+            {
+                let mut view = [0i32; 4];
+                gl.get_parameter_i32_slice(glow::VIEWPORT, &mut view);
+                let mvp = vp * marks.model;
+                gl.use_program(Some(self.wide_program));
+                gl.uniform_matrix_4_f32_slice(self.wide_mvp.as_ref(), false, mvp.as_ref());
+                gl.uniform_1_f32(self.wide_bias.as_ref(), 4e-5);
+                gl.uniform_2_f32(
+                    self.wide_px.as_ref(),
+                    view[2].max(1) as f32,
+                    view[3].max(1) as f32,
+                );
+                gl.uniform_1_f32(self.wide_width.as_ref(), marks.line_px.max(1.0));
+                gl.bind_vertex_array(Some(self.mark_vao));
+                gl.draw_arrays(glow::TRIANGLES, 0, self.mark_verts);
+                // Lines behind the model show through at a third.
+                gl.enable(glow::BLEND);
+                gl.blend_color(0.0, 0.0, 0.0, 0.35);
+                gl.blend_func(glow::CONSTANT_ALPHA, glow::ONE_MINUS_CONSTANT_ALPHA);
+                gl.depth_mask(false);
+                gl.depth_func(glow::GREATER);
+                gl.draw_arrays(glow::TRIANGLES, 0, self.mark_verts);
+                gl.depth_func(glow::LEQUAL);
+                gl.depth_mask(true);
+                gl.disable(glow::BLEND);
+            }
             gl.bind_vertex_array(None);
             gl.disable(glow::DEPTH_TEST);
             gl.disable(glow::STENCIL_TEST);
@@ -1602,6 +1783,36 @@ impl Renderer {
         }
     }
 
+    /// Uploads the marks when they change, and lets them go when gone.
+    fn sync_marks(&mut self, gl: &glow::Context, marks: Option<&MarkFrame>) {
+        match marks {
+            Some(marks) if marks.key != self.marks_key => {
+                upload_mesh(gl, &mut self.marks.batches, &marks.tris);
+                let strips = wide_lines(&marks.lines);
+                unsafe {
+                    upload_attrib(
+                        gl,
+                        self.mark_vao,
+                        self.mark_vbo,
+                        &strips,
+                        WIDE_FLOATS,
+                        &[(0, 3, 0), (1, 3, 3), (2, 2, 6), (3, 3, 8)],
+                    );
+                }
+                self.mark_verts = (strips.len() / WIDE_FLOATS as usize) as i32;
+                self.marks_key = marks.key;
+            }
+            Some(_) => {}
+            None if self.marks_key != 0 => {
+                drop_batches(gl, &self.marks.batches);
+                self.marks.batches.clear();
+                self.mark_verts = 0;
+                self.marks_key = 0;
+            }
+            None => {}
+        }
+    }
+
     fn draw_solid(
         &self,
         gl: &glow::Context,
@@ -1632,10 +1843,14 @@ impl Renderer {
         unsafe {
             gl.delete_program(self.program);
             gl.delete_program(self.line_program);
+            gl.delete_program(self.wide_program);
             gl.delete_program(self.sheet_program);
             gl.delete_texture(self.sheet_tex);
             gl.delete_vertex_array(self.sheet_vao);
             gl.delete_buffer(self.sheet_vbo);
+            gl.delete_vertex_array(self.mark_vao);
+            gl.delete_buffer(self.mark_vbo);
+            drop_batches(gl, &self.marks.batches);
             drop_batches(gl, &self.world.batches);
             drop_batches(gl, &self.bed.batches);
             for obj in &self.objects {

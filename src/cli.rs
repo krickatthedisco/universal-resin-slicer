@@ -520,7 +520,8 @@ pub fn list_resins(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn grouped(n: usize) -> String {
+/// A count with thousands marks: 225,154.
+pub(crate) fn grouped(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, c) in digits.chars().enumerate() {
