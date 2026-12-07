@@ -35,6 +35,7 @@ pub mod qdt;
 pub mod resins;
 pub mod scene;
 pub mod shapes;
+pub mod solids;
 pub mod sl1;
 pub mod slice;
 pub mod supports;

@@ -506,6 +506,28 @@ impl Document {
         id
     }
 
+    /// Adds a solid at `at` on the plate. Joined to a host, it becomes
+    /// another part of the host's object: one that adds resin, or a
+    /// negative that cuts the other parts.
+    pub fn add_solid(&mut self, name: String, mesh: Mesh, at: Vec3, join: Option<(u64, VolumeKind)>) -> u64 {
+        let id = self.spawn_object(name, mesh);
+        let assembly = join.and_then(|(host, _)| self.object(host)).map(|host| host.assembly_id());
+        if let Some(obj) = self.object_mut(id) {
+            obj.position = at;
+            if let (Some(assembly), Some((_, kind))) = (assembly, join) {
+                obj.assembly = assembly;
+                obj.kind = kind;
+            }
+        }
+        self.push_undo(Undo::Added {
+            id,
+            drains: Vec::new(),
+        });
+        self.selection = Selection::Object(id);
+        self.touch();
+        id
+    }
+
     /// Place a model without an undo step or a selection change.
     fn spawn_object(&mut self, name: String, mesh: Mesh) -> u64 {
         let id = self.alloc();
@@ -1632,9 +1654,12 @@ impl Document {
         self.touch_xform();
     }
 
+    /// Whether a printed part reaches past the plate or above the build
+    /// height. A cut-out only takes material away, so it may poke out.
     pub fn outside_plate(&self, plate: Vec3) -> bool {
         self.objects.iter().any(|obj| {
-            Self::display_bounds(obj).is_some_and(|(min, max)| {
+            obj.kind != VolumeKind::Negative
+                && Self::display_bounds(obj).is_some_and(|(min, max)| {
                 min.x < -0.05
                     || min.y < -0.05
                     || max.x > plate.x + 0.05
@@ -4441,7 +4466,7 @@ mod tests {
             pattern: texture::Pattern::Ribs,
             depth_mm: 0.8,
             size_mm: 2.0,
-            sunken: false,
+            ..Texture::default()
         };
         doc.remember_paint(id);
         assert!(doc.set_texture(id, texture));

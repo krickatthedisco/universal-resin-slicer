@@ -81,7 +81,16 @@ pub fn write_plate(path: &Path, plate: &PlateData) -> Result<()> {
     let mut zip = ZipWriter::new(file);
     let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     let mut objects = Vec::new();
+    // Pictures used as textures travel with the plate.
+    let mut pictures = std::collections::BTreeSet::new();
     for obj in &plate.objects {
+        if let crate::texture::Pattern::Custom(id) = obj.texture.pattern
+            && pictures.insert(id)
+            && let Some(map) = crate::texture::picture(id)
+        {
+            zip.start_file(format!("textures/{id:016x}.png"), SimpleFileOptions::default().compression_method(CompressionMethod::Stored))?;
+            zip.write_all(&map.to_png())?;
+        }
         let name = format!("meshes/{}.amsh", obj.id);
         zip.start_file(&name, opts)?;
         zip.write_all(&encode_mesh(&obj.mesh))?;
@@ -147,6 +156,23 @@ pub fn read_plate(path: &Path) -> Result<PlateData> {
             "This plate was written by a newer Amber (version {}). This copy reads version {VERSION}.",
             json.version
         ));
+    }
+    // Pictures the textures use. One that cannot be read leaves its texture
+    // flat rather than failing the plate.
+    let names: Vec<String> = zip
+        .file_names()
+        .filter_map(Result::ok)
+        .filter(|n| n.starts_with("textures/") && n.ends_with(".png"))
+        .map(|n| n.into_owned())
+        .collect();
+    for name in names {
+        let mut raw = Vec::new();
+        if let Ok(mut entry) = zip.by_name(&name)
+            && entry.read_to_end(&mut raw).is_ok()
+            && let Ok(map) = crate::texture::Heightmap::from_png(&raw)
+        {
+            crate::texture::add_picture(map);
+        }
     }
     let mut objects = Vec::with_capacity(json.objects.len());
     for saved in json.objects {
@@ -311,6 +337,53 @@ mod tests {
         assert_ne!(fresh, id);
         assert_ne!(fresh, support.id);
         assert_ne!(fresh, drain.id);
+    }
+
+    #[test]
+    fn a_picture_texture_travels_with_the_plate() {
+        use crate::texture::{Heightmap, Pattern, Texture};
+        let mut doc = Document::new();
+        let id = doc.add_mesh("knob".into(), box_mesh([0.0, 0.0, 0.0], [20.0, 20.0, 10.0]));
+        assert!(doc.paint_all(id, crate::paint::TEXTURE, crate::paint::TEXTURE));
+        // A small picture of stripes, as someone would add it.
+        let mut png = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png, 16, 16);
+            encoder.set_color(png::ColorType::Grayscale);
+            let mut writer = encoder.write_header().unwrap();
+            let data: Vec<u8> = (0..256).map(|i| if (i % 16) < 8 { 30 } else { 220 }).collect();
+            writer.write_image_data(&data).unwrap();
+        }
+        let map = Heightmap::from_picture(&png, "stripes.png").unwrap();
+        let picture = crate::texture::add_picture(map);
+        let texture = Texture {
+            pattern: Pattern::Custom(picture),
+            depth_mm: 0.5,
+            size_mm: 3.0,
+            ..Texture::default()
+        };
+        assert!(doc.set_texture(id, texture));
+        let path = std::env::temp_dir().join(format!("amber-picture-{}.amber", std::process::id()));
+        let data = PlateData {
+            machine_id: "anycubic-photon-m3-max".into(),
+            rotate_180: false,
+            mirror_x: false,
+            mirror_y: false,
+            settings: PrintSettings::default(),
+            objects: doc.objects.clone(),
+            supports: Vec::new(),
+            drains: Vec::new(),
+        };
+        write_plate(&path, &data).unwrap();
+        // Opened on another computer: the picture is not in its library.
+        crate::texture::forget_picture(picture);
+        assert!(crate::texture::picture(picture).is_none());
+        let back = read_plate(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(back.objects[0].texture, texture);
+        let found = crate::texture::picture(picture).expect("the picture came back");
+        assert_eq!(found.name, "stripes");
+        assert!(back.objects[0].paint.is_some());
     }
 
     #[test]

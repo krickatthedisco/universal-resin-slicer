@@ -576,7 +576,8 @@ fn model_span(doc: &Document, hidden: &HashSet<u64>) -> Option<(f32, f32)> {
     let mut hi = f32::MIN;
     let mut any = false;
     for obj in &doc.objects {
-        if hidden.contains(&obj.id) {
+        // Cut-outs only take material away: the span is the printed parts.
+        if hidden.contains(&obj.id) || obj.kind == crate::scene::VolumeKind::Negative {
             continue;
         }
         if let Some((min, max)) = Document::display_bounds(obj) {

@@ -1,4 +1,6 @@
-//! Prepare and preview window.
+//! Prepare, design and preview window.
+
+mod design;
 
 use crate::catalog;
 use crate::formats;
@@ -36,10 +38,15 @@ enum Tool {
     Measure,
     Text,
     Svg,
+    /// Paints where supports must go or stay off.
     Paint,
+    /// Paints a texture into the surface (Design).
+    Texture,
+    /// Adds boxes, cylinders and other solids (Design).
+    Shapes,
 }
 
-/// What the Paint tool paints.
+/// What a stroke paints: support marks (Paint) or texture (Texture).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PaintKind {
     Supports,
@@ -59,7 +66,20 @@ enum PaintAction {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
     Prepare,
+    /// Tools that change the models themselves.
+    Design,
     Preview,
+}
+
+/// What a new shape does to the selected model.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShapeUse {
+    /// A model of its own.
+    Model,
+    /// Joined to the selected model as another part.
+    Add,
+    /// Cut out of the selected model.
+    Cut,
 }
 
 /// A print file being written on its own thread.
@@ -409,7 +429,6 @@ pub struct AmberApp {
     art_template: Option<Label>,
     /// The next drawing is sunken (engraved) rather than raised.
     art_engrave: bool,
-    paint_kind: PaintKind,
     paint_action: PaintAction,
     /// Smart fill instead of the round brush.
     paint_fill: bool,
@@ -427,13 +446,31 @@ pub struct AmberApp {
     paint_pointer: Option<egui::Pos2>,
     /// This texture slider drag already has its undo step.
     paint_armed: bool,
+    /// The shelf the texture gallery shows.
+    texture_shelf: texture::Category,
+    /// The texture picked with no model selected: the next model painted takes it.
+    texture_template: texture::Texture,
+    /// Texture previews drawn so far, by pattern and dark theme.
+    swatches: std::collections::HashMap<(texture::Pattern, bool), egui::TextureHandle>,
+    /// The shape the Shapes tool adds next, and what it does.
+    shape: crate::solids::Shape,
+    shape_use: ShapeUse,
 }
 
 impl AmberApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        if let Some(dir) = design::picture_dir() {
+            texture::load_pictures(&dir);
+        }
         let mut fonts = egui::FontDefinitions::default();
         egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
         cc.egui_ctx.set_fonts(fonts);
+        // For working on the panels: marks any widget that pushes its
+        // panel wider than it was given. egui has this in debug builds only.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("AMBER_DEBUG_LAYOUT").is_some() {
+            cc.egui_ctx.all_styles_mut(|s| s.debug.show_expand_width = true);
+        }
         let mut machine = Machine::photon_m3_max();
         let mut settings = PrintSettings::default();
         let mut preset = 1usize;
@@ -621,7 +658,6 @@ impl AmberApp {
             font_filter: String::new(),
             art_template: None,
             art_engrave: false,
-            paint_kind: PaintKind::Supports,
             paint_action: PaintAction::Enforce,
             paint_fill: false,
             paint_radius: 2.0,
@@ -631,6 +667,11 @@ impl AmberApp {
             paint_filled: HashSet::new(),
             paint_pointer: None,
             paint_armed: false,
+            texture_shelf: texture::Category::Grip,
+            texture_template: texture::Texture::default(),
+            swatches: std::collections::HashMap::new(),
+            shape: crate::solids::Shape::default(),
+            shape_use: ShapeUse::Model,
         }
     }
 
@@ -1058,7 +1099,7 @@ impl AmberApp {
             if let Some(art) = self.load_svg(&path, keep.as_ref()) {
                 self.set_art_template(art);
                 self.tool = Tool::Svg;
-                self.view = View::Prepare;
+                self.view = View::Design;
             }
             return;
         }
@@ -1410,7 +1451,7 @@ impl AmberApp {
             self.doc.duplicate(id);
             self.invalidate_slice();
         }
-        if self.view == View::Prepare {
+        if self.view != View::Preview {
             let step = if ctx.input(|i| i.modifiers.shift) {
                 0.1
             } else {
@@ -1487,7 +1528,7 @@ impl AmberApp {
         if self.view == View::Prepare && self.tool == Tool::Support {
             self.support_keys(ctx);
         }
-        if self.view == View::Prepare && self.tool == Tool::Paint {
+        if self.view != View::Preview && matches!(self.tool, Tool::Paint | Tool::Texture) {
             let (smaller, bigger) = ctx.input(|i| {
                 (
                     i.key_pressed(egui::Key::OpenBracket),
@@ -1674,6 +1715,7 @@ impl eframe::App for AmberApp {
         self.poll_job(&ctx);
         self.poll_export(&ctx);
         self.handle_keys(&ctx);
+        self.fit_paint_action();
         if !ctx.input(|i| i.pointer.primary_down() || i.pointer.secondary_down()) {
             self.gesture = false;
             self.stroke_saved = false;
@@ -1701,11 +1743,8 @@ impl eframe::App for AmberApp {
             self.cuts_fit_gen = self.doc.changed;
         }
         let shown = match self.tool {
-            Tool::Paint => match self.paint_kind {
-                PaintKind::Supports => paint::SUPPORTS,
-                PaintKind::Texture => paint::TEXTURE,
-            },
-            Tool::Support => paint::SUPPORTS,
+            Tool::Paint | Tool::Support => paint::SUPPORTS,
+            Tool::Texture => paint::TEXTURE,
             _ => 0,
         };
         if shown != self.plate_view.paint_shown {
@@ -2001,17 +2040,27 @@ impl AmberApp {
             if ui.selectable_label(self.workshop, "Workshop").clicked() {
                 self.workshop = true;
             }
-            if ui
-                .selectable_label(self.view == View::Prepare, "Prepare")
-                .clicked()
-            {
-                self.view = View::Prepare;
-            }
-            if ui
-                .selectable_label(self.view == View::Preview, "Preview")
-                .clicked()
-            {
-                self.view = View::Preview;
+            ui.separator();
+            for (view, label, tip) in [
+                (
+                    View::Design,
+                    "Design",
+                    "Change the models themselves: shapes, text, drawings, textures, cuts and booleans.",
+                ),
+                (
+                    View::Prepare,
+                    "Prepare",
+                    "Lay the models out on the plate and support them.",
+                ),
+                (View::Preview, "Preview", "Step through the sliced layers."),
+            ] {
+                if ui
+                    .selectable_label(self.view == view, label)
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    self.set_view(view);
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let slicing = self.job.is_some();
@@ -2035,83 +2084,123 @@ impl AmberApp {
         });
     }
 
+    /// The tools on the left for a view.
+    fn rail(view: View) -> Vec<(Tool, &'static str, &'static str, &'static str)> {
+        use egui_phosphor::regular as icon;
+        let select = (
+            Tool::Select,
+            icon::CURSOR,
+            "Select",
+            "Click a model. Left-drag moves it in X and Y. Right-drag orbits, including under the bed. A right-click opens the model menu. Shift-drag or middle-drag pans.",
+        );
+        let moving = (
+            Tool::Move,
+            icon::ARROWS_OUT_CARDINAL,
+            "Move",
+            "Drag a model on the plate. Hold Shift to lift it.",
+        );
+        let rotate = (
+            Tool::Rotate,
+            icon::ARROW_CLOCKWISE,
+            "Rotate",
+            "Drag to turn the selected model.",
+        );
+        let scale = (
+            Tool::Scale,
+            icon::CORNERS_OUT,
+            "Scale",
+            "Drag to scale the selected model.",
+        );
+        let measure = (
+            Tool::Measure,
+            icon::RULER,
+            "Measure",
+            "Click two points. Amber shows the distance in millimetres.",
+        );
+        match view {
+            View::Design => vec![
+                select,
+                moving,
+                rotate,
+                scale,
+                (
+                    Tool::Shapes,
+                    icon::SHAPES,
+                    "Shapes",
+                    "Add a box, cylinder, sphere and more, as a model of its own, joined to a model, or cut out of it.",
+                ),
+                (
+                    Tool::Text,
+                    icon::TEXT_T,
+                    "Text",
+                    "Click a model to put raised or sunken lettering on it. Click text to edit it, drag it to slide it over the model.",
+                ),
+                (
+                    Tool::Svg,
+                    icon::FILE_SVG,
+                    "SVG",
+                    "Raise or sink an SVG drawing on a model: a logo, a symbol, a signature. Open a drawing, then click a model.",
+                ),
+                (
+                    Tool::Texture,
+                    icon::PAINT_ROLLER,
+                    "Texture",
+                    "Pick a texture from the library, or add your own picture, and paint it onto a model.",
+                ),
+                measure,
+            ],
+            _ => vec![
+                select,
+                moving,
+                rotate,
+                scale,
+                (
+                    Tool::Mirror,
+                    icon::FLIP_HORIZONTAL,
+                    "Mirror",
+                    "Mirror the selected model. Turn on Keep original to leave a copy.",
+                ),
+                (
+                    Tool::Hollow,
+                    icon::CUBE_TRANSPARENT,
+                    "Hollow",
+                    "Hollow the selected model. The inside stays empty so resin can drain.",
+                ),
+                (
+                    Tool::Drain,
+                    icon::DROP,
+                    "Hole",
+                    "Click the outside of a hollow to punch a drain.",
+                ),
+                (
+                    Tool::Support,
+                    icon::TREE_STRUCTURE,
+                    "Support",
+                    "Generate supports, or click an underside to place a tip. Drag a tip to slide it, right-click it to remove it. 1 2 3 pick the tip size, E is the eraser. Orbit under the bed and the plate turns clear.",
+                ),
+                (
+                    Tool::Paint,
+                    icon::PAINT_BRUSH,
+                    "Paint",
+                    "Paint where supports must go or must stay off. Drag on a model to paint, Shift-drag to erase.",
+                ),
+                measure,
+            ],
+        }
+    }
+
+    /// Opens a view, keeping the tool if that view has it.
+    fn set_view(&mut self, view: View) {
+        self.view = view;
+        if view != View::Preview && !Self::rail(view).iter().any(|t| t.0 == self.tool) {
+            self.tool = Tool::Select;
+        }
+    }
+
     fn tool_rail(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().button_padding = egui::vec2(4.0, 8.0);
-        use egui_phosphor::regular as icon;
-        for (tool, glyph, label, tip) in [
-            (
-                Tool::Select,
-                icon::CURSOR,
-                "Select",
-                "Click a model. Left-drag moves it in X and Y. Right-drag orbits, including under the bed. A right-click opens the model menu. Shift-drag or middle-drag pans.",
-            ),
-            (
-                Tool::Move,
-                icon::ARROWS_OUT_CARDINAL,
-                "Move",
-                "Drag a model on the plate. Hold Shift to lift it.",
-            ),
-            (
-                Tool::Rotate,
-                icon::ARROW_CLOCKWISE,
-                "Rotate",
-                "Drag to turn the selected model.",
-            ),
-            (
-                Tool::Scale,
-                icon::CORNERS_OUT,
-                "Scale",
-                "Drag to scale the selected model.",
-            ),
-            (
-                Tool::Mirror,
-                icon::FLIP_HORIZONTAL,
-                "Mirror",
-                "Mirror the selected model. Turn on Keep original to leave a copy.",
-            ),
-            (
-                Tool::Hollow,
-                icon::CUBE_TRANSPARENT,
-                "Hollow",
-                "Hollow the selected model. The inside stays empty so resin can drain.",
-            ),
-            (
-                Tool::Drain,
-                icon::DROP,
-                "Hole",
-                "Click the outside of a hollow to punch a drain.",
-            ),
-            (
-                Tool::Support,
-                icon::TREE_STRUCTURE,
-                "Support",
-                "Generate supports, or click an underside to place a tip. Drag a tip to slide it, right-click it to remove it. 1 2 3 pick the tip size, E is the eraser. Orbit under the bed and the plate turns clear.",
-            ),
-            (
-                Tool::Measure,
-                icon::RULER,
-                "Measure",
-                "Click two points. Amber shows the distance in millimetres.",
-            ),
-            (
-                Tool::Text,
-                icon::TEXT_T,
-                "Text",
-                "Click a model to put raised or sunken lettering on it. Click text to edit it, drag it to slide it over the model.",
-            ),
-            (
-                Tool::Svg,
-                icon::FILE_SVG,
-                "SVG",
-                "Raise or sink an SVG drawing on a model: a logo, a symbol, a signature. Open a drawing, then click a model.",
-            ),
-            (
-                Tool::Paint,
-                icon::PAINT_BRUSH,
-                "Paint",
-                "Paint where supports must go or must stay off, or where a texture is pressed into the surface. Drag on a model to paint, Shift-drag to erase.",
-            ),
-        ] {
+        let view = if self.view == View::Preview { View::Prepare } else { self.view };
+        for (tool, glyph, label, tip) in Self::rail(view) {
             let on = self.tool == tool;
             let text = egui::RichText::new(format!("{glyph}  {label}"));
             let button = egui::Button::new(text)
@@ -2124,6 +2213,9 @@ impl AmberApp {
             });
             if response.on_hover_text(tip).clicked() {
                 self.tool = tool;
+                if self.view == View::Preview {
+                    self.view = view;
+                }
             }
         }
     }
@@ -3178,7 +3270,7 @@ impl AmberApp {
         let mut hi = f32::MIN;
         let mut any = false;
         for obj in &self.doc.objects {
-            if self.hidden_models.contains(&obj.id) {
+            if self.hidden_models.contains(&obj.id) || obj.kind == VolumeKind::Negative {
                 continue;
             }
             if let Some((min, max)) = Document::display_bounds(obj) {
@@ -3367,6 +3459,7 @@ impl AmberApp {
             // Text and drawings are edited with their own tools.
             if let Some(label) = self.doc.object(id).and_then(|o| o.label.as_deref()) {
                 self.tool = if label.art.is_some() { Tool::Svg } else { Tool::Text };
+                self.view = View::Design;
             }
         }
         let picked_n = self.picked_ids().len();
@@ -3427,6 +3520,7 @@ impl AmberApp {
     fn punch_hole(&mut self, id: u64) {
         let kept = self.doc.punch_bottom_drain(id);
         self.tool = Tool::Drain;
+        self.view = View::Prepare;
         self.invalidate_slice();
         self.status = if kept {
             "Punched a hole and set the plug beside the model. Print that piece and glue it back in.".into()
@@ -3454,6 +3548,18 @@ impl AmberApp {
 
     fn props_panel(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
+            if self.view == View::Design {
+                if self.tool == Tool::Select {
+                    self.design_intro(ui);
+                    ui.separator();
+                }
+                self.tool_panel(ui);
+                ui.separator();
+                egui::CollapsingHeader::new("Models")
+                    .default_open(self.workshop)
+                    .show(ui, |ui| self.model_list(ui));
+                return;
+            }
             if !self.workshop {
                 if self.tool == Tool::Select {
                     self.simple_panel(ui);
@@ -3514,6 +3620,8 @@ impl AmberApp {
             Tool::Text => self.text_ui(ui),
             Tool::Svg => self.svg_ui(ui),
             Tool::Paint => self.paint_ui(ui),
+            Tool::Texture => self.texture_ui(ui),
+            Tool::Shapes => self.shapes_ui(ui),
         }
     }
 
@@ -4216,31 +4324,25 @@ impl AmberApp {
     /// selected model's texture.
     fn paint_ui(&mut self, ui: &mut egui::Ui) {
         use egui_phosphor::regular as icon;
-        ui.heading(format!("{}  Paint", icon::PAINT_BRUSH));
-        ui.horizontal(|ui| {
-            for (kind, label, tip) in [
-                (
-                    PaintKind::Supports,
-                    "Supports",
-                    "Paint where automatic supports must go, or must stay off.",
-                ),
-                (
-                    PaintKind::Texture,
-                    "Texture",
-                    "Paint where a texture is pressed into the surface: knurling, ribs, bumps, a woven or fuzzy finish.",
-                ),
-            ] {
-                if ui
-                    .selectable_label(self.paint_kind == kind, label)
-                    .on_hover_text(tip)
-                    .clicked()
-                {
-                    self.set_paint_kind(kind);
-                }
-            }
-        });
+        ui.heading(format!("{}  Paint supports", icon::PAINT_BRUSH));
+        ui.label(
+            egui::RichText::new("Textures are painted in Design, with the Texture tool.").weak(),
+        );
         ui.separator();
-        let actions: &[(PaintAction, &str, [u8; 3], &str)] = match self.paint_kind {
+        self.brush_ui(ui);
+        ui.separator();
+        let Some(id) = self.doc.edit_target().map(|id| self.doc.owner(id)) else {
+            ui.label("Click a model to paint it.");
+            return;
+        };
+        self.paint_supports_ui(ui, id);
+    }
+
+    /// The paint buttons, brush or smart fill, and their size, for both
+    /// support paint and texture paint.
+    fn brush_ui(&mut self, ui: &mut egui::Ui) {
+        use egui_phosphor::regular as icon;
+        let actions: &[(PaintAction, &str, [u8; 3], &str)] = match self.paint_kind() {
             PaintKind::Supports => &[
                 (
                     PaintAction::Enforce,
@@ -4330,15 +4432,6 @@ impl AmberApp {
             )
             .weak(),
         );
-        ui.separator();
-        let Some(id) = self.doc.edit_target().map(|id| self.doc.owner(id)) else {
-            ui.label("Click a model to paint it.");
-            return;
-        };
-        match self.paint_kind {
-            PaintKind::Supports => self.paint_supports_ui(ui, id),
-            PaintKind::Texture => self.paint_texture_ui(ui, id),
-        }
     }
 
     fn paint_supports_ui(&mut self, ui: &mut egui::Ui, id: u64) {
@@ -4383,126 +4476,28 @@ impl AmberApp {
         });
     }
 
-    fn paint_texture_ui(&mut self, ui: &mut egui::Ui, id: u64) {
-        let Some(obj) = self.doc.object(id) else {
-            return;
-        };
-        let painted = obj.painted(paint::TEXTURE).is_some();
-        let mut texture = obj.texture;
-        let before = texture;
-        let mut settled = true;
-        egui::ComboBox::from_label("pattern")
-            .selected_text(texture.pattern.label())
-            .show_ui(ui, |ui| {
-                for pattern in texture::Pattern::ALL {
-                    ui.selectable_value(&mut texture.pattern, pattern, pattern.label());
-                }
-            });
-        ui.horizontal(|ui| {
-            ui.radio_value(&mut texture.sunken, false, "Raised")
-                .on_hover_text("The pattern stands out of the surface.");
-            ui.radio_value(&mut texture.sunken, true, "Sunken")
-                .on_hover_text("The pattern cuts into the surface.");
-        });
-        for (value, range, text, tip) in [
-            (
-                &mut texture.depth_mm,
-                0.05..=2.0,
-                "depth",
-                "How far the pattern stands out, or cuts in. 0.3 to 0.6 mm reads well and still feels smooth enough to hold.",
-            ),
-            (
-                &mut texture.size_mm,
-                0.3..=12.0,
-                "repeat",
-                "One repeat of the pattern on the printed part.",
-            ),
-        ] {
-            let response = ui
-                .add(
-                    egui::Slider::new(value, range)
-                        .logarithmic(true)
-                        .text(text)
-                        .suffix(" mm")
-                        .max_decimals(2),
-                )
-                .on_hover_text(tip);
-            if response.dragged() {
-                settled = false;
-            }
-        }
-        if texture != before {
-            if !self.paint_armed {
-                self.doc.remember_paint(id);
-                self.paint_armed = true;
-            }
-            self.doc.set_texture(id, texture);
-            self.invalidate_slice();
-        }
-        if settled && !ui.ctx().input(|i| i.pointer.primary_down()) {
-            self.paint_armed = false;
-        }
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .button("Texture the whole model")
-                .on_hover_text("Paint every face. Erase where you want it plain.")
-                .clicked()
-                && self.doc.paint_all(id, paint::TEXTURE, paint::TEXTURE)
-            {
-                self.invalidate_slice();
-                self.status = "The whole model is textured. Undo takes it off.".into();
-            }
-            if ui
-                .add_enabled(painted, egui::Button::new("Clear texture"))
-                .clicked()
-                && self.doc.clear_paint(id, paint::TEXTURE)
-            {
-                self.invalidate_slice();
-                self.status = "Texture cleared. Undo puts it back.".into();
-            }
-        });
-        let mut relief = self.plate_view.relief;
-        if ui
-            .checkbox(&mut relief, "Show the texture")
-            .on_hover_text("Off shows only where the paint is, which is quicker on a big model.")
-            .changed()
-        {
-            self.plate_view.relief = relief;
-            self.view_rev = self.view_rev.wrapping_add(1);
-        }
-        let supported = self.doc.supports.iter().any(|s| s.object_id == id);
-        if painted && supported {
-            ui.label(
-                egui::RichText::new(
-                    "Tips land on the plain surface. Leave the underside they hold untextured, most of all with a sunken pattern.",
-                )
-                .weak(),
-            );
-        }
-        if painted {
-            ui.label(
-                egui::RichText::new(
-                    "The texture prints with the model. Cut, split and the booleans press it in for good.",
-                )
-                .weak(),
-            );
+    /// Support paint with the Paint tool, texture with the Texture tool.
+    fn paint_kind(&self) -> PaintKind {
+        if self.tool == Tool::Texture {
+            PaintKind::Texture
+        } else {
+            PaintKind::Supports
         }
     }
 
-    fn set_paint_kind(&mut self, kind: PaintKind) {
-        self.paint_kind = kind;
-        self.paint_action = match (kind, self.paint_action) {
+    /// Keeps the paint button on one that belongs to the tool.
+    fn fit_paint_action(&mut self) {
+        self.paint_action = match (self.paint_kind(), self.paint_action) {
             (_, PaintAction::Erase) => PaintAction::Erase,
             (PaintKind::Supports, PaintAction::Texture) => PaintAction::Enforce,
             (PaintKind::Texture, _) => PaintAction::Texture,
             (PaintKind::Supports, action) => action,
         };
-        self.view_rev = self.view_rev.wrapping_add(1);
     }
 
     /// The paint bits a stroke sets, and what it sets them to.
     fn paint_bits(&self, erase: bool) -> (u8, u8) {
-        let mask = match self.paint_kind {
+        let mask = match self.paint_kind() {
             PaintKind::Supports => paint::SUPPORTS,
             PaintKind::Texture => paint::TEXTURE,
         };
@@ -4568,6 +4563,7 @@ impl AmberApp {
             match ray.and_then(|(o, d)| self.paint_target(o, d)) {
                 Some((id, point, face)) => {
                     self.doc.begin_paint(id);
+                    self.adopt_texture(id);
                     self.paint_stroke = Some(id);
                     self.paint_last = None;
                     self.paint_filled.clear();
@@ -4608,6 +4604,7 @@ impl AmberApp {
             match self.pointer_ray(response).and_then(|(o, d)| self.paint_target(o, d)) {
                 Some((id, point, face)) => {
                     self.doc.begin_paint(id);
+                    self.adopt_texture(id);
                     self.paint_last = None;
                     self.paint_filled.clear();
                     if self.doc.selection != Selection::Object(id) {
@@ -5812,7 +5809,7 @@ impl AmberApp {
         if response.dragged_by(egui::PointerButton::Primary) && matches!(self.tool, Tool::Text | Tool::Svg) {
             self.drag_label(&response);
         }
-        if self.tool == Tool::Paint {
+        if matches!(self.tool, Tool::Paint | Tool::Texture) {
             self.paint_input(&response);
         }
         if response.clicked_by(egui::PointerButton::Secondary) {
@@ -5846,6 +5843,7 @@ impl AmberApp {
                     | Tool::Measure
                     | Tool::Text
                     | Tool::Svg
+                    | Tool::Shapes
             )
         {
             self.part_menu = None;
@@ -5900,7 +5898,7 @@ impl AmberApp {
             })),
         };
         ui.painter().add(callback);
-        if self.tool == Tool::Paint && !self.support_orbit {
+        if matches!(self.tool, Tool::Paint | Tool::Texture) && !self.support_orbit {
             self.paint_cursor(ui, &response);
         }
         if self.doc.objects.is_empty() {
@@ -6236,6 +6234,7 @@ impl AmberApp {
             let art = label.art.is_some();
             self.doc.selection = Selection::Object(id);
             self.tool = if art { Tool::Svg } else { Tool::Text };
+            self.view = View::Design;
             self.picked.clear();
             self.doc.touch_xform();
             self.status = if art {
@@ -6619,6 +6618,7 @@ impl AmberApp {
         {
             if click(ui, if art { "Edit drawing" } else { "Edit text" }) {
                 self.tool = if art { Tool::Svg } else { Tool::Text };
+                self.view = View::Design;
                 self.doc.selection = Selection::Object(id);
                 close = true;
             }
@@ -6725,6 +6725,7 @@ impl AmberApp {
         }
         if click(ui, "Place holes by clicking") {
             self.tool = Tool::Drain;
+            self.view = View::Prepare;
             self.status =
                 "Click the shell to punch a drain. Orbit under the bed if you need the underside."
                     .into();
