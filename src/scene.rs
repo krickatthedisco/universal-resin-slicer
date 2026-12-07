@@ -297,15 +297,6 @@ enum Undo {
         id: u64,
         drains: Vec<u64>,
     },
-    Cut {
-        original: Object,
-        added: u64,
-    },
-    /// Both pieces of a cut, so redo can put them back.
-    RestoreCut {
-        lower: Object,
-        upper: Object,
-    },
     /// One model as it was, such as text before an edit.
     Object(Box<Object>),
     /// A model's paint and texture before a stroke or a texture change.
@@ -535,6 +526,32 @@ impl Document {
     }
 
     /// Place a model without an undo step or a selection change.
+    /// Moves model `id`'s own origin to the middle of its box without
+    /// moving the model, so turning and scaling work about its middle.
+    /// Its tips and lettering stay where they are on it.
+    pub fn centre_pivot(&mut self, id: u64) {
+        let Some(obj) = self.object(id) else {
+            return;
+        };
+        let centre = box_centre(&obj.mesh);
+        if centre.length() < 1e-4 {
+            return;
+        }
+        let old = Self::matrix(obj);
+        if let Some(obj) = self.object_mut(id) {
+            obj.mesh = obj.mesh.transformed(|p| (Vec3::from_array(p) - centre).to_array());
+            obj.position += old.transform_vector3(centre);
+            obj.mesh_rev = next_mesh_rev();
+            cache_bounds(obj);
+        }
+        for s in self.supports.iter_mut().filter(|s| s.object_id == id && s.local) {
+            s.x -= centre.x;
+            s.y -= centre.y;
+            s.z_top -= centre.z;
+        }
+        self.rebase_labels(id, old, |_| id);
+    }
+
     fn spawn_object(&mut self, name: String, mesh: Mesh) -> u64 {
         let id = self.alloc();
         let support = self.profile();
@@ -599,7 +616,9 @@ impl Document {
             .unwrap_or("model")
             .to_string();
         let id = self.add_mesh(name, mesh);
-        self.center_object(id);
+        // Files often keep their origin far from the model: turning and
+        // scaling work about its middle instead.
+        self.centre_pivot(id);
         self.drop_object(id);
         Ok(id)
     }
@@ -896,18 +915,6 @@ impl Document {
                 id: object.id,
                 drains: drains.iter().map(|drain| drain.id).collect(),
             }),
-            Undo::Cut { original, added } => {
-                let lower = self.object(original.id)?.clone();
-                let upper = self.object(*added)?.clone();
-                Some(Undo::RestoreCut { lower, upper })
-            }
-            Undo::RestoreCut { lower, upper } => {
-                let original = self.object(lower.id)?.clone();
-                Some(Undo::Cut {
-                    original,
-                    added: upper.id,
-                })
-            }
             Undo::Object(before) => match self.object(before.id) {
                 Some(now) => Some(Undo::Object(Box::new(now.clone()))),
                 None => Some(Undo::Added {
@@ -977,31 +984,6 @@ impl Document {
                     self.selection = Selection::None;
                 }
             }
-            Undo::Cut { original, added } => {
-                self.objects.retain(|o| o.id != added);
-                let id = original.id;
-                if let Some(pos) = self.objects.iter().position(|o| o.id == id) {
-                    self.objects[pos] = original;
-                } else {
-                    self.objects.push(original);
-                }
-                self.selection = Selection::Object(id);
-            }
-            Undo::RestoreCut { lower, upper } => {
-                let lower_id = lower.id;
-                let upper_id = upper.id;
-                if let Some(pos) = self.objects.iter().position(|o| o.id == lower_id) {
-                    self.objects[pos] = lower;
-                } else {
-                    self.objects.push(lower);
-                }
-                if let Some(pos) = self.objects.iter().position(|o| o.id == upper_id) {
-                    self.objects[pos] = upper;
-                } else {
-                    self.objects.push(upper);
-                }
-                self.selection = Selection::Object(upper_id);
-            }
             Undo::Object(before) => {
                 let id = before.id;
                 if let Some(pos) = self.objects.iter().position(|o| o.id == id) {
@@ -1064,15 +1046,6 @@ impl Document {
             obj.position.z -= min.z;
         }
         self.touch_xform();
-    }
-
-    pub fn center_object(&mut self, id: u64) {
-        let Some((min, max)) = self.object(id).and_then(Self::world_bounds) else {
-            return;
-        };
-        // Centering uses the machine later; here we center on the mesh's own XY
-        // relative to a caller-supplied plate via `center_on_plate`.
-        let _ = (min, max);
     }
 
     pub fn center_on_plate(&mut self, id: u64, plate_x: f32, plate_y: f32) {
@@ -1265,7 +1238,10 @@ impl Document {
     }
 
     /// Split the selected model on a horizontal plane and keep both pieces.
-    pub fn cut_at_z(&mut self, id: u64, z: f32) -> Result<u64, &'static str> {
+    /// The upper piece comes down beside the lower one, on the plate when
+    /// `plate` is given, so they print apart. Tips stay on the piece under
+    /// them.
+    pub fn cut_at_z(&mut self, id: u64, z: f32, plate: Option<Vec3>) -> Result<u64, &'static str> {
         let Some(obj) = self.object(id).cloned() else {
             return Err("Select a model first.");
         };
@@ -1283,44 +1259,27 @@ impl Document {
         if below.triangle_count() == 0 || above.triangle_count() == 0 {
             return Err("The cut did not produce two pieces.");
         }
-        let with_text = !self.labels_on(id).is_empty();
-        let snapshot = with_text.then(|| self.plate_snapshot());
+        self.push_undo(self.plate_snapshot());
+        let tips = self.tips_on_plate(&[id]);
         let old_matrix = Self::matrix(&obj);
+        let base = obj.name.trim_end_matches(" upper").trim_end_matches(" lower").to_string();
         let added = self.alloc();
         if let Some(lower) = self.object_mut(id) {
-            lower.mesh = below;
-            lower.position = Vec3::ZERO;
-            lower.rotation_deg = Vec3::ZERO;
-            lower.scale = Vec3::ONE;
-            lower.mesh_rev = next_mesh_rev();
-            lower.drop_paint();
-            if !lower.name.ends_with(" lower") {
-                lower.name = format!("{} lower", lower.name);
-            }
-            cache_bounds(lower);
+            set_world_mesh(lower, below);
+            lower.name = format!("{base} lower");
         }
         let mut upper = obj.clone();
         upper.id = added;
-        upper.mesh = above;
-        upper.position = Vec3::ZERO;
-        upper.rotation_deg = Vec3::ZERO;
-        upper.scale = Vec3::ONE;
-        upper.mesh_rev = next_mesh_rev();
-        upper.drop_paint();
         upper.assembly = 0;
-        upper.name = format!("{} upper", obj.name);
-        cache_bounds(&mut upper);
+        upper.label = None;
+        upper.name = format!("{base} upper");
+        set_world_mesh(&mut upper, above);
         self.objects.push(upper);
-        match snapshot {
-            Some(snapshot) => {
-                self.rebase_labels(id, old_matrix, |p| if p.z > z { added } else { id });
-                self.push_undo(snapshot);
-            }
-            None => self.push_undo(Undo::Cut {
-                original: obj,
-                added,
-            }),
-        }
+        self.rebase_labels(id, old_matrix, |p| if p.z > z { added } else { id });
+        self.settle_tips(tips, &[id, added]);
+        // Left where it was, the upper piece would print fused to the lower.
+        self.stand_at(added, Some(min[2]), false);
+        self.set_apart(added, id, Vec3::X, plate);
         self.selection = Selection::Object(added);
         self.touch();
         Ok(added)
@@ -2794,41 +2753,31 @@ impl Document {
         }
         let count = shells.len();
         self.push_undo(self.plate_snapshot());
+        let tips = self.tips_on_plate(&[id]);
         let old_matrix = Self::matrix(&obj);
         let mut pieces = vec![id];
         let assembly = if as_parts { obj.assembly_id() } else { 0 };
         for (i, shell) in shells.into_iter().enumerate() {
             if i == 0 {
                 if let Some(piece) = self.object_mut(id) {
-                    piece.mesh = shell;
-                    piece.position = Vec3::ZERO;
-                    piece.rotation_deg = Vec3::ZERO;
-                    piece.scale = Vec3::ONE;
+                    set_world_mesh(piece, shell);
                     piece.assembly = assembly;
-                    piece.mesh_rev = next_mesh_rev();
-                    piece.drop_paint();
                     if as_parts {
                         piece.name = format!("{} part", obj.name);
                     }
-                    cache_bounds(piece);
                 }
             } else {
                 let new_id = self.alloc();
                 let mut piece = obj.clone();
                 piece.id = new_id;
-                piece.mesh = shell;
-                piece.position = Vec3::ZERO;
-                piece.rotation_deg = Vec3::ZERO;
-                piece.scale = Vec3::ONE;
+                piece.label = None;
+                set_world_mesh(&mut piece, shell);
                 piece.assembly = assembly;
-                piece.mesh_rev = next_mesh_rev();
-                piece.drop_paint();
                 piece.name = if as_parts {
                     format!("{} part {}", obj.name, i + 1)
                 } else {
                     format!("{} {}", obj.name, i + 1)
                 };
-                cache_bounds(&mut piece);
                 pieces.push(new_id);
                 self.objects.push(piece);
             }
@@ -2850,6 +2799,7 @@ impl Document {
                 })
                 .map_or(id, |b| b.0)
         });
+        self.settle_tips(tips, &pieces);
         self.selection = Selection::Object(id);
         self.touch();
         Ok(count)
@@ -2961,29 +2911,18 @@ impl Document {
             let name = format!("{base} {}", slot.index);
             if i == 0 {
                 if let Some(piece) = self.object_mut(id) {
-                    piece.mesh = placed;
-                    piece.position = Vec3::ZERO;
-                    piece.rotation_deg = Vec3::ZERO;
-                    piece.scale = Vec3::ONE;
+                    set_world_mesh(piece, placed);
                     piece.assembly = 0;
                     piece.name = name;
-                    piece.mesh_rev = next_mesh_rev();
-                    piece.drop_paint();
-                    cache_bounds(piece);
                 }
             } else {
                 let new_id = self.alloc();
                 let mut piece = obj.clone();
                 piece.id = new_id;
-                piece.mesh = placed;
-                piece.position = Vec3::ZERO;
-                piece.rotation_deg = Vec3::ZERO;
-                piece.scale = Vec3::ONE;
+                piece.label = None;
+                set_world_mesh(&mut piece, placed);
                 piece.assembly = 0;
-                piece.mesh_rev = next_mesh_rev();
-                piece.drop_paint();
                 piece.name = name;
-                cache_bounds(&mut piece);
                 self.objects.push(piece);
             }
         }
@@ -3431,6 +3370,26 @@ fn cache_bounds(obj: &mut Object) {
     }
 }
 
+/// The middle of a mesh's box.
+fn box_centre(mesh: &Mesh) -> Vec3 {
+    mesh.bounds()
+        .map_or(Vec3::ZERO, |(lo, hi)| (Vec3::from_array(lo) + Vec3::from_array(hi)) * 0.5)
+}
+
+/// Gives `obj` a mesh given in plate coordinates, with no turn or scale.
+/// The model's own origin goes to the middle of its box, so turning or
+/// scaling it later works about its middle, not about the plate's corner.
+fn set_world_mesh(obj: &mut Object, mesh: Mesh) {
+    let centre = box_centre(&mesh);
+    obj.mesh = mesh.transformed(|p| (Vec3::from_array(p) - centre).to_array());
+    obj.position = centre;
+    obj.rotation_deg = Vec3::ZERO;
+    obj.scale = Vec3::ONE;
+    obj.mesh_rev = next_mesh_rev();
+    obj.drop_paint();
+    cache_bounds(obj);
+}
+
 fn largest_face(mesh: &Mesh) -> Option<(Vec3, f32)> {
     face_areas(mesh)
         .into_iter()
@@ -3559,7 +3518,7 @@ mod tests {
     fn cut_keeps_two_pieces_and_undo_restores_one() {
         let mut doc = Document::new();
         let id = doc.add_mesh("box".into(), box_mesh([0.0, 0.0, 0.0], [10.0, 10.0, 20.0]));
-        let upper = doc.cut_at_z(id, 8.0).unwrap();
+        let upper = doc.cut_at_z(id, 8.0, None).unwrap();
         assert_eq!(doc.objects.len(), 2);
         assert_eq!(doc.selection, Selection::Object(upper));
         doc.undo();
@@ -3829,25 +3788,21 @@ mod tests {
     fn redo_restores_a_cut() {
         let mut doc = Document::new();
         let id = doc.add_mesh("box".into(), box_mesh([0.0, 0.0, 0.0], [10.0, 10.0, 20.0]));
-        doc.cut_at_z(id, 8.0).unwrap();
+        doc.cut_at_z(id, 8.0, None).unwrap();
         assert_eq!(doc.objects.len(), 2);
         assert!(doc.undo());
         assert_eq!(doc.objects.len(), 1);
         assert!(doc.redo());
         assert_eq!(doc.objects.len(), 2);
-        let heights: Vec<f32> = doc
-            .objects
-            .iter()
-            .filter_map(|obj| Document::world_bounds(obj).map(|(_, max)| max.z))
-            .collect();
-        assert!(
-            heights.iter().any(|z| (*z - 8.0).abs() < 0.2),
-            "{heights:?}"
-        );
-        assert!(
-            heights.iter().any(|z| (*z - 20.0).abs() < 0.2),
-            "{heights:?}"
-        );
+        // Both pieces stand on the plate, side by side, 5 mm apart.
+        let boxes: Vec<(Vec3, Vec3)> = doc.objects.iter().filter_map(Document::world_bounds).collect();
+        let heights: Vec<f32> = boxes.iter().map(|(lo, hi)| hi.z - lo.z).collect();
+        assert!(boxes.iter().all(|(lo, _)| lo.z.abs() < 1e-4), "{boxes:?}");
+        assert!(heights.iter().any(|z| (*z - 8.0).abs() < 0.2), "{heights:?}");
+        assert!(heights.iter().any(|z| (*z - 12.0).abs() < 0.2), "{heights:?}");
+        let ((a_lo, a_hi), (b_lo, b_hi)) = (boxes[0], boxes[1]);
+        let gap = (b_lo.x - a_hi.x).max(a_lo.x - b_hi.x);
+        assert!((gap - 5.0).abs() < 1e-3, "{gap}");
     }
 
     #[test]
@@ -4109,11 +4064,15 @@ mod tests {
     fn cutting_and_splitting_keep_text_in_place() {
         let (mut doc, block, text) = block_with_text(false);
         let before = Document::world_bounds(doc.object(text).unwrap()).unwrap();
-        let upper = doc.cut_at_z(block, 4.0).unwrap();
-        // The text was on top, so it now sits on the upper piece.
+        let top = Document::world_bounds(doc.object(block).unwrap()).unwrap();
+        let upper = doc.cut_at_z(block, 4.0, None).unwrap();
+        // The text was on top, so it now sits on the upper piece and moved
+        // with it when it came down beside the lower piece.
         assert_eq!(doc.object(text).unwrap().label_host(), Some(upper));
+        let moved = Document::world_bounds(doc.object(upper).unwrap()).unwrap().1 - top.1;
         let after = Document::world_bounds(doc.object(text).unwrap()).unwrap();
-        assert!((after.0 - before.0).length() < 1e-3 && (after.1 - before.1).length() < 1e-3);
+        assert!((moved.z + 4.0).abs() < 1e-3, "{moved}");
+        assert!((after.0 - before.0 - moved).length() < 1e-3 && (after.1 - before.1 - moved).length() < 1e-3);
         assert!(doc.undo());
         assert_eq!(doc.object(text).unwrap().label_host(), Some(block));
         assert_eq!(doc.objects.len(), 2);
@@ -4573,7 +4532,7 @@ mod tests {
         assert!(textured > plain, "{textured} lit pixels vs {plain} plain");
         assert!(doc.undo());
         // A cut keeps the ribs as shape.
-        let upper = doc.cut_at_z(id, (min.z + max.z) * 0.5).unwrap();
+        let upper = doc.cut_at_z(id, (min.z + max.z) * 0.5, None).unwrap();
         let top = doc.object(upper).unwrap();
         assert!(top.paint.is_none());
         let (_, tmax) = Document::world_bounds(top).unwrap();

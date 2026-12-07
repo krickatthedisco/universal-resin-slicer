@@ -513,7 +513,7 @@ impl AmberApp {
         }
         ui.label(
             egui::RichText::new(
-                "Move, Rotate and Scale place it. A cut-out shows red and cuts the model when it slices; right-click the model and Combine bakes it in.",
+                "Move, Rotate and Scale place it. A cut-out shows red and cuts the model when it slices; Combine bakes it in for good.",
             )
             .weak(),
         );

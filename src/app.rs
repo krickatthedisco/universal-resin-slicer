@@ -11,7 +11,7 @@ use crate::printer::{Machine, PrintFormat, PrintSettings};
 use crate::resins::{self, Resin};
 use crate::label::Label;
 use crate::paint;
-use crate::scene::{Document, Selection, VolumeKind};
+use crate::scene::{Document, Object, Selection, VolumeKind};
 use crate::shapes;
 use crate::slice::{self, Slice};
 use crate::supports::{PRESETS, SectionShape, SupportMode, TipSize};
@@ -1266,6 +1266,7 @@ impl AmberApp {
             )
         };
         let id = self.doc.add_mesh(name, mesh);
+        self.doc.centre_pivot(id);
         self.picked.clear();
         self.picked.insert(id);
         self.note_added();
@@ -1280,6 +1281,7 @@ impl AmberApp {
             v[1] += plate.y * 0.5;
         }
         let id = self.doc.add_mesh(name.to_string(), mesh);
+        self.doc.centre_pivot(id);
         self.picked.clear();
         self.picked.insert(id);
         self.note_added();
@@ -2368,21 +2370,33 @@ impl AmberApp {
                     texts += 1;
                 }
             }
-            let models = self.doc.objects.len() - texts - drawings;
-            let mut texts = if texts > 0 {
-                format!(" · {texts} text")
-            } else {
-                String::new()
+            // A model is an assembly: shapes joined to it or cut out of it
+            // are its parts, not models of their own.
+            let solids = || self.doc.objects.iter().filter(|o| o.label.is_none());
+            let models = solids()
+                .map(Object::assembly_id)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len();
+            let cutouts = solids().filter(|o| o.kind == VolumeKind::Negative).count();
+            let count = |n: usize, one: &str, many: &str| {
+                if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }
             };
-            match drawings {
-                0 => {}
-                1 => texts.push_str(" · 1 drawing"),
-                n => texts.push_str(&format!(" · {n} drawings")),
+            let mut extra = String::new();
+            for (n, one, many) in [
+                (cutouts, "cut-out", "cut-outs"),
+                (texts, "text", "texts"),
+                (drawings, "drawing", "drawings"),
+            ] {
+                if n > 0 {
+                    extra.push_str(" · ");
+                    extra.push_str(&count(n, one, many));
+                }
             }
             ui.label(format!(
-                "{models} models{texts} · {tris} triangles · {} supports · {} drains",
-                self.doc.supports.len(),
-                self.doc.drains.len()
+                "{}{extra} · {tris} triangles · {} · {}",
+                count(models, "model", "models"),
+                count(self.doc.supports.len(), "support", "supports"),
+                count(self.doc.drains.len(), "drain", "drains"),
             ));
             if self.doc.outside_plate(self.plate()) {
                 ui.colored_label(egui::Color32::from_rgb(220, 120, 90), "Outside the plate");
@@ -3984,7 +3998,7 @@ impl AmberApp {
         ui.label("Cut on Z keeps both pieces. The upper piece stays selected.");
         drag_f32(ui, "Cut height", &mut self.cut_z, 0.1, 0.0, 400.0, "mm");
         if ui.button("Cut").clicked() {
-            match self.doc.cut_at_z(id, self.cut_z) {
+            match self.doc.cut_at_z(id, self.cut_z, Some(self.plate())) {
                 Ok(_) => {
                     self.invalidate_slice();
                     self.status = "Cut the model and kept both pieces.".into();
@@ -6766,7 +6780,7 @@ impl AmberApp {
                 .map(|(min, max)| (min.z + max.z) * 0.5)
                 .unwrap_or(self.cut_z);
             self.cut_z = z;
-            match self.doc.cut_at_z(id, z) {
+            match self.doc.cut_at_z(id, z, Some(self.plate())) {
                 Ok(_) => {
                     self.invalidate_slice();
                     self.status = "Cut the model and kept both pieces.".into();

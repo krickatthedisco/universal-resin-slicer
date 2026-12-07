@@ -83,7 +83,7 @@ impl Document {
 
     /// Tips on these models, in plate coordinates, taken before the models
     /// change.
-    fn tips_on_plate(&self, ids: &[u64]) -> Vec<(u64, Vec3, Vec3)> {
+    pub(super) fn tips_on_plate(&self, ids: &[u64]) -> Vec<(u64, Vec3, Vec3)> {
         self.supports
             .iter()
             .filter(|s| ids.contains(&s.object_id))
@@ -97,7 +97,7 @@ impl Document {
     /// Puts tips back after models were rewritten: each goes to the model
     /// whose new surface is right under it, in that model's frame. Returns
     /// how many had nothing left to stand on.
-    fn settle_tips(&mut self, tips: Vec<(u64, Vec3, Vec3)>, onto: &[u64]) -> usize {
+    pub(super) fn settle_tips(&mut self, tips: Vec<(u64, Vec3, Vec3)>, onto: &[u64]) -> usize {
         let surfaces: Vec<(u64, crate::bvh::Bvh, Mat4)> = onto
             .iter()
             .filter_map(|&id| {
@@ -134,7 +134,7 @@ impl Document {
     }
 
     /// The lowest point of these models on the plate.
-    fn floor_of(&self, ids: &[u64]) -> Option<f32> {
+    pub(super) fn floor_of(&self, ids: &[u64]) -> Option<f32> {
         ids.iter()
             .filter_map(|&id| self.object(id).and_then(Self::world_bounds))
             .map(|(lo, _)| lo.z)
@@ -144,7 +144,7 @@ impl Document {
     /// Raises or lowers model `id` so its lowest point is at `floor`: a
     /// model whose shape changed still stands where it stood, on the plate
     /// or on its supports. With `lower_only` it is never lifted.
-    fn stand_at(&mut self, id: u64, floor: Option<f32>, lower_only: bool) {
+    pub(super) fn stand_at(&mut self, id: u64, floor: Option<f32>, lower_only: bool) {
         let Some(floor) = floor else {
             return;
         };
@@ -169,13 +169,7 @@ impl Document {
             return;
         };
         if let Some(obj) = self.object_mut(id) {
-            obj.mesh = mesh;
-            obj.position = Vec3::ZERO;
-            obj.rotation_deg = Vec3::ZERO;
-            obj.scale = Vec3::ONE;
-            obj.mesh_rev = next_mesh_rev();
-            obj.drop_paint();
-            cache_bounds(obj);
+            set_world_mesh(obj, mesh);
         }
         self.rebase_labels(id, old, |_| id);
     }
@@ -308,8 +302,10 @@ impl Document {
         self.push_undo(self.plate_snapshot());
         let tips = self.tips_on_plate(&[id]);
         let old_matrix = Self::matrix(&obj);
-        // Where the model stood: a piece left standing stands there too.
+        // Where the model stood: a piece left standing stands there too,
+        // and pieces laid flat line up around the middle of where it was.
         let floor = Self::world_bounds(&obj).map(|(lo, _)| lo.z);
+        let middle = Self::world_bounds(&obj).map_or(obj.position, |(lo, hi)| (lo + hi) * 0.5);
         let pegged_behind = pieces.made > 0 && pieces.pins.is_empty();
         let upright = frame.normal.z.abs() >= 0.5;
         let (ahead_name, behind_name) = match (upright, frame.normal.z >= 0.0) {
@@ -349,16 +345,11 @@ impl Document {
             } else {
                 let mut piece = obj.clone();
                 piece.id = a;
-                piece.mesh = pieces.ahead.clone();
-                piece.position = Vec3::ZERO;
-                piece.rotation_deg = Vec3::ZERO;
-                piece.scale = Vec3::ONE;
                 piece.assembly = 0;
                 piece.label = None;
-                piece.mesh_rev = next_mesh_rev();
                 piece.paint = None;
                 piece.name = format!("{base} {ahead_name}");
-                cache_bounds(&mut piece);
+                set_world_mesh(&mut piece, pieces.ahead.clone());
                 self.objects.push(piece);
             }
             out.push(a);
@@ -385,7 +376,7 @@ impl Document {
             self.turn_face_down(*piece, *face);
         }
         if !flat.is_empty() {
-            self.line_up(&out);
+            self.line_up(&out, middle);
         } else if let Some(floor) = floor {
             for &piece in &out {
                 let low = self.object(piece).and_then(Self::world_bounds).map(|(lo, _)| lo.z);
@@ -403,6 +394,7 @@ impl Document {
             self.set_apart(ahead, behind, dir, plate);
         }
         // Pins print beside the model, standing up.
+        let mut group = out.clone();
         if !pieces.pins.is_empty() {
             let right = out
                 .iter()
@@ -426,8 +418,10 @@ impl Document {
                 let width = piece.bounds_max[0] - piece.bounds_min[0];
                 piece.position = Vec3::new(right.0 + 4.0 + width * 0.5 + i as f32 * (width + 3.0), right.1 + width * 0.5, 0.0);
                 self.objects.push(piece);
+                group.push(pin_id);
             }
         }
+        self.keep_on_plate(&group, plate);
         self.selection = Selection::Object(*out.last().unwrap_or(&id));
         self.touch();
         out
@@ -439,16 +433,18 @@ impl Document {
         let Some(obj) = self.object(id) else {
             return;
         };
+        // Turned about its own middle, so it stays where it was.
         let turn = Quat::from_rotation_arc(face.normalize_or(Vec3::Z), -Vec3::Z);
-        let mesh = Self::world_mesh(obj).transformed(|p| turn.mul_vec3(Vec3::from_array(p)).to_array());
+        let world = Self::world_mesh(obj);
+        let middle = box_centre(&world);
+        let swing = Mat4::from_translation(middle) * Mat4::from_quat(turn) * Mat4::from_translation(-middle);
+        let mesh = world.transformed(|p| swing.transform_point3(Vec3::from_array(p)).to_array());
+        // Lettering on it turns with it.
+        let old = swing * Self::matrix(obj);
         if let Some(obj) = self.object_mut(id) {
-            obj.mesh = mesh;
-            obj.position = Vec3::ZERO;
-            obj.rotation_deg = Vec3::ZERO;
-            obj.scale = Vec3::ONE;
-            obj.mesh_rev = next_mesh_rev();
-            cache_bounds(obj);
+            set_world_mesh(obj, mesh);
         }
+        self.rebase_labels(id, old, |_| id);
         self.supports.retain(|s| s.object_id != id);
         self.drop_object(id);
     }
@@ -456,7 +452,7 @@ impl Document {
     /// Moves model `id` beside `anchor`, 5 mm clear of it, with their lowest
     /// points level. Tries `dir` first, then the other sides, for one that
     /// stays on the plate.
-    fn set_apart(&mut self, id: u64, anchor: u64, dir: Vec3, plate: Option<Vec3>) {
+    pub(super) fn set_apart(&mut self, id: u64, anchor: u64, dir: Vec3, plate: Option<Vec3>) {
         let bounds = |doc: &Self, id: u64| doc.object(id).and_then(Self::world_bounds);
         let (Some((alo, ahi)), Some((lo, hi))) = (bounds(self, anchor), bounds(self, id)) else {
             return;
@@ -496,19 +492,57 @@ impl Document {
         }
     }
 
-    /// Sets models side by side along X, a few millimetres apart, starting
-    /// where the first one is.
-    fn line_up(&mut self, ids: &[u64]) {
-        let mut cursor: Option<f32> = None;
-        for &id in ids {
-            let Some((lo, hi)) = self.object(id).and_then(Self::world_bounds) else {
-                continue;
-            };
-            let at = cursor.unwrap_or(lo.x);
+    /// Sets models side by side along X, 5 mm apart, as one row centred
+    /// on `middle`.
+    fn line_up(&mut self, ids: &[u64], middle: Vec3) {
+        let boxes: Vec<(u64, Vec3, Vec3)> = ids
+            .iter()
+            .filter_map(|&id| self.object(id).and_then(Self::world_bounds).map(|(lo, hi)| (id, lo, hi)))
+            .collect();
+        let gaps = 5.0 * boxes.len().saturating_sub(1) as f32;
+        let row: f32 = boxes.iter().map(|(_, lo, hi)| hi.x - lo.x).sum::<f32>() + gaps;
+        let mut x = middle.x - row * 0.5;
+        for (id, lo, hi) in boxes {
+            let shift = Vec3::new(x - lo.x, middle.y - (lo.y + hi.y) * 0.5, 0.0);
             if let Some(obj) = self.object_mut(id) {
-                obj.position.x += at - lo.x;
+                obj.position += shift;
             }
-            cursor = Some(at + (hi.x - lo.x) + 5.0);
+            x += hi.x - lo.x + 5.0;
+        }
+    }
+
+    /// Moves these models together, as they are set out, so they sit on a
+    /// plate of size `plate`; a group wider than the plate is centred on it.
+    pub(super) fn keep_on_plate(&mut self, ids: &[u64], plate: Option<Vec3>) {
+        let Some(plate) = plate else {
+            return;
+        };
+        let Some((lo, hi)) = ids
+            .iter()
+            .filter_map(|&id| self.object(id).and_then(Self::world_bounds))
+            .reduce(|(a, b), (c, d)| (a.min(c), b.max(d)))
+        else {
+            return;
+        };
+        let fit = |lo: f32, hi: f32, size: f32| {
+            if hi - lo > size {
+                (size - hi - lo) * 0.5
+            } else if lo < 0.0 {
+                -lo
+            } else if hi > size {
+                size - hi
+            } else {
+                0.0
+            }
+        };
+        let shift = Vec3::new(fit(lo.x, hi.x, plate.x), fit(lo.y, hi.y, plate.y), 0.0);
+        if shift.length_squared() < 1e-10 {
+            return;
+        }
+        for &id in ids {
+            if let Some(obj) = self.object_mut(id) {
+                obj.position += shift;
+            }
         }
     }
 }
@@ -691,5 +725,55 @@ mod tests {
         // The upper piece left on its own stands where the post stood.
         let (lo, hi) = Document::world_bounds(doc.object(id).unwrap()).unwrap();
         assert!(lo.z.abs() < 1e-3 && (hi.z - 20.0).abs() < 1e-3, "{lo} {hi}");
+    }
+
+    #[test]
+    fn a_flat_cut_with_pins_stays_on_the_plate_where_the_model_was() {
+        // A tower in the middle of a small plate, far from its corner.
+        let plate = Vec3::new(128.0, 80.0, 160.0);
+        let mut doc = Document::new();
+        let id = doc.add_mesh("Tower".into(), box_mesh([49.0, 30.0, 0.0], [79.0, 50.0, 40.0]));
+        let world = doc.solid_input(id).unwrap();
+        let frame = Frame::new(Vec3::new(64.0, 40.0, 20.0), Vec3::Z);
+        let connectors = Connectors {
+            kind: ConnectorKind::Dowel,
+            count: 2,
+            ..Connectors::default()
+        };
+        let pieces = csg::cut(&world, &frame, &connectors, None).unwrap();
+        let out = doc.finish_cut(id, &frame, pieces, CutKeep::Both, true, Some(plate));
+        assert_eq!(out.len(), 2);
+        assert_eq!(doc.objects.len(), 4, "two pieces and two pins");
+        let mut middle = Vec3::ZERO;
+        for obj in &doc.objects {
+            let (lo, hi) = Document::world_bounds(obj).unwrap();
+            assert!(lo.x >= -1e-3 && lo.y >= -1e-3 && hi.x <= plate.x + 1e-3 && hi.y <= plate.y + 1e-3, "{}: {lo} {hi}", obj.name);
+            assert!(lo.z.abs() < 1e-3, "{}: {lo}", obj.name);
+            if out.contains(&obj.id) {
+                middle += (lo + hi) * 0.5;
+                // Each piece turns about its own middle.
+                assert!((obj.position - (lo + hi) * 0.5).truncate().length() < 1e-3, "{}", obj.name);
+            }
+        }
+        // The pieces line up around where the tower stood.
+        let middle = middle * 0.5;
+        assert!((middle.x - 64.0).abs() < 1e-3 && (middle.y - 40.0).abs() < 1e-3, "{middle}");
+    }
+
+    #[test]
+    fn a_model_turns_about_its_middle_once_its_pivot_is_centred() {
+        let (mut doc, id, tip) = block_with_tip();
+        let before = Document::world_bounds(doc.object(id).unwrap()).unwrap();
+        let tip_before = doc.support_world(doc.supports.iter().find(|s| s.id == tip).unwrap()).0;
+        doc.centre_pivot(id);
+        // Nothing moves on the plate.
+        let after = Document::world_bounds(doc.object(id).unwrap()).unwrap();
+        assert!((after.0 - before.0).length() < 1e-4 && (after.1 - before.1).length() < 1e-4);
+        let tip_after = doc.support_world(doc.supports.iter().find(|s| s.id == tip).unwrap()).0;
+        assert!((tip_after - tip_before).length() < 1e-4, "{tip_before} {tip_after}");
+        // A quarter turn keeps the middle where it was.
+        doc.object_mut(id).unwrap().rotation_deg.z = 90.0;
+        let (lo, hi) = Document::world_bounds(doc.object(id).unwrap()).unwrap();
+        assert!(((lo + hi) * 0.5 - (before.0 + before.1) * 0.5).length() < 1e-3, "{lo} {hi}");
     }
 }
