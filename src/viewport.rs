@@ -60,6 +60,14 @@ impl Camera {
         (near, (far - near).normalize())
     }
 
+    /// Screen up, on the plate.
+    pub fn up(&self) -> Vec3 {
+        let forward = (self.target - self.eye()).normalize_or_zero();
+        let right = forward.cross(Vec3::Z).normalize_or_zero();
+        let up = right.cross(forward).normalize_or_zero();
+        if up.length_squared() < 0.5 { Vec3::Y } else { up }
+    }
+
     /// True when the eye has swung under the plate. The bed is drawn clear
     /// then, so an underside can be clicked for a manual support.
     pub fn under_bed(&self) -> bool {

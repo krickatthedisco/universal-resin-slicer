@@ -1,5 +1,5 @@
-//! Amber is a desktop resin slicer. The first machine it knows how to drive
-//! is the Anycubic Photon M3 Max.
+//! Amber is a desktop resin slicer. It knows hundreds of printers and
+//! writes each one's native print file.
 
 pub const VERSION: &str = "0.2.8";
 
@@ -14,10 +14,12 @@ pub mod community;
 pub mod ctb;
 pub mod cws;
 pub mod cxdlp;
+pub mod emboss;
 pub mod formats;
 pub mod gcode_zip;
 pub mod goo;
 pub mod jxs;
+pub mod label;
 pub mod lgs;
 pub mod mesh;
 pub mod nanodlp;
@@ -35,6 +37,7 @@ pub mod sl1;
 pub mod slice;
 pub mod supports;
 pub mod svgx;
+pub mod text;
 pub mod thumbs;
 pub mod viewport;
 pub mod zcode;

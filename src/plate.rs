@@ -6,6 +6,7 @@
 
 use crate::mesh::Mesh;
 use crate::printer::PrintSettings;
+use crate::label::Label;
 use crate::scene::{DrainHole, ModelSupport, Object, VolumeKind};
 use crate::supports::Support;
 use anyhow::{Context, Result, anyhow};
@@ -50,6 +51,9 @@ struct ObjectJson {
     top_cap_mm: f32,
     support: ModelSupport,
     mesh: String,
+    /// Text settings, so the lettering can be edited after a reload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label: Option<Label>,
 }
 
 pub struct PlateData {
@@ -87,6 +91,7 @@ pub fn write_plate(path: &Path, plate: &PlateData) -> Result<()> {
             top_cap_mm: obj.top_cap_mm,
             support: obj.support,
             mesh: name,
+            label: obj.label.as_deref().cloned(),
         });
     }
     let json = PlateJson {
@@ -151,6 +156,7 @@ pub fn read_plate(path: &Path) -> Result<PlateData> {
             mesh_rev: 1,
             bounds_min: [0.0; 3],
             bounds_max: [0.0; 3],
+            label: saved.label.map(Box::new),
         });
     }
     Ok(PlateData {
@@ -276,5 +282,37 @@ mod tests {
         assert_ne!(fresh, id);
         assert_ne!(fresh, support.id);
         assert_ne!(fresh, drain.id);
+    }
+
+    #[test]
+    fn text_comes_back_editable() {
+        let mut doc = Document::new();
+        let id = doc.add_mesh("tag".into(), box_mesh([0.0, 0.0, 0.0], [40.0, 20.0, 5.0]));
+        let label = crate::label::Label {
+            text: "Two\nlines".into(),
+            ..crate::label::Label::default()
+        };
+        let (text, _) = doc
+            .add_label(id, Vec3::new(20.0, 10.0, 5.0), Vec3::Z, Vec3::Y, &label, true)
+            .unwrap();
+        let path = std::env::temp_dir().join(format!("amber-text-{}.amber", std::process::id()));
+        let data = PlateData {
+            machine_id: "anycubic-photon-m3-max".into(),
+            rotate_180: false,
+            mirror_x: false,
+            mirror_y: false,
+            settings: PrintSettings::default(),
+            objects: doc.objects.clone(),
+            supports: Vec::new(),
+            drains: Vec::new(),
+        };
+        write_plate(&path, &data).unwrap();
+        let back = read_plate(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let saved = back.objects.iter().find(|o| o.id == text).unwrap();
+        assert_eq!(saved.kind, VolumeKind::Negative);
+        assert_eq!(saved.label.as_deref(), doc.object(text).unwrap().label.as_deref());
+        let plain = back.objects.iter().find(|o| o.id == id).unwrap();
+        assert!(plain.label.is_none());
     }
 }

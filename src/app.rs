@@ -6,6 +6,7 @@ use crate::mesh::{BooleanOp, calibration_cube, overhang_bridge};
 use crate::plate::{self, PlateData};
 use crate::printer::{Machine, PrintFormat, PrintSettings};
 use crate::resins::{self, Resin};
+use crate::label::Label;
 use crate::scene::{Document, Selection, VolumeKind};
 use crate::shapes;
 use crate::slice::{self, Slice};
@@ -31,6 +32,7 @@ enum Tool {
     Support,
     Drain,
     Measure,
+    Text,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -56,6 +58,15 @@ struct Job {
     generation: u64,
     export_after: bool,
     started: std::time::Instant,
+}
+
+/// Names the letters a font could not draw.
+fn missing_note(missing: &[char]) -> String {
+    crate::label::Notes {
+        missing: missing.to_vec(),
+        hanging: false,
+    }
+    .message()
 }
 
 fn default_machine_id() -> String {
@@ -191,6 +202,11 @@ struct Persist {
     dark_scheme: Scheme,
     #[serde(default)]
     light_scheme: Scheme,
+    /// The Text tool's settings for the next text.
+    #[serde(default)]
+    text: Option<Label>,
+    #[serde(default)]
+    text_engrave: bool,
 }
 
 struct PreviewPlate {
@@ -314,6 +330,19 @@ pub struct AmberApp {
     failed_cursor: usize,
     /// This left-drag started off any tip, so it orbits the view.
     support_orbit: bool,
+    /// Text tool: what the next click puts on a model.
+    text_template: Label,
+    /// The next text is sunken (engraved) rather than raised.
+    text_engrave: bool,
+    /// Letters the font could not draw, or why the text could not be built.
+    text_note: String,
+    /// This text edit already has its undo step.
+    text_armed: bool,
+    /// This drag started on the selected text, so it slides the text.
+    text_dragging: bool,
+    /// The text box has the keyboard.
+    text_typing: bool,
+    font_filter: String,
 }
 
 impl AmberApp {
@@ -341,6 +370,8 @@ impl AmberApp {
         let mut theme_mode = ThemeMode::Dark;
         let mut dark_scheme = Scheme::Amber;
         let mut light_scheme = Scheme::Amber;
+        let mut text_template = Label::default();
+        let mut text_engrave = false;
         if let Some(storage) = cc.storage
             && let Some(raw) = storage.get_string("amber.print")
             && let Ok(saved) = serde_json::from_str::<Persist>(&raw)
@@ -379,6 +410,13 @@ impl AmberApp {
             theme_mode = saved.theme_mode;
             dark_scheme = saved.dark_scheme;
             light_scheme = saved.light_scheme;
+            if let Some(text) = saved.text {
+                text_template = Label {
+                    host: 0,
+                    ..text
+                };
+            }
+            text_engrave = saved.text_engrave;
         }
         let shown = if theme_mode == ThemeMode::Light {
             light_scheme
@@ -489,6 +527,13 @@ impl AmberApp {
             support_cache: None,
             failed_cursor: 0,
             support_orbit: false,
+            text_template,
+            text_engrave,
+            text_note: String::new(),
+            text_armed: false,
+            text_dragging: false,
+            text_typing: false,
+            font_filter: String::new(),
         }
     }
 
@@ -1480,6 +1525,8 @@ impl eframe::App for AmberApp {
             theme_mode: self.theme_mode,
             dark_scheme: self.dark_scheme,
             light_scheme: self.light_scheme,
+            text: Some(self.text_template.clone()),
+            text_engrave: self.text_engrave,
         };
         if let Ok(raw) = serde_json::to_string(&saved) {
             storage.set_string("amber.print", raw);
@@ -1509,7 +1556,12 @@ impl eframe::App for AmberApp {
             self.gesture = false;
             self.stroke_saved = false;
             self.support_orbit = false;
+            self.text_dragging = false;
+            if !self.text_typing {
+                self.text_armed = false;
+            }
         }
+        self.doc.sync_labels();
         self.sync_islands();
         for file in ctx.input(|i| i.raw.dropped_files.clone()) {
             self.import_path(file.path().to_path_buf());
@@ -1901,6 +1953,12 @@ impl AmberApp {
                 "Measure",
                 "Click two points. Amber shows the distance in millimetres.",
             ),
+            (
+                Tool::Text,
+                icon::TEXT_T,
+                "Text",
+                "Click a model to put raised or sunken lettering on it. Click text to edit it, drag it to slide it over the model.",
+            ),
         ] {
             let on = self.tool == tool;
             let text = egui::RichText::new(format!("{glyph}  {label}"));
@@ -1931,13 +1989,23 @@ impl AmberApp {
         if let Some(name) = self.doc.hollow_without_drain() {
             return format!("Next: punch a hole in {name} so resin can drain.");
         }
+        // An assembly (a model with its parts and text) floats when its
+        // lowest point is off the bed and none of it has supports.
         let floating = self.doc.objects.iter().any(|obj| {
-            Document::display_bounds(obj).is_some_and(|(min, _)| min.z > 0.4)
-                && !self
-                    .doc
-                    .supports
-                    .iter()
-                    .any(|support| support.object_id == obj.id)
+            let group = obj.assembly_id();
+            let members = || self.doc.objects.iter().filter(move |o| o.assembly_id() == group);
+            let lowest = members()
+                .filter_map(Document::display_bounds)
+                .map(|(min, _)| min.z)
+                .fold(f32::MAX, f32::min);
+            lowest > 0.4
+                && lowest < f32::MAX
+                && !members().any(|member| {
+                    self.doc
+                        .supports
+                        .iter()
+                        .any(|support| support.object_id == member.id)
+                })
         });
         if floating {
             return "Next: add supports, or put the model on the bed.".into();
@@ -1984,9 +2052,15 @@ impl AmberApp {
                 .iter()
                 .map(|o| o.mesh.triangle_count())
                 .sum();
+            let texts = self.doc.objects.iter().filter(|o| o.label.is_some()).count();
+            let models = self.doc.objects.len() - texts;
+            let texts = if texts > 0 {
+                format!(" · {texts} text")
+            } else {
+                String::new()
+            };
             ui.label(format!(
-                "{} models · {tris} triangles · {} supports · {} drains",
-                self.doc.objects.len(),
+                "{models} models{texts} · {tris} triangles · {} supports · {} drains",
                 self.doc.supports.len(),
                 self.doc.drains.len()
             ));
@@ -2261,6 +2335,308 @@ impl AmberApp {
         lines
     }
 
+    fn text_ui(&mut self, ui: &mut egui::Ui) {
+        use egui_phosphor::regular as icon;
+        ui.heading("Text");
+        let editing = match self.doc.selection {
+            Selection::Object(id) => self.doc.object(id).and_then(|obj| {
+                let label = obj.label.as_deref()?.clone();
+                Some((id, label, obj.kind == VolumeKind::Negative, obj.label_host()))
+            }),
+            _ => None,
+        };
+        match editing {
+            Some((id, mut label, mut engrave, host)) => {
+                ui.label(if host.is_some() {
+                    "Editing text on a model. Drag it in the view to slide it over the model."
+                } else {
+                    "Editing a text model. Move, turn and scale it like any model."
+                });
+                if self.label_fields(ui, &mut label, &mut engrave, host.is_some()) {
+                    let undo = !self.text_armed;
+                    let depth = label.depth_mm;
+                    match self.doc.edit_label(id, label, engrave, undo) {
+                        Ok(notes) => {
+                            self.text_armed = true;
+                            self.text_note = notes.message();
+                            self.invalidate_slice();
+                        }
+                        Err(err) => self.text_note = err,
+                    }
+                    if let Some(host) = host.and_then(|h| self.doc.object(h))
+                        && engrave
+                        && host.hollow
+                        && depth >= host.wall_mm
+                    {
+                        self.text_note = format!(
+                            "The text cuts {depth:.1} mm deep and the hollow wall is {:.1} mm, so it opens into the inside.",
+                            host.wall_mm
+                        );
+                    }
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("Use for new text")
+                        .on_hover_text("The next click on a model puts text with these settings.")
+                        .clicked()
+                        && let Some(obj) = self.doc.object(id)
+                        && let Some(label) = obj.label.as_deref()
+                    {
+                        self.text_template = Label {
+                            host: 0,
+                            ..label.clone()
+                        };
+                        self.text_engrave = obj.kind == VolumeKind::Negative;
+                        self.status = "New text will use these settings.".into();
+                    }
+                    if ui.button(format!("{}  Delete", icon::TRASH)).clicked() {
+                        self.doc.selection = Selection::Object(id);
+                        self.doc.delete_selection();
+                        self.invalidate_slice();
+                        self.text_note.clear();
+                        self.status = "Deleted the text. Undo puts it back.".into();
+                    }
+                    if ui.button("Done").on_hover_text("Let go of this text.").clicked() {
+                        self.doc.selection = Selection::None;
+                        self.doc.touch_xform();
+                    }
+                });
+            }
+            None => {
+                ui.label("Click a model to put this text on it. Click text that is already on a model to edit it.");
+                let mut label = self.text_template.clone();
+                let mut engrave = self.text_engrave;
+                if self.label_fields(ui, &mut label, &mut engrave, true) {
+                    self.text_template = label;
+                    self.text_engrave = engrave;
+                    self.text_note = match crate::text::layout(&self.text_template.text, &self.text_template.style) {
+                        Ok(laid) => missing_note(&laid.missing),
+                        Err(err) => err.to_string(),
+                    };
+                }
+                ui.add_space(6.0);
+                if ui
+                    .button(format!("{}  Add as its own model", icon::PLUS))
+                    .on_hover_text("A flat text plaque on the plate, letters facing up.")
+                    .clicked()
+                {
+                    let template = self.text_template.clone();
+                    match self.doc.add_text_model(&template, self.text_engrave) {
+                        Ok(id) => {
+                            self.doc.drop_object(id);
+                            self.doc.center_on_plate(id, self.machine.size_x, self.machine.size_y);
+                            self.invalidate_slice();
+                            self.text_note.clear();
+                            self.status = "Added the text as its own model.".into();
+                        }
+                        Err(err) => self.text_note = err,
+                    }
+                }
+            }
+        }
+        if !self.text_note.is_empty() {
+            ui.add_space(4.0);
+            ui.colored_label(egui::Color32::from_rgb(232, 168, 72), &self.text_note);
+        }
+    }
+
+    /// The text settings. Returns true when anything changed.
+    fn label_fields(&mut self, ui: &mut egui::Ui, label: &mut Label, engrave: &mut bool, on_model: bool) -> bool {
+        let mut changed = false;
+        let edit = ui.add(
+            egui::TextEdit::multiline(&mut label.text)
+                .desired_rows(2)
+                .desired_width(f32::INFINITY)
+                .hint_text("Type the text. Enter starts a new line."),
+        );
+        self.text_typing = edit.has_focus();
+        changed |= edit.changed();
+        ui.horizontal(|ui| {
+            ui.label("Font");
+            changed |= self.font_picker(ui, &mut label.style);
+        });
+        ui.horizontal(|ui| {
+            changed |= ui
+                .selectable_value(engrave, false, "Raised")
+                .on_hover_text("The letters stand out of the surface.")
+                .changed();
+            changed |= ui
+                .selectable_value(engrave, true, "Sunken")
+                .on_hover_text("The letters are cut into the surface.")
+                .changed();
+        });
+        egui::Grid::new("text-fields")
+            .num_columns(2)
+            .spacing([10.0, 4.0])
+            .show(ui, |ui| {
+                ui.label("Letter height");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut label.style.height_mm)
+                            .range(0.5..=300.0)
+                            .speed(0.05)
+                            .suffix(" mm"),
+                    )
+                    .on_hover_text("Height of a capital letter.")
+                    .changed();
+                ui.end_row();
+                ui.label(if *engrave { "Depth" } else { "Raised by" });
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut label.depth_mm)
+                            .range(0.1..=30.0)
+                            .speed(0.02)
+                            .suffix(" mm"),
+                    )
+                    .on_hover_text("How far the letters stand out, or how deep they cut. 0.6 mm or more reads well on most resin prints.")
+                    .changed();
+                ui.end_row();
+                if let Some((lo, default, hi)) = crate::text::weight_range(&label.style.font) {
+                    ui.label("Weight");
+                    let mut weight = if label.style.weight > 0.0 {
+                        label.style.weight.clamp(lo, hi)
+                    } else {
+                        default
+                    };
+                    if ui
+                        .add(egui::Slider::new(&mut weight, lo..=hi).step_by(10.0))
+                        .on_hover_text("Thin to heavy. This font can take any weight in between.")
+                        .changed()
+                    {
+                        label.style.weight = weight;
+                        changed = true;
+                    }
+                    ui.end_row();
+                }
+                ui.label("Letter spacing");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut label.style.spacing_mm)
+                            .range(-5.0..=20.0)
+                            .speed(0.02)
+                            .suffix(" mm"),
+                    )
+                    .changed();
+                ui.end_row();
+                if label.text.contains('\n') {
+                    ui.label("Line spacing");
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut label.style.line_gap)
+                                .range(0.5..=3.0)
+                                .speed(0.01)
+                                .suffix(" ×"),
+                        )
+                        .changed();
+                    ui.end_row();
+                }
+                ui.label("Slant");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut label.style.skew_deg)
+                            .range(-30.0..=30.0)
+                            .speed(0.2)
+                            .suffix("°"),
+                    )
+                    .on_hover_text("Lean the letters like italics.")
+                    .changed();
+                ui.end_row();
+                if on_model {
+                    ui.label("Turn");
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut label.angle_deg, -180.0..=180.0)
+                                .step_by(1.0)
+                                .suffix("°"),
+                        )
+                        .on_hover_text("Turn the text on the surface.")
+                        .changed();
+                    ui.end_row();
+                }
+            });
+        ui.horizontal(|ui| {
+            ui.label("Align");
+            for (align, name) in [
+                (crate::text::Align::Left, "Left"),
+                (crate::text::Align::Center, "Centre"),
+                (crate::text::Align::Right, "Right"),
+            ] {
+                changed |= ui.selectable_value(&mut label.style.align, align, name).changed();
+            }
+        });
+        if on_model {
+            changed |= ui
+                .checkbox(&mut label.follow_surface, "Follow the surface")
+                .on_hover_text("Bend the letters over a curved surface. Off keeps their tops flat, like a stamp.")
+                .changed();
+        }
+        changed
+    }
+
+    /// Bundled fonts, the system's fonts, or a font file.
+    fn font_picker(&mut self, ui: &mut egui::Ui, style: &mut crate::text::TextStyle) -> bool {
+        use egui_phosphor::regular as icon;
+        let mut picked: Option<String> = None;
+        egui::ComboBox::from_id_salt("text-font")
+            .selected_text(crate::text::display_name(&style.font))
+            .width(190.0)
+            .show_ui(ui, |ui| {
+                for (name, _) in crate::text::BUNDLED {
+                    if ui.selectable_label(style.font == *name, *name).clicked() {
+                        picked = Some((*name).to_string());
+                    }
+                }
+                ui.separator();
+                match crate::text::system_fonts() {
+                    None => {
+                        ui.label("Looking for this computer's fonts…");
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+                    }
+                    Some(list) if list.is_empty() => {
+                        ui.label("No other fonts found. Use the folder button for a font file.");
+                    }
+                    Some(list) => {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.font_filter)
+                                .hint_text(format!("Find among {} fonts", list.len())),
+                        );
+                        let filter = self.font_filter.to_lowercase();
+                        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                            for entry in list
+                                .iter()
+                                .filter(|e| filter.is_empty() || e.name.to_lowercase().contains(&filter))
+                                .take(500)
+                            {
+                                if ui.selectable_label(style.font == entry.key, &entry.name).clicked() {
+                                    picked = Some(entry.key.clone());
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+        if ui
+            .button(icon::FOLDER_OPEN)
+            .on_hover_text("Use a font file (TTF, OTF or TTC).")
+            .clicked()
+            && let Some(path) = rfd::FileDialog::new()
+                .add_filter("Fonts", &["ttf", "otf", "ttc", "otc"])
+                .pick_file()
+        {
+            picked = Some(path.display().to_string());
+        }
+        match picked {
+            Some(font) if font != style.font => {
+                style.font = font;
+                // Another font's weight axis has its own range and default.
+                style.weight = 0.0;
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn measure_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Measure");
         ui.label("Click a point on a model, or on the bed, then click a second point.");
@@ -2467,10 +2843,24 @@ impl AmberApp {
         if self.doc.objects.is_empty() {
             ui.label("Open an STL, OBJ, or 3MF, or drop it on the plate.");
         }
-        let rows: Vec<(u64, String, usize, bool)> = self
-            .doc
-            .objects
-            .iter()
+        // Each model, then the text on it, indented.
+        let mut order: Vec<&crate::scene::Object> = Vec::with_capacity(self.doc.objects.len());
+        for obj in &self.doc.objects {
+            let attached = obj
+                .label_host()
+                .is_some_and(|host| self.doc.object(host).is_some());
+            if attached {
+                continue;
+            }
+            order.push(obj);
+            for text in &self.doc.objects {
+                if text.label_host() == Some(obj.id) {
+                    order.push(text);
+                }
+            }
+        }
+        let rows: Vec<(u64, String, usize, bool)> = order
+            .into_iter()
             .map(|obj| {
                 let n = self
                     .doc
@@ -2488,7 +2878,10 @@ impl AmberApp {
                     > 1;
                 let negative = obj.kind == VolumeKind::Negative;
                 let mut name = obj.name.clone();
-                if negative {
+                if obj.label_host().is_some() {
+                    let how = if negative { "sunken" } else { "raised" };
+                    name = format!("    ↳ {name}  ·  {how}");
+                } else if negative {
                     name = format!("{name}  ·  negative");
                 } else if grouped {
                     name = format!("{name}  ·  part");
@@ -2538,6 +2931,10 @@ impl AmberApp {
         }
         if let Some((id, shift)) = select {
             self.pick_model(id, shift);
+            // Text is edited with the Text tool.
+            if self.doc.object(id).is_some_and(|o| o.label.is_some()) {
+                self.tool = Tool::Text;
+            }
         }
         let picked_n = self.picked_ids().len();
         if picked_n > 1 {
@@ -2648,6 +3045,17 @@ impl AmberApp {
     }
 
     fn tool_panel(&mut self, ui: &mut egui::Ui) {
+        // Other tools work on the model under the text, not the text itself.
+        if self.tool != Tool::Text
+            && let Selection::Object(id) = self.doc.selection
+        {
+            let owner = self.doc.owner(id);
+            if owner != id {
+                self.doc.selection = Selection::Object(owner);
+                self.picked.remove(&id);
+                self.picked.insert(owner);
+            }
+        }
         match self.tool {
             Tool::Select => self.select_ui(ui),
             Tool::Move => self.move_ui(ui),
@@ -2658,6 +3066,7 @@ impl AmberApp {
             Tool::Drain => self.drain_ui(ui),
             Tool::Support => self.support_ui(ui),
             Tool::Measure => self.measure_ui(ui),
+            Tool::Text => self.text_ui(ui),
         }
     }
 
@@ -4463,6 +4872,9 @@ impl AmberApp {
         if response.dragged_by(egui::PointerButton::Primary) && self.tool == Tool::Support {
             self.drag_support(&response);
         }
+        if response.dragged_by(egui::PointerButton::Primary) && self.tool == Tool::Text {
+            self.drag_label(&response);
+        }
         if response.clicked_by(egui::PointerButton::Secondary) {
             let tip = if self.tool == Tool::Support {
                 self.pointer_ray(&response)
@@ -4492,6 +4904,7 @@ impl AmberApp {
                     | Tool::Mirror
                     | Tool::Hollow
                     | Tool::Measure
+                    | Tool::Text
             )
         {
             self.part_menu = None;
@@ -4586,6 +4999,8 @@ impl AmberApp {
         let Selection::Object(id) = self.doc.selection else {
             return;
         };
+        // Text rides on its model: dragging it moves the model.
+        let id = self.doc.owner(id);
         let delta = response.drag_delta();
         if response.drag_started() && !self.gesture {
             self.doc.push_xform_undo(id);
@@ -4863,6 +5278,97 @@ impl AmberApp {
         }
     }
 
+    /// A click with the Text tool: on text, pick it to edit; on a model,
+    /// put new text there; on nothing, let go of the selection.
+    fn click_text(&mut self, origin: Vec3, dir: Vec3) {
+        let Some((id, point, normal)) = self.visible_hit(origin, dir) else {
+            self.doc.selection = Selection::None;
+            self.picked.clear();
+            self.doc.touch_xform();
+            return;
+        };
+        if self.doc.object(id).is_some_and(|o| o.label.is_some()) {
+            self.doc.selection = Selection::Object(id);
+            self.picked.clear();
+            self.doc.touch_xform();
+            self.status = "Text selected. Change it in the panel, or drag it over the model.".into();
+            return;
+        }
+        let template = self.text_template.clone();
+        match self.doc.add_label(id, point, normal, self.camera.up(), &template, self.text_engrave) {
+            Ok((_, notes)) => {
+                self.picked.clear();
+                self.invalidate_slice();
+                self.text_note = notes.message();
+                self.status = if self.text_engrave {
+                    "Sunk the text into the model. Edit it in the panel, drag it to slide it.".into()
+                } else {
+                    "Raised the text on the model. Edit it in the panel, drag it to slide it.".into()
+                };
+            }
+            Err(err) => self.status = err,
+        }
+    }
+
+    /// Drags the selected text over its model. A drag that starts anywhere
+    /// else turns the view.
+    fn drag_label(&mut self, response: &egui::Response) {
+        let Some((origin, dir)) = self.pointer_ray(response) else {
+            return;
+        };
+        let Selection::Object(selected) = self.doc.selection else {
+            self.orbit(response.drag_delta());
+            return;
+        };
+        if response.drag_started() && !self.text_dragging && !self.support_orbit {
+            let (o, d) = self.press_ray(response).unwrap_or((origin, dir));
+            // A press between the strokes of a letter still grabs the text.
+            let host = self.doc.object(selected).and_then(|obj| obj.label_host());
+            let near = self
+                .doc
+                .object(selected)
+                .and_then(Document::display_bounds)
+                .map(|(min, max)| (min - Vec3::splat(1.0), max + Vec3::splat(1.0)));
+            let on_text = host.is_some()
+                && self.visible_hit(o, d).is_some_and(|(id, point, _)| {
+                    id == selected
+                        || (Some(id) == host
+                            && near.is_some_and(|(lo, hi)| point.cmpge(lo).all() && point.cmple(hi).all()))
+                });
+            if on_text {
+                self.text_dragging = true;
+                self.text_armed = false;
+                self.status = "Sliding the text. Let go to keep it there. Undo puts it back.".into();
+            } else {
+                self.support_orbit = true;
+            }
+        }
+        if !self.text_dragging {
+            self.orbit(response.drag_delta());
+            return;
+        }
+        let Some(host) = self.doc.object(selected).and_then(|o| o.label_host()) else {
+            return;
+        };
+        let Some(host_obj) = self.doc.object(host) else {
+            return;
+        };
+        let (_, surface) = self.doc.shape(host_obj);
+        let Some(hit) = surface.raycast(origin, dir, f32::MAX) else {
+            return;
+        };
+        let normal = if hit.normal.dot(dir) > 0.0 { -hit.normal } else { hit.normal };
+        let undo = !self.text_armed;
+        match self.doc.slide_label(selected, hit.point, normal, undo) {
+            Ok(notes) => {
+                self.text_armed = true;
+                self.text_note = notes.message();
+                self.invalidate_slice();
+            }
+            Err(err) => self.status = err,
+        }
+    }
+
     fn orbit(&mut self, d: egui::Vec2) {
         // Dragging right turns the plate to the right, the same way a
         // grabbed model moves in Chitubox.
@@ -4937,6 +5443,16 @@ impl AmberApp {
         let mut hi = self.plate_view.section_z;
         if lo > hi {
             std::mem::swap(&mut lo, &mut hi);
+        }
+        // A cut at the very top or bottom of the models hides nothing, but
+        // clipping exactly at a flat face would eat holes into it.
+        if let Some((min_z, max_z)) = self.model_z_span() {
+            if hi >= max_z - 0.01 {
+                hi = f32::MAX;
+            }
+            if lo <= min_z + 0.01 {
+                lo = f32::MIN;
+            }
         }
         Some((lo, hi))
     }
@@ -5133,6 +5649,28 @@ impl AmberApp {
     fn part_menu_buttons(&mut self, ui: &mut egui::Ui, id: u64) -> bool {
         let mut close = false;
         let click = |ui: &mut egui::Ui, label: &str| ui.button(label).clicked();
+        if self.doc.object(id).is_some_and(|o| o.label.is_some()) {
+            if click(ui, "Edit text") {
+                self.tool = Tool::Text;
+                self.doc.selection = Selection::Object(id);
+                close = true;
+            }
+            let host = self.doc.owner(id);
+            if host != id && click(ui, "Select the model under it") {
+                self.doc.selection = Selection::Object(host);
+                self.picked.clear();
+                self.picked.insert(host);
+                close = true;
+            }
+            if click(ui, "Delete text") {
+                self.doc.selection = Selection::Object(id);
+                self.doc.delete_selection();
+                self.invalidate_slice();
+                self.status = "Deleted the text. Undo puts it back.".into();
+                close = true;
+            }
+            return close;
+        }
         if click(ui, "Drop to bed") {
             self.doc.push_xform_undo(id);
             self.doc.drop_object(id);
@@ -5494,10 +6032,11 @@ impl AmberApp {
                     self.measure_gen = self.measure_gen.wrapping_add(1);
                 }
             }
+            Tool::Text => self.click_text(origin, dir),
             _ => {
                 let shift = response.ctx.input(|i| i.modifiers.shift);
                 if let Some((id, _, _)) = self.visible_hit(origin, dir) {
-                    self.pick_model(id, shift);
+                    self.pick_model(self.doc.owner(id), shift);
                 } else if !shift {
                     self.picked.clear();
                     self.doc.selection = Selection::None;

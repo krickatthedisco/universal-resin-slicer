@@ -1,6 +1,7 @@
 //! The plate: models, supports, drain holes, and the edits the prepare view applies.
 
 use crate::bvh::Bvh;
+use crate::label::{self, Label};
 use crate::mesh::{BooleanOp, Mesh, face_normal, load_mesh, mesh_boolean};
 use crate::slice::{Drain, Hollow, Solid};
 use crate::supports::{self, Support, SupportStyle, TipSize};
@@ -155,6 +156,9 @@ pub struct Object {
     /// Local-space bounding box, cached so a move does not scan the sculpt.
     pub bounds_min: [f32; 3],
     pub bounds_max: [f32; 3],
+    /// Lettering: this object is text, built from these settings. On a
+    /// host it takes the host's place and its mesh is in the host's frame.
+    pub label: Option<Box<Label>>,
 }
 
 impl Object {
@@ -165,6 +169,11 @@ impl Object {
         } else {
             self.assembly
         }
+    }
+
+    /// The model this text sits on, if it is text on a model.
+    pub fn label_host(&self) -> Option<u64> {
+        self.label.as_ref().map(|l| l.host).filter(|&h| h != 0)
     }
 }
 
@@ -238,6 +247,8 @@ enum Undo {
         lower: Object,
         upper: Object,
     },
+    /// One model as it was, such as text before an edit.
+    Object(Box<Object>),
     /// A split, an assemble, a boolean, or a RERF layout. The whole plate
     /// goes back, because those edits add and remove several models at once.
     Plate {
@@ -325,6 +336,7 @@ impl Document {
     }
 
     pub fn touch(&mut self) {
+        self.sync_labels();
         self.changed = self.changed.wrapping_add(1);
         self.structure = self.structure.wrapping_add(1);
         let live: HashSet<u64> = self.objects.iter().map(|o| o.id).collect();
@@ -336,6 +348,7 @@ impl Document {
 
     /// A move, rotate, or scale. The sculpt's vertex buffer can stay put.
     pub fn touch_xform(&mut self) {
+        self.sync_labels();
         self.changed = self.changed.wrapping_add(1);
     }
 
@@ -440,6 +453,7 @@ impl Document {
             mesh_rev: next_mesh_rev(),
             bounds_min: [0.0; 3],
             bounds_max: [0.0; 3],
+            label: None,
         });
         if let Some(obj) = self.objects.last_mut() {
             cache_bounds(obj);
@@ -743,6 +757,13 @@ impl Document {
                     added: upper.id,
                 })
             }
+            Undo::Object(before) => match self.object(before.id) {
+                Some(now) => Some(Undo::Object(Box::new(now.clone()))),
+                None => Some(Undo::Added {
+                    id: before.id,
+                    drains: Vec::new(),
+                }),
+            },
             Undo::Plate { .. } => Some(self.plate_snapshot()),
         }
     }
@@ -812,6 +833,15 @@ impl Document {
                     self.objects.push(upper);
                 }
                 self.selection = Selection::Object(upper_id);
+            }
+            Undo::Object(before) => {
+                let id = before.id;
+                if let Some(pos) = self.objects.iter().position(|o| o.id == id) {
+                    self.objects[pos] = *before;
+                } else {
+                    self.objects.push(*before);
+                }
+                self.selection = Selection::Object(id);
             }
             Undo::Plate {
                 objects,
@@ -966,6 +996,8 @@ impl Document {
 
     fn duplicate_from(&mut self, id: u64, attachments: bool) -> Option<u64> {
         let obj = self.object(id)?.clone();
+        let with_text = attachments && !self.labels_on(id).is_empty();
+        let snapshot = with_text.then(|| self.plate_snapshot());
         let new_id = self.alloc();
         let mut copy = obj;
         copy.id = new_id;
@@ -979,7 +1011,13 @@ impl Document {
         } else {
             Vec::new()
         };
-        self.push_undo(Undo::Added { id: new_id, drains });
+        match snapshot {
+            Some(snapshot) => {
+                self.copy_labels(id, new_id);
+                self.push_undo(snapshot);
+            }
+            None => self.push_undo(Undo::Added { id: new_id, drains }),
+        }
         self.selection = Selection::Object(new_id);
         self.touch();
         Some(new_id)
@@ -1002,6 +1040,10 @@ impl Document {
         let Some(origin) = self.object(id).cloned() else {
             return Err("That model is gone.");
         };
+        let with_text = !self.labels_on(id).is_empty();
+        if with_text {
+            self.push_undo(self.plate_snapshot());
+        }
         let w = (max.x - min.x).max(0.1);
         let d = (max.y - min.y).max(0.1);
         let step_x = w + gap;
@@ -1034,7 +1076,11 @@ impl Document {
             copy.position += delta;
             self.objects.push(copy);
             let drains = self.copy_attachments(id, new_id, delta);
-            self.push_undo(Undo::Added { id: new_id, drains });
+            if with_text {
+                self.copy_labels(id, new_id);
+            } else {
+                self.push_undo(Undo::Added { id: new_id, drains });
+            }
             added += 1;
             col += 1;
         }
@@ -1061,6 +1107,9 @@ impl Document {
         if below.triangle_count() == 0 || above.triangle_count() == 0 {
             return Err("The cut did not produce two pieces.");
         }
+        let with_text = !self.labels_on(id).is_empty();
+        let snapshot = with_text.then(|| self.plate_snapshot());
+        let old_matrix = Self::matrix(&obj);
         let added = self.alloc();
         if let Some(lower) = self.object_mut(id) {
             lower.mesh = below;
@@ -1084,10 +1133,16 @@ impl Document {
         upper.name = format!("{} upper", obj.name);
         cache_bounds(&mut upper);
         self.objects.push(upper);
-        self.push_undo(Undo::Cut {
-            original: obj,
-            added,
-        });
+        match snapshot {
+            Some(snapshot) => {
+                self.rebase_labels(id, old_matrix, |p| if p.z > z { added } else { id });
+                self.push_undo(snapshot);
+            }
+            None => self.push_undo(Undo::Cut {
+                original: obj,
+                added,
+            }),
+        }
         self.selection = Selection::Object(added);
         self.touch();
         Ok(added)
@@ -1149,6 +1204,18 @@ impl Document {
     pub fn delete_selection(&mut self) {
         match self.selection {
             Selection::Object(id) => {
+                let labels = self.labels_on(id);
+                if !labels.is_empty() && self.object(id).is_some() {
+                    // Text goes with the model it sits on, and comes back with it.
+                    self.push_undo(self.plate_snapshot());
+                    self.objects
+                        .retain(|o| o.id != id && !labels.contains(&o.id));
+                    self.supports
+                        .retain(|s| s.object_id != id && !labels.contains(&s.object_id));
+                    self.selection = Selection::None;
+                    self.touch();
+                    return;
+                }
                 if let Some(i) = self.objects.iter().position(|o| o.id == id) {
                     let object = self.objects.remove(i);
                     let supports: Vec<Support> = self
@@ -1189,7 +1256,12 @@ impl Document {
     }
 
     pub fn mirror(&mut self, id: u64, axis: usize) {
-        self.push_xform_undo(id);
+        let with_text = !self.labels_on(id).is_empty();
+        if with_text {
+            self.push_undo(self.plate_snapshot());
+        } else {
+            self.push_xform_undo(id);
+        }
         if let Some(obj) = self.object_mut(id) {
             match axis {
                 0 => obj.scale.x = -obj.scale.x,
@@ -1198,6 +1270,11 @@ impl Document {
             }
         }
         self.touch_xform();
+        if with_text {
+            // The model mirrors; its lettering is rebuilt to read forwards.
+            self.rebuild_labels_on(id);
+            self.touch();
+        }
     }
 
     pub fn place_on_largest_face(&mut self, id: u64) {
@@ -1258,6 +1335,10 @@ impl Document {
         let Some(origin) = self.object(id).cloned() else {
             return Err("That model is gone.");
         };
+        let with_text = !self.labels_on(id).is_empty();
+        if with_text {
+            self.push_undo(self.plate_snapshot());
+        }
         self.push_xform_undo(id);
         let hole_ids = self.drain_ids_touching(id);
         if self.supports.iter().any(|support| support.object_id == id) {
@@ -1288,8 +1369,20 @@ impl Document {
                 self.objects.push(copy);
                 let delta = Vec3::new(col as f32 * (w + gap), row as f32 * (d + gap), 0.0);
                 let drains = self.copy_attachments(id, new_id, delta);
-                self.push_undo(Undo::Added { id: new_id, drains });
+                if with_text {
+                    self.copy_labels(id, new_id);
+                } else {
+                    self.push_undo(Undo::Added { id: new_id, drains });
+                }
                 added += 1;
+            }
+        }
+        if with_text {
+            // One undo step: the snapshot taken first puts everything back.
+            while self.undo.len() > 1
+                && !matches!(self.undo.last(), Some(Undo::Plate { .. }))
+            {
+                self.undo.pop();
             }
         }
         self.selection = Selection::Object(id);
@@ -1355,10 +1448,18 @@ impl Document {
         for edit in prior {
             self.push_undo(edit);
         }
+        // An assembly (a model with its parts and text) moves as one.
         let mut boxes: Vec<(u64, Vec3, Vec3)> = Vec::new();
         for obj in &self.objects {
             if let Some((min, max)) = Self::world_bounds(obj) {
-                boxes.push((obj.id, min, max));
+                let group = obj.assembly_id();
+                match boxes.iter_mut().find(|b| b.0 == group) {
+                    Some(b) => {
+                        b.1 = b.1.min(min);
+                        b.2 = b.2.max(max);
+                    }
+                    None => boxes.push((group, min, max)),
+                }
             }
         }
         boxes.sort_by(|a, b| {
@@ -1380,9 +1481,11 @@ impl Document {
             }
             let dx = cursor_x - min.x;
             let dy = cursor_y - min.y;
-            if let Some(obj) = self.object_mut(id) {
-                obj.position.x += dx;
-                obj.position.y += dy;
+            for obj in &mut self.objects {
+                if obj.assembly_id() == id {
+                    obj.position.x += dx;
+                    obj.position.y += dy;
+                }
             }
             cursor_x += w + gap;
             row_h = row_h.max(h);
@@ -1421,6 +1524,7 @@ impl Document {
         let Some(id) = self.edit_target() else {
             return 0;
         };
+        let id = self.owner(id);
         let Some(profile) = self.object(id).map(|obj| obj.support) else {
             return 0;
         };
@@ -2245,6 +2349,8 @@ impl Document {
         }
         let count = shells.len();
         self.push_undo(self.plate_snapshot());
+        let old_matrix = Self::matrix(&obj);
+        let mut pieces = vec![id];
         let assembly = if as_parts { obj.assembly_id() } else { 0 };
         for (i, shell) in shells.into_iter().enumerate() {
             if i == 0 {
@@ -2276,9 +2382,27 @@ impl Document {
                     format!("{} {}", obj.name, i + 1)
                 };
                 cache_bounds(&mut piece);
+                pieces.push(new_id);
                 self.objects.push(piece);
             }
         }
+        let boxes: Vec<(u64, Vec3, Vec3)> = pieces
+            .iter()
+            .filter_map(|&p| {
+                let (min, max) = Self::world_bounds(self.object(p)?)?;
+                Some((p, min, max))
+            })
+            .collect();
+        self.rebase_labels(id, old_matrix, |p| {
+            boxes
+                .iter()
+                .min_by(|a, b| {
+                    let da = (p.clamp(a.1, a.2) - p).length_squared();
+                    let db = (p.clamp(b.1, b.2) - p).length_squared();
+                    da.total_cmp(&db)
+                })
+                .map_or(id, |b| b.0)
+        });
         self.selection = Selection::Object(id);
         self.touch();
         Ok(count)
@@ -2339,6 +2463,10 @@ impl Document {
             "That boolean is empty. The two models need to overlap for a subtraction or an intersection.",
         )?;
         self.push_undo(self.plate_snapshot());
+        let keep_matrix = self.object(keep).map(Self::matrix).unwrap_or(Mat4::IDENTITY);
+        let tool_matrix = self.object(tool).map(Self::matrix).unwrap_or(Mat4::IDENTITY);
+        // Text on the tool comes along to the result, where the tool was.
+        let tool_text = self.labels_on(tool);
         self.objects.retain(|obj| obj.id != tool);
         self.supports.retain(|support| support.object_id != tool);
         if let Some(obj) = self.object_mut(keep) {
@@ -2349,6 +2477,10 @@ impl Document {
             obj.kind = VolumeKind::Part;
             obj.mesh_rev = next_mesh_rev();
             cache_bounds(obj);
+        }
+        self.rebase_labels(keep, keep_matrix, |_| keep);
+        for label in tool_text {
+            self.rebase_one_label(label, tool_matrix, keep);
         }
         self.selection = Selection::Object(keep);
         self.touch();
@@ -2382,6 +2514,8 @@ impl Document {
             .max(0.02);
         self.push_undo(self.plate_snapshot());
         self.supports.retain(|support| support.object_id != id);
+        let text = self.labels_on(id);
+        self.objects.retain(|o| !text.contains(&o.id));
         let base = obj.name.clone();
         let count = slots.len();
         for (i, slot) in slots.iter().enumerate() {
@@ -2509,6 +2643,283 @@ impl Document {
             }
         }
         best.map(|(_, id, p, n)| (id, p, n))
+    }
+}
+
+/// Text on models.
+impl Document {
+    /// Text sitting on `host`.
+    pub fn labels_on(&self, host: u64) -> Vec<u64> {
+        self.objects
+            .iter()
+            .filter(|o| o.label_host() == Some(host))
+            .map(|o| o.id)
+            .collect()
+    }
+
+    /// The model a click on `id` means: the model under it for text on a
+    /// model, otherwise the object itself.
+    pub fn owner(&self, id: u64) -> u64 {
+        self.object(id)
+            .and_then(Object::label_host)
+            .filter(|&host| self.object(host).is_some())
+            .unwrap_or(id)
+    }
+
+    /// Keeps all text on its model: same place on the plate, same assembly.
+    /// Text whose model is gone stays where it is, so an undo can bring the
+    /// model back underneath it.
+    pub fn sync_labels(&mut self) {
+        if !self.objects.iter().any(|o| o.label_host().is_some()) {
+            return;
+        }
+        let hosts: HashMap<u64, (Vec3, Vec3, Vec3, u64)> = self
+            .objects
+            .iter()
+            .filter(|o| o.label_host().is_none())
+            .map(|o| (o.id, (o.position, o.rotation_deg, o.scale, o.assembly_id())))
+            .collect();
+        for obj in &mut self.objects {
+            let Some(host) = obj.label_host() else {
+                continue;
+            };
+            if let Some(&(position, rotation, scale, assembly)) = hosts.get(&host) {
+                obj.position = position;
+                obj.rotation_deg = rotation;
+                obj.scale = scale;
+                obj.assembly = assembly;
+            }
+        }
+    }
+
+    fn build_label(&self, label: &Label, engrave: bool) -> Result<label::Built, String> {
+        if label.host == 0 {
+            return label::build(label, engrave, None).map_err(|e| e.to_string());
+        }
+        let host = self
+            .object(label.host)
+            .ok_or("The model this text was on is gone.")?;
+        let (_, surface) = self.shape(host);
+        label::build(label, engrave, Some((Self::matrix(host), &surface))).map_err(|e| e.to_string())
+    }
+
+    /// Puts text where a click landed on `host`. `view_up` is the camera's
+    /// up, so the letters read upright from where the user is looking.
+    /// Returns the text's id and what the user should hear about it.
+    pub fn add_label(
+        &mut self,
+        host: u64,
+        point: Vec3,
+        normal: Vec3,
+        view_up: Vec3,
+        template: &Label,
+        engrave: bool,
+    ) -> Result<(u64, label::Notes), String> {
+        let host_obj = self
+            .object(host)
+            .ok_or("Click a model to put text on it.")?;
+        if host_obj.label.is_some() {
+            return Err("Text cannot go on other text. Click the model itself.".into());
+        }
+        let matrix = Self::matrix(host_obj);
+        let (position, rotation_deg, scale) = (host_obj.position, host_obj.rotation_deg, host_obj.scale);
+        let (assembly, support) = (host_obj.assembly_id(), host_obj.support);
+        let mut label = template.clone();
+        label.host = host;
+        label.place(matrix, point, normal, view_up);
+        let built = self.build_label(&label, engrave)?;
+        let id = self.alloc();
+        let mut obj = Object {
+            id,
+            name: label.title(),
+            mesh: built.mesh,
+            position,
+            rotation_deg,
+            scale,
+            assembly,
+            kind: if engrave {
+                VolumeKind::Negative
+            } else {
+                VolumeKind::Part
+            },
+            hollow: false,
+            wall_mm: 2.0,
+            bottom_cap_mm: 1.5,
+            top_cap_mm: 1.5,
+            support,
+            mesh_rev: next_mesh_rev(),
+            bounds_min: [0.0; 3],
+            bounds_max: [0.0; 3],
+            label: Some(Box::new(label)),
+        };
+        cache_bounds(&mut obj);
+        self.objects.push(obj);
+        self.push_undo(Undo::Added {
+            id,
+            drains: Vec::new(),
+        });
+        self.selection = Selection::Object(id);
+        self.touch();
+        Ok((id, built.notes))
+    }
+
+    /// A text model of its own, lying letters-up with its base at zero.
+    pub fn add_text_model(&mut self, template: &Label, engrave: bool) -> Result<u64, String> {
+        let label = Label {
+            host: 0,
+            anchor: [0.0; 3],
+            normal: [0.0, 0.0, 1.0],
+            up: [0.0, 1.0, 0.0],
+            ..template.clone()
+        };
+        let built = self.build_label(&label, engrave)?;
+        let id = self.spawn_object(label.title(), built.mesh);
+        if let Some(obj) = self.object_mut(id) {
+            obj.kind = if engrave {
+                VolumeKind::Negative
+            } else {
+                VolumeKind::Part
+            };
+            obj.label = Some(Box::new(label));
+        }
+        self.push_undo(Undo::Added {
+            id,
+            drains: Vec::new(),
+        });
+        self.selection = Selection::Object(id);
+        self.touch();
+        Ok(id)
+    }
+
+    /// Rebuilds text with new settings. With `undo`, the text as it was is
+    /// remembered first; a slider drag remembers once, when it starts.
+    /// Returns what the user should hear about the new text.
+    pub fn edit_label(
+        &mut self,
+        id: u64,
+        label: Label,
+        engrave: bool,
+        undo: bool,
+    ) -> Result<label::Notes, String> {
+        let before = self.object(id).ok_or("That text is gone.")?.clone();
+        let built = self.build_label(&label, engrave)?;
+        if undo {
+            self.push_undo(Undo::Object(Box::new(before)));
+        }
+        let Some(obj) = self.object_mut(id) else {
+            return Err("That text is gone.".into());
+        };
+        obj.mesh = built.mesh;
+        obj.mesh_rev = next_mesh_rev();
+        obj.kind = if engrave {
+            VolumeKind::Negative
+        } else {
+            VolumeKind::Part
+        };
+        obj.name = label.title();
+        obj.label = Some(Box::new(label));
+        cache_bounds(obj);
+        self.touch();
+        Ok(built.notes)
+    }
+
+    /// Slides text to another spot on its model, keeping its turn.
+    pub fn slide_label(
+        &mut self,
+        id: u64,
+        point: Vec3,
+        normal: Vec3,
+        undo: bool,
+    ) -> Result<label::Notes, String> {
+        let obj = self.object(id).ok_or("That text is gone.")?;
+        let mut label = obj.label.as_deref().cloned().ok_or("That is not text.")?;
+        let engrave = obj.kind == VolumeKind::Negative;
+        let host = self
+            .object(label.host)
+            .ok_or("Only text on a model slides over it.")?;
+        label.slide(Self::matrix(host), point, normal);
+        self.edit_label(id, label, engrave, undo)
+    }
+
+    /// Rebuilds the text on `host` where it is, after the host changed.
+    fn rebuild_labels_on(&mut self, host: u64) {
+        for id in self.labels_on(host) {
+            if let Some(obj) = self.object(id)
+                && let Some(label) = obj.label.as_deref().cloned()
+            {
+                let engrave = obj.kind == VolumeKind::Negative;
+                let _ = self.edit_label(id, label, engrave, false);
+            }
+        }
+    }
+
+    /// Copies of the text on `from`, put on `to`. A copy's mesh is in the
+    /// same frame, so the text lands in the same spot on the copy.
+    fn copy_labels(&mut self, from: u64, to: u64) {
+        let assembly = self.object(to).map_or(to, Object::assembly_id);
+        for id in self.labels_on(from) {
+            let Some(mut copy) = self.object(id).cloned() else {
+                continue;
+            };
+            copy.id = self.alloc();
+            copy.assembly = assembly;
+            if let Some(label) = copy.label.as_mut() {
+                label.host = to;
+            }
+            self.objects.push(copy);
+        }
+    }
+
+    /// After a model's mesh was rewritten in a new frame, keeps its text in
+    /// the same place on the plate, on whichever piece `to_of` picks for
+    /// the text's plate anchor.
+    fn rebase_labels(&mut self, from: u64, old: Mat4, to_of: impl Fn(Vec3) -> u64) {
+        for id in self.labels_on(from) {
+            let Some(anchor) = self
+                .object(id)
+                .and_then(|o| o.label.as_deref())
+                .map(|l| old.transform_point3(Vec3::from_array(l.anchor)))
+            else {
+                continue;
+            };
+            let to = to_of(anchor);
+            self.rebase_one_label(id, old, to);
+        }
+    }
+
+    fn rebase_one_label(&mut self, id: u64, old: Mat4, to: u64) {
+        let Some(new) = self.object(to).map(Self::matrix) else {
+            return;
+        };
+        let map = new.inverse() * old;
+        let linear = Mat3::from_mat4(map);
+        let normals = linear.inverse().transpose();
+        let Some(obj) = self.object_mut(id) else {
+            return;
+        };
+        let mut mesh = obj
+            .mesh
+            .transformed(|p| map.transform_point3(Vec3::from_array(p)).to_array());
+        if map.determinant() < 0.0 {
+            mesh.flip_winding();
+        }
+        obj.mesh = mesh;
+        obj.mesh_rev = next_mesh_rev();
+        cache_bounds(obj);
+        if let Some(label) = obj.label.as_mut() {
+            label.host = to;
+            label.anchor = map
+                .transform_point3(Vec3::from_array(label.anchor))
+                .to_array();
+            label.normal = (normals * Vec3::from_array(label.normal))
+                .try_normalize()
+                .unwrap_or(Vec3::Z)
+                .to_array();
+            label.up = (linear * Vec3::from_array(label.up))
+                .try_normalize()
+                .unwrap_or(Vec3::Y)
+                .to_array();
+        }
     }
 }
 
@@ -3086,6 +3497,215 @@ mod tests {
             (got - expect).abs() / expect < 0.08,
             "nonzero {got} expected about {expect}"
         );
+    }
+
+    fn block_with_text(engrave: bool) -> (Document, u64, u64) {
+        let mut doc = Document::new();
+        let block = doc.add_mesh("block".into(), box_mesh([10.0, 10.0, 0.0], [50.0, 30.0, 10.0]));
+        let template = Label {
+            text: "AMBER".into(),
+            depth_mm: 1.0,
+            ..Label::default()
+        };
+        // On top of the block, reading along +X.
+        let (text, notes) = doc
+            .add_label(block, Vec3::new(30.0, 20.0, 10.0), Vec3::Z, Vec3::Y, &template, engrave)
+            .unwrap();
+        assert_eq!(notes, label::Notes::default());
+        (doc, block, text)
+    }
+
+    #[test]
+    fn text_sits_on_its_model_and_follows_it_around() {
+        let (mut doc, block, text) = block_with_text(false);
+        let obj = doc.object(text).unwrap();
+        assert_eq!(obj.assembly_id(), doc.object(block).unwrap().assembly_id());
+        assert!(obj.mesh.health().closed());
+        let (min, max) = Document::world_bounds(obj).unwrap();
+        assert!(min.z < 10.0 && max.z > 10.5, "text from {} to {}", min.z, max.z);
+        assert!((max.x - min.x) > 15.0 && (max.x - min.x) < 40.0);
+        // Move and turn the block: the text goes along.
+        doc.push_xform_undo(block);
+        if let Some(b) = doc.object_mut(block) {
+            b.position = Vec3::new(5.0, -3.0, 2.0);
+            b.rotation_deg = Vec3::new(0.0, 0.0, 90.0);
+        }
+        doc.touch_xform();
+        let moved = Document::world_bounds(doc.object(text).unwrap()).unwrap();
+        let host = Document::world_bounds(doc.object(block).unwrap()).unwrap();
+        assert!(moved.1.z > host.1.z + 0.5);
+        // Lettering now runs along Y, inside the block's footprint.
+        assert!(moved.1.y - moved.0.y > moved.1.x - moved.0.x);
+        assert!(moved.0.x >= host.0.x - 0.1 && moved.1.x <= host.1.x + 0.1);
+        // A click on the text means the block.
+        assert_eq!(doc.owner(text), block);
+        assert_eq!(doc.owner(block), block);
+    }
+
+    #[test]
+    fn raised_and_sunken_text_slice_into_the_model() {
+        use crate::printer::{Machine, PrintSettings};
+        use crate::slice::{Request, slice};
+        let settings = PrintSettings {
+            layer_mm: 0.1,
+            anti_alias: 1,
+            ..PrintSettings::default()
+        };
+        let mut machine = Machine::photon_m3_max();
+        machine.rotate_180 = false;
+        machine.mirror_x = false;
+        machine.mirror_y = false;
+        let mut counts = Vec::new();
+        for engrave in [false, true] {
+            let (doc, _, _) = block_with_text(engrave);
+            let solids = doc.solids();
+            assert_eq!(solids.iter().filter(|s| s.negative).count(), usize::from(engrave));
+            let sliced = slice(Request {
+                solids: &solids,
+                drains: &[],
+                machine,
+                settings: &settings,
+                cancel: None,
+                progress: None,
+            })
+            .unwrap();
+            // Pixels in the slab that holds height `z`.
+            let at = |z: f32| {
+                sliced
+                    .layers
+                    .iter()
+                    .find(|l| l.z_top_mm >= z)
+                    .map_or(0, |l| l.nonzero)
+            };
+            let full = at(5.0);
+            let below_top = at(9.7);
+            let above_top = at(10.4);
+            counts.push((full, below_top, above_top));
+        }
+        let (full, under, over) = counts[0];
+        assert_eq!(full, under, "raised text leaves the block whole");
+        assert!(over > 0 && over < full / 4, "raised letters print above: {over}");
+        let (full, under, over) = counts[1];
+        assert!(under < full && under > full / 2, "sunken letters cut the top: {under} of {full}");
+        assert_eq!(over, 0, "nothing prints above the block");
+    }
+
+    #[test]
+    fn deleting_a_model_takes_its_text_and_undo_brings_both() {
+        let (mut doc, block, text) = block_with_text(false);
+        doc.selection = Selection::Object(block);
+        doc.delete_selection();
+        assert!(doc.objects.is_empty());
+        assert!(doc.undo());
+        assert!(doc.object(block).is_some() && doc.object(text).is_some());
+        assert_eq!(doc.object(text).unwrap().label_host(), Some(block));
+        // Deleting just the text leaves the block.
+        doc.selection = Selection::Object(text);
+        doc.delete_selection();
+        assert_eq!(doc.objects.len(), 1);
+    }
+
+    #[test]
+    fn copies_carry_their_text_and_undo_in_one_step() {
+        let (mut doc, block, _) = block_with_text(true);
+        let copy = doc.duplicate(block).unwrap();
+        assert_eq!(doc.labels_on(copy).len(), 1);
+        let label = doc.labels_on(copy)[0];
+        let obj = doc.object(label).unwrap();
+        assert_eq!(obj.kind, VolumeKind::Negative);
+        assert_eq!(obj.assembly_id(), doc.object(copy).unwrap().assembly_id());
+        assert_eq!(obj.position, doc.object(copy).unwrap().position);
+        assert!(doc.undo());
+        assert_eq!(doc.objects.len(), 2);
+    }
+
+    #[test]
+    fn editing_text_rebuilds_it_and_undo_restores_the_old_words() {
+        let (mut doc, _, text) = block_with_text(false);
+        let before = doc.object(text).unwrap().mesh.triangle_count();
+        let mut label = doc.object(text).unwrap().label.as_deref().cloned().unwrap();
+        label.text = "AMBER AMBER".into();
+        label.style.height_mm = 4.0;
+        let notes = doc.edit_label(text, label, false, true).unwrap();
+        // Two words at 4 mm run 45 mm wide, past the ends of the 40 mm block.
+        assert!(notes.missing.is_empty() && notes.hanging, "{notes:?}");
+        let obj = doc.object(text).unwrap();
+        assert_ne!(obj.mesh.triangle_count(), before);
+        assert_eq!(obj.label.as_ref().unwrap().text, "AMBER AMBER");
+        assert!(obj.name.contains("AMBER AMBER"));
+        assert!(doc.undo());
+        assert_eq!(doc.object(text).unwrap().label.as_ref().unwrap().text, "AMBER");
+        // Empty text is refused and the old text stays.
+        let mut empty = doc.object(text).unwrap().label.as_deref().cloned().unwrap();
+        empty.text = " ".into();
+        assert!(doc.edit_label(text, empty, false, true).is_err());
+        assert_eq!(doc.object(text).unwrap().label.as_ref().unwrap().text, "AMBER");
+    }
+
+    #[test]
+    fn text_slides_over_its_model_and_switches_to_sunken() {
+        let (mut doc, _, text) = block_with_text(false);
+        doc.slide_label(text, Vec3::new(20.0, 20.0, 10.0), Vec3::Z, true).unwrap();
+        let (min, max) = Document::world_bounds(doc.object(text).unwrap()).unwrap();
+        assert!(((min.x + max.x) * 0.5 - 20.0).abs() < 1.5);
+        let label = doc.object(text).unwrap().label.as_deref().cloned().unwrap();
+        doc.edit_label(text, label, true, true).unwrap();
+        let obj = doc.object(text).unwrap();
+        assert_eq!(obj.kind, VolumeKind::Negative);
+        let (min, max) = Document::world_bounds(obj).unwrap();
+        assert!(min.z < 9.5 && max.z > 10.0);
+    }
+
+    #[test]
+    fn cutting_and_splitting_keep_text_in_place() {
+        let (mut doc, block, text) = block_with_text(false);
+        let before = Document::world_bounds(doc.object(text).unwrap()).unwrap();
+        let upper = doc.cut_at_z(block, 4.0).unwrap();
+        // The text was on top, so it now sits on the upper piece.
+        assert_eq!(doc.object(text).unwrap().label_host(), Some(upper));
+        let after = Document::world_bounds(doc.object(text).unwrap()).unwrap();
+        assert!((after.0 - before.0).length() < 1e-3 && (after.1 - before.1).length() < 1e-3);
+        assert!(doc.undo());
+        assert_eq!(doc.object(text).unwrap().label_host(), Some(block));
+        assert_eq!(doc.objects.len(), 2);
+    }
+
+    #[test]
+    fn a_mirrored_model_keeps_readable_text() {
+        let (mut doc, block, text) = block_with_text(false);
+        doc.mirror(block, 0);
+        let obj = doc.object(text).unwrap();
+        let world = Document::world_mesh(obj);
+        assert!(world.health().closed() && world.signed_volume_mm3() > 0.0);
+        assert!(doc.undo());
+        assert_eq!(doc.object(block).unwrap().scale.x, 1.0);
+    }
+
+    #[test]
+    fn a_text_model_lies_on_the_plate() {
+        let mut doc = Document::new();
+        let id = doc
+            .add_text_model(
+                &Label {
+                    text: "TAG".into(),
+                    depth_mm: 2.0,
+                    ..Label::default()
+                },
+                false,
+            )
+            .unwrap();
+        let obj = doc.object(id).unwrap();
+        assert!(obj.label.is_some() && obj.label_host().is_none());
+        let (min, max) = Document::world_bounds(obj).unwrap();
+        assert!(min.z.abs() < 1e-4 && (max.z - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn layout_moves_a_model_with_its_text() {
+        let (mut doc, block, text) = block_with_text(false);
+        doc.auto_layout(200.0, 200.0);
+        let host = doc.object(block).unwrap().position;
+        assert_eq!(doc.object(text).unwrap().position, host);
     }
 
     #[test]
