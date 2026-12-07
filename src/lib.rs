@@ -12,6 +12,7 @@ pub mod bvh;
 pub mod catalog;
 pub mod cli;
 pub mod community;
+pub mod csg;
 pub mod ctb;
 pub mod cws;
 pub mod cxdlp;

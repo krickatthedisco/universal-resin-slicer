@@ -1,6 +1,7 @@
 //! Prepare, design and preview window.
 
 mod design;
+mod modeling;
 
 use crate::catalog;
 use crate::formats;
@@ -44,6 +45,16 @@ enum Tool {
     Texture,
     /// Adds boxes, cylinders and other solids (Design).
     Shapes,
+    /// Cuts a model on a plane at any angle, with connectors (Design).
+    Cut,
+    /// Joins, subtracts and intersects models, and bakes parts (Design).
+    Combine,
+    /// Drills holes for magnets, screws and nuts (Design).
+    Drill,
+    /// Repairs, simplifies and smooths a model's mesh (Design).
+    Mesh,
+    /// Turns the face you click down onto the plate (Prepare).
+    LayFlat,
 }
 
 /// What a stroke paints: support marks (Paint) or texture (Texture).
@@ -374,6 +385,8 @@ pub struct AmberApp {
     measure_a: Option<Vec3>,
     measure_b: Option<Vec3>,
     measure_gen: u64,
+    /// The Cut, Drill and Mesh tools, and the job they run.
+    cad: modeling::Cad,
     measure_drawn: u64,
     /// Round a dragged move to whole millimetres.
     snap_mm: bool,
@@ -626,6 +639,7 @@ impl AmberApp {
             measure_a: None,
             measure_b: None,
             measure_gen: 0,
+            cad: modeling::Cad::default(),
             measure_drawn: 0,
             snap_mm: false,
             erase_supports: false,
@@ -1330,13 +1344,21 @@ impl AmberApp {
     fn pick_model(&mut self, id: u64, shift: bool) {
         if shift {
             if self.picked.contains(&id) && self.picked.len() > 1 {
+                // Let go of it: another picked model becomes the selection,
+                // or this one would be picked again through it.
                 self.picked.remove(&id);
-            } else {
-                self.picked.insert(id);
+                if let Some(&other) = self.picked.iter().min() {
+                    self.doc.selection = Selection::Object(other);
+                }
+                self.doc.touch_xform();
+                return;
             }
+            self.picked.insert(id);
         } else {
             self.picked.clear();
             self.picked.insert(id);
+            // The model clicked first is the one Combine keeps.
+            self.cad.base = Some(id);
         }
         self.doc.selection = Selection::Object(id);
         self.doc.touch_xform();
@@ -1399,26 +1421,27 @@ impl AmberApp {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
-        let delete =
-            ctx.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace));
-        let undo =
-            ctx.input(|i| i.key_pressed(egui::Key::Z) && i.modifiers.command && !i.modifiers.shift);
-        let redo = ctx.input(|i| {
-            i.modifiers.command
-                && (i.key_pressed(egui::Key::Y)
-                    || (i.key_pressed(egui::Key::Z) && i.modifiers.shift))
-        });
-        let duplicate = ctx.input(|i| i.key_pressed(egui::Key::D) && i.modifiers.command);
-        let open = ctx.input(|i| i.key_pressed(egui::Key::O) && i.modifiers.command);
-        let slice_now = ctx.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.command);
-        let save_plate =
-            ctx.input(|i| i.key_pressed(egui::Key::S) && i.modifiers.command && i.modifiers.shift);
-        let save =
-            ctx.input(|i| i.key_pressed(egui::Key::S) && i.modifiers.command && !i.modifiers.shift);
-        let help = ctx.input(|i| i.key_pressed(egui::Key::F1));
-        let fit = ctx.input(|i| i.key_pressed(egui::Key::F));
+        use egui::{Key, Modifiers};
+        // Each shortcut is matched with the keys held when it was pressed,
+        // so a quick Ctrl+Z counts even if Ctrl is up by the next frame.
+        // Shift versions go first: Ctrl+Z also matches Ctrl+Shift+Z.
+        let shortcut = |mods: Modifiers, key: Key| {
+            ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(mods, key)))
+        };
+        let save_plate = shortcut(Modifiers::COMMAND | Modifiers::SHIFT, Key::S);
+        let save = shortcut(Modifiers::COMMAND, Key::S);
+        let redo = shortcut(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) | shortcut(Modifiers::COMMAND, Key::Y);
+        let undo = shortcut(Modifiers::COMMAND, Key::Z);
+        let duplicate = shortcut(Modifiers::COMMAND, Key::D);
+        let open = shortcut(Modifiers::COMMAND, Key::O);
+        let slice_now = shortcut(Modifiers::COMMAND, Key::Enter);
+        let delete = ctx.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace));
+        let help = ctx.input(|i| i.key_pressed(Key::F1));
+        let fit = ctx.input(|i| i.key_pressed(Key::F) && !i.modifiers.command);
         if help {
             self.help_open = true;
+        } else if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.help_open = false;
         }
         if fit {
             self.fit_view();
@@ -1714,6 +1737,7 @@ impl eframe::App for AmberApp {
         apply_theme(&ctx, self.theme_mode, self.shown_scheme());
         self.poll_job(&ctx);
         self.poll_export(&ctx);
+        self.poll_shape_job(&ctx);
         self.handle_keys(&ctx);
         self.fit_paint_action();
         if !ctx.input(|i| i.pointer.primary_down() || i.pointer.secondary_down()) {
@@ -1754,8 +1778,14 @@ impl eframe::App for AmberApp {
         // While a model is dragged its supports ride along instead of being
         // routed again every frame. They are routed once the drag ends.
         let live = self.gesture && matches!(self.doc.selection, Selection::Object(_));
+        let cut_key = if self.view == View::Design && self.tool == Tool::Cut {
+            self.doc.edit_target().map_or(1, |id| id.wrapping_mul(2) + 2)
+        } else {
+            0
+        };
         if self.draw_gen != self.doc.changed
             || self.frame.is_none()
+            || self.cad.drawn != cut_key
             || self.measure_drawn != self.measure_gen
             || self.view_drawn != self.view_rev
             || self.island_drawn != self.island_gen
@@ -1771,6 +1801,7 @@ impl eframe::App for AmberApp {
             );
             self.frame_live = live;
             self.paint_measure(&mut frame);
+            self.paint_cut(&mut frame);
             self.paint_islands(&mut frame);
             frame.line_gen = frame
                 .line_gen
@@ -1779,8 +1810,11 @@ impl eframe::App for AmberApp {
                 .wrapping_mul(31)
                 .wrapping_add(self.view_rev)
                 .wrapping_mul(31)
-                .wrapping_add(self.island_gen);
+                .wrapping_add(self.island_gen)
+                .wrapping_mul(31)
+                .wrapping_add(cut_key);
             self.frame = Some(frame);
+            self.cad.drawn = cut_key;
             self.draw_gen = self.doc.changed;
             self.measure_drawn = self.measure_gen;
             self.view_drawn = self.view_rev;
@@ -2147,6 +2181,30 @@ impl AmberApp {
                     "Texture",
                     "Pick a texture from the library, or add your own picture, and paint it onto a model.",
                 ),
+                (
+                    Tool::Cut,
+                    icon::KNIFE,
+                    "Cut",
+                    "Cut a model on a plane at any angle, with pegs or pins so the pieces line up again.",
+                ),
+                (
+                    Tool::Combine,
+                    icon::UNITE,
+                    "Combine",
+                    "Join models into one, cut one out of another, keep their overlap, or bake a model's parts into one mesh.",
+                ),
+                (
+                    Tool::Drill,
+                    icon::CROSSHAIR,
+                    "Drill",
+                    "Click a model to drill a hole: for a magnet, a screw or a nut.",
+                ),
+                (
+                    Tool::Mesh,
+                    icon::WRENCH,
+                    "Mesh",
+                    "Repair, simplify or smooth a model's mesh, wrap it in a hull, or mirror it.",
+                ),
                 measure,
             ],
             _ => vec![
@@ -2154,6 +2212,12 @@ impl AmberApp {
                 moving,
                 rotate,
                 scale,
+                (
+                    Tool::LayFlat,
+                    icon::ALIGN_BOTTOM,
+                    "Lay flat",
+                    "Click a flat face of a model to turn it down onto the plate.",
+                ),
                 (
                     Tool::Mirror,
                     icon::FLIP_HORIZONTAL,
@@ -3548,12 +3612,14 @@ impl AmberApp {
 
     fn props_panel(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
+            // A model change being worked out shows on every tab, with Stop.
+            let busy = self.shape_job_banner(ui);
             if self.view == View::Design {
                 if self.tool == Tool::Select {
                     self.design_intro(ui);
                     ui.separator();
                 }
-                self.tool_panel(ui);
+                ui.add_enabled_ui(!busy, |ui| self.tool_panel(ui));
                 ui.separator();
                 egui::CollapsingHeader::new("Models")
                     .default_open(self.workshop)
@@ -3622,6 +3688,11 @@ impl AmberApp {
             Tool::Paint => self.paint_ui(ui),
             Tool::Texture => self.texture_ui(ui),
             Tool::Shapes => self.shapes_ui(ui),
+            Tool::Cut => self.cut_ui(ui),
+            Tool::Combine => self.combine_ui(ui),
+            Tool::Drill => self.drill_ui(ui),
+            Tool::Mesh => self.mesh_ui(ui),
+            Tool::LayFlat => self.lay_flat_ui(ui),
         }
     }
 
@@ -4045,6 +4116,10 @@ impl AmberApp {
         };
         self.invalidate_slice();
         let mut fixed = Vec::new();
+        if h.closed_holes > 0 {
+            let s = if h.closed_holes == 1 { "" } else { "s" };
+            fixed.push(format!("closed {} hole{s}", h.closed_holes));
+        }
         if h.flipped > 0 {
             fixed.push(format!("turned {} faces the right way", h.flipped));
         }
@@ -4059,7 +4134,7 @@ impl AmberApp {
             text
         };
         self.status = if h.closed() {
-            format!("{head}. The model is watertight.")
+            format!("{head}. The model is watertight. Undo puts it back as it was.")
         } else {
             format!(
                 "{head}. {} open and {} tangled edges are left; Amber still slices it, using the forgiving fill.",
@@ -5778,38 +5853,38 @@ impl AmberApp {
             }
         }
         let shift = ui.input(|i| i.modifiers.shift);
-        let select_move = self.tool == Tool::Select
+        // Combine moves models the way Select does, to set them into each other.
+        let selecting = matches!(self.tool, Tool::Select | Tool::Combine);
+        let select_move = selecting
             && matches!(self.doc.selection, Selection::Object(_))
             && response.dragged_by(egui::PointerButton::Primary)
             && !shift;
         if response.dragged_by(egui::PointerButton::Secondary)
-            || (response.dragged_by(egui::PointerButton::Primary)
-                && self.tool == Tool::Select
-                && !select_move
-                && !shift)
+            || (response.dragged_by(egui::PointerButton::Primary) && selecting && !select_move && !shift)
         {
             self.orbit(response.drag_delta());
         }
         if response.dragged_by(egui::PointerButton::Middle)
-            || (response.dragged_by(egui::PointerButton::Primary)
-                && shift
-                && self.tool == Tool::Select)
+            || (response.dragged_by(egui::PointerButton::Primary) && shift && selecting)
         {
             let d = response.drag_delta();
             self.camera.pan(d.x, d.y);
         }
+        // While a model change is worked out the plate only turns and zooms.
+        let busy = self.shaping();
         if response.dragged_by(egui::PointerButton::Primary)
             && (matches!(self.tool, Tool::Move | Tool::Rotate | Tool::Scale) || select_move)
+            && !busy
         {
             self.drag_transform(&response);
         }
-        if response.dragged_by(egui::PointerButton::Primary) && self.tool == Tool::Support {
+        if response.dragged_by(egui::PointerButton::Primary) && self.tool == Tool::Support && !busy {
             self.drag_support(&response);
         }
-        if response.dragged_by(egui::PointerButton::Primary) && matches!(self.tool, Tool::Text | Tool::Svg) {
+        if response.dragged_by(egui::PointerButton::Primary) && matches!(self.tool, Tool::Text | Tool::Svg) && !busy {
             self.drag_label(&response);
         }
-        if matches!(self.tool, Tool::Paint | Tool::Texture) {
+        if matches!(self.tool, Tool::Paint | Tool::Texture) && !busy {
             self.paint_input(&response);
         }
         if response.clicked_by(egui::PointerButton::Secondary) {
@@ -5844,7 +5919,13 @@ impl AmberApp {
                     | Tool::Text
                     | Tool::Svg
                     | Tool::Shapes
+                    | Tool::Cut
+                    | Tool::Combine
+                    | Tool::Drill
+                    | Tool::Mesh
+                    | Tool::LayFlat
             )
+            && !self.shaping()
         {
             self.part_menu = None;
             self.click_plate(&response);
@@ -5873,6 +5954,9 @@ impl AmberApp {
         let ghost = match self.tool {
             Tool::Drain => self.hole_ghost(&response),
             Tool::Support => self.support_ghost(&response),
+            Tool::Drill => self.drill_ghost(&response),
+            Tool::LayFlat => self.lay_flat_ghost(&response),
+            Tool::Cut if self.view == View::Design && !self.shaping() => self.cad.ghost.clone(),
             _ => Vec::new(),
         };
         let callback = egui::PaintCallback {
@@ -5950,7 +6034,7 @@ impl AmberApp {
         }
         let aspect = (response.rect.width() / response.rect.height().max(1.0)).clamp(0.2, 5.0);
         match self.tool {
-            Tool::Move | Tool::Select => {
+            Tool::Move | Tool::Select | Tool::Combine => {
                 let shift = response.ctx.input(|i| i.modifiers.shift);
                 if shift {
                     if let Some(obj) = self.doc.object_mut(id) {
@@ -6691,6 +6775,12 @@ impl AmberApp {
             }
             close = true;
         }
+        if click(ui, "Cut at an angle, with pegs…") {
+            self.view = View::Design;
+            self.tool = Tool::Cut;
+            self.doc.selection = Selection::Object(id);
+            close = true;
+        }
         if click(ui, "Reset scale to 100%") {
             self.doc.push_xform_undo(id);
             if let Some(obj) = self.doc.object_mut(id) {
@@ -6879,15 +6969,7 @@ impl AmberApp {
                 app.status = "Shift-click the model to union, subtract, or intersect, then run it from this menu.".into();
                 return true;
             };
-            match app.doc.boolean_objects(id, tool_id, op) {
-                Ok(()) => {
-                    app.picked.clear();
-                    app.picked.insert(id);
-                    app.invalidate_slice();
-                    app.status = "Baked the boolean into one mesh and removed the other model. Undo puts both back.".into();
-                }
-                Err(err) => app.status = err.into(),
-            }
+            app.run_boolean(id, vec![tool_id], op);
             true
         };
         if boolean(self, ui, "Union with the other selection", BooleanOp::Union) {
@@ -7005,6 +7087,9 @@ impl AmberApp {
                 }
             }
             Tool::Text | Tool::Svg => self.click_text(origin, dir),
+            Tool::Cut => self.cut_click(origin, dir),
+            Tool::Drill => self.drill_click(origin, dir),
+            Tool::LayFlat => self.lay_flat_click(origin, dir),
             _ => {
                 let shift = response.ctx.input(|i| i.modifiers.shift);
                 if let Some((id, _, _)) = self.visible_hit(origin, dir) {

@@ -20,6 +20,8 @@ pub struct Health {
     /// Zero-area and repeated faces that were dropped.
     pub removed: usize,
     pub shells: usize,
+    /// Holes in the surface that [`Mesh::repair`] closed.
+    pub closed_holes: usize,
 }
 
 impl Health {
@@ -129,7 +131,93 @@ impl Mesh {
     /// Weld duplicate corners, then wind every shell outward.
     pub fn repair(&mut self) -> Health {
         self.weld(1e-4);
-        self.orient()
+        // Wound one way first, so each hole's rim runs one way round.
+        self.orient();
+        let closed_holes = self.close_holes();
+        Health {
+            closed_holes,
+            ..self.orient()
+        }
+    }
+
+    /// Closes each hole in the surface: a loop of edges with a face on one
+    /// side only gets a fan of faces from the middle of the loop, wound to
+    /// match the faces round it. Returns how many holes were closed.
+    pub fn close_holes(&mut self) -> usize {
+        let edges = self.sorted_edges();
+        // Edges with one face, as that face runs them.
+        let mut rim: Vec<(u32, u32)> = Vec::new();
+        let mut i = 0;
+        while i < edges.len() {
+            let mut j = i + 1;
+            while j < edges.len() && edges[j].key == edges[i].key {
+                j += 1;
+            }
+            if j - i == 1 {
+                let e = edges[i];
+                let f = e.face() as usize;
+                let t = &self.indices[f * 3..f * 3 + 3];
+                rim.push((t[e.side()], t[(e.side() + 1) % 3]));
+            }
+            i = j;
+        }
+        if rim.is_empty() {
+            return 0;
+        }
+        let mut leaving: HashMap<u32, Vec<usize>> = HashMap::new();
+        for (k, &(a, _)) in rim.iter().enumerate() {
+            leaving.entry(a).or_default().push(k);
+        }
+        let mut used = vec![false; rim.len()];
+        let mut closed = 0;
+        for start in 0..rim.len() {
+            if used[start] {
+                continue;
+            }
+            used[start] = true;
+            let (first, mut at) = rim[start];
+            let mut ring = vec![first];
+            let mut whole = false;
+            for _ in 0..rim.len() {
+                if at == first {
+                    whole = true;
+                    break;
+                }
+                ring.push(at);
+                let Some(next) = leaving
+                    .get(&at)
+                    .and_then(|out| out.iter().copied().find(|&k| !used[k]))
+                else {
+                    break;
+                };
+                used[next] = true;
+                at = rim[next].1;
+            }
+            if !whole || ring.len() < 3 {
+                continue;
+            }
+            // The rim runs as the faces beside it do; the new faces run it
+            // the other way.
+            if ring.len() == 3 {
+                self.indices.extend([ring[2], ring[1], ring[0]]);
+            } else {
+                let mut mid = [0.0f64; 3];
+                for &v in &ring {
+                    for (m, c) in mid.iter_mut().zip(self.vertices[v as usize]) {
+                        *m += f64::from(c);
+                    }
+                }
+                let n = ring.len() as f64;
+                let centre = self.vertices.len() as u32;
+                self.vertices.push(mid.map(|m| (m / n) as f32));
+                for k in 0..ring.len() {
+                    let (p, q) = (ring[k], ring[(k + 1) % ring.len()]);
+                    self.indices.extend([q, p, centre]);
+                }
+            }
+            closed += 1;
+        }
+        closed
     }
 
     /// Make every shell wind one way, outward, so the slicer can fill it
@@ -1665,6 +1753,32 @@ fn add_quad(mesh: &mut Mesh, a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3])
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repair_closes_holes_and_keeps_the_volume() {
+        // A box with its top taken off.
+        let mut open = box_mesh([0.0; 3], [10.0, 20.0, 30.0]);
+        let whole = open.volume_mm3();
+        let top: Vec<usize> = (0..open.triangle_count())
+            .filter(|&t| (0..3).all(|k| open.vertices[open.indices[t * 3 + k] as usize][2] > 29.9))
+            .collect();
+        assert_eq!(top.len(), 2);
+        let keep: Vec<u32> = open
+            .indices
+            .chunks_exact(3)
+            .enumerate()
+            .filter(|(t, _)| !top.contains(t))
+            .flat_map(|(_, tri)| tri.iter().copied())
+            .collect();
+        open.indices = keep;
+        assert!(!open.health().closed());
+        let health = open.repair();
+        assert_eq!(health.closed_holes, 1);
+        assert!(health.closed(), "{health:?}");
+        assert!((open.volume_mm3() - whole).abs() < 1e-2, "{} vs {whole}", open.volume_mm3());
+        // A closed mesh has nothing to close.
+        assert_eq!(open.close_holes(), 0);
+    }
 
     fn closed_and_out(m: &Mesh) -> bool {
         let h = m.health();

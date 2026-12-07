@@ -1,8 +1,11 @@
 //! The plate: models, supports, drain holes, and the edits the prepare view applies.
 
 use crate::bvh::Bvh;
+
+mod modeling;
+pub use modeling::{AssemblyShapes, CutKeep};
 use crate::label::{self, Label};
-use crate::mesh::{BooleanOp, Mesh, face_normal, load_mesh, mesh_boolean};
+use crate::mesh::{BooleanOp, Mesh, face_normal, load_mesh};
 use crate::paint::{self, Paint};
 use crate::slice::{Drain, Hollow, Solid};
 use crate::supports::{self, Support, SupportStyle, TipSize};
@@ -311,6 +314,9 @@ enum Undo {
         paint: Option<Arc<Paint>>,
         texture: Texture,
     },
+    /// Where several models stood, turned and scaled, as one step: a
+    /// layout moves them all at once.
+    Placed(Vec<(u64, [Vec3; 3])>),
     /// A split, an assemble, a boolean, or a RERF layout. The whole plate
     /// goes back, because those edits add and remove several models at once.
     Plate {
@@ -839,6 +845,11 @@ impl Document {
 
     fn capture_inverse(&self, edit: &Undo) -> Option<Undo> {
         match edit {
+            Undo::Placed(list) => Some(Undo::Placed(
+                list.iter()
+                    .filter_map(|(id, _)| self.object(*id).map(|o| (*id, [o.position, o.rotation_deg, o.scale])))
+                    .collect(),
+            )),
             Undo::Xform { id, .. } => {
                 let obj = self.object(*id)?;
                 Some(Undo::Xform {
@@ -918,6 +929,15 @@ impl Document {
 
     fn apply_history(&mut self, edit: Undo) {
         match edit {
+            Undo::Placed(list) => {
+                for (id, [position, rotation_deg, scale]) in list {
+                    if let Some(obj) = self.object_mut(id) {
+                        obj.position = position;
+                        obj.rotation_deg = rotation_deg;
+                        obj.scale = scale;
+                    }
+                }
+            }
             Undo::Xform {
                 id,
                 position,
@@ -1406,11 +1426,15 @@ impl Document {
     }
 
     pub fn flip_normals(&mut self, id: u64) {
+        let Some(before) = self.object(id).cloned() else {
+            return;
+        };
         if let Some(obj) = self.object_mut(id) {
             obj.mesh.flip_winding();
             obj.mesh_rev = next_mesh_rev();
             obj.drop_paint();
         }
+        self.push_undo(Undo::Object(Box::new(before)));
         self.touch();
     }
 
@@ -1436,6 +1460,17 @@ impl Document {
         }
     }
 
+    /// Turns a model so the face with this outward normal (in plate
+    /// coordinates) rests on the plate.
+    pub fn lay_on_face(&mut self, id: u64, normal: Vec3) {
+        if self.object(id).is_none() {
+            return;
+        }
+        self.push_xform_undo(id);
+        self.rotate_world_normal_down(id, normal);
+        self.drop_object(id);
+    }
+
     pub fn place_on_largest_face(&mut self, id: u64) {
         self.push_xform_undo(id);
         let Some(obj) = self.object(id) else {
@@ -1450,11 +1485,13 @@ impl Document {
     }
 
     pub fn repair(&mut self, id: u64) -> Option<crate::mesh::Health> {
+        let before = self.object(id)?.clone();
         let obj = self.object_mut(id)?;
         let health = obj.mesh.repair();
         obj.mesh_rev = next_mesh_rev();
         obj.drop_paint();
         cache_bounds(obj);
+        self.push_undo(Undo::Object(Box::new(before)));
         self.touch();
         Some(health)
     }
@@ -1595,19 +1632,13 @@ impl Document {
     }
 
     pub fn auto_layout(&mut self, plate_x: f32, plate_y: f32) {
-        let prior: Vec<Undo> = self
+        // One undo step puts every model back.
+        let prior = self
             .objects
             .iter()
-            .map(|obj| Undo::Xform {
-                id: obj.id,
-                position: obj.position,
-                rotation_deg: obj.rotation_deg,
-                scale: obj.scale,
-            })
+            .map(|obj| (obj.id, [obj.position, obj.rotation_deg, obj.scale]))
             .collect();
-        for edit in prior {
-            self.push_undo(edit);
-        }
+        self.push_undo(Undo::Placed(prior));
         // An assembly (a model with its parts and text) moves as one.
         let mut boxes: Vec<(u64, Vec3, Vec3)> = Vec::new();
         for obj in &self.objects {
@@ -1631,6 +1662,8 @@ impl Document {
         let mut cursor_x = gap;
         let mut cursor_y = gap;
         let mut row_h = 0.0f32;
+        let mut moves: Vec<(u64, f32, f32)> = Vec::new();
+        let mut used = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
         for (id, min, max) in boxes {
             let w = max.x - min.x;
             let h = max.y - min.y;
@@ -1639,17 +1672,26 @@ impl Document {
                 cursor_y += row_h + gap;
                 row_h = 0.0;
             }
-            let dx = cursor_x - min.x;
-            let dy = cursor_y - min.y;
-            for obj in &mut self.objects {
-                if obj.assembly_id() == id {
-                    obj.position.x += dx;
-                    obj.position.y += dy;
-                }
-            }
+            moves.push((id, cursor_x - min.x, cursor_y - min.y));
+            used.0 = used.0.min(Vec3::new(cursor_x, cursor_y, 0.0));
+            used.1 = used.1.max(Vec3::new(cursor_x + w, cursor_y + h, 0.0));
             cursor_x += w + gap;
             row_h = row_h.max(h);
-            let _ = plate_y;
+        }
+        // The rows go in the middle of the plate, as far as they fit.
+        let centre = |lo: f32, hi: f32, size: f32| ((size - (hi - lo)) * 0.5 - lo).max(gap - lo).min(0.0f32.max(size - hi));
+        let (sx, sy) = if moves.is_empty() {
+            (0.0, 0.0)
+        } else {
+            (centre(used.0.x, used.1.x, plate_x), centre(used.0.y, used.1.y, plate_y))
+        };
+        for (id, dx, dy) in moves {
+            for obj in &mut self.objects {
+                if obj.assembly_id() == id {
+                    obj.position.x += dx + sx;
+                    obj.position.y += dy + sy;
+                }
+            }
         }
         self.touch_xform();
     }
@@ -2852,7 +2894,8 @@ impl Document {
         self.touch_xform();
     }
 
-    /// Bake `tool` into `keep` and remove the tool model.
+    /// Bake `tool` into `keep` and remove the tool model. Exact for closed
+    /// meshes; a mesh with holes falls back to a fine voxel grid.
     pub fn boolean_objects(
         &mut self,
         keep: u64,
@@ -2862,34 +2905,17 @@ impl Document {
         if keep == tool {
             return Err("Pick two different models. Shift-click the second one.");
         }
-        let mesh_a = self.printed_mesh(self.object(keep).ok_or("Select a model first.")?);
-        let mesh_b = self.printed_mesh(self.object(tool).ok_or("Shift-click the other model.")?);
-        let result = mesh_boolean(&mesh_a, &mesh_b, op).ok_or(
-            "That boolean is empty. The two models need to overlap for a subtraction or an intersection.",
-        )?;
-        self.push_undo(self.plate_snapshot());
-        let keep_matrix = self.object(keep).map(Self::matrix).unwrap_or(Mat4::IDENTITY);
-        let tool_matrix = self.object(tool).map(Self::matrix).unwrap_or(Mat4::IDENTITY);
-        // Text on the tool comes along to the result, where the tool was.
-        let tool_text = self.labels_on(tool);
-        self.objects.retain(|obj| obj.id != tool);
-        self.supports.retain(|support| support.object_id != tool);
-        if let Some(obj) = self.object_mut(keep) {
-            obj.mesh = result;
-            obj.position = Vec3::ZERO;
-            obj.rotation_deg = Vec3::ZERO;
-            obj.scale = Vec3::ONE;
-            obj.kind = VolumeKind::Part;
-            obj.mesh_rev = next_mesh_rev();
-            obj.drop_paint();
-            cache_bounds(obj);
-        }
-        self.rebase_labels(keep, keep_matrix, |_| keep);
-        for label in tool_text {
-            self.rebase_one_label(label, tool_matrix, keep);
-        }
-        self.selection = Selection::Object(keep);
-        self.touch();
+        let mesh_a = self.solid_input(keep)?;
+        let mesh_b = self
+            .solid_input(tool)
+            .map_err(|_| "Shift-click the other model.")?;
+        let (result, _) = crate::csg::boolean_or_voxel(&mesh_a, &mesh_b, op, None).map_err(|err| match err {
+            crate::csg::CsgError::Empty => {
+                "That boolean is empty. The two models need to overlap for a subtraction or an intersection."
+            }
+            _ => "That boolean could not be worked out. Try Repair on both models first.",
+        })?;
+        self.finish_boolean(keep, &[tool], result);
         Ok(())
     }
 
@@ -4180,6 +4206,48 @@ mod tests {
         doc.auto_layout(200.0, 200.0);
         let host = doc.object(block).unwrap().position;
         assert_eq!(doc.object(text).unwrap().position, host);
+    }
+
+    #[test]
+    fn repair_and_flip_are_one_undo_step_each() {
+        let mut doc = Document::new();
+        let mut mesh = box_mesh([0.0; 3], [10.0, 10.0, 10.0]);
+        mesh.indices.truncate(mesh.indices.len() - 3);
+        let id = doc.add_mesh("Open".into(), mesh);
+        let tris = doc.object(id).unwrap().mesh.triangle_count();
+        let health = doc.repair(id).unwrap();
+        assert!(health.closed() && health.closed_holes == 1, "{health:?}");
+        assert!(doc.object(id).unwrap().mesh.triangle_count() > tris);
+        doc.flip_normals(id);
+        assert!(doc.object(id).unwrap().mesh.signed_volume_mm3() < 0.0);
+        assert!(doc.undo());
+        assert!(doc.object(id).unwrap().mesh.signed_volume_mm3() > 0.0);
+        assert!(doc.undo());
+        assert_eq!(doc.object(id).unwrap().mesh.triangle_count(), tris);
+    }
+
+    #[test]
+    fn layout_centres_the_models_and_undoes_in_one_step() {
+        let mut doc = Document::new();
+        let a = doc.add_mesh("a".into(), box_mesh([0.0; 3], [20.0, 10.0, 5.0]));
+        let b = doc.add_mesh("b".into(), box_mesh([0.0; 3], [30.0, 10.0, 5.0]));
+        let before: Vec<Vec3> = doc.objects.iter().map(|o| o.position).collect();
+        doc.auto_layout(200.0, 100.0);
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        for id in [a, b] {
+            let (min, max) = Document::world_bounds(doc.object(id).unwrap()).unwrap();
+            lo = lo.min(min);
+            hi = hi.max(max);
+        }
+        // 30 + 3 + 20 wide and 10 deep, in the middle of 200 x 100.
+        assert!((lo.x - (200.0 - 53.0) * 0.5).abs() < 1e-3, "{lo} {hi}");
+        assert!((lo.y - 45.0).abs() < 1e-3, "{lo} {hi}");
+        assert!(doc.undo());
+        let after: Vec<Vec3> = doc.objects.iter().map(|o| o.position).collect();
+        assert_eq!(before, after);
+        assert!(doc.redo());
+        let (min, _) = Document::world_bounds(doc.object(b).unwrap()).unwrap();
+        assert!((min.x - 73.5).abs() < 1e-3, "{min}");
     }
 
     #[test]

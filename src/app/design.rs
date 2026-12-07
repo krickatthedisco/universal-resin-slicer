@@ -87,6 +87,22 @@ impl AmberApp {
                 Tool::Texture,
                 format!("{}  Texture: knurling, wood, leather, or your own picture", icon::PAINT_ROLLER),
             ),
+            (
+                Tool::Cut,
+                format!("{}  Cut: on a plane at any angle, with pegs or pins", icon::KNIFE),
+            ),
+            (
+                Tool::Combine,
+                format!("{}  Combine: join models, cut one out of another, or bake parts into one", icon::UNITE),
+            ),
+            (
+                Tool::Drill,
+                format!("{}  Drill: holes for magnets, screws and nuts", icon::CROSSHAIR),
+            ),
+            (
+                Tool::Mesh,
+                format!("{}  Mesh: repair, simplify, smooth or wrap in a hull", icon::WRENCH),
+            ),
         ] {
             if ui.link(text).clicked() {
                 self.tool = tool;
@@ -94,7 +110,7 @@ impl AmberApp {
         }
         ui.label(
             egui::RichText::new(
-                "Right-click a model for cuts, splits and booleans. When the models are done, Prepare lays them out and supports them.",
+                "Each change is one undo step. When the models are done, Prepare lays them out and supports them.",
             )
             .weak(),
         );

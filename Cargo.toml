@@ -17,6 +17,9 @@ glow = "0.17"
 png = "0.18"
 # Reads pictures people add as their own textures. Already in the build through eframe.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp", "tga", "tiff", "gif"] }
+# Exact booleans, cuts and mesh clean-up for the Design tab: a pure Rust port
+# of the Manifold geometry kernel, with a robust engine for damaged meshes.
+manifold-rust = { version = "0.19", features = ["parallel"] }
 rayon = "1.12"
 rfd = "0.18"
 serde = { version = "1.0.229", features = ["derive", "rc"] }
