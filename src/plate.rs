@@ -88,7 +88,10 @@ pub fn write_plate(path: &Path, plate: &PlateData) -> Result<()> {
             && pictures.insert(id)
             && let Some(map) = crate::texture::picture(id)
         {
-            zip.start_file(format!("textures/{id:016x}.png"), SimpleFileOptions::default().compression_method(CompressionMethod::Stored))?;
+            zip.start_file(
+                format!("textures/{id:016x}.png"),
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+            )?;
             zip.write_all(&map.to_png())?;
         }
         let name = format!("meshes/{}.amsh", obj.id);
@@ -351,7 +354,9 @@ mod tests {
             let mut encoder = png::Encoder::new(&mut png, 16, 16);
             encoder.set_color(png::ColorType::Grayscale);
             let mut writer = encoder.write_header().unwrap();
-            let data: Vec<u8> = (0..256).map(|i| if (i % 16) < 8 { 30 } else { 220 }).collect();
+            let data: Vec<u8> = (0..256)
+                .map(|i| if (i % 16) < 8 { 30 } else { 220 })
+                .collect();
             writer.write_image_data(&data).unwrap();
         }
         let map = Heightmap::from_picture(&png, "stripes.png").unwrap();
@@ -401,7 +406,14 @@ mod tests {
             ..crate::label::Label::default()
         };
         let (art, _) = doc
-            .add_label(id, Vec3::new(20.0, 10.0, 5.0), Vec3::Z, Vec3::Y, &label, false)
+            .add_label(
+                id,
+                Vec3::new(20.0, 10.0, 5.0),
+                Vec3::Z,
+                Vec3::Y,
+                &label,
+                false,
+            )
             .unwrap();
         let path = std::env::temp_dir().join(format!("amber-art-{}.amber", std::process::id()));
         let data = PlateData {
@@ -418,7 +430,10 @@ mod tests {
         let back = read_plate(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         let saved = back.objects.iter().find(|o| o.id == art).unwrap();
-        assert_eq!(saved.label.as_deref(), doc.object(art).unwrap().label.as_deref());
+        assert_eq!(
+            saved.label.as_deref(),
+            doc.object(art).unwrap().label.as_deref()
+        );
         assert_eq!(saved.name, "SVG \"dot.svg\"");
     }
 
@@ -431,7 +446,14 @@ mod tests {
             ..crate::label::Label::default()
         };
         let (text, _) = doc
-            .add_label(id, Vec3::new(20.0, 10.0, 5.0), Vec3::Z, Vec3::Y, &label, true)
+            .add_label(
+                id,
+                Vec3::new(20.0, 10.0, 5.0),
+                Vec3::Z,
+                Vec3::Y,
+                &label,
+                true,
+            )
             .unwrap();
         let path = std::env::temp_dir().join(format!("amber-text-{}.amber", std::process::id()));
         let data = PlateData {
@@ -449,7 +471,10 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let saved = back.objects.iter().find(|o| o.id == text).unwrap();
         assert_eq!(saved.kind, VolumeKind::Negative);
-        assert_eq!(saved.label.as_deref(), doc.object(text).unwrap().label.as_deref());
+        assert_eq!(
+            saved.label.as_deref(),
+            doc.object(text).unwrap().label.as_deref()
+        );
         let plain = back.objects.iter().find(|o| o.id == id).unwrap();
         assert!(plain.label.is_none());
     }

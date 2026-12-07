@@ -103,7 +103,8 @@ impl Shape {
 
     /// The same shape with every measurement in a printable range.
     pub fn sanitized(self) -> Shape {
-        let finite = |v: f32, lo: f32, hi: f32, or: f32| if v.is_finite() { v.clamp(lo, hi) } else { or };
+        let finite =
+            |v: f32, lo: f32, hi: f32, or: f32| if v.is_finite() { v.clamp(lo, hi) } else { or };
         let size = Vec3::new(
             finite(self.size.x, 0.2, 2000.0, 20.0),
             finite(self.size.y, 0.2, 2000.0, 20.0),
@@ -153,7 +154,12 @@ impl Shape {
                 let profile = if s.top < 0.005 {
                     vec![Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(0.0, h)]
                 } else {
-                    vec![Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(s.top, h), Vec2::new(0.0, h)]
+                    vec![
+                        Vec2::new(0.0, 0.0),
+                        Vec2::new(1.0, 0.0),
+                        Vec2::new(s.top, h),
+                        Vec2::new(0.0, h),
+                    ]
                 };
                 revolve(&profile, round, rx, ry)
             }
@@ -186,7 +192,13 @@ impl Shape {
             ShapeKind::Torus => {
                 // The tube is as thick as the ring is tall.
                 let tube = (h * 0.5).min(rx.min(ry) * 0.5);
-                torus(rx - tube, ry - tube, tube, round, segments(tube * 2.0).max(12))
+                torus(
+                    rx - tube,
+                    ry - tube,
+                    tube,
+                    round,
+                    segments(tube * 2.0).max(12),
+                )
             }
             ShapeKind::Wedge => wedge(rx, ry, h),
             ShapeKind::Pyramid => pyramid(rx, ry, h),
@@ -270,10 +282,14 @@ fn annulus(outer: &[Vec2], inner: &[Vec2], h: f32) -> Mesh {
     let (ob, ot, ib, it) = (0, n, 2 * n, 3 * n);
     for i in 0..n {
         let j = (i + 1) % n;
-        mesh.indices.extend([ob + i, ob + j, ot + j, ob + i, ot + j, ot + i]);
-        mesh.indices.extend([ib + j, ib + i, it + i, ib + j, it + i, it + j]);
-        mesh.indices.extend([ob + j, ob + i, ib + i, ob + j, ib + i, ib + j]);
-        mesh.indices.extend([ot + i, ot + j, it + j, ot + i, it + j, it + i]);
+        mesh.indices
+            .extend([ob + i, ob + j, ot + j, ob + i, ot + j, ot + i]);
+        mesh.indices
+            .extend([ib + j, ib + i, it + i, ib + j, it + i, it + j]);
+        mesh.indices
+            .extend([ob + j, ob + i, ib + i, ob + j, ib + i, ib + j]);
+        mesh.indices
+            .extend([ot + i, ot + j, it + j, ot + i, it + j, it + i]);
     }
     mesh
 }
@@ -291,7 +307,8 @@ fn revolve(profile: &[Vec2], n: usize, rx: f32, ry: f32) -> Mesh {
             let start = mesh.vertices.len() as u32;
             for i in 0..n {
                 let a = i as f32 / n as f32 * TAU;
-                mesh.vertices.push([rx * p.x * a.cos(), ry * p.x * a.sin(), p.y]);
+                mesh.vertices
+                    .push([rx * p.x * a.cos(), ry * p.x * a.sin(), p.y]);
             }
             rings.push((start..start + n as u32).collect());
         }
@@ -319,7 +336,8 @@ fn torus(rx: f32, ry: f32, tube: f32, n: usize, m: usize) -> Mesh {
         let (r, z) = (phi.cos() * tube, phi.sin() * tube + tube);
         for i in 0..n {
             let a = i as f32 / n as f32 * TAU;
-            mesh.vertices.push([(rx + r) * a.cos(), (ry + r) * a.sin(), z]);
+            mesh.vertices
+                .push([(rx + r) * a.cos(), (ry + r) * a.sin(), z]);
         }
     }
     let at = |k: usize, i: usize| ((k % m) * n + (i % n)) as u32;
@@ -359,7 +377,13 @@ fn wedge(rx: f32, ry: f32, h: f32) -> Mesh {
 }
 
 fn pyramid(rx: f32, ry: f32, h: f32) -> Mesh {
-    let v = [[-rx, -ry, 0.0], [rx, -ry, 0.0], [rx, ry, 0.0], [-rx, ry, 0.0], [0.0, 0.0, h]];
+    let v = [
+        [-rx, -ry, 0.0],
+        [rx, -ry, 0.0],
+        [rx, ry, 0.0],
+        [-rx, ry, 0.0],
+        [0.0, 0.0, h],
+    ];
     let indices = vec![0, 2, 1, 0, 3, 2, 0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4];
     Mesh {
         vertices: v.to_vec(),
@@ -385,12 +409,25 @@ mod tests {
         let (min, max) = mesh.bounds().unwrap();
         let s = shape.sanitized().size;
         assert!(min[2].abs() < 1e-4, "{:?} floor {}", shape.kind, min[2]);
-        assert!((max[2] - s.z).abs() < 1e-3, "{:?} top {}", shape.kind, max[2]);
+        assert!(
+            (max[2] - s.z).abs() < 1e-3,
+            "{:?} top {}",
+            shape.kind,
+            max[2]
+        );
         // A prism's corners sit on the oval the size describes, so only its
         // height fills the box.
         if shape.kind != ShapeKind::Prism {
-            assert!((max[0] - min[0] - s.x).abs() < s.x * 0.01 + 1e-3, "{:?} width", shape.kind);
-            assert!((max[1] - min[1] - s.y).abs() < s.y * 0.01 + 1e-3, "{:?} depth", shape.kind);
+            assert!(
+                (max[0] - min[0] - s.x).abs() < s.x * 0.01 + 1e-3,
+                "{:?} width",
+                shape.kind
+            );
+            assert!(
+                (max[1] - min[1] - s.y).abs() < s.y * 0.01 + 1e-3,
+                "{:?} depth",
+                shape.kind
+            );
         }
     }
 
@@ -398,20 +435,46 @@ mod tests {
     fn every_shape_is_closed_faces_out_and_has_the_right_volume() {
         let pi = PI;
         check(Shape::of(ShapeKind::Box), 8000.0, 1e-4);
-        check(Shape { round_mm: 4.0, ..Shape::of(ShapeKind::Box) }, 8000.0 - (64.0 - pi * 16.0) * 20.0, 0.01);
+        check(
+            Shape {
+                round_mm: 4.0,
+                ..Shape::of(ShapeKind::Box)
+            },
+            8000.0 - (64.0 - pi * 16.0) * 20.0,
+            0.01,
+        );
         check(Shape::of(ShapeKind::Cylinder), pi * 100.0 * 20.0, 0.01);
         check(Shape::of(ShapeKind::Cone), pi * 100.0 * 20.0 / 3.0, 0.01);
-        check(Shape { top: 0.5, ..Shape::of(ShapeKind::Cone) }, pi * 20.0 / 3.0 * (100.0 + 50.0 + 25.0), 0.01);
+        check(
+            Shape {
+                top: 0.5,
+                ..Shape::of(ShapeKind::Cone)
+            },
+            pi * 20.0 / 3.0 * (100.0 + 50.0 + 25.0),
+            0.01,
+        );
         check(Shape::of(ShapeKind::Sphere), 4.0 / 3.0 * pi * 1000.0, 0.01);
         check(Shape::of(ShapeKind::Tube), pi * (100.0 - 64.0) * 20.0, 0.01);
         check(Shape::of(ShapeKind::Wedge), 30.0 * 20.0 * 15.0 * 0.5, 1e-4);
         check(Shape::of(ShapeKind::Pyramid), 400.0 * 20.0 / 3.0, 1e-4);
         // A hexagon 20 across its corners.
-        check(Shape::of(ShapeKind::Prism), 1.5 * 3f32.sqrt() * 100.0 * 20.0, 1e-3);
+        check(
+            Shape::of(ShapeKind::Prism),
+            1.5 * 3f32.sqrt() * 100.0 * 20.0,
+            1e-3,
+        );
         // Ring: tube 4 thick round a middle 11 from the axis.
-        check(Shape::of(ShapeKind::Torus), 2.0 * pi * pi * 11.0 * 16.0, 0.01);
+        check(
+            Shape::of(ShapeKind::Torus),
+            2.0 * pi * pi * 11.0 * 16.0,
+            0.01,
+        );
         // Capsule: a cylinder 18 tall and a ball 12 across.
-        check(Shape::of(ShapeKind::Capsule), pi * 36.0 * 18.0 + 4.0 / 3.0 * pi * 216.0, 0.01);
+        check(
+            Shape::of(ShapeKind::Capsule),
+            pi * 36.0 * 18.0 + 4.0 / 3.0 * pi * 216.0,
+            0.01,
+        );
     }
 
     #[test]
@@ -427,7 +490,10 @@ mod tests {
             };
             let mesh = shape.mesh();
             let health = mesh.health();
-            assert!(health.closed() && health.flipped == 0, "{kind:?}: {health:?}");
+            assert!(
+                health.closed() && health.flipped == 0,
+                "{kind:?}: {health:?}"
+            );
             assert!(mesh.signed_volume_mm3() > 0.0, "{kind:?}");
         }
     }
@@ -443,7 +509,9 @@ mod tests {
             sides: 0,
         };
         let s = shape.sanitized();
-        assert!(s.size.is_finite() && s.size.min_element() >= 0.2 && s.size.max_element() <= 2000.0);
+        assert!(
+            s.size.is_finite() && s.size.min_element() >= 0.2 && s.size.max_element() <= 2000.0
+        );
         assert!(s.wall_mm < s.size.x.min(s.size.y) * 0.5);
         assert!(shape.mesh().health().closed());
     }

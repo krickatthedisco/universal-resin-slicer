@@ -19,10 +19,19 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 /// Fonts that ship with Amber, all under the SIL Open Font License.
 pub const BUNDLED: &[(&str, &[u8])] = &[
-    ("Montserrat", include_bytes!("../assets/fonts/Montserrat.ttf")),
+    (
+        "Montserrat",
+        include_bytes!("../assets/fonts/Montserrat.ttf"),
+    ),
     ("Oswald", include_bytes!("../assets/fonts/Oswald.ttf")),
-    ("Bebas Neue", include_bytes!("../assets/fonts/BebasNeue.ttf")),
-    ("Black Ops One", include_bytes!("../assets/fonts/BlackOpsOne.ttf")),
+    (
+        "Bebas Neue",
+        include_bytes!("../assets/fonts/BebasNeue.ttf"),
+    ),
+    (
+        "Black Ops One",
+        include_bytes!("../assets/fonts/BlackOpsOne.ttf"),
+    ),
     (
         "Allerta Stencil",
         include_bytes!("../assets/fonts/AllertaStencil.ttf"),
@@ -357,7 +366,8 @@ pub fn layout(text: &str, style: &TextStyle) -> Result<Laid, TextError> {
     }
     let (data, index) = load(&style.font)?;
     let name = display_name(&style.font);
-    let font = FontRef::from_index(data.bytes(), index).map_err(|_| TextError::BadFont(name.clone()))?;
+    let font =
+        FontRef::from_index(data.bytes(), index).map_err(|_| TextError::BadFont(name.clone()))?;
     let weight_axis = font
         .axes()
         .iter()
@@ -383,7 +393,9 @@ pub fn layout(text: &str, style: &TextStyle) -> Result<Laid, TextError> {
         .filter(|c| c.is_finite() && *c > upem * 0.2)
         .or_else(|| {
             let gid = charmap.map('H')?;
-            let bounds = font.glyph_metrics(Size::unscaled(), &location).bounds(gid)?;
+            let bounds = font
+                .glyph_metrics(Size::unscaled(), &location)
+                .bounds(gid)?;
             (bounds.y_max > upem * 0.2).then_some(bounds.y_max)
         })
         .unwrap_or(upem * 0.7);
@@ -543,10 +555,16 @@ fn font_dirs() -> Vec<PathBuf> {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from);
     if cfg!(target_os = "windows") {
-        let windir = std::env::var_os("WINDIR").map_or_else(|| PathBuf::from("C:\\Windows"), PathBuf::from);
+        let windir =
+            std::env::var_os("WINDIR").map_or_else(|| PathBuf::from("C:\\Windows"), PathBuf::from);
         dirs.push(windir.join("Fonts"));
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            dirs.push(PathBuf::from(local).join("Microsoft").join("Windows").join("Fonts"));
+            dirs.push(
+                PathBuf::from(local)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Fonts"),
+            );
         }
     } else if cfg!(target_os = "macos") {
         dirs.push("/System/Library/Fonts".into());
@@ -607,11 +625,12 @@ fn collect_fonts(dir: &FsPath, depth: usize, out: &mut Vec<PathBuf>) {
         };
         if kind.is_dir() {
             collect_fonts(&path, depth + 1, out);
-        } else if path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc" | "otc"))
-        {
+        } else if path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "ttf" | "otf" | "ttc" | "otc"
+            )
+        }) {
             out.push(path);
         }
     }
@@ -703,7 +722,11 @@ fn parse_face_name(table: &[u8]) -> Option<String> {
                     .chunks_exact(2)
                     .map(|c| u16::from_be_bytes([c[0], c[1]]))
                     .collect();
-                let rank = if platform == 3 && language == 0x0409 { 3 } else { 2 };
+                let rank = if platform == 3 && language == 0x0409 {
+                    3
+                } else {
+                    2
+                };
                 (rank, String::from_utf16_lossy(&units))
             }
             (1, 0) => (1, raw.iter().map(|&b| char::from(b)).collect()),
@@ -747,7 +770,10 @@ mod tests {
             let laid = layout("Amber 42", &style(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(laid.glyphs, 7, "{name}");
             assert!(laid.missing.is_empty(), "{name}: {:?}", laid.missing);
-            assert!(laid.max[0] > laid.min[0] && laid.max[1] > laid.min[1], "{name}");
+            assert!(
+                laid.max[0] > laid.min[0] && laid.max[1] > laid.min[1],
+                "{name}"
+            );
         }
     }
 
@@ -762,7 +788,10 @@ mod tests {
             assert!((h - 10.0).abs() < 0.35, "{name}: {h}");
             let cx = (laid.max[0] + laid.min[0]) * 0.5;
             let cy = (laid.max[1] + laid.min[1]) * 0.5;
-            assert!(cx.abs() < 0.6 && cy.abs() < 0.35, "{name}: centre {cx} {cy}");
+            assert!(
+                cx.abs() < 0.6 && cy.abs() < 0.35,
+                "{name}: centre {cx} {cy}"
+            );
         }
     }
 
@@ -811,7 +840,10 @@ mod tests {
     fn missing_letters_are_named_and_blank_text_is_refused() {
         let laid = layout("A\u{4e2d}", &style("Montserrat")).unwrap();
         assert_eq!(laid.missing, vec!['\u{4e2d}']);
-        assert_eq!(layout("  \n ", &style("Montserrat")).err(), Some(TextError::Empty));
+        assert_eq!(
+            layout("  \n ", &style("Montserrat")).err(),
+            Some(TextError::Empty)
+        );
         assert!(matches!(
             layout("\u{4e2d}", &style("Montserrat")),
             Err(TextError::NoGlyphs(_))

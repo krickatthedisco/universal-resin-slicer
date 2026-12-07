@@ -88,7 +88,9 @@ impl Paint {
 
     /// Whether any piece carries paint in the bits `mask`.
     pub fn has(&self, mask: u8) -> bool {
-        self.roots.values().any(|&root| self.subtree_has(root, mask))
+        self.roots
+            .values()
+            .any(|&root| self.subtree_has(root, mask))
     }
 
     fn subtree_has(&self, node: u32, mask: u8) -> bool {
@@ -174,11 +176,15 @@ impl Paint {
                 continue;
             }
             let tri = corners(mesh, face as usize).map(|p| place.transform_point3(p));
-            let (min, max) = (tri[0].min(tri[1]).min(tri[2]), tri[0].max(tri[1]).max(tri[2]));
+            let (min, max) = (
+                tri[0].min(tri[1]).min(tri[2]),
+                tri[0].max(tri[1]).max(tri[2]),
+            );
             if min.cmpgt(hi).any() || max.cmplt(lo).any() {
                 continue;
             }
-            if (closest_on_triangle(center, tri[0], tri[1], tri[2]) - center).length_squared() > r2 {
+            if (closest_on_triangle(center, tri[0], tri[1], tri[2]) - center).length_squared() > r2
+            {
                 continue;
             }
             let root = match self.roots.get(&face) {
@@ -244,7 +250,16 @@ impl Paint {
         };
         let mut changed = false;
         for (k, child) in children(tri).into_iter().enumerate() {
-            changed |= self.brush_node(first + k as u32, child, depth + 1, center, r2, finest, mask, value);
+            changed |= self.brush_node(
+                first + k as u32,
+                child,
+                depth + 1,
+                center,
+                r2,
+                finest,
+                mask,
+                value,
+            );
         }
         self.collapse(node);
         changed
@@ -466,7 +481,8 @@ pub fn joined(mesh: &Mesh, faces: &[u32], seed: u32) -> Vec<u32> {
         return faces.to_vec();
     }
     let key = |i: u32| mesh.vertices[i as usize].map(|c| (c * 1.0e4).round() as i64);
-    let mut by_edge: HashMap<([i64; 3], [i64; 3]), Vec<u32>> = HashMap::with_capacity(faces.len() * 3);
+    let mut by_edge: HashMap<([i64; 3], [i64; 3]), Vec<u32>> =
+        HashMap::with_capacity(faces.len() * 3);
     let edges = |f: u32| {
         let t = &mesh.indices[f as usize * 3..f as usize * 3 + 3];
         [0, 1, 2].map(|k| {
@@ -513,7 +529,8 @@ impl Links {
             .iter()
             .map(|v| {
                 let next = ids.len() as u32;
-                *ids.entry(v.map(|c| (c * 1.0e4).round() as i64)).or_insert(next)
+                *ids.entry(v.map(|c| (c * 1.0e4).round() as i64))
+                    .or_insert(next)
             })
             .collect();
         let mut edges: Vec<(u64, u32)> = Vec::with_capacity(faces * 3);
@@ -612,7 +629,9 @@ mod tests {
 
     fn painted_area(paint: &Paint, mesh: &Mesh, mask: u8) -> f32 {
         let mut area = 0.0;
-        paint.pieces(mesh, mask, |[a, b, c], _, _| area += (b - a).cross(c - a).length() * 0.5);
+        paint.pieces(mesh, mask, |[a, b, c], _, _| {
+            area += (b - a).cross(c - a).length() * 0.5
+        });
         area
     }
 
@@ -633,7 +652,10 @@ mod tests {
             })
             .unwrap();
         let tri = corners(&mesh, top);
-        for (p, want) in [(Vec3::new(50.0, 50.0, 10.0), BLOCK), (Vec3::new(5.0, 95.0, 10.0), 0)] {
+        for (p, want) in [
+            (Vec3::new(50.0, 50.0, 10.0), BLOCK),
+            (Vec3::new(5.0, 95.0, 10.0), 0),
+        ] {
             let (face, tri) = (0..mesh.indices.len() / 3)
                 .map(|f| (f as u32, corners(&mesh, f)))
                 .find(|(_, t)| {
@@ -675,7 +697,10 @@ mod tests {
         assert!(paint.brush(&mesh, centre, 4.0, SUPPORTS, BLOCK));
         let before = paint.clone();
         assert!(!paint.brush(&mesh, centre, 4.0, SUPPORTS, BLOCK));
-        assert_eq!(painted_area(&paint, &mesh, BLOCK), painted_area(&before, &mesh, BLOCK));
+        assert_eq!(
+            painted_area(&paint, &mesh, BLOCK),
+            painted_area(&before, &mesh, BLOCK)
+        );
     }
 
     #[test]
@@ -700,7 +725,9 @@ mod tests {
         let back = Paint::from_bytes(&bytes).unwrap();
         assert_eq!(back.to_bytes(), bytes);
         for mask in [ENFORCE, TEXTURE] {
-            assert!((painted_area(&back, &mesh, mask) - painted_area(&paint, &mesh, mask)).abs() < 1e-3);
+            assert!(
+                (painted_area(&back, &mesh, mask) - painted_area(&paint, &mesh, mask)).abs() < 1e-3
+            );
         }
         assert!(Paint::from_bytes(&bytes[..bytes.len() - 1]).is_none());
         assert!(Paint::from_bytes(b"nope").is_none());
@@ -730,7 +757,12 @@ mod tests {
         assert_eq!(similar_faces(&mesh, &links, top, 30.0).len(), 2);
         assert_eq!(similar_faces(&mesh, &links, top, 91.0).len(), 10);
         let mut paint = Paint::new(&mesh);
-        paint.fill(&mesh, &similar_faces(&mesh, &links, top, 30.0), SUPPORTS, BLOCK);
+        paint.fill(
+            &mesh,
+            &similar_faces(&mesh, &links, top, 30.0),
+            SUPPORTS,
+            BLOCK,
+        );
         assert!((painted_area(&paint, &mesh, BLOCK) - 400.0).abs() < 1e-2);
     }
 
@@ -754,7 +786,11 @@ mod tests {
             .collect();
         let patch = joined(&mesh, &no_sides, top);
         assert_eq!(patch.len(), 2);
-        assert!(patch.iter().all(|&f| corners(&mesh, f as usize).iter().all(|v| v.z > 0.9)));
+        assert!(
+            patch
+                .iter()
+                .all(|&f| corners(&mesh, f as usize).iter().all(|v| v.z > 0.9))
+        );
     }
 
     #[test]
@@ -763,9 +799,19 @@ mod tests {
         let mut paint = Paint::new(&mesh);
         for i in 0..200 {
             let x = 5.0 + (i % 40) as f32;
-            paint.brush(&mesh, Vec3::new(x, 25.0, 10.0), 2.0, TEXTURE, if i % 3 == 0 { 0 } else { TEXTURE });
+            paint.brush(
+                &mesh,
+                Vec3::new(x, 25.0, 10.0),
+                2.0,
+                TEXTURE,
+                if i % 3 == 0 { 0 } else { TEXTURE },
+            );
         }
         let live: usize = paint.roots.values().map(|&r| paint.count(r)).sum();
-        assert!(paint.nodes.len() <= live * 2 + 1024, "{} nodes, {live} live", paint.nodes.len());
+        assert!(
+            paint.nodes.len() <= live * 2 + 1024,
+            "{} nodes, {live} live",
+            paint.nodes.len()
+        );
     }
 }

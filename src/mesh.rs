@@ -1775,7 +1775,11 @@ mod tests {
         let health = open.repair();
         assert_eq!(health.closed_holes, 1);
         assert!(health.closed(), "{health:?}");
-        assert!((open.volume_mm3() - whole).abs() < 1e-2, "{} vs {whole}", open.volume_mm3());
+        assert!(
+            (open.volume_mm3() - whole).abs() < 1e-2,
+            "{} vs {whole}",
+            open.volume_mm3()
+        );
         // A closed mesh has nothing to close.
         assert_eq!(open.close_holes(), 0);
     }

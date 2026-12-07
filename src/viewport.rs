@@ -66,7 +66,11 @@ impl Camera {
         let forward = (self.target - self.eye()).normalize_or_zero();
         let right = forward.cross(Vec3::Z).normalize_or_zero();
         let up = right.cross(forward).normalize_or_zero();
-        if up.length_squared() < 0.5 { Vec3::Y } else { up }
+        if up.length_squared() < 0.5 {
+            Vec3::Y
+        } else {
+            up
+        }
     }
 
     /// True when the eye has swung under the plate. The bed is drawn clear
@@ -337,7 +341,8 @@ impl ViewCache {
                 if painting {
                     doc.textured_last(obj.id)
                 } else {
-                    doc.textured(obj).map(|t| (crate::scene::texture_stamp(obj), t))
+                    doc.textured(obj)
+                        .map(|t| (crate::scene::texture_stamp(obj), t))
                 }
             } else {
                 None

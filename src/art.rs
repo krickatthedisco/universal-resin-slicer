@@ -65,7 +65,9 @@ impl Drawing {
             (true, false) => Some(
                 "The drawing's text is left out. Turn it into outlines (paths) in your drawing program.",
             ),
-            (false, true) => Some("The drawing's pictures are left out; only shapes and lines can be raised."),
+            (false, true) => {
+                Some("The drawing's pictures are left out; only shapes and lines can be raised.")
+            }
             (false, false) => None,
         }
     }
@@ -74,7 +76,8 @@ impl Drawing {
 /// Reads an SVG (or gzip-packed SVGZ) file's bytes into text.
 pub fn svg_text(bytes: &[u8]) -> Result<String, String> {
     let bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
-        usvg::decompress_svgz(bytes).map_err(|e| format!("That SVGZ file could not be unpacked ({e})."))?
+        usvg::decompress_svgz(bytes)
+            .map_err(|e| format!("That SVGZ file could not be unpacked ({e})."))?
     } else {
         bytes.to_vec()
     };
@@ -90,7 +93,12 @@ pub fn drawing(svg: &str) -> Result<Arc<Drawing>, String> {
         svg.hash(&mut hasher);
         hasher.finish()
     };
-    if let Some((_, found)) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == key) {
+    if let Some((_, found)) = KEPT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(k, _)| *k == key)
+    {
         return Ok(found.clone());
     }
     let drawing = Arc::new(read(svg)?);
@@ -115,7 +123,8 @@ fn read(svg: &str) -> Result<Drawing, String> {
         },
         ..usvg::Options::default()
     };
-    let tree = usvg::Tree::from_str(svg, &options).map_err(|e| format!("That SVG could not be read ({e})."))?;
+    let tree = usvg::Tree::from_str(svg, &options)
+        .map_err(|e| format!("That SVG could not be read ({e})."))?;
     let mut shapes = Vec::new();
     let mut has_images = false;
     collect(tree.root(), &mut shapes, &mut has_images);
@@ -273,7 +282,9 @@ mod tests {
     use super::*;
 
     fn svg(body: &str) -> String {
-        format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100">{body}</svg>"#)
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100">{body}</svg>"#
+        )
     }
 
     #[test]
@@ -295,18 +306,30 @@ mod tests {
             r#"<path d="M0 0 H40 V40 H0 Z"/><path d="M20 20 V60 H60 V20 Z" fill="red"/>"#,
         ))
         .unwrap();
-        assert!((d.flat.area() - (1600.0 * 2.0 - 400.0)).abs() < 1.0, "{}", d.flat.area());
+        assert!(
+            (d.flat.area() - (1600.0 * 2.0 - 400.0)).abs() < 1.0,
+            "{}",
+            d.flat.area()
+        );
     }
 
     #[test]
     fn even_odd_shapes_keep_their_holes() {
         let ring = r#"<path fill-rule="evenodd" d="M0 0 H50 V50 H0 Z M10 10 H40 V40 H10 Z"/>"#;
         let d = drawing(&svg(ring)).unwrap();
-        assert!((d.flat.area() - (2500.0 - 900.0)).abs() < 1.0, "{}", d.flat.area());
+        assert!(
+            (d.flat.area() - (2500.0 - 900.0)).abs() < 1.0,
+            "{}",
+            d.flat.area()
+        );
         // Under the non-zero rule the same path, drawn the same way round
         // twice, is solid.
         let solid = drawing(&svg(&ring.replace("evenodd", "nonzero"))).unwrap();
-        assert!((solid.flat.area() - 2500.0).abs() < 1.0, "{}", solid.flat.area());
+        assert!(
+            (solid.flat.area() - 2500.0).abs() < 1.0,
+            "{}",
+            solid.flat.area()
+        );
     }
 
     #[test]
@@ -319,7 +342,11 @@ mod tests {
                <rect x="0" y="90" width="10" height="10" visibility="hidden"/>"#,
         ))
         .unwrap();
-        assert!((d.size[0] - 54.0).abs() < 0.01 && (d.size[1] - 4.0).abs() < 0.01, "{:?}", d.size);
+        assert!(
+            (d.size[0] - 54.0).abs() < 0.01 && (d.size[1] - 4.0).abs() < 0.01,
+            "{:?}",
+            d.size
+        );
         assert!((d.flat.area() - 216.0).abs() < 0.5);
     }
 
@@ -332,7 +359,11 @@ mod tests {
         .unwrap();
         // The circle doubled to radius 20, the dashes are five 10 by 2 bars.
         let expect = std::f32::consts::PI * 400.0 + 5.0 * 20.0;
-        assert!((d.flat.area() - expect).abs() < 2.0, "{} vs {expect}", d.flat.area());
+        assert!(
+            (d.flat.area() - expect).abs() < 2.0,
+            "{} vs {expect}",
+            d.flat.area()
+        );
     }
 
     #[test]
@@ -341,14 +372,21 @@ mod tests {
         let flat = d.at_width(30.0, true);
         assert!((flat.area() - d.flat.area()).abs() < 1e-2);
         for &[a, b, c] in &flat.tris {
-            let (p, q, r) = (flat.points[a as usize], flat.points[b as usize], flat.points[c as usize]);
+            let (p, q, r) = (
+                flat.points[a as usize],
+                flat.points[b as usize],
+                flat.points[c as usize],
+            );
             assert!((q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]) > 0.0);
         }
     }
 
     #[test]
     fn text_and_empty_drawings_are_reported() {
-        let d = drawing(&svg(r#"<rect width="5" height="5"/><text x="0" y="50">Hi</text>"#)).unwrap();
+        let d = drawing(&svg(
+            r#"<rect width="5" height="5"/><text x="0" y="50">Hi</text>"#,
+        ))
+        .unwrap();
         assert!(d.has_text && d.note().is_some());
         assert!(drawing(&svg(r#"<text x="0" y="50">Hi</text>"#)).is_err());
         assert!(drawing("not an svg").is_err());

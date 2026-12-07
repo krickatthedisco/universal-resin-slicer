@@ -94,7 +94,11 @@ impl Label {
 
     /// What the relief is, in a word, for messages.
     pub fn noun(&self) -> &'static str {
-        if self.art.is_some() { "drawing" } else { "text" }
+        if self.art.is_some() {
+            "drawing"
+        } else {
+            "text"
+        }
     }
 
     /// Where the label sits on its host, on the plate.
@@ -134,7 +138,9 @@ impl Label {
         let inv = host.inverse();
         let linear = Mat3::from_mat4(host);
         let before = Vec3::from_array(self.normal);
-        let after = (linear.transpose() * normal).try_normalize().unwrap_or(Vec3::Z);
+        let after = (linear.transpose() * normal)
+            .try_normalize()
+            .unwrap_or(Vec3::Z);
         self.anchor = inv.transform_point3(point).to_array();
         self.normal = after.to_array();
         if let Some(before) = before.try_normalize() {
@@ -200,7 +206,11 @@ pub fn build(label: &Label, engrave: bool, host: Option<(Mat4, &Bvh)>) -> Result
             let flat = drawing.at_width(width, art.mirror);
             let height = drawing.size[1] * width / drawing.size[0];
             // A drawing's strokes are finer than its overall size.
-            (flat, (width.min(height) * 0.3).clamp(0.1, 1000.0), Vec::new())
+            (
+                flat,
+                (width.min(height) * 0.3).clamp(0.1, 1000.0),
+                Vec::new(),
+            )
         }
         None => {
             let laid = layout(&label.text, &label.style).map_err(|e| e.to_string())?;
@@ -301,10 +311,13 @@ mod tests {
                 .mesh
                 .transformed(|p| matrix.transform_point3(Vec3::from_array(p)).to_array());
             let frame = label.world_frame(matrix);
-            let (lo, hi) = plate.vertices.iter().fold((f32::MAX, f32::MIN), |(lo, hi), v| {
-                let along = (Vec3::from_array(*v) - frame.origin).dot(frame.up);
-                (lo.min(along), hi.max(along))
-            });
+            let (lo, hi) = plate
+                .vertices
+                .iter()
+                .fold((f32::MAX, f32::MIN), |(lo, hi), v| {
+                    let along = (Vec3::from_array(*v) - frame.origin).dot(frame.up);
+                    (lo.min(along), hi.max(along))
+                });
             assert!((hi - lo - 6.0).abs() < 0.3, "letters {} mm tall", hi - lo);
         }
     }
@@ -346,13 +359,22 @@ mod tests {
     fn sliding_over_an_edge_keeps_the_reading_direction() {
         let mut label = Label::default();
         // On the front (-Y) face of a box, reading along +X, up +Z.
-        label.place(Mat4::IDENTITY, Vec3::new(0.0, -10.0, 5.0), Vec3::NEG_Y, Vec3::Z);
+        label.place(
+            Mat4::IDENTITY,
+            Vec3::new(0.0, -10.0, 5.0),
+            Vec3::NEG_Y,
+            Vec3::Z,
+        );
         let before = label.world_frame(Mat4::IDENTITY);
         assert!((before.right() - Vec3::X).length() < 1e-4);
         // Pushed up and over onto the top face.
         label.slide(Mat4::IDENTITY, Vec3::new(0.0, -5.0, 10.0), Vec3::Z);
         let after = label.world_frame(Mat4::IDENTITY);
-        assert!((after.right() - Vec3::X).length() < 1e-4, "{:?}", after.right());
+        assert!(
+            (after.right() - Vec3::X).length() < 1e-4,
+            "{:?}",
+            after.right()
+        );
         assert!((after.up - Vec3::Y).length() < 1e-4, "{:?}", after.up);
     }
 
@@ -383,7 +405,13 @@ mod tests {
             assert!((max[0] - min[0] - 16.0).abs() < 1e-3 && (max[1] - min[1] - 8.0).abs() < 1e-3);
             // The hole stays open: nothing at its middle.
             let hole = Vec3::new(-8.0 + 4.0, -4.0 + 4.0, 0.0);
-            assert!(built.mesh.vertices.iter().all(|v| (v[0] - hole.x).abs() > 1.9 || (v[1] - hole.y).abs() > 1.9));
+            assert!(
+                built
+                    .mesh
+                    .vertices
+                    .iter()
+                    .all(|v| (v[0] - hole.x).abs() > 1.9 || (v[1] - hole.y).abs() > 1.9)
+            );
         }
         assert_eq!(label.title(), "SVG \"badge.svg\"");
     }

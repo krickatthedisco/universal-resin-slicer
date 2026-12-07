@@ -914,7 +914,11 @@ mod tests {
         let (v, i) = sphere(10.0, 32);
         let bvh = Bvh::build(&v, &i);
         let mut near = Vec::new();
-        for (p, r) in [(Vec3::new(10.0, 0.0, 0.0), 2.0), (Vec3::ZERO, 9.5), (Vec3::new(0.0, 0.0, 30.0), 3.0)] {
+        for (p, r) in [
+            (Vec3::new(10.0, 0.0, 0.0), 2.0),
+            (Vec3::ZERO, 9.5),
+            (Vec3::new(0.0, 0.0, 30.0), 3.0),
+        ] {
             bvh.triangles_near(p, r, &mut near);
             near.sort_unstable();
             let mut want = Vec::new();

@@ -39,7 +39,10 @@ impl std::fmt::Display for CsgError {
                 f,
                 "That model has holes in its surface, so it has no inside to work with. Repair it first."
             ),
-            Self::Empty => write!(f, "Nothing would be left. The models need to overlap for that."),
+            Self::Empty => write!(
+                f,
+                "Nothing would be left. The models need to overlap for that."
+            ),
             Self::Cancelled => write!(f, "Stopped before it finished."),
             Self::Kernel(what) => write!(f, "The geometry could not be worked out ({what})."),
         }
@@ -127,7 +130,12 @@ impl Solid {
         self.0.num_tri()
     }
 
-    fn boolean(&self, other: &Solid, op: OpType, cancel: Option<&CancelToken>) -> Result<Solid, CsgError> {
+    fn boolean(
+        &self,
+        other: &Solid,
+        op: OpType,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Solid, CsgError> {
         let out = self
             .0
             .boolean_with_engine_and_token(&other.0, op, BooleanEngine::Auto, cancel);
@@ -142,13 +150,20 @@ impl Solid {
         self.boolean(other, OpType::Subtract, cancel)
     }
 
-    pub fn intersect(&self, other: &Solid, cancel: Option<&CancelToken>) -> Result<Solid, CsgError> {
+    pub fn intersect(
+        &self,
+        other: &Solid,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Solid, CsgError> {
         self.boolean(other, OpType::Intersect, cancel)
     }
 
     /// Everything in `solids`, joined. Pairs are joined in a balanced tree
     /// so many small parts do not grow one big mesh over and over.
-    pub fn union_all(mut solids: Vec<Solid>, cancel: Option<&CancelToken>) -> Result<Option<Solid>, CsgError> {
+    pub fn union_all(
+        mut solids: Vec<Solid>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Option<Solid>, CsgError> {
         while solids.len() > 1 {
             let mut next = Vec::with_capacity(solids.len().div_ceil(2));
             let mut iter = solids.into_iter();
@@ -174,11 +189,18 @@ impl Solid {
     }
 
     /// The pieces on the side the plane's normal points to, and behind it.
-    pub fn split(&self, frame: &Frame, cancel: Option<&CancelToken>) -> Result<(Solid, Solid), CsgError> {
+    pub fn split(
+        &self,
+        frame: &Frame,
+        cancel: Option<&CancelToken>,
+    ) -> Result<(Solid, Solid), CsgError> {
         let reach = (self.bounds_diagonal() + (frame.origin.length() as f64)) * 2.0 + 10.0;
-        let half = Solid(Manifold::cube(KVec3::new(2.0 * reach, 2.0 * reach, reach), false))
-            .moved(KVec3::new(-reach, -reach, 0.0))
-            .transformed(frame);
+        let half = Solid(Manifold::cube(
+            KVec3::new(2.0 * reach, 2.0 * reach, reach),
+            false,
+        ))
+        .moved(KVec3::new(-reach, -reach, 0.0))
+        .transformed(frame);
         let ahead = self.intersect(&half, cancel)?;
         let behind = self.subtract(&half, cancel)?;
         Ok((ahead, behind))
@@ -191,13 +213,18 @@ impl Solid {
     /// Fewer triangles, keeping every point of the surface within
     /// `tolerance_mm` of where it was.
     pub fn simplify(&self, tolerance_mm: f32) -> Result<Solid, CsgError> {
-        Ok(Solid(checked(self.0.simplify(f64::from(tolerance_mm.max(1e-4))))?))
+        Ok(Solid(checked(
+            self.0.simplify(f64::from(tolerance_mm.max(1e-4))),
+        )?))
     }
 
     /// Rounds the surface into smooth curves, splitting each edge into
     /// `divisions` pieces. Edges sharper than `sharp_deg` stay sharp.
     pub fn smooth(&self, divisions: u32, sharp_deg: f32) -> Result<Solid, CsgError> {
-        let smooth = checked(self.0.smooth_out(f64::from(sharp_deg.clamp(0.0, 180.0)), 0.0))?;
+        let smooth = checked(
+            self.0
+                .smooth_out(f64::from(sharp_deg.clamp(0.0, 180.0)), 0.0),
+        )?;
         Ok(Solid(checked(smooth.refine(divisions.clamp(1, 8) as i32))?))
     }
 }
@@ -223,7 +250,12 @@ pub fn hull(mesh: &Mesh) -> Result<Mesh, CsgError> {
 }
 
 /// Two meshes baked into one.
-pub fn boolean(a: &Mesh, b: &Mesh, op: BooleanOp, cancel: Option<&CancelToken>) -> Result<Mesh, CsgError> {
+pub fn boolean(
+    a: &Mesh,
+    b: &Mesh,
+    op: BooleanOp,
+    cancel: Option<&CancelToken>,
+) -> Result<Mesh, CsgError> {
     let a = Solid::from_mesh(a)?;
     let b = Solid::from_mesh(b)?;
     let out = match op {
@@ -255,10 +287,20 @@ pub fn boolean_or_voxel(
 
 /// The parts joined, with the cut-outs taken away: one model's worth of
 /// volumes baked into a single mesh.
-pub fn combine(parts: &[Mesh], cuts: &[Mesh], cancel: Option<&CancelToken>) -> Result<Mesh, CsgError> {
-    let parts = parts.iter().map(Solid::from_mesh).collect::<Result<Vec<_>, _>>()?;
+pub fn combine(
+    parts: &[Mesh],
+    cuts: &[Mesh],
+    cancel: Option<&CancelToken>,
+) -> Result<Mesh, CsgError> {
+    let parts = parts
+        .iter()
+        .map(Solid::from_mesh)
+        .collect::<Result<Vec<_>, _>>()?;
     let mut solid = Solid::union_all(parts, cancel)?.ok_or(CsgError::Empty)?;
-    let cuts = cuts.iter().map(Solid::from_mesh).collect::<Result<Vec<_>, _>>()?;
+    let cuts = cuts
+        .iter()
+        .map(Solid::from_mesh)
+        .collect::<Result<Vec<_>, _>>()?;
     if let Some(cut) = Solid::union_all(cuts, cancel)? {
         solid = solid.subtract(&cut, cancel)?;
     }
@@ -286,10 +328,19 @@ impl Frame {
         let normal = normal.try_normalize().unwrap_or(Vec3::Z);
         // The plane's own X follows the plate's X as far as it can, so
         // connector rows line up with the model.
-        let seed = if normal.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+        let seed = if normal.x.abs() < 0.9 {
+            Vec3::X
+        } else {
+            Vec3::Y
+        };
         let u = (seed - normal * seed.dot(normal)).normalize();
         let v = normal.cross(u);
-        Frame { origin, u, v, normal }
+        Frame {
+            origin,
+            u,
+            v,
+            normal,
+        }
     }
 
     pub fn to_plane(&self, p: Vec3) -> Vec3 {
@@ -357,7 +408,12 @@ fn distance_to_edge(p: Vec2, segments: &[[Vec2; 2]]) -> f32 {
 /// Spots for `count` connectors on a section, each at least `margin_mm`
 /// from its edge. One goes where the section is thickest; more are spread
 /// over it evenly. Fewer come back when fewer fit.
-pub fn connector_spots(segments: &[[Vec2; 2]], margin_mm: f32, spacing_mm: f32, count: usize) -> Vec<Vec2> {
+pub fn connector_spots(
+    segments: &[[Vec2; 2]],
+    margin_mm: f32,
+    spacing_mm: f32,
+    count: usize,
+) -> Vec<Vec2> {
     if segments.is_empty() || count == 0 {
         return Vec::new();
     }
@@ -374,7 +430,11 @@ pub fn connector_spots(segments: &[[Vec2; 2]], margin_mm: f32, spacing_mm: f32, 
     let mut room: Vec<(Vec2, f32)> = Vec::new();
     for iy in 0..ny {
         for ix in 0..nx {
-            let p = lo + Vec2::new((ix as f32 + 0.5) * size.x / nx as f32, (iy as f32 + 0.5) * size.y / ny as f32);
+            let p = lo
+                + Vec2::new(
+                    (ix as f32 + 0.5) * size.x / nx as f32,
+                    (iy as f32 + 0.5) * size.y / ny as f32,
+                );
             if inside(p, segments) {
                 let d = distance_to_edge(p, segments);
                 if d >= margin_mm {
@@ -386,7 +446,12 @@ pub fn connector_spots(segments: &[[Vec2; 2]], margin_mm: f32, spacing_mm: f32, 
     if room.is_empty() {
         return Vec::new();
     }
-    let thickest = room.iter().copied().max_by(|a, b| a.1.total_cmp(&b.1)).map(|r| r.0).unwrap_or(lo);
+    let thickest = room
+        .iter()
+        .copied()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|r| r.0)
+        .unwrap_or(lo);
     if count == 1 {
         return vec![thickest];
     }
@@ -396,7 +461,15 @@ pub fn connector_spots(segments: &[[Vec2; 2]], margin_mm: f32, spacing_mm: f32, 
     while spots.len() < count {
         let far = room
             .iter()
-            .map(|(p, _)| (*p, spots.iter().map(|s| s.distance(*p)).fold(f32::MAX, f32::min)))
+            .map(|(p, _)| {
+                (
+                    *p,
+                    spots
+                        .iter()
+                        .map(|s| s.distance(*p))
+                        .fold(f32::MAX, f32::min),
+                )
+            })
             .max_by(|a, b| a.1.total_cmp(&b.1));
         match far {
             Some((p, d)) if d >= spacing_mm => spots.push(p),
@@ -408,7 +481,11 @@ pub fn connector_spots(segments: &[[Vec2; 2]], margin_mm: f32, spacing_mm: f32, 
         let mut n = vec![0usize; spots.len()];
         for (p, _) in &room {
             let k = (0..spots.len())
-                .min_by(|&a, &b| spots[a].distance_squared(*p).total_cmp(&spots[b].distance_squared(*p)))
+                .min_by(|&a, &b| {
+                    spots[a]
+                        .distance_squared(*p)
+                        .total_cmp(&spots[b].distance_squared(*p))
+                })
                 .unwrap_or(0);
             sum[k] += *p;
             n[k] += 1;
@@ -421,7 +498,10 @@ pub fn connector_spots(segments: &[[Vec2; 2]], margin_mm: f32, spacing_mm: f32, 
                 spots[k] = room
                     .iter()
                     .map(|r| r.0)
-                    .min_by(|a, b| a.distance_squared(mean).total_cmp(&b.distance_squared(mean)))
+                    .min_by(|a, b| {
+                        a.distance_squared(mean)
+                            .total_cmp(&b.distance_squared(mean))
+                    })
                     .unwrap_or(mean);
             }
         }
@@ -450,7 +530,11 @@ pub enum ConnectorKind {
 }
 
 impl ConnectorKind {
-    pub const ALL: [ConnectorKind; 3] = [ConnectorKind::None, ConnectorKind::Plug, ConnectorKind::Dowel];
+    pub const ALL: [ConnectorKind; 3] = [
+        ConnectorKind::None,
+        ConnectorKind::Plug,
+        ConnectorKind::Dowel,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -470,7 +554,11 @@ pub enum ConnectorShape {
 }
 
 impl ConnectorShape {
-    pub const ALL: [ConnectorShape; 3] = [ConnectorShape::Round, ConnectorShape::Square, ConnectorShape::Hex];
+    pub const ALL: [ConnectorShape; 3] = [
+        ConnectorShape::Round,
+        ConnectorShape::Square,
+        ConnectorShape::Hex,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -511,7 +599,8 @@ impl Connectors {
     const WALL_MM: f32 = 0.8;
 
     fn sanitized(self) -> Connectors {
-        let finite = |v: f32, lo: f32, hi: f32, or: f32| if v.is_finite() { v.clamp(lo, hi) } else { or };
+        let finite =
+            |v: f32, lo: f32, hi: f32, or: f32| if v.is_finite() { v.clamp(lo, hi) } else { or };
         Connectors {
             count: self.count.clamp(1, 12),
             size_mm: finite(self.size_mm, 0.5, 50.0, 5.0),
@@ -539,7 +628,10 @@ impl Connectors {
     /// the plane's frame, `across_half` from its middle to a flat.
     fn body(&self, at: Vec2, across_half: f32, z0: f32, z1: f32) -> Solid {
         let (sides, turn) = match self.shape {
-            ConnectorShape::Round => (((across_half * 2.0 * std::f32::consts::PI / 0.3) as i32).clamp(24, 96), 0.0),
+            ConnectorShape::Round => (
+                ((across_half * 2.0 * std::f32::consts::PI / 0.3) as i32).clamp(24, 96),
+                0.0,
+            ),
             ConnectorShape::Square => (4, 45.0),
             ConnectorShape::Hex => (6, 0.0),
         };
@@ -585,7 +677,12 @@ pub struct CutPieces {
 }
 
 /// Cuts a mesh on a plane and fits connectors across the cut.
-pub fn cut(mesh: &Mesh, frame: &Frame, connectors: &Connectors, cancel: Option<&CancelToken>) -> Result<CutPieces, CsgError> {
+pub fn cut(
+    mesh: &Mesh,
+    frame: &Frame,
+    connectors: &Connectors,
+    cancel: Option<&CancelToken>,
+) -> Result<CutPieces, CsgError> {
     let solid = Solid::from_mesh(mesh)?;
     let (mut ahead, mut behind) = solid.split(frame, cancel)?;
     if ahead.is_empty() || behind.is_empty() {
@@ -595,7 +692,11 @@ pub fn cut(mesh: &Mesh, frame: &Frame, connectors: &Connectors, cancel: Option<&
     let c = connectors.sanitized();
     let mut pins = Vec::new();
     let mut made = 0;
-    let wanted = if c.kind == ConnectorKind::None { 0 } else { c.count };
+    let wanted = if c.kind == ConnectorKind::None {
+        0
+    } else {
+        c.count
+    };
     if wanted > 0 {
         let segments = section(mesh, frame);
         let margin = c.margin_mm();
@@ -612,7 +713,10 @@ pub fn cut(mesh: &Mesh, frame: &Frame, connectors: &Connectors, cancel: Option<&
                     // millimetre in; the socket in the piece ahead is a
                     // little wider and deeper.
                     pegs.push(c.body(*spot, half, -0.5, c.depth_mm).transformed(frame));
-                    sockets_ahead.push(c.body(*spot, socket, -0.5, c.depth_mm + c.clearance_mm).transformed(frame));
+                    sockets_ahead.push(
+                        c.body(*spot, socket, -0.5, c.depth_mm + c.clearance_mm)
+                            .transformed(frame),
+                    );
                 }
                 ConnectorKind::Dowel => {
                     let reach = c.depth_mm * 0.5 + c.clearance_mm;
@@ -678,9 +782,15 @@ impl Hole {
             shape: self.shape,
             ..Connectors::default()
         };
-        let depth = if self.through { reach_mm } else { self.depth_mm.clamp(0.05, 1000.0) };
+        let depth = if self.through {
+            reach_mm
+        } else {
+            self.depth_mm.clamp(0.05, 1000.0)
+        };
         let half = (self.size_mm * 0.5).clamp(0.05, 500.0);
-        shape.body(Vec2::ZERO, half, -depth, 0.5).transformed(&frame)
+        shape
+            .body(Vec2::ZERO, half, -depth, 0.5)
+            .transformed(&frame)
     }
 
     /// The hole as a mesh, to show where a click would drill.
@@ -691,7 +801,13 @@ impl Hole {
 }
 
 /// Drills a hole into a mesh at `at`, along `into`.
-pub fn drill(mesh: &Mesh, at: Vec3, into: Vec3, hole: &Hole, cancel: Option<&CancelToken>) -> Result<Mesh, CsgError> {
+pub fn drill(
+    mesh: &Mesh,
+    at: Vec3,
+    into: Vec3,
+    hole: &Hole,
+    cancel: Option<&CancelToken>,
+) -> Result<Mesh, CsgError> {
     let solid = Solid::from_mesh(mesh)?;
     let reach = solid.bounds_diagonal() as f32 * 2.0 + 2.0;
     let out = solid.subtract(&hole.body(at, into.normalize_or(-Vec3::Z), reach), cancel)?;
@@ -723,7 +839,12 @@ fn to_gl(mesh: &Mesh) -> Result<MeshGL, CsgError> {
     }
     let mut tris = Vec::with_capacity(mesh.indices.len());
     for t in mesh.indices.chunks_exact(3) {
-        let Some(&[a, b, c]) = t.iter().map(|&i| remap.get(i as usize).copied()).collect::<Option<Vec<u32>>>().as_deref() else {
+        let Some(&[a, b, c]) = t
+            .iter()
+            .map(|&i| remap.get(i as usize).copied())
+            .collect::<Option<Vec<u32>>>()
+            .as_deref()
+        else {
             return Err(CsgError::Kernel("a face points at a missing corner".into()));
         };
         if a != b && b != c && a != c {
@@ -751,7 +872,8 @@ fn gl_signed_volume(gl: &MeshGL) -> f64 {
         .chunks_exact(3)
         .map(|t| {
             let (a, b, c) = (p(t[0]), p(t[1]), p(t[2]));
-            a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0])
+            a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
+                + a[2] * (b[0] * c[1] - b[1] * c[0])
         })
         .sum::<f64>()
         / 6.0
@@ -764,8 +886,9 @@ mod tests {
 
     fn cylinder(r: f32, z0: f32, z1: f32, at: [f32; 2]) -> Mesh {
         Solid(
-            Manifold::cylinder(f64::from(z1 - z0), f64::from(r), f64::from(r), 64)
-                .translate(KVec3::new(f64::from(at[0]), f64::from(at[1]), f64::from(z0))),
+            Manifold::cylinder(f64::from(z1 - z0), f64::from(r), f64::from(r), 64).translate(
+                KVec3::new(f64::from(at[0]), f64::from(at[1]), f64::from(z0)),
+            ),
         )
         .to_mesh()
     }
@@ -782,9 +905,15 @@ mod tests {
         let rod = cylinder(3.0, -1.0, 11.0, [10.0, 10.0]);
         let out = boolean(&block, &rod, BooleanOp::Difference, None).unwrap();
         assert!(closed(&out));
-        let rod_area = Solid::from_mesh(&cylinder(3.0, 0.0, 10.0, [0.0, 0.0])).unwrap().volume();
+        let rod_area = Solid::from_mesh(&cylinder(3.0, 0.0, 10.0, [0.0, 0.0]))
+            .unwrap()
+            .volume();
         let expect = 4000.0 - rod_area;
-        assert!((f64::from(out.volume_mm3()) - expect).abs() < 0.01, "{} vs {expect}", out.volume_mm3());
+        assert!(
+            (f64::from(out.volume_mm3()) - expect).abs() < 0.01,
+            "{} vs {expect}",
+            out.volume_mm3()
+        );
     }
 
     #[test]
@@ -793,11 +922,18 @@ mod tests {
         let b = box_mesh([5.0, 5.0, 5.0], [15.0; 3]);
         let joined = boolean(&a, &b, BooleanOp::Union, None).unwrap();
         assert!(closed(&joined));
-        assert!((joined.volume_mm3() - 1875.0).abs() < 0.01, "{}", joined.volume_mm3());
+        assert!(
+            (joined.volume_mm3() - 1875.0).abs() < 0.01,
+            "{}",
+            joined.volume_mm3()
+        );
         let both = boolean(&a, &b, BooleanOp::Intersection, None).unwrap();
         assert!((both.volume_mm3() - 125.0).abs() < 0.01);
         let apart = box_mesh([20.0; 3], [30.0; 3]);
-        assert_eq!(boolean(&a, &apart, BooleanOp::Intersection, None).unwrap_err(), CsgError::Empty);
+        assert_eq!(
+            boolean(&a, &apart, BooleanOp::Intersection, None).unwrap_err(),
+            CsgError::Empty
+        );
     }
 
     #[test]
@@ -819,8 +955,14 @@ mod tests {
         both.append(&box_mesh([5.0, 0.0, 0.0], [15.0, 10.0, 10.0]));
         let hole = cylinder(1.0, -1.0, 11.0, [7.5, 5.0]);
         let out = boolean(&both, &hole, BooleanOp::Difference, None).unwrap();
-        let rod = Solid::from_mesh(&cylinder(1.0, 0.0, 10.0, [0.0, 0.0])).unwrap().volume();
-        assert!((f64::from(out.volume_mm3()) - (1500.0 - rod)).abs() < 0.05, "{}", out.volume_mm3());
+        let rod = Solid::from_mesh(&cylinder(1.0, 0.0, 10.0, [0.0, 0.0]))
+            .unwrap()
+            .volume();
+        assert!(
+            (f64::from(out.volume_mm3()) - (1500.0 - rod)).abs() < 0.05,
+            "{}",
+            out.volume_mm3()
+        );
     }
 
     #[test]
@@ -858,9 +1000,17 @@ mod tests {
         let (_, top) = pieces.behind.bounds().unwrap();
         assert!((top[2] - 15.0).abs() < 1e-3, "{}", top[2]);
         let peg = std::f32::consts::PI * 4.0 * 5.0;
-        assert!((pieces.behind.volume_mm3() - (4800.0 + 2.0 * peg)).abs() < 2.0, "{}", pieces.behind.volume_mm3());
+        assert!(
+            (pieces.behind.volume_mm3() - (4800.0 + 2.0 * peg)).abs() < 2.0,
+            "{}",
+            pieces.behind.volume_mm3()
+        );
         let socket = std::f32::consts::PI * 2.2 * 2.2 * 5.2;
-        assert!((pieces.ahead.volume_mm3() - (4800.0 - 2.0 * socket)).abs() < 2.0, "{}", pieces.ahead.volume_mm3());
+        assert!(
+            (pieces.ahead.volume_mm3() - (4800.0 - 2.0 * socket)).abs() < 2.0,
+            "{}",
+            pieces.ahead.volume_mm3()
+        );
         assert!(pieces.pins.is_empty());
     }
 
@@ -895,7 +1045,10 @@ mod tests {
         let a = spots[0].x.min(spots[1].x);
         let b = spots[0].x.max(spots[1].x);
         // About a quarter of the way in from each end, on the middle line.
-        assert!((a + 15.0).abs() < 2.5 && (b - 15.0).abs() < 2.5, "{spots:?}");
+        assert!(
+            (a + 15.0).abs() < 2.5 && (b - 15.0).abs() < 2.5,
+            "{spots:?}"
+        );
         for s in &spots {
             assert!(s.y.abs() < 2.1, "{s:?}");
         }
@@ -919,7 +1072,11 @@ mod tests {
         let filled = hull(&l).unwrap();
         // The hull of the L: the outline (0,0) (20,0) (20,5) (5,20) (0,20),
         // 287.5 mm² across and 5 mm high.
-        assert!((filled.volume_mm3() - 1437.5).abs() < 0.01, "{}", filled.volume_mm3());
+        assert!(
+            (filled.volume_mm3() - 1437.5).abs() < 0.01,
+            "{}",
+            filled.volume_mm3()
+        );
         assert!(closed(&filled));
     }
 
@@ -934,7 +1091,11 @@ mod tests {
         // corner and swells between them, towards the sphere through them.
         let round = solid.smooth(4, 180.0).unwrap();
         assert!(round.triangle_count() > 12 * 4);
-        assert!(round.volume() > 1000.0 && round.volume() < 2721.0, "{}", round.volume());
+        assert!(
+            round.volume() > 1000.0 && round.volume() < 2721.0,
+            "{}",
+            round.volume()
+        );
     }
 
     #[test]
@@ -950,27 +1111,48 @@ mod tests {
         assert!(closed(&out));
         let taken = 4000.0 - out.volume_mm3();
         let pocket = std::f32::consts::PI * 9.0 * 3.0;
-        assert!((taken - pocket).abs() < pocket * 0.01, "{taken} vs {pocket}");
+        assert!(
+            (taken - pocket).abs() < pocket * 0.01,
+            "{taken} vs {pocket}"
+        );
         let through = Hole {
             through: true,
             shape: ConnectorShape::Hex,
             ..hole
         };
-        let out = drill(&block, Vec3::new(10.0, 10.0, 10.0), -Vec3::Z, &through, None).unwrap();
+        let out = drill(
+            &block,
+            Vec3::new(10.0, 10.0, 10.0),
+            -Vec3::Z,
+            &through,
+            None,
+        )
+        .unwrap();
         // A hex 6 mm across the flats, all 10 mm.
         let hex = 6.0 * 6.0 * 3f32.sqrt() / 2.0 * 10.0;
-        assert!((4000.0 - out.volume_mm3() - hex).abs() < 0.05, "{}", out.volume_mm3());
+        assert!(
+            (4000.0 - out.volume_mm3() - hex).abs() < 0.05,
+            "{}",
+            out.volume_mm3()
+        );
         let shown = through.preview(Vec3::new(10.0, 10.0, 10.0), -Vec3::Z, 30.0);
         assert!(shown.triangle_count() > 0);
     }
 
     #[test]
     fn combine_joins_parts_and_takes_away_cut_outs() {
-        let parts = [box_mesh([0.0; 3], [10.0; 3]), box_mesh([10.0, 0.0, 0.0], [20.0, 10.0, 10.0])];
+        let parts = [
+            box_mesh([0.0; 3], [10.0; 3]),
+            box_mesh([10.0, 0.0, 0.0], [20.0, 10.0, 10.0]),
+        ];
         let cuts = [box_mesh([5.0, 2.0, 2.0], [15.0, 8.0, 12.0])];
         let out = combine(&parts, &cuts, None).unwrap();
         assert!(closed(&out));
-        assert!((out.volume_mm3() - (2000.0 - 10.0 * 6.0 * 8.0)).abs() < 0.01, "{}", out.volume_mm3());
+        assert!(
+            (out.volume_mm3() - (2000.0 - 10.0 * 6.0 * 8.0)).abs() < 0.01,
+            "{}",
+            out.volume_mm3()
+        );
     }
 }
 
@@ -983,16 +1165,26 @@ mod timing {
     fn big_mesh_timing() {
         let ball = Solid(Manifold::sphere(30.0, 1024)).to_mesh();
         eprintln!("ball: {} triangles", ball.triangle_count());
-        let rod = Solid(Manifold::cylinder(80.0, 5.0, 5.0, 64).translate(KVec3::new(0.0, 0.0, -40.0))).to_mesh();
+        let rod =
+            Solid(Manifold::cylinder(80.0, 5.0, 5.0, 64).translate(KVec3::new(0.0, 0.0, -40.0)))
+                .to_mesh();
         let t = std::time::Instant::now();
         let solid = Solid::from_mesh(&ball).unwrap();
         eprintln!("import {:?}", t.elapsed());
         let t = std::time::Instant::now();
         let out = boolean(&ball, &rod, BooleanOp::Difference, None).unwrap();
-        eprintln!("drill {:?} -> {} triangles", t.elapsed(), out.triangle_count());
+        eprintln!(
+            "drill {:?} -> {} triangles",
+            t.elapsed(),
+            out.triangle_count()
+        );
         let t = std::time::Instant::now();
         let frame = Frame::new(Vec3::new(0.0, 0.0, 3.0), Vec3::new(0.2, 0.1, 1.0));
-        let c = Connectors { kind: ConnectorKind::Plug, count: 3, ..Connectors::default() };
+        let c = Connectors {
+            kind: ConnectorKind::Plug,
+            count: 3,
+            ..Connectors::default()
+        };
         let pieces = cut(&ball, &frame, &c, None).unwrap();
         eprintln!("cut+3 pegs {:?} made {}", t.elapsed(), pieces.made);
         let t = std::time::Instant::now();

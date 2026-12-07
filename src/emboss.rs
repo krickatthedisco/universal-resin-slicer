@@ -115,7 +115,9 @@ impl Flat {
             let key = |p: [f32; 2]| ((p[0] / cell).floor() as i64, (p[1] / cell).floor() as i64);
             let mut grid: HashMap<(i64, i64), Vec<u32>> = HashMap::with_capacity(ends.len());
             for &p in &ends {
-                grid.entry(key(self.points[p as usize])).or_default().push(p);
+                grid.entry(key(self.points[p as usize]))
+                    .or_default()
+                    .push(p);
             }
             let mut near = Vec::new();
             for &[a, b] in &open {
@@ -338,7 +340,11 @@ impl Flat {
     pub fn scaled(&self, scale: f32, mirror: bool) -> Flat {
         let sx = if mirror { -scale } else { scale };
         Flat {
-            points: self.points.iter().map(|p| [p[0] * sx, p[1] * scale]).collect(),
+            points: self
+                .points
+                .iter()
+                .map(|p| [p[0] * sx, p[1] * scale])
+                .collect(),
             tris: if mirror {
                 self.tris.iter().map(|&[a, b, c]| [a, c, b]).collect()
             } else {
@@ -389,7 +395,9 @@ impl Flat {
                     let (pp, pq) = (self.points[p as usize], self.points[q as usize]);
                     if len2(pp, pq) > max2 {
                         let next = self.points.len() as u32;
-                        if let std::collections::hash_map::Entry::Vacant(slot) = mids.entry(edge_key(p, q)) {
+                        if let std::collections::hash_map::Entry::Vacant(slot) =
+                            mids.entry(edge_key(p, q))
+                        {
                             slot.insert(next);
                             self.points
                                 .push([(pp[0] + pq[0]) * 0.5, (pp[1] + pq[1]) * 0.5]);
@@ -496,7 +504,11 @@ impl Frame {
         let mut up = up_hint - normal * up_hint.dot(normal);
         if up.length_squared() < 1e-6 {
             // Looking straight along the hint: fall back to another axis.
-            let alt = if normal.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+            let alt = if normal.y.abs() < 0.9 {
+                Vec3::Y
+            } else {
+                Vec3::X
+            };
             up = alt - normal * alt.dot(normal);
         }
         Frame {
@@ -546,7 +558,14 @@ impl Relief {
 
 /// Facing hits on the line through `base` along `normal`, as heights over
 /// the plane (+ out along the normal).
-fn facing_heights(bvh: &Bvh, normal: Vec3, base: Vec3, reach: f32, hits: &mut Vec<Hit>, out: &mut Vec<f32>) {
+fn facing_heights(
+    bvh: &Bvh,
+    normal: Vec3,
+    base: Vec3,
+    reach: f32,
+    hits: &mut Vec<Hit>,
+    out: &mut Vec<f32>,
+) {
     out.clear();
     bvh.ray_all(base + normal * reach, -normal, reach * 2.0, hits);
     for hit in hits.iter() {
@@ -579,7 +598,13 @@ struct Field {
 }
 
 impl Field {
-    fn build(bvh: &Bvh, frame: &Frame, (min, max): ([f32; 2], [f32; 2]), reach: f32, jump: f32) -> Field {
+    fn build(
+        bvh: &Bvh,
+        frame: &Frame,
+        (min, max): ([f32; 2], [f32; 2]),
+        reach: f32,
+        jump: f32,
+    ) -> Field {
         let extent = (max[0] - min[0]).max(max[1] - min[1]).max(1e-3);
         let step = (extent / 192.0).max(0.1);
         let cols = ((max[0] - min[0]) / step).ceil() as usize + 3;
@@ -589,7 +614,10 @@ impl Field {
         let found: Vec<Vec<f32>> = (0..count)
             .into_par_iter()
             .map_init(Vec::new, |hits, k| {
-                let p = [min[0] + (k % cols) as f32 * step, min[1] + (k / cols) as f32 * step];
+                let p = [
+                    min[0] + (k % cols) as f32 * step,
+                    min[1] + (k / cols) as f32 * step,
+                ];
                 let mut out = Vec::new();
                 facing_heights(bvh, frame.normal, frame.at(p), reach, hits, &mut out);
                 out
@@ -612,10 +640,12 @@ impl Field {
         // the surface, so its own height there is zero.
         let c = ((-min[0] / step).round().max(0.0) as usize).min(cols - 1);
         let r = ((-min[1] / step).round().max(0.0) as usize).min(rows - 1);
-        let seed = (0..count).filter(|&k| !found[k].is_empty()).min_by_key(|&k| {
-            let (dc, dr) = ((k % cols) as i64 - c as i64, (k / cols) as i64 - r as i64);
-            dc * dc + dr * dr
-        });
+        let seed = (0..count)
+            .filter(|&k| !found[k].is_empty())
+            .min_by_key(|&k| {
+                let (dc, dr) = ((k % cols) as i64 - c as i64, (k / cols) as i64 - r as i64);
+                dc * dc + dr * dr
+            });
         let mut queue = VecDeque::new();
         if let Some(seed) = seed
             && let Some(h) = nearest(&found[seed], 0.0)
@@ -688,7 +718,8 @@ impl Field {
         let k = r * self.cols + c;
         let corners = [k, k + 1, k + self.cols, k + self.cols + 1];
         let h = |i: usize| self.height[corners[i]];
-        let value = (h(0) * (1.0 - fx) + h(1) * fx) * (1.0 - fy) + (h(2) * (1.0 - fx) + h(3) * fx) * fy;
+        let value =
+            (h(0) * (1.0 - fx) + h(1) * fx) * (1.0 - fy) + (h(2) * (1.0 - fx) + h(3) * fx) * fy;
         (value, corners.iter().filter(|&&i| self.on[i]).count())
     }
 }
@@ -843,7 +874,8 @@ mod tests {
                 follow_surface: false,
             },
             None,
-        ).mesh;
+        )
+        .mesh;
         check_closed(&mesh, "script");
     }
 
@@ -868,7 +900,8 @@ mod tests {
                 follow_surface: true,
             },
             None,
-        ).mesh;
+        )
+        .mesh;
         check_closed(&mesh, "refined");
     }
 
@@ -989,7 +1022,10 @@ mod tests {
         // A low step in front of a tall wall ten millimetres back, like a
         // boat's side in front of its cabin. The letters stand up past the
         // top of the step.
-        let bvh = blocks(&[([-20.0, 0.0, 0.0], [20.0, 10.0, 5.0]), ([-20.0, 10.0, 0.0], [20.0, 14.0, 15.0])]);
+        let bvh = blocks(&[
+            ([-20.0, 0.0, 0.0], [20.0, 10.0, 5.0]),
+            ([-20.0, 10.0, 0.0], [20.0, 14.0, 15.0]),
+        ]);
         let (flat, out) = raised_on(&bvh, Vec3::new(0.0, 0.0, 4.0), "HELLO");
         let n = flat.points.len();
         for (i, v) in out.mesh.vertices.iter().enumerate() {
@@ -1004,7 +1040,10 @@ mod tests {
     #[test]
     fn letters_follow_a_small_step_in_the_surface() {
         // The face steps back by 0.6 mm above z = 4.
-        let bvh = blocks(&[([-20.0, 0.0, 0.0], [20.0, 10.0, 4.0]), ([-20.0, 0.6, 4.0], [20.0, 10.0, 10.0])]);
+        let bvh = blocks(&[
+            ([-20.0, 0.0, 0.0], [20.0, 10.0, 4.0]),
+            ([-20.0, 0.6, 4.0], [20.0, 10.0, 10.0]),
+        ]);
         let (flat, out) = raised_on(&bvh, Vec3::new(0.0, 0.0, 3.5), "HELLO");
         let n = flat.points.len();
         for v in &out.mesh.vertices[..n] {
@@ -1055,9 +1094,8 @@ mod tests {
                 follow_surface: false,
             },
             None,
-        ).mesh;
+        )
+        .mesh;
         check_closed(&mesh, "overlaps");
     }
 }
-
-
