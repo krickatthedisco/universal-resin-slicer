@@ -7,6 +7,7 @@ pub mod anet;
 pub mod anycubic_zip;
 pub mod app;
 pub mod archive;
+pub mod art;
 pub mod bvh;
 pub mod catalog;
 pub mod cli;

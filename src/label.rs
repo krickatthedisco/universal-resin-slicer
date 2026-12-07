@@ -8,10 +8,11 @@
 //! and the label takes the host's place on the plate, so it rides along
 //! with every move, turn and scale of the model.
 
+use crate::art::Art;
 use crate::bvh::Bvh;
 use crate::emboss::{Flat, Frame, Relief, extrude};
 use crate::mesh::Mesh;
-use crate::text::{TextError, TextStyle, layout};
+use crate::text::{TextStyle, layout};
 use glam::{Mat3, Mat4, Vec3};
 use lyon_tessellation::FillRule;
 use serde::{Deserialize, Serialize};
@@ -32,6 +33,9 @@ fn plus_y() -> [f32; 3] {
 pub struct Label {
     pub text: String,
     pub style: TextStyle,
+    /// An SVG drawing raised or sunk instead of the text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub art: Option<Art>,
     /// How far raised text stands out, or how deep sunken text goes.
     pub depth_mm: f32,
     /// Bend the letters over a curved surface instead of keeping them flat.
@@ -58,6 +62,7 @@ impl Default for Label {
         Self {
             text: "Amber".into(),
             style: TextStyle::default(),
+            art: None,
             depth_mm: 1.0,
             follow_surface: true,
             angle_deg: 0.0,
@@ -72,12 +77,24 @@ impl Default for Label {
 impl Label {
     /// A short name for the model list.
     pub fn title(&self) -> String {
+        if let Some(art) = &self.art {
+            let mut short: String = art.name.chars().take(24).collect();
+            if art.name.chars().count() > 24 {
+                short.push('…');
+            }
+            return format!("SVG \"{short}\"");
+        }
         let line = self.text.lines().next().unwrap_or("").trim();
         let mut short: String = line.chars().take(18).collect();
         if line.chars().count() > 18 || self.text.lines().count() > 1 {
             short.push('…');
         }
         format!("Text \"{short}\"")
+    }
+
+    /// What the relief is, in a word, for messages.
+    pub fn noun(&self) -> &'static str {
+        if self.art.is_some() { "drawing" } else { "text" }
     }
 
     /// Where the label sits on its host, on the plate.
@@ -151,7 +168,7 @@ impl Notes {
         }
         if self.hanging {
             lines.push(
-                "Part of the text runs past the edge of the model. Slide it or make it smaller to keep it all on the surface."
+                "Part of it runs past the edge of the model. Slide it or make it smaller to keep it all on the surface."
                     .to_string(),
             );
         }
@@ -169,11 +186,31 @@ pub struct Built {
 /// surface on the plate; the solid comes back in the host's own coordinates.
 /// A text model of its own is built lying on its back, letters facing up,
 /// with its bottom at zero.
-pub fn build(label: &Label, engrave: bool, host: Option<(Mat4, &Bvh)>) -> Result<Built, TextError> {
-    let laid = layout(&label.text, &label.style)?;
-    let height = label.style.height_mm.clamp(0.1, 1000.0);
-    let tolerance = (height * 0.002).clamp(0.003, 0.05);
-    let mut flat = Flat::fill(&laid.path, tolerance, FillRule::NonZero).ok_or(TextError::Empty)?;
+pub fn build(label: &Label, engrave: bool, host: Option<(Mat4, &Bvh)>) -> Result<Built, String> {
+    // The outline, and the size of its features, which sets how finely it
+    // bends over a curve.
+    let (mut flat, feature, missing) = match &label.art {
+        Some(art) => {
+            let drawing = crate::art::drawing(&art.svg)?;
+            let width = if art.width_mm.is_finite() {
+                art.width_mm.clamp(0.5, 2000.0)
+            } else {
+                20.0
+            };
+            let flat = drawing.at_width(width, art.mirror);
+            let height = drawing.size[1] * width / drawing.size[0];
+            // A drawing's strokes are finer than its overall size.
+            (flat, (width.min(height) * 0.3).clamp(0.1, 1000.0), Vec::new())
+        }
+        None => {
+            let laid = layout(&label.text, &label.style).map_err(|e| e.to_string())?;
+            let height = label.style.height_mm.clamp(0.1, 1000.0);
+            let tolerance = (height * 0.002).clamp(0.003, 0.05);
+            let flat = Flat::fill(&laid.path, tolerance, FillRule::NonZero)
+                .ok_or_else(|| crate::text::TextError::Empty.to_string())?;
+            (flat, height, laid.missing)
+        }
+    };
     let relief = Relief {
         engrave,
         depth_mm: label.depth_mm,
@@ -183,7 +220,7 @@ pub fn build(label: &Label, engrave: bool, host: Option<(Mat4, &Bvh)>) -> Result
     let mesh = match host {
         Some((matrix, surface)) => {
             // Fine enough to hug a curve, coarse enough to stay quick.
-            flat.refine((height * 0.12).clamp(0.2, 1.5));
+            flat.refine((feature * 0.12).clamp(0.2, 1.5));
             let frame = label.world_frame(matrix);
             let world = extrude(&flat, &frame, &relief, Some(surface));
             hanging = world.hanging > 0.02;
@@ -209,10 +246,7 @@ pub fn build(label: &Label, engrave: bool, host: Option<(Mat4, &Bvh)>) -> Result
     };
     Ok(Built {
         mesh,
-        notes: Notes {
-            missing: laid.missing,
-            hanging,
-        },
+        notes: Notes { missing, hanging },
     })
 }
 
@@ -320,6 +354,49 @@ mod tests {
         let after = label.world_frame(Mat4::IDENTITY);
         assert!((after.right() - Vec3::X).length() < 1e-4, "{:?}", after.right());
         assert!((after.up - Vec3::Y).length() < 1e-4, "{:?}", after.up);
+    }
+
+    fn art(width_mm: f32, mirror: bool) -> Label {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 20">
+            <path d="M0 0 H40 V20 H0 Z M5 5 V15 H15 V5 Z" fill-rule="evenodd"/></svg>"#;
+        Label {
+            art: Some(Art {
+                name: "badge.svg".into(),
+                svg: svg.into(),
+                width_mm,
+                mirror,
+            }),
+            ..Label::default()
+        }
+    }
+
+    #[test]
+    fn a_drawing_lands_on_a_face_at_its_width() {
+        let host = cube(40.0);
+        let bvh = Bvh::build(&host.vertices, &host.indices);
+        let mut label = art(16.0, false);
+        label.place(Mat4::IDENTITY, Vec3::new(0.0, 0.0, 20.0), Vec3::Z, Vec3::Y);
+        for engrave in [false, true] {
+            let built = build(&label, engrave, Some((Mat4::IDENTITY, &bvh))).unwrap();
+            assert!(closed(&built.mesh));
+            let (min, max) = built.mesh.bounds().unwrap();
+            assert!((max[0] - min[0] - 16.0).abs() < 1e-3 && (max[1] - min[1] - 8.0).abs() < 1e-3);
+            // The hole stays open: nothing at its middle.
+            let hole = Vec3::new(-8.0 + 4.0, -4.0 + 4.0, 0.0);
+            assert!(built.mesh.vertices.iter().all(|v| (v[0] - hole.x).abs() > 1.9 || (v[1] - hole.y).abs() > 1.9));
+        }
+        assert_eq!(label.title(), "SVG \"badge.svg\"");
+    }
+
+    #[test]
+    fn a_mirrored_drawing_is_its_mirror_image() {
+        let plain = build(&art(16.0, false), false, None).unwrap().mesh;
+        let flipped = build(&art(16.0, true), false, None).unwrap().mesh;
+        assert!(closed(&flipped));
+        // The hole's edge moves from the left to the right.
+        let has_x = |m: &Mesh, x: f32| m.vertices.iter().any(|v| (v[0] - x).abs() < 1e-3);
+        assert!(has_x(&plain, -6.0) && !has_x(&plain, 6.0));
+        assert!(has_x(&flipped, 6.0) && !has_x(&flipped, -6.0));
     }
 
     #[test]

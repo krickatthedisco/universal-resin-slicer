@@ -306,6 +306,47 @@ impl Flat {
         self.points = points;
     }
 
+    /// The outline as closed rings of points with the filled side on the
+    /// left: outer edges run counter-clockwise, the edges of holes clockwise.
+    pub fn loops(&self) -> Vec<Vec<[f32; 2]>> {
+        let mut next: HashMap<u32, Vec<u32>> = HashMap::new();
+        for [a, b] in self.boundary() {
+            next.entry(a).or_default().push(b);
+        }
+        let mut starts: Vec<u32> = next.keys().copied().collect();
+        starts.sort_unstable();
+        let mut rings = Vec::new();
+        for start in starts {
+            let mut ring = Vec::new();
+            let mut at = start;
+            while let Some(to) = next.get_mut(&at).and_then(Vec::pop) {
+                ring.push(self.points[at as usize]);
+                at = to;
+                if at == start {
+                    break;
+                }
+            }
+            if ring.len() >= 3 {
+                rings.push(ring);
+            }
+        }
+        rings
+    }
+
+    /// A copy scaled about the origin, and flipped left to right if asked.
+    /// Triangles stay counter-clockwise either way.
+    pub fn scaled(&self, scale: f32, mirror: bool) -> Flat {
+        let sx = if mirror { -scale } else { scale };
+        Flat {
+            points: self.points.iter().map(|p| [p[0] * sx, p[1] * scale]).collect(),
+            tris: if mirror {
+                self.tris.iter().map(|&[a, b, c]| [a, c, b]).collect()
+            } else {
+                self.tris.clone()
+            },
+        }
+    }
+
     pub fn area(&self) -> f32 {
         self.tris
             .iter()

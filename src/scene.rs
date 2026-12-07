@@ -2694,13 +2694,13 @@ impl Document {
 
     fn build_label(&self, label: &Label, engrave: bool) -> Result<label::Built, String> {
         if label.host == 0 {
-            return label::build(label, engrave, None).map_err(|e| e.to_string());
+            return label::build(label, engrave, None);
         }
         let host = self
             .object(label.host)
-            .ok_or("The model this text was on is gone.")?;
+            .ok_or_else(|| format!("The model this {} was on is gone.", label.noun()))?;
         let (_, surface) = self.shape(host);
-        label::build(label, engrave, Some((Self::matrix(host), &surface))).map_err(|e| e.to_string())
+        label::build(label, engrave, Some((Self::matrix(host), &surface)))
     }
 
     /// Puts text where a click landed on `host`. `view_up` is the camera's
@@ -3679,6 +3679,57 @@ mod tests {
         assert!(world.health().closed() && world.signed_volume_mm3() > 0.0);
         assert!(doc.undo());
         assert_eq!(doc.object(block).unwrap().scale.x, 1.0);
+    }
+
+    #[test]
+    fn a_sunken_drawing_cuts_its_shape_into_the_model() {
+        use crate::printer::{Machine, PrintSettings};
+        use crate::slice::{Request, slice};
+        let mut doc = Document::new();
+        let block = doc.add_mesh("block".into(), box_mesh([10.0, 10.0, 0.0], [50.0, 30.0, 10.0]));
+        // A 10 mm square with a 4 mm square hole.
+        let template = Label {
+            art: Some(crate::art::Art {
+                name: "frame.svg".into(),
+                svg: r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">
+                    <path fill-rule="evenodd" d="M0 0H10V10H0Z M3 3V7H7V3Z"/></svg>"#
+                    .into(),
+                width_mm: 10.0,
+                mirror: false,
+            }),
+            depth_mm: 1.0,
+            ..Label::default()
+        };
+        let (art, _) = doc
+            .add_label(block, Vec3::new(30.0, 20.0, 10.0), Vec3::Z, Vec3::Y, &template, true)
+            .unwrap();
+        assert_eq!(doc.object(art).unwrap().kind, VolumeKind::Negative);
+        let settings = PrintSettings {
+            layer_mm: 0.1,
+            anti_alias: 1,
+            ..PrintSettings::default()
+        };
+        let mut machine = Machine::photon_m3_max();
+        machine.rotate_180 = false;
+        machine.mirror_x = false;
+        machine.mirror_y = false;
+        let solids = doc.solids();
+        let out = slice(Request {
+            solids: &solids,
+            drains: &[],
+            machine,
+            settings: &settings,
+            cancel: None,
+            progress: None,
+        })
+        .unwrap();
+        let at = |z: f32| out.layers.iter().find(|l| l.z_top_mm >= z).map_or(0, |l| l.nonzero);
+        let below = at(8.5);
+        let cut = at(9.6);
+        // In the top millimetre the frame (100 - 16 = 84 mm²) is cut away.
+        let pixel_mm2 = machine.pixel_mm() * machine.pixel_mm_y();
+        let lost = (below - cut) as f32 * pixel_mm2;
+        assert!((lost - 84.0).abs() < 6.0, "{lost} mm² cut");
     }
 
     #[test]

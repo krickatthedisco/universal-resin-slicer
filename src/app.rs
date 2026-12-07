@@ -33,6 +33,7 @@ enum Tool {
     Drain,
     Measure,
     Text,
+    Svg,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -67,6 +68,47 @@ fn missing_note(missing: &[char]) -> String {
         hanging: false,
     }
     .message()
+}
+
+/// What to tell the user after text or a drawing was built.
+fn relief_note(label: &Label, notes: &crate::label::Notes) -> String {
+    let mut parts = Vec::new();
+    if let Some(note) = label
+        .art
+        .as_ref()
+        .and_then(|art| crate::art::drawing(&art.svg).ok())
+        .and_then(|drawing| drawing.note())
+    {
+        parts.push(note.to_string());
+    }
+    let message = notes.message();
+    if !message.is_empty() {
+        parts.push(message);
+    }
+    parts.join(" ")
+}
+
+/// A filled silhouette of a drawing, as it will be raised.
+fn art_preview(ui: &mut egui::Ui, drawing: &crate::art::Drawing, mirror: bool) {
+    let width = ui.available_width().min(280.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 96.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, ui.visuals().extreme_bg_color);
+    let scale = ((rect.width() - 12.0) / drawing.size[0]).min((rect.height() - 12.0) / drawing.size[1]);
+    if !(scale.is_finite() && scale > 0.0) {
+        return;
+    }
+    let centre = rect.center();
+    let colour = egui::Color32::from_rgb(232, 168, 72);
+    let mut mesh = egui::Mesh::default();
+    for p in &drawing.flat.points {
+        let x = if mirror { -p[0] } else { p[0] };
+        mesh.colored_vertex(egui::pos2(centre.x + x * scale, centre.y - p[1] * scale), colour);
+    }
+    for &[a, b, c] in &drawing.flat.tris {
+        mesh.add_triangle(a, b, c);
+    }
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 fn default_machine_id() -> String {
@@ -343,6 +385,10 @@ pub struct AmberApp {
     /// The text box has the keyboard.
     text_typing: bool,
     font_filter: String,
+    /// SVG tool: the drawing the next click puts on a model.
+    art_template: Option<Label>,
+    /// The next drawing is sunken (engraved) rather than raised.
+    art_engrave: bool,
 }
 
 impl AmberApp {
@@ -413,6 +459,7 @@ impl AmberApp {
             if let Some(text) = saved.text {
                 text_template = Label {
                     host: 0,
+                    art: None,
                     ..text
                 };
             }
@@ -534,6 +581,8 @@ impl AmberApp {
             text_dragging: false,
             text_typing: false,
             font_filter: String::new(),
+            art_template: None,
+            art_engrave: false,
         }
     }
 
@@ -947,12 +996,22 @@ impl AmberApp {
     }
 
     fn import_path(&mut self, path: PathBuf) {
-        if path
+        let ext = path
             .extension()
             .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("amber"))
-        {
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if ext == "amber" {
             self.open_plate_file(path);
+            return;
+        }
+        if ext == "svg" || ext == "svgz" {
+            let keep = self.art_template.as_ref().and_then(|t| t.art.clone());
+            if let Some(art) = self.load_svg(&path, keep.as_ref()) {
+                self.set_art_template(art);
+                self.tool = Tool::Svg;
+                self.view = View::Prepare;
+            }
             return;
         }
         match self.doc.import(&path) {
@@ -1086,6 +1145,7 @@ impl AmberApp {
     fn open_dialog(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
             .add_filter("Meshes", &["stl", "obj", "3mf", "STL", "OBJ", "3MF"])
+            .add_filter("SVG drawings to raise on a model", &["svg", "svgz", "SVG", "SVGZ"])
             .pick_file()
         {
             self.import_path(path);
@@ -1959,6 +2019,12 @@ impl AmberApp {
                 "Text",
                 "Click a model to put raised or sunken lettering on it. Click text to edit it, drag it to slide it over the model.",
             ),
+            (
+                Tool::Svg,
+                icon::FILE_SVG,
+                "SVG",
+                "Raise or sink an SVG drawing on a model: a logo, a symbol, a signature. Open a drawing, then click a model.",
+            ),
         ] {
             let on = self.tool == tool;
             let text = egui::RichText::new(format!("{glyph}  {label}"));
@@ -2052,13 +2118,25 @@ impl AmberApp {
                 .iter()
                 .map(|o| o.mesh.triangle_count())
                 .sum();
-            let texts = self.doc.objects.iter().filter(|o| o.label.is_some()).count();
-            let models = self.doc.objects.len() - texts;
-            let texts = if texts > 0 {
+            let (mut texts, mut drawings) = (0, 0);
+            for label in self.doc.objects.iter().filter_map(|o| o.label.as_deref()) {
+                if label.art.is_some() {
+                    drawings += 1;
+                } else {
+                    texts += 1;
+                }
+            }
+            let models = self.doc.objects.len() - texts - drawings;
+            let mut texts = if texts > 0 {
                 format!(" · {texts} text")
             } else {
                 String::new()
             };
+            match drawings {
+                0 => {}
+                1 => texts.push_str(" · 1 drawing"),
+                n => texts.push_str(&format!(" · {n} drawings")),
+            }
             ui.label(format!(
                 "{models} models{texts} · {tris} triangles · {} supports · {} drains",
                 self.doc.supports.len(),
@@ -2341,7 +2419,10 @@ impl AmberApp {
         let editing = match self.doc.selection {
             Selection::Object(id) => self.doc.object(id).and_then(|obj| {
                 let label = obj.label.as_deref()?.clone();
-                Some((id, label, obj.kind == VolumeKind::Negative, obj.label_host()))
+                label
+                    .art
+                    .is_none()
+                    .then_some((id, label, obj.kind == VolumeKind::Negative, obj.label_host()))
             }),
             _ => None,
         };
@@ -2635,6 +2716,272 @@ impl AmberApp {
             }
             _ => false,
         }
+    }
+
+    fn svg_ui(&mut self, ui: &mut egui::Ui) {
+        use egui_phosphor::regular as icon;
+        ui.heading("SVG");
+        let editing = match self.doc.selection {
+            Selection::Object(id) => self.doc.object(id).and_then(|obj| {
+                let label = obj.label.as_deref()?.clone();
+                label
+                    .art
+                    .is_some()
+                    .then_some((id, label, obj.kind == VolumeKind::Negative, obj.label_host()))
+            }),
+            _ => None,
+        };
+        match editing {
+            Some((id, mut label, mut engrave, host)) => {
+                ui.label(if host.is_some() {
+                    "Editing a drawing on a model. Drag it in the view to slide it over the model."
+                } else {
+                    "Editing a drawing model. Move, turn and scale it like any model."
+                });
+                let mut changed = self.art_fields(ui, &mut label, &mut engrave, host.is_some());
+                ui.add_space(6.0);
+                let mut gone = false;
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button(format!("{}  Replace…", icon::FOLDER_OPEN))
+                        .on_hover_text("Use another SVG in the same place, at the same width.")
+                        .clicked()
+                        && let Some(art) = self.pick_svg(label.art.as_ref())
+                    {
+                        label.art = Some(art);
+                        changed = true;
+                        // A new drawing is its own undo step.
+                        self.text_armed = false;
+                    }
+                    if ui
+                        .button("Use for new drawings")
+                        .on_hover_text("The next click on a model puts this drawing there with these settings.")
+                        .clicked()
+                    {
+                        self.art_template = Some(Label {
+                            host: 0,
+                            ..label.clone()
+                        });
+                        self.art_engrave = engrave;
+                        self.status = "New drawings will use these settings.".into();
+                    }
+                    if ui.button(format!("{}  Delete", icon::TRASH)).clicked() {
+                        self.doc.selection = Selection::Object(id);
+                        self.doc.delete_selection();
+                        self.invalidate_slice();
+                        self.text_note.clear();
+                        self.status = "Deleted the drawing. Undo puts it back.".into();
+                        gone = true;
+                    }
+                    if ui.button("Done").on_hover_text("Let go of this drawing.").clicked() {
+                        self.doc.selection = Selection::None;
+                        self.doc.touch_xform();
+                        gone = true;
+                    }
+                });
+                if changed && !gone {
+                    let undo = !self.text_armed;
+                    let depth = label.depth_mm;
+                    match self.doc.edit_label(id, label.clone(), engrave, undo) {
+                        Ok(notes) => {
+                            self.text_armed = true;
+                            self.text_note = relief_note(&label, &notes);
+                            self.invalidate_slice();
+                        }
+                        Err(err) => self.text_note = err,
+                    }
+                    if let Some(host) = host.and_then(|h| self.doc.object(h))
+                        && engrave
+                        && host.hollow
+                        && depth >= host.wall_mm
+                    {
+                        self.text_note = format!(
+                            "The drawing cuts {depth:.1} mm deep and the hollow wall is {:.1} mm, so it opens into the inside.",
+                            host.wall_mm
+                        );
+                    }
+                }
+            }
+            None => {
+                ui.label("Open an SVG drawing, then click a model to raise or sink it there. Click a drawing on a model to change it.");
+                if ui
+                    .button(format!("{}  Open an SVG…", icon::FOLDER_OPEN))
+                    .on_hover_text("Filled shapes and lines are raised; colours do not matter. You can also drop an SVG file on the window.")
+                    .clicked()
+                {
+                    let keep = self.art_template.as_ref().and_then(|t| t.art.clone());
+                    if let Some(art) = self.pick_svg(keep.as_ref()) {
+                        self.set_art_template(art);
+                    }
+                }
+                if let Some(mut template) = self.art_template.clone() {
+                    let mut engrave = self.art_engrave;
+                    if self.art_fields(ui, &mut template, &mut engrave, true) {
+                        self.art_template = Some(template.clone());
+                        self.art_engrave = engrave;
+                    }
+                    ui.add_space(6.0);
+                    if ui
+                        .button(format!("{}  Add as its own model", icon::PLUS))
+                        .on_hover_text("A flat plaque of the drawing on the plate.")
+                        .clicked()
+                    {
+                        match self.doc.add_text_model(&template, engrave) {
+                            Ok(id) => {
+                                self.doc.drop_object(id);
+                                self.doc.center_on_plate(id, self.machine.size_x, self.machine.size_y);
+                                self.invalidate_slice();
+                                self.status = "Added the drawing as its own model.".into();
+                            }
+                            Err(err) => self.text_note = err,
+                        }
+                    }
+                }
+            }
+        }
+        if !self.text_note.is_empty() {
+            ui.add_space(4.0);
+            ui.colored_label(egui::Color32::from_rgb(232, 168, 72), &self.text_note);
+        }
+    }
+
+    /// Makes `art` what the next click with the SVG tool puts on a model.
+    fn set_art_template(&mut self, art: crate::art::Art) {
+        let mut template = self.art_template.clone().unwrap_or_default();
+        template.host = 0;
+        template.art = Some(art);
+        self.art_template = Some(template);
+        self.status = "Drawing ready. Click a model to put it there.".into();
+    }
+
+    /// Asks for an SVG file. `keep` is the drawing it replaces, whose width
+    /// and mirroring carry over.
+    fn pick_svg(&mut self, keep: Option<&crate::art::Art>) -> Option<crate::art::Art> {
+        let path = rfd::FileDialog::new()
+            .add_filter("SVG drawings", &["svg", "svgz", "SVG", "SVGZ"])
+            .pick_file()?;
+        self.load_svg(&path, keep)
+    }
+
+    fn load_svg(&mut self, path: &std::path::Path, keep: Option<&crate::art::Art>) -> Option<crate::art::Art> {
+        let read = std::fs::read(path)
+            .map_err(|e| format!("Could not read {}: {e}", path.display()))
+            .and_then(|bytes| crate::art::svg_text(&bytes))
+            .and_then(|svg| crate::art::drawing(&svg).map(|drawing| (svg, drawing)));
+        match read {
+            Ok((svg, drawing)) => {
+                self.text_note = drawing.note().unwrap_or_default().to_string();
+                let name = path
+                    .file_name()
+                    .map_or_else(|| "drawing.svg".to_string(), |n| n.to_string_lossy().into_owned());
+                Some(crate::art::Art {
+                    name,
+                    svg: svg.into(),
+                    width_mm: keep.map_or(25.0, |a| a.width_mm),
+                    mirror: keep.is_some_and(|a| a.mirror),
+                })
+            }
+            Err(err) => {
+                self.text_note = err.clone();
+                self.status = err;
+                None
+            }
+        }
+    }
+
+    /// The drawing's settings. Returns true when anything changed.
+    fn art_fields(&mut self, ui: &mut egui::Ui, label: &mut Label, engrave: &mut bool, on_model: bool) -> bool {
+        let mut changed = false;
+        let Label {
+            art: Some(art),
+            depth_mm,
+            angle_deg,
+            follow_surface,
+            ..
+        } = label
+        else {
+            return false;
+        };
+        let drawing = crate::art::drawing(&art.svg).ok();
+        if let Some(drawing) = &drawing {
+            art_preview(ui, drawing, art.mirror);
+        }
+        ui.label(egui::RichText::new(&art.name).strong());
+        ui.horizontal(|ui| {
+            changed |= ui
+                .selectable_value(engrave, false, "Raised")
+                .on_hover_text("The drawing stands out of the surface.")
+                .changed();
+            changed |= ui
+                .selectable_value(engrave, true, "Sunken")
+                .on_hover_text("The drawing is cut into the surface.")
+                .changed();
+        });
+        let aspect = drawing.as_ref().map_or(1.0, |d| d.size[1] / d.size[0]);
+        egui::Grid::new("svg-fields")
+            .num_columns(2)
+            .spacing([10.0, 4.0])
+            .show(ui, |ui| {
+                ui.label("Width");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut art.width_mm)
+                            .range(1.0..=500.0)
+                            .speed(0.1)
+                            .max_decimals(2)
+                            .suffix(" mm"),
+                    )
+                    .changed();
+                ui.end_row();
+                ui.label("Height");
+                let mut height = art.width_mm * aspect;
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut height)
+                            .range(0.5..=500.0)
+                            .speed(0.1)
+                            .max_decimals(2)
+                            .suffix(" mm"),
+                    )
+                    .on_hover_text("The width follows, so the drawing keeps its shape.")
+                    .changed()
+                    && aspect > 0.0
+                {
+                    art.width_mm = (height / aspect).clamp(1.0, 500.0);
+                    changed = true;
+                }
+                ui.end_row();
+                ui.label(if *engrave { "Depth" } else { "Raised by" });
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(depth_mm)
+                            .range(0.1..=30.0)
+                            .speed(0.02)
+                            .suffix(" mm"),
+                    )
+                    .on_hover_text("How far the drawing stands out, or how deep it cuts. 0.6 mm or more reads well on most resin prints.")
+                    .changed();
+                ui.end_row();
+                if on_model {
+                    ui.label("Turn");
+                    changed |= ui
+                        .add(egui::Slider::new(angle_deg, -180.0..=180.0).step_by(1.0).suffix("°"))
+                        .on_hover_text("Turn the drawing on the surface.")
+                        .changed();
+                    ui.end_row();
+                }
+            });
+        changed |= ui
+            .checkbox(&mut art.mirror, "Mirror")
+            .on_hover_text("Flip the drawing left to right, for a stamp or a mould.")
+            .changed();
+        if on_model {
+            changed |= ui
+                .checkbox(follow_surface, "Follow the surface")
+                .on_hover_text("Bend the drawing over a curved surface. Off keeps its top flat, like a stamp.")
+                .changed();
+        }
+        changed
     }
 
     fn measure_ui(&mut self, ui: &mut egui::Ui) {
@@ -2931,9 +3278,9 @@ impl AmberApp {
         }
         if let Some((id, shift)) = select {
             self.pick_model(id, shift);
-            // Text is edited with the Text tool.
-            if self.doc.object(id).is_some_and(|o| o.label.is_some()) {
-                self.tool = Tool::Text;
+            // Text and drawings are edited with their own tools.
+            if let Some(label) = self.doc.object(id).and_then(|o| o.label.as_deref()) {
+                self.tool = if label.art.is_some() { Tool::Svg } else { Tool::Text };
             }
         }
         let picked_n = self.picked_ids().len();
@@ -3045,15 +3392,27 @@ impl AmberApp {
     }
 
     fn tool_panel(&mut self, ui: &mut egui::Ui) {
-        // Other tools work on the model under the text, not the text itself.
-        if self.tool != Tool::Text
-            && let Selection::Object(id) = self.doc.selection
-        {
-            let owner = self.doc.owner(id);
-            if owner != id {
-                self.doc.selection = Selection::Object(owner);
-                self.picked.remove(&id);
-                self.picked.insert(owner);
+        if let Selection::Object(id) = self.doc.selection {
+            let art = self
+                .doc
+                .object(id)
+                .and_then(|o| o.label.as_deref())
+                .map(|l| l.art.is_some());
+            match (self.tool, art) {
+                // Text and drawings each have their own panel.
+                (Tool::Text, Some(true)) => self.tool = Tool::Svg,
+                (Tool::Svg, Some(false)) => self.tool = Tool::Text,
+                (Tool::Text | Tool::Svg, _) => {}
+                // Other tools work on the model under the text, not the
+                // text itself.
+                _ => {
+                    let owner = self.doc.owner(id);
+                    if owner != id {
+                        self.doc.selection = Selection::Object(owner);
+                        self.picked.remove(&id);
+                        self.picked.insert(owner);
+                    }
+                }
             }
         }
         match self.tool {
@@ -3067,6 +3426,7 @@ impl AmberApp {
             Tool::Support => self.support_ui(ui),
             Tool::Measure => self.measure_ui(ui),
             Tool::Text => self.text_ui(ui),
+            Tool::Svg => self.svg_ui(ui),
         }
     }
 
@@ -4872,7 +5232,7 @@ impl AmberApp {
         if response.dragged_by(egui::PointerButton::Primary) && self.tool == Tool::Support {
             self.drag_support(&response);
         }
-        if response.dragged_by(egui::PointerButton::Primary) && self.tool == Tool::Text {
+        if response.dragged_by(egui::PointerButton::Primary) && matches!(self.tool, Tool::Text | Tool::Svg) {
             self.drag_label(&response);
         }
         if response.clicked_by(egui::PointerButton::Secondary) {
@@ -4905,6 +5265,7 @@ impl AmberApp {
                     | Tool::Hollow
                     | Tool::Measure
                     | Tool::Text
+                    | Tool::Svg
             )
         {
             self.part_menu = None;
@@ -5278,8 +5639,9 @@ impl AmberApp {
         }
     }
 
-    /// A click with the Text tool: on text, pick it to edit; on a model,
-    /// put new text there; on nothing, let go of the selection.
+    /// A click with the Text or SVG tool: on text or a drawing, pick it to
+    /// edit; on a model, put new text (or the open drawing) there; on
+    /// nothing, let go of the selection.
     fn click_text(&mut self, origin: Vec3, dir: Vec3) {
         let Some((id, point, normal)) = self.visible_hit(origin, dir) else {
             self.doc.selection = Selection::None;
@@ -5287,23 +5649,40 @@ impl AmberApp {
             self.doc.touch_xform();
             return;
         };
-        if self.doc.object(id).is_some_and(|o| o.label.is_some()) {
+        if let Some(label) = self.doc.object(id).and_then(|o| o.label.as_deref()) {
+            let art = label.art.is_some();
             self.doc.selection = Selection::Object(id);
+            self.tool = if art { Tool::Svg } else { Tool::Text };
             self.picked.clear();
             self.doc.touch_xform();
-            self.status = "Text selected. Change it in the panel, or drag it over the model.".into();
+            self.status = if art {
+                "Drawing selected. Change it in the panel, or drag it over the model.".into()
+            } else {
+                "Text selected. Change it in the panel, or drag it over the model.".into()
+            };
             return;
         }
-        let template = self.text_template.clone();
-        match self.doc.add_label(id, point, normal, self.camera.up(), &template, self.text_engrave) {
+        let (template, engrave) = if self.tool == Tool::Svg {
+            match &self.art_template {
+                Some(template) => (template.clone(), self.art_engrave),
+                None => {
+                    self.status = "Open an SVG drawing first, with the button in the panel.".into();
+                    return;
+                }
+            }
+        } else {
+            (self.text_template.clone(), self.text_engrave)
+        };
+        match self.doc.add_label(id, point, normal, self.camera.up(), &template, engrave) {
             Ok((_, notes)) => {
                 self.picked.clear();
                 self.invalidate_slice();
-                self.text_note = notes.message();
-                self.status = if self.text_engrave {
-                    "Sunk the text into the model. Edit it in the panel, drag it to slide it.".into()
+                self.text_note = relief_note(&template, &notes);
+                let what = if template.art.is_some() { "drawing" } else { "text" };
+                self.status = if engrave {
+                    format!("Sunk the {what} into the model. Edit it in the panel, drag it to slide it.")
                 } else {
-                    "Raised the text on the model. Edit it in the panel, drag it to slide it.".into()
+                    format!("Raised the {what} on the model. Edit it in the panel, drag it to slide it.")
                 };
             }
             Err(err) => self.status = err,
@@ -5649,9 +6028,14 @@ impl AmberApp {
     fn part_menu_buttons(&mut self, ui: &mut egui::Ui, id: u64) -> bool {
         let mut close = false;
         let click = |ui: &mut egui::Ui, label: &str| ui.button(label).clicked();
-        if self.doc.object(id).is_some_and(|o| o.label.is_some()) {
-            if click(ui, "Edit text") {
-                self.tool = Tool::Text;
+        if let Some(art) = self
+            .doc
+            .object(id)
+            .and_then(|o| o.label.as_deref())
+            .map(|l| l.art.is_some())
+        {
+            if click(ui, if art { "Edit drawing" } else { "Edit text" }) {
+                self.tool = if art { Tool::Svg } else { Tool::Text };
                 self.doc.selection = Selection::Object(id);
                 close = true;
             }
@@ -5662,11 +6046,15 @@ impl AmberApp {
                 self.picked.insert(host);
                 close = true;
             }
-            if click(ui, "Delete text") {
+            if click(ui, if art { "Delete drawing" } else { "Delete text" }) {
                 self.doc.selection = Selection::Object(id);
                 self.doc.delete_selection();
                 self.invalidate_slice();
-                self.status = "Deleted the text. Undo puts it back.".into();
+                self.status = if art {
+                    "Deleted the drawing. Undo puts it back.".into()
+                } else {
+                    "Deleted the text. Undo puts it back.".into()
+                };
                 close = true;
             }
             return close;
@@ -6032,7 +6420,7 @@ impl AmberApp {
                     self.measure_gen = self.measure_gen.wrapping_add(1);
                 }
             }
-            Tool::Text => self.click_text(origin, dir),
+            Tool::Text | Tool::Svg => self.click_text(origin, dir),
             _ => {
                 let shift = response.ctx.input(|i| i.modifiers.shift);
                 if let Some((id, _, _)) = self.visible_hit(origin, dir) {

@@ -285,6 +285,42 @@ mod tests {
     }
 
     #[test]
+    fn a_drawing_comes_back_with_its_svg() {
+        let mut doc = Document::new();
+        let id = doc.add_mesh("tag".into(), box_mesh([0.0, 0.0, 0.0], [40.0, 20.0, 5.0]));
+        let label = crate::label::Label {
+            art: Some(crate::art::Art {
+                name: "dot.svg".into(),
+                svg: r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle cx="5" cy="5" r="5"/></svg>"#
+                    .into(),
+                width_mm: 8.0,
+                mirror: true,
+            }),
+            ..crate::label::Label::default()
+        };
+        let (art, _) = doc
+            .add_label(id, Vec3::new(20.0, 10.0, 5.0), Vec3::Z, Vec3::Y, &label, false)
+            .unwrap();
+        let path = std::env::temp_dir().join(format!("amber-art-{}.amber", std::process::id()));
+        let data = PlateData {
+            machine_id: "anycubic-photon-m3-max".into(),
+            rotate_180: false,
+            mirror_x: false,
+            mirror_y: false,
+            settings: PrintSettings::default(),
+            objects: doc.objects.clone(),
+            supports: Vec::new(),
+            drains: Vec::new(),
+        };
+        write_plate(&path, &data).unwrap();
+        let back = read_plate(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let saved = back.objects.iter().find(|o| o.id == art).unwrap();
+        assert_eq!(saved.label.as_deref(), doc.object(art).unwrap().label.as_deref());
+        assert_eq!(saved.name, "SVG \"dot.svg\"");
+    }
+
+    #[test]
     fn text_comes_back_editable() {
         let mut doc = Document::new();
         let id = doc.add_mesh("tag".into(), box_mesh([0.0, 0.0, 0.0], [40.0, 20.0, 5.0]));
