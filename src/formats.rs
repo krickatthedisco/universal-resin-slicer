@@ -15,6 +15,7 @@ use crate::osf;
 use crate::photon::{self, write_photon};
 use crate::phz;
 use crate::printer::{Machine, PrintFormat, PrintSettings};
+use crate::qdt;
 use crate::sl1::write_sl1;
 use crate::slice::Slice;
 use crate::svgx;
@@ -62,6 +63,7 @@ pub fn write_print(
         PrintFormat::Anet => anet::write_anet(path, slice, machine, settings),
         PrintFormat::Jxs => jxs::write_jxs(path, slice, machine, settings),
         PrintFormat::Zcodex => zcodex::write_zcodex(path, slice, machine, settings),
+        PrintFormat::Qdt => qdt::write_qdt(path, slice, settings),
     }
 }
 
@@ -105,6 +107,7 @@ pub fn format_from_extension(ext: &str) -> Option<PrintFormat> {
         "n4" | "n7" => Some(PrintFormat::Anet),
         "jxs" => Some(PrintFormat::Jxs),
         "zcodex" => Some(PrintFormat::Zcodex),
+        "qdt" => Some(PrintFormat::Qdt),
         other if photon::EXTENSIONS.contains(&other) => Some(PrintFormat::Photon),
         other if lgs::EXTENSIONS.contains(&other) => Some(PrintFormat::Lgs),
         other if anycubic_zip::EXTENSIONS.contains(&other) => Some(PrintFormat::AnycubicZip),
@@ -126,6 +129,13 @@ pub fn describe(machine: Machine, format: PrintFormat) -> String {
         format!(
             "{} reads .{ext}{flavour} directly. Copy it to a USB stick and print from the machine.",
             machine.name
+        )
+    } else if let Some(native) = machine.native_format() {
+        format!(
+            "Wrote .{ext}. {} itself reads .{} ({}): export that to print from the machine.",
+            machine.name,
+            machine.format_extension(native),
+            native.label()
         )
     } else if format == PrintFormat::Sl1 {
         format!(
@@ -177,5 +187,20 @@ mod tests {
         let gkone = Machine::from_profile(crate::catalog::find("uniformation-gkone").unwrap());
         assert_eq!(gkone.default_format(), PrintFormat::Jxs);
         assert!(gkone.reads_format(PrintFormat::Jxs));
+    }
+
+    #[test]
+    fn notices_point_to_the_file_the_printer_reads() {
+        let galaxy = Machine::from_profile(crate::catalog::find("emake3d-galaxy-1").unwrap());
+        assert_eq!(galaxy.native_format(), Some(PrintFormat::Qdt));
+        assert!(describe(galaxy, PrintFormat::Qdt).contains("reads .qdt directly"));
+        assert_eq!(
+            describe(galaxy, PrintFormat::Sl1),
+            "Wrote .sl1. Emake3D Galaxy 1 itself reads .qdt (Emake3D QDT): export that to print from the machine."
+        );
+        let mut custom = galaxy;
+        custom.format_name = "SOMETHING";
+        assert_eq!(custom.native_format(), None);
+        assert!(describe(custom, PrintFormat::Sl1).contains("which Amber does not encode"));
     }
 }

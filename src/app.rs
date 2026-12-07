@@ -3877,6 +3877,13 @@ impl AmberApp {
         let ext = self.machine.format_extension(format);
         if self.machine.reads_format(format) {
             ui.label(format!("Saves .{ext}, which {} reads.", self.machine.name));
+        } else if let Some(native) = self.machine.native_format() {
+            ui.label(format!(
+                "Saves .{ext}. {} reads .{} ({}) instead.",
+                self.machine.name,
+                self.machine.format_extension(native),
+                native.label()
+            ));
         } else {
             ui.label(format!(
                 "Saves .{ext}. {} reads .{} ({}), which Amber does not encode.",

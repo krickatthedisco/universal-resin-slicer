@@ -27,6 +27,7 @@ pub mod phz;
 pub mod plate;
 pub mod printer;
 pub mod prusa_sla;
+pub mod qdt;
 pub mod resins;
 pub mod scene;
 pub mod shapes;

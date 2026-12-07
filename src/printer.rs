@@ -52,11 +52,13 @@ pub enum PrintFormat {
     Jxs,
     /// Zortrax Z-SUITE `.zcodex` (Inkspire).
     Zcodex,
+    /// Emake3D `.qdt` (Galaxy 1): vertical runs of lit pixels as text.
+    Qdt,
 }
 
 impl PrintFormat {
     /// Every container Amber writes, in the order the export menu lists them.
-    pub const ALL: [PrintFormat; 21] = [
+    pub const ALL: [PrintFormat; 22] = [
         Self::Photon,
         Self::AnycubicZip,
         Self::Ctb,
@@ -78,6 +80,7 @@ impl PrintFormat {
         Self::Anet,
         Self::Jxs,
         Self::Zcodex,
+        Self::Qdt,
     ];
 
     pub fn label(self) -> &'static str {
@@ -103,6 +106,7 @@ impl PrintFormat {
             Self::Anet => "Anet N4 / N7",
             Self::Jxs => "UniFormation JXS",
             Self::Zcodex => "Zortrax ZCODEX",
+            Self::Qdt => "Emake3D QDT",
         }
     }
 }
@@ -191,6 +195,12 @@ impl Machine {
         machine
     }
 
+    /// The file the printer reads itself, when Amber can write it.
+    pub fn native_format(self) -> Option<PrintFormat> {
+        let format = self.default_format();
+        self.reads_format(format).then_some(format)
+    }
+
     /// The container this printer should get unless the user picks another.
     pub fn default_format(self) -> PrintFormat {
         if self.native_photon {
@@ -217,6 +227,7 @@ impl Machine {
             "N4" | "N7" => PrintFormat::Anet,
             "JXS" => PrintFormat::Jxs,
             "ZCODEX" => PrintFormat::Zcodex,
+            "QDT" => PrintFormat::Qdt,
             _ => PrintFormat::Sl1,
         }
     }
@@ -279,6 +290,7 @@ impl Machine {
             }
             PrintFormat::Jxs => "jxs",
             PrintFormat::Zcodex => "zcodex",
+            PrintFormat::Qdt => "qdt",
         }
     }
 
@@ -312,6 +324,7 @@ impl Machine {
             PrintFormat::Anet => matches!(self.format_name, "N4" | "N7"),
             PrintFormat::Jxs => self.format_name == "JXS",
             PrintFormat::Zcodex => self.format_name == "ZCODEX",
+            PrintFormat::Qdt => self.format_name == "QDT",
         }
     }
 
