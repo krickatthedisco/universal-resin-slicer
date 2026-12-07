@@ -3169,6 +3169,7 @@ impl AmberApp {
         changed |= ui.checkbox(&mut obj.hollow, "Hollow this model").changed();
         ui.add_enabled_ui(obj.hollow, |ui| {
             changed |= drag_f32(ui, "Wall", &mut obj.wall_mm, 0.05, 0.4, 8.0, "mm");
+            ui.small("Measured from every face, so sloped roofs and floors get the full wall.");
             changed |= drag_f32(
                 ui,
                 "Bottom cap",
@@ -3179,6 +3180,7 @@ impl AmberApp {
                 "mm",
             );
             changed |= drag_f32(ui, "Top cap", &mut obj.top_cap_mm, 0.05, 0.0, 20.0, "mm");
+            ui.small("A cap cures that much of the bottom or top solid. At 0 a flat bottom or top is left open.");
         });
         ui.label("Hole, in the tool list, clicks more drains through the shell. Put one near the lowest point of a cup.");
         if changed {

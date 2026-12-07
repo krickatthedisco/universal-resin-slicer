@@ -11,6 +11,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+mod hollow;
+use hollow::Field;
+
 #[derive(Clone, Debug)]
 pub struct Solid {
     pub vertices: Vec<[f32; 3]>,
@@ -266,12 +269,17 @@ pub fn slice(req: Request<'_>) -> Result<Slice, String> {
     let cancel = req.cancel.clone();
     let progress = req.progress.clone();
     let drains = req.drains;
+    let fields = hollow_fields(solids, machine);
+    if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err("Slice cancelled.".into());
+    }
     let mut products: Vec<RangeProduct> = ranges
         .into_par_iter()
         .map(|(start, end)| {
             let sweeps: Vec<Sweep> = templates.iter().map(Sweep::fork).collect();
             raster_range(
-                solids, drains, sweeps, machine, &settings, start, end, h, &cancel, &progress,
+                solids, &fields, drains, sweeps, machine, &settings, start, end, h, &cancel,
+                &progress,
             )
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -398,8 +406,28 @@ struct RangeProduct {
     tail_enclosed: Vec<(i32, i32, u32)>,
 }
 
+/// The distance field of each hollowed solid, less the negatives stored
+/// after it.
+fn hollow_fields(solids: &[Solid], machine: Machine) -> Vec<Option<Field>> {
+    solids
+        .iter()
+        .enumerate()
+        .map(|(i, solid)| {
+            let hollow = solid
+                .hollow
+                .filter(|h| h.wall_mm > 0.0 && !solid.negative)?;
+            let negatives = solids[i + 1..]
+                .iter()
+                .position(|s| !s.negative)
+                .map_or(&solids[i + 1..], |n| &solids[i + 1..i + 1 + n]);
+            Field::build(solid, negatives, &hollow, machine)
+        })
+        .collect()
+}
+
 fn raster_range(
     solids: &[Solid],
+    fields: &[Option<Field>],
     drains: &[Drain],
     mut sweeps: Vec<Sweep>,
     machine: Machine,
@@ -430,6 +458,7 @@ fn raster_range(
                 continue;
             }
             let hollow = solids[cursor].hollow;
+            let field = fields[cursor].as_ref();
             let active = sweeps[cursor].activate(z).to_vec();
             let mut part = raster_solid(&solids[cursor], z, machine, settings.anti_alias, &active);
             // Close a one-pixel crack in a noisy mesh. A wider close, or
@@ -447,10 +476,12 @@ fn raster_range(
                 blit_sub(&mut part, &cut);
                 cursor += 1;
             }
-            if let Some(hollow) = hollow {
+            if let (Some(hollow), Some(field)) = (hollow, field) {
                 let cap = z <= hollow.z_min + hollow.bottom_cap_mm
                     || z >= hollow.z_max - hollow.top_cap_mm;
-                apply_shell(&mut part, hollow, machine, cap, z);
+                if !cap {
+                    field.carve(&mut part, &hollow, machine, z);
+                }
             }
             blit_max(&mut image, &part);
         }
@@ -1755,115 +1786,6 @@ fn chamfer(dist: &mut [u32], w: usize, h: usize) {
                 d = d.min(dist[i + w - 1].saturating_add(4));
             }
             dist[i] = d;
-        }
-    }
-}
-
-fn apply_shell(img: &mut Image, hollow: Hollow, machine: Machine, cap: bool, z: f32) {
-    if img.width == 0 || cap || hollow.wall_mm <= 0.0 {
-        return;
-    }
-    let w = img.width as usize;
-    let h = img.height as usize;
-    let n = w * h;
-    let mut dist = vec![0u32; n];
-    const INF: u32 = 1_000_000;
-    for i in 0..n {
-        if img.pixels[i] > 0 {
-            dist[i] = INF;
-        }
-    }
-    // Chamfer 3-4. Outside pixels stay 0, so this is distance-to-air.
-    for y in 0..h {
-        for x in 0..w {
-            let i = y * w + x;
-            if dist[i] == 0 {
-                continue;
-            }
-            let mut d = dist[i];
-            if x > 0 {
-                d = d.min(dist[i - 1].saturating_add(3));
-            }
-            if y > 0 {
-                d = d.min(dist[i - w].saturating_add(3));
-            }
-            if x > 0 && y > 0 {
-                d = d.min(dist[i - w - 1].saturating_add(4));
-            }
-            if x + 1 < w && y > 0 {
-                d = d.min(dist[i - w + 1].saturating_add(4));
-            }
-            dist[i] = d;
-        }
-    }
-    for y in (0..h).rev() {
-        for x in (0..w).rev() {
-            let i = y * w + x;
-            if dist[i] == 0 {
-                continue;
-            }
-            let mut d = dist[i];
-            if x + 1 < w {
-                d = d.min(dist[i + 1].saturating_add(3));
-            }
-            if y + 1 < h {
-                d = d.min(dist[i + w].saturating_add(3));
-            }
-            if x + 1 < w && y + 1 < h {
-                d = d.min(dist[i + w + 1].saturating_add(4));
-            }
-            if x > 0 && y + 1 < h {
-                d = d.min(dist[i + w - 1].saturating_add(4));
-            }
-            dist[i] = d;
-        }
-    }
-    let wall_px = hollow.wall_mm / machine.pixel_mm();
-    let threshold = (wall_px * 3.0).round().max(3.0) as u32;
-    let period = if hollow.infill_spacing_mm > 0.2 {
-        (hollow.infill_spacing_mm / machine.pixel_mm())
-            .round()
-            .max(2.0) as i32
-    } else {
-        0
-    };
-    let thick = (hollow.infill_thickness_mm / machine.pixel_mm())
-        .round()
-        .max(1.0) as i32;
-    for y in 0..h as i32 {
-        for x in 0..w as i32 {
-            let i = (y as usize) * w + x as usize;
-            if img.pixels[i] == 0 {
-                continue;
-            }
-            if dist[i] <= threshold {
-                continue;
-            }
-            let keep_infill = if period > 0 && hollow.gyroid {
-                let mm = from_px(
-                    (img.x0 + x) as f32 + 0.5,
-                    (img.y0 + y) as f32 + 0.5,
-                    machine,
-                );
-                gyroid_wall(
-                    mm[0],
-                    mm[1],
-                    z,
-                    hollow.infill_spacing_mm,
-                    hollow.infill_thickness_mm,
-                )
-            } else if period > 0 {
-                let gx = img.x0 + x;
-                let gy = img.y0 + y;
-                gx.rem_euclid(period) < thick || gy.rem_euclid(period) < thick
-            } else {
-                false
-            };
-            if keep_infill {
-                img.pixels[i] = 255;
-            } else {
-                img.pixels[i] = 0;
-            }
         }
     }
 }
@@ -3720,6 +3642,181 @@ mod tests {
         let shell_px = shell.layers[4].nonzero;
         assert!(shell_px < full_px / 2, "shell {shell_px} full {full_px}");
         assert!(shell_px > 1000, "shell collapsed: {shell_px}");
+    }
+
+    /// A 60 x 40 mm plate of 0.1 mm square pixels, unmirrored.
+    fn tenth_mm_machine() -> Machine {
+        let mut m = Machine::photon_m3_max();
+        (m.res_x, m.res_y, m.size_x, m.size_y) = (600, 400, 60.0, 40.0);
+        (m.pixel_um, m.pixel_um_y) = (100.0, 100.0);
+        (m.mirror_x, m.mirror_y, m.rotate_180) = (false, false, false);
+        m
+    }
+
+    fn hollow_solid(mesh: crate::mesh::Mesh, wall: f32, bottom: f32, top: f32) -> Solid {
+        let (min, max) = mesh.bounds().unwrap();
+        Solid {
+            vertices: mesh.vertices,
+            indices: mesh.indices,
+            hollow: Some(Hollow {
+                wall_mm: wall,
+                bottom_cap_mm: bottom,
+                top_cap_mm: top,
+                infill_spacing_mm: 0.0,
+                infill_thickness_mm: 0.0,
+                gyroid: false,
+                z_min: min[2],
+                z_max: max[2],
+            }),
+            negative: false,
+            watertight: true,
+        }
+    }
+
+    fn slice_binary(solid: Solid, layer_mm: f32) -> Slice {
+        let settings = PrintSettings {
+            layer_mm,
+            anti_alias: 1,
+            ..Default::default()
+        };
+        slice(Request {
+            solids: &[solid],
+            drains: &[],
+            machine: tenth_mm_machine(),
+            settings: &settings,
+            cancel: None,
+            progress: None,
+        })
+        .unwrap()
+    }
+
+    /// Compare each layer with the distance to the surface: pixels deeper
+    /// than the wall are empty, shallower ones cured. `depth` is `None`
+    /// outside the solid.
+    fn check_wall(
+        shell: &Slice,
+        layer_mm: f32,
+        wall: f32,
+        z_range: (f32, f32),
+        depth: impl Fn(f32, f32, f32) -> Option<f32>,
+    ) -> (u32, u32) {
+        let tol = 0.4;
+        let (mut hollowed, mut kept) = (0, 0);
+        for layer in &shell.layers {
+            let z = (layer.index as f32 + 0.5) * layer_mm;
+            if z <= z_range.0 || z >= z_range.1 {
+                continue;
+            }
+            let px = decode_rle(&layer.rle, shell.width, shell.height).unwrap();
+            for y in 0..shell.height {
+                for x in 0..shell.width {
+                    let (mx, my) = ((x as f32 + 0.5) * 0.1, (y as f32 + 0.5) * 0.1);
+                    let Some(d) = depth(mx, my, z) else {
+                        continue;
+                    };
+                    let lit = px[(y * shell.width + x) as usize] > 0;
+                    if d > wall + tol {
+                        assert!(!lit, "({mx}, {my}, {z}) is {d} mm deep and still cured");
+                        hollowed += 1;
+                    } else if d < wall - tol {
+                        assert!(lit, "({mx}, {my}, {z}) is {d} mm deep and was hollowed");
+                        kept += 1;
+                    }
+                }
+            }
+        }
+        (hollowed, kept)
+    }
+
+    #[test]
+    fn a_gently_sloped_roof_keeps_the_whole_wall() {
+        // A block 40 x 20 mm whose roof climbs 10 degrees along X. Peeling
+        // each layer sideways left that roof about 0.35 mm thick.
+        let slope = 10f32.to_radians();
+        let (x0, x1, y0, y1, h0) = (10.0f32, 50.0f32, 10.0f32, 30.0f32, 5.0f32);
+        let h1 = h0 + (x1 - x0) * slope.tan();
+        let vertices = vec![
+            [x0, y0, 0.0],
+            [x1, y0, 0.0],
+            [x1, y1, 0.0],
+            [x0, y1, 0.0],
+            [x0, y0, h0],
+            [x1, y0, h1],
+            [x1, y1, h1],
+            [x0, y1, h0],
+        ];
+        #[rustfmt::skip]
+        let indices = vec![
+            0, 2, 1, 0, 3, 2, // bottom
+            4, 5, 6, 4, 6, 7, // roof
+            0, 1, 5, 0, 5, 4, // front
+            3, 7, 6, 3, 6, 2, // back
+            0, 4, 7, 0, 7, 3, // left
+            1, 2, 6, 1, 6, 5, // right
+        ];
+        let mesh = crate::mesh::Mesh { vertices, indices };
+        let wall = 2.0;
+        let shell = slice_binary(hollow_solid(mesh, wall, 0.5, 0.5), 0.1);
+        let roof = |x: f32| h0 + (x - x0) * slope.tan();
+        let (hollowed, kept) = check_wall(&shell, 0.1, wall, (0.5, h1 - 0.5), |x, y, z| {
+            let inside = x > x0 && x < x1 && y > y0 && y < y1 && z < roof(x);
+            inside.then(|| {
+                let under_roof = (roof(x) - z) * slope.cos();
+                (x - x0)
+                    .min(x1 - x)
+                    .min(y - y0)
+                    .min(y1 - y)
+                    .min(z)
+                    .min(under_roof)
+            })
+        });
+        assert!(hollowed > 100_000 && kept > 100_000, "{hollowed} {kept}");
+    }
+
+    #[test]
+    fn a_hollow_sphere_has_a_concentric_cavity() {
+        let (c, r, wall) = ([30.0f32, 20.0, 10.5], 10.0f32, 2.0f32);
+        let mesh = crate::shapes::uv_sphere(c, r, 64, 128);
+        let shell = slice_binary(hollow_solid(mesh, wall, 0.5, 0.5), 0.2);
+        let (hollowed, kept) = check_wall(
+            &shell,
+            0.2,
+            wall,
+            (c[2] - r + 0.6, c[2] + r - 0.6),
+            |x, y, z| {
+                let d = r - ((x - c[0]).powi(2) + (y - c[1]).powi(2) + (z - c[2]).powi(2)).sqrt();
+                // Facets sit up to 0.02 mm inside the true sphere.
+                (d > 0.05).then_some(d)
+            },
+        );
+        assert!(hollowed > 50_000 && kept > 50_000, "{hollowed} {kept}");
+    }
+
+    #[test]
+    fn a_zero_bottom_cap_leaves_the_floor_open() {
+        // The pixel at the middle of the block, on the layer holding `z_mm`.
+        let centre = |shell: &Slice, z_mm: f32| {
+            let layer = &shell.layers[(z_mm / 0.2) as usize];
+            let px = decode_rle(&layer.rle, shell.width, shell.height).unwrap();
+            px[(200 * shell.width + 300) as usize]
+        };
+        let block = || box_mesh([20.0, 10.0, 0.0], [40.0, 30.0, 10.0]);
+        let open = slice_binary(hollow_solid(block(), 2.0, 0.0, 1.0), 0.2);
+        assert_eq!(open.layers.len(), 50);
+        assert_eq!(centre(&open, 0.1), 0, "the floor is open");
+        assert_eq!(centre(&open, 5.0), 0);
+        assert_eq!(centre(&open, 7.7), 0);
+        assert!(centre(&open, 8.3) > 0, "the roof stays a wall thick");
+        let closed = slice_binary(hollow_solid(block(), 2.0, 0.5, 1.0), 0.2);
+        assert!(centre(&closed, 0.1) > 0);
+        assert!(
+            centre(&closed, 1.7) > 0,
+            "the floor is a wall thick, not the 0.5 mm cap"
+        );
+        assert_eq!(centre(&closed, 2.3), 0);
+        let open_top = slice_binary(hollow_solid(block(), 2.0, 1.0, 0.0), 0.2);
+        assert_eq!(centre(&open_top, 9.9), 0, "the roof is open");
+        assert!(centre(&open_top, 1.7) > 0);
     }
 
     #[test]
