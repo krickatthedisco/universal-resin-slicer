@@ -38,6 +38,18 @@ impl Health {
     }
 }
 
+/// Faces [`Mesh::drop_bad_faces`] took out, by kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Dropped {
+    /// Zero area, two corners the same, or a corner that is not there.
+    /// Those that held the surface closed were mended instead of dropped.
+    pub broken: usize,
+    /// Extra copies of a face, wound the same way.
+    pub repeated: usize,
+    /// Faces of internal walls: a face and its copy wound the other way.
+    pub walls: usize,
+}
+
 /// One side of one face: the undirected edge as `lo << 32 | hi`, and the
 /// face and side packed as `face << 2 | side`.
 #[derive(Clone, Copy)]
@@ -359,27 +371,32 @@ impl Mesh {
         health
     }
 
-    fn drop_bad_faces(&mut self) {
+    /// Drops faces with no area, extra copies of a face, and internal walls
+    /// (a face repeated with the opposite winding, both copies). A face with
+    /// no area that still holds the surface closed is mended away instead,
+    /// so taking it out leaves no hole: see [`Mesh::mend_slivers`].
+    pub(crate) fn drop_bad_faces(&mut self) -> Dropped {
         let nv = self.vertices.len() as u32;
+        let before = self.indices.len() / 3;
+        let mended = self.mend_slivers();
         let tris: Vec<[u32; 3]> = self
             .indices
             .chunks_exact(3)
             .map(|t| [t[0], t[1], t[2]])
             .filter(|&[a, b, c]| {
-                if a == b || b == c || a == c || a >= nv || b >= nv || c >= nv {
-                    return false;
-                }
-                let pa = self.vertices[a as usize];
-                let pb = self.vertices[b as usize];
-                let pc = self.vertices[c as usize];
-                let e1 = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
-                let e2 = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
-                let cx = e1[1] * e2[2] - e1[2] * e2[1];
-                let cy = e1[2] * e2[0] - e1[0] * e2[2];
-                let cz = e1[0] * e2[1] - e1[1] * e2[0];
-                cx * cx + cy * cy + cz * cz > 1e-24
+                a != b
+                    && b != c
+                    && a != c
+                    && a < nv
+                    && b < nv
+                    && c < nv
+                    && !flat_face(&self.vertices, [a, b, c])
             })
             .collect();
+        let mut dropped = Dropped {
+            broken: (before - tris.len()).max(mended),
+            ..Dropped::default()
+        };
         // Repeated corner sets sort next to each other.
         let mut order: Vec<u32> = (0..tris.len() as u32).collect();
         let sorted = |t: [u32; 3]| {
@@ -415,6 +432,9 @@ impl Mesh {
                 }
                 if other > 0 {
                     keep[order[i] as usize] = false;
+                    dropped.walls += j - i;
+                } else {
+                    dropped.repeated += j - i - 1;
                 }
             }
             i = j;
@@ -425,6 +445,152 @@ impl Mesh {
             .filter(|(_, k)| **k)
             .flat_map(|(t, _)| *t)
             .collect();
+        dropped
+    }
+
+    /// Takes out faces with no area without opening the surface. Where a
+    /// face's corner lies on its own far edge (a cap), the face across
+    /// that edge is split at the corner and the cap goes; where two of its
+    /// corners sit in one place (a needle), they become one corner, and the
+    /// needle and the face across the short edge fold away. Returns how
+    /// many faces were mended.
+    fn mend_slivers(&mut self) -> usize {
+        let nv = self.vertices.len() as u32;
+        if self.indices.iter().any(|&i| i >= nv) {
+            return 0;
+        }
+        let mut mended = 0;
+        for _ in 0..6 {
+            let faces = self.indices.len() / 3;
+            let flat: Vec<usize> = (0..faces)
+                .into_par_iter()
+                .filter(|&f| {
+                    let t = [
+                        self.indices[f * 3],
+                        self.indices[f * 3 + 1],
+                        self.indices[f * 3 + 2],
+                    ];
+                    t[0] != t[1] && t[1] != t[2] && t[0] != t[2] && flat_face(&self.vertices, t)
+                })
+                .collect();
+            if flat.is_empty() {
+                break;
+            }
+            let point = |v: u32| {
+                let p = self.vertices[v as usize];
+                [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]
+            };
+            let length = |a: u32, b: u32| {
+                let (p, q) = (point(a), point(b));
+                ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt()
+            };
+            let key = |a: u32, b: u32| (a.min(b), a.max(b));
+            // The faces on each sliver's longest edge.
+            let mut across: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+            for &f in &flat {
+                let t = &self.indices[f * 3..f * 3 + 3];
+                let k = (0..3)
+                    .max_by(|&i, &j| {
+                        length(t[i], t[(i + 1) % 3]).total_cmp(&length(t[j], t[(j + 1) % 3]))
+                    })
+                    .unwrap_or(0);
+                across.insert(key(t[k], t[(k + 1) % 3]), Vec::new());
+            }
+            for (f, t) in self.indices.chunks_exact(3).enumerate() {
+                for k in 0..3 {
+                    if let Some(list) = across.get_mut(&key(t[k], t[(k + 1) % 3])) {
+                        list.push(f as u32);
+                    }
+                }
+            }
+            let mut is_flat = vec![false; faces];
+            for &f in &flat {
+                is_flat[f] = true;
+            }
+            let mut busy = vec![false; faces];
+            let mut merge: Vec<u32> = (0..nv).collect();
+            let find = |merge: &mut Vec<u32>, mut v: u32| {
+                while merge[v as usize] != v {
+                    let up = merge[merge[v as usize] as usize];
+                    merge[v as usize] = up;
+                    v = up;
+                }
+                v
+            };
+            let mut changed = false;
+            for &f in &flat {
+                if busy[f] {
+                    continue;
+                }
+                let t = [
+                    self.indices[f * 3],
+                    self.indices[f * 3 + 1],
+                    self.indices[f * 3 + 2],
+                ];
+                let lens = [0, 1, 2].map(|k| length(t[k], t[(k + 1) % 3]));
+                let long = (0..3)
+                    .max_by(|&i, &j| lens[i].total_cmp(&lens[j]))
+                    .unwrap_or(0);
+                let short = (0..3)
+                    .min_by(|&i, &j| lens[i].total_cmp(&lens[j]))
+                    .unwrap_or(0);
+                if lens[short] <= 1e-6 * lens[long] {
+                    // A needle: its short edge's ends become one corner.
+                    let (u, v) = (
+                        find(&mut merge, t[short]),
+                        find(&mut merge, t[(short + 1) % 3]),
+                    );
+                    if u != v {
+                        merge[v as usize] = u;
+                        busy[f] = true;
+                        changed = true;
+                        mended += 1;
+                    }
+                    continue;
+                }
+                // A cap: its corner `b` lies on the edge x–y.
+                let (x, y, b) = (t[long], t[(long + 1) % 3], t[(long + 2) % 3]);
+                let Some(list) = across.get(&key(x, y)) else {
+                    continue;
+                };
+                let [g, h] = list.as_slice() else {
+                    continue;
+                };
+                let g = if *g as usize == f { *h } else { *g } as usize;
+                if g == f || busy[g] || is_flat[g] {
+                    continue;
+                }
+                let tg = [
+                    self.indices[g * 3],
+                    self.indices[g * 3 + 1],
+                    self.indices[g * 3 + 2],
+                ];
+                // The face across, as p → q → d with {p, q} = {x, y}.
+                let Some(k) = (0..3).find(|&k| {
+                    let (p, q) = (tg[k], tg[(k + 1) % 3]);
+                    key(p, q) == key(x, y)
+                }) else {
+                    continue;
+                };
+                let (p, q, d) = (tg[k], tg[(k + 1) % 3], tg[(k + 2) % 3]);
+                if d == b {
+                    continue;
+                }
+                self.indices[g * 3..g * 3 + 3].copy_from_slice(&[p, b, d]);
+                self.indices[f * 3..f * 3 + 3].copy_from_slice(&[b, q, d]);
+                busy[f] = true;
+                busy[g] = true;
+                changed = true;
+                mended += 1;
+            }
+            if !changed {
+                break;
+            }
+            for i in 0..self.indices.len() {
+                self.indices[i] = find(&mut merge, self.indices[i]);
+            }
+        }
+        mended
     }
 
     fn sorted_edges(&self) -> Vec<EdgeRef> {
@@ -464,7 +630,7 @@ impl Mesh {
         (0..3).any(|k| t[k] == u && t[(k + 1) % 3] == v)
     }
 
-    fn shell_volume(&self, faces: &[u32]) -> f32 {
+    pub(crate) fn shell_volume(&self, faces: &[u32]) -> f32 {
         let mut acc = 0.0f64;
         for &f in faces {
             let t = &self.indices[f as usize * 3..f as usize * 3 + 3];
@@ -479,7 +645,7 @@ impl Mesh {
     }
 
     /// The smallest other shell that wholly encloses each shell, if any.
-    fn shell_parents(&self, shells: &[Vec<u32>]) -> Vec<Option<usize>> {
+    pub(crate) fn shell_parents(&self, shells: &[Vec<u32>]) -> Vec<Option<usize>> {
         let mut parents = vec![None; shells.len()];
         if shells.len() < 2 {
             return parents;
@@ -569,6 +735,17 @@ impl Mesh {
             }
         }
         crossings % 2 == 1
+    }
+
+    /// What every model goes through as it is opened, none of which
+    /// changes its shape: corners in one place joined, broken and repeated
+    /// faces taken out, parts that touch pulled apart, and faces turned to
+    /// agree and face out.
+    pub fn tidy_import(&mut self) {
+        self.weld(1e-4);
+        self.drop_bad_faces();
+        crate::repair::untangle(self);
+        self.orient();
     }
 
     pub fn flip_winding(&mut self) {
@@ -967,6 +1144,27 @@ fn point_in_tri(p: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> bool {
     !(neg && pos)
 }
 
+/// A face with no area to speak of: its corners lie on one line, to within
+/// a billionth of its longest side, or it is smaller than a millionth of a
+/// square millimetre across.
+fn flat_face(vertices: &[[f32; 3]], t: [u32; 3]) -> bool {
+    let p = t.map(|v| {
+        let q = vertices[v as usize];
+        [f64::from(q[0]), f64::from(q[1]), f64::from(q[2])]
+    });
+    let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let (e1, e2, e3) = (sub(p[1], p[0]), sub(p[2], p[0]), sub(p[2], p[1]));
+    let cross = [
+        e1[1] * e2[2] - e1[2] * e2[1],
+        e1[2] * e2[0] - e1[0] * e2[2],
+        e1[0] * e2[1] - e1[1] * e2[0],
+    ];
+    let twice_area2 = cross.iter().map(|c| c * c).sum::<f64>();
+    let len2 = |e: [f64; 3]| e.iter().map(|c| c * c).sum::<f64>();
+    let longest2 = len2(e1).max(len2(e2)).max(len2(e3));
+    twice_area2 <= 1e-24 || twice_area2 <= 1e-18 * longest2 * longest2
+}
+
 pub fn load_mesh(path: &Path) -> Result<Mesh> {
     let mut meshes = load_meshes(path)?;
     if meshes.is_empty() {
@@ -1002,8 +1200,7 @@ pub fn load_meshes(path: &Path) -> Result<Vec<(String, Mesh)>> {
         bail!("That file has no triangles.");
     }
     for (_, mesh) in &mut meshes {
-        mesh.weld(1e-4);
-        mesh.orient();
+        mesh.tidy_import();
     }
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
     for (name, _) in &mut meshes {
@@ -1012,6 +1209,55 @@ pub fn load_meshes(path: &Path) -> Result<Vec<(String, Mesh)>> {
         }
     }
     Ok(meshes)
+}
+
+/// Writes a mesh as a binary STL, or as OBJ when the name ends in `.obj`.
+/// The file is written beside the target under another name first and
+/// then renamed, so a half-written file never takes the name.
+pub fn save_mesh(mesh: &Mesh, path: &Path) -> Result<()> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let bytes = if ext == "obj" {
+        use std::fmt::Write as _;
+        let mut text = String::with_capacity(mesh.vertices.len() * 36 + mesh.indices.len() * 8);
+        text.push_str("# Written by Amber\n");
+        for v in &mesh.vertices {
+            let _ = writeln!(text, "v {} {} {}", v[0], v[1], v[2]);
+        }
+        for t in mesh.indices.chunks_exact(3) {
+            let _ = writeln!(text, "f {} {} {}", t[0] + 1, t[1] + 1, t[2] + 1);
+        }
+        text.into_bytes()
+    } else {
+        let count = u32::try_from(mesh.triangle_count())
+            .map_err(|_| anyhow!("too many triangles for an STL"))?;
+        let mut out = Vec::with_capacity(84 + count as usize * 50);
+        let mut header = [b' '; 80];
+        let title = b"Binary STL written by Amber";
+        header[..title.len()].copy_from_slice(title);
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&count.to_le_bytes());
+        for t in mesh.indices.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|k| mesh.vertices[t[k] as usize]);
+            for value in face_normal(a, b, c).into_iter().chain(a).chain(b).chain(c) {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+            out.extend_from_slice(&[0, 0]);
+        }
+        out
+    };
+    let mut staged = path.as_os_str().to_owned();
+    staged.push(".amber-part");
+    let staged = std::path::PathBuf::from(staged);
+    std::fs::write(&staged, &bytes)
+        .and_then(|()| std::fs::rename(&staged, path))
+        .map_err(|err| {
+            let _ = std::fs::remove_file(&staged);
+            anyhow!("could not write {}: {err}", path.display())
+        })
 }
 
 fn load_stl(path: &Path) -> Result<Mesh> {
@@ -1054,8 +1300,7 @@ pub fn mesh_from_stl_bytes(bytes: &[u8]) -> Result<Mesh> {
         let expected = 84usize.saturating_add(count as usize * 50);
         if count > 0 && expected == bytes.len() {
             let mut mesh = parse_stl_binary(bytes, count)?;
-            mesh.weld(1e-4);
-            mesh.orient();
+            mesh.tidy_import();
             return Ok(mesh);
         }
     }
@@ -1753,6 +1998,74 @@ fn add_quad(mesh: &mut Mesh, a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3])
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_face_with_no_area_is_mended_without_opening_the_surface() {
+        // A cube with one edge split at its middle on one side only, closed
+        // by a cap: a face whose three corners lie on one line.
+        let mut cube = box_mesh([0.0; 3], [10.0; 3]);
+        let (x, y) = (0u32, 1u32);
+        let f = (0..12)
+            .find(|&f| {
+                let t = &cube.indices[f * 3..f * 3 + 3];
+                (0..3).any(|k| t[k] == x && t[(k + 1) % 3] == y)
+            })
+            .unwrap();
+        let t = [
+            cube.indices[f * 3],
+            cube.indices[f * 3 + 1],
+            cube.indices[f * 3 + 2],
+        ];
+        let k = (0..3).find(|&k| t[k] == x).unwrap();
+        let z = t[(k + 2) % 3];
+        let mid = cube.vertices.len() as u32;
+        cube.vertices.push([5.0, 0.0, 0.0]);
+        cube.indices[f * 3..f * 3 + 3].copy_from_slice(&[x, mid, z]);
+        cube.indices.extend([mid, y, z, mid, x, y]);
+        assert!(cube.health().closed());
+        assert_eq!(cube.triangle_count(), 14);
+        let dropped = cube.drop_bad_faces();
+        assert_eq!(dropped.broken, 1);
+        assert!(cube.health().closed(), "{:?}", cube.health());
+        assert_eq!(
+            cube.triangle_count(),
+            14,
+            "the cap's place went to the split face"
+        );
+        assert!((cube.signed_volume_mm3() - 1000.0).abs() < 1e-3);
+        let faces: Vec<[u32; 3]> = cube
+            .indices
+            .chunks_exact(3)
+            .map(|t| [t[0], t[1], t[2]])
+            .collect();
+        assert!(faces.iter().all(|&t| !flat_face(&cube.vertices, t)));
+    }
+
+    #[test]
+    fn saved_stl_and_obj_read_back_the_same() {
+        let dir = std::env::temp_dir().join(format!("amber-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ball = crate::shapes::sphere(7.0);
+        for name in ["ball.stl", "ball.obj"] {
+            let path = dir.join(name);
+            save_mesh(&ball, &path).unwrap();
+            let back = load_mesh(&path).unwrap();
+            assert_eq!(back.triangle_count(), ball.triangle_count(), "{name}");
+            assert_eq!(back.vertices.len(), ball.vertices.len(), "{name}");
+            assert!(
+                (back.volume_mm3() - ball.volume_mm3()).abs() < 1e-2,
+                "{name}"
+            );
+            assert!(back.health().closed(), "{name}");
+        }
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(names.len(), 2, "no staged files left: {names:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn repair_closes_holes_and_keeps_the_volume() {

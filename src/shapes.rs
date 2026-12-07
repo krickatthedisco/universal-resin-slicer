@@ -39,7 +39,7 @@ pub fn hemisphere(radius: f32) -> Mesh {
     }
     kept.append(&disk([0.0, 0.0, 0.0], radius, 24, false));
     seat(&mut kept);
-    kept
+    joined(kept)
 }
 
 pub fn cylinder(radius: f32, height: f32) -> Mesh {
@@ -58,7 +58,7 @@ pub fn tube(outer: f32, inner: f32, height: f32, seg: usize) -> Mesh {
         mesh.append(&disk([0.0, 0.0, 0.0], outer, seg, false));
         mesh.append(&disk([0.0, 0.0, height], outer, seg, true));
     }
-    mesh
+    joined(mesh)
 }
 
 pub fn cone(radius: f32, height: f32) -> Mesh {
@@ -71,7 +71,7 @@ pub fn cone(radius: f32, height: f32) -> Mesh {
         push_tri(&mut mesh, apex, a, b);
     }
     mesh.append(&disk([0.0, 0.0, 0.0], radius, seg, false));
-    mesh
+    joined(mesh)
 }
 
 pub fn pyramid(size: f32, height: f32) -> Mesh {
@@ -84,7 +84,7 @@ pub fn pyramid(size: f32, height: f32) -> Mesh {
     }
     push_tri(&mut mesh, p[0], p[2], p[1]);
     push_tri(&mut mesh, p[0], p[3], p[2]);
-    mesh
+    joined(mesh)
 }
 
 pub fn torus(major: f32, minor: f32) -> Mesh {
@@ -134,7 +134,7 @@ pub fn capsule(radius: f32, height: f32) -> Mesh {
         }
     }
     seat(&mut mesh);
-    mesh
+    joined(mesh)
 }
 
 pub fn wedge(width: f32, depth: f32, height: f32) -> Mesh {
@@ -161,7 +161,7 @@ pub fn wedge(width: f32, depth: f32, height: f32) -> Mesh {
     push_tri(&mut mesh, p[3], p[5], p[4]);
     mesh.flip_winding();
     seat(&mut mesh);
-    mesh
+    joined(mesh)
 }
 
 pub fn hex_prism(across: f32, height: f32) -> Mesh {
@@ -170,7 +170,7 @@ pub fn hex_prism(across: f32, height: f32) -> Mesh {
     let mut mesh = cylinder_wall(radius, 0.0, height, seg, true);
     mesh.append(&disk([0.0, 0.0, 0.0], radius, seg, false));
     mesh.append(&disk([0.0, 0.0, height], radius, seg, true));
-    mesh
+    joined(mesh)
 }
 
 pub fn slab(width: f32, depth: f32, height: f32) -> Mesh {
@@ -186,9 +186,8 @@ pub fn drain_cup() -> Mesh {
     mesh.append(&cylinder_wall(9.5, 1.6, 18.0, 32, false));
     mesh.append(&disk([0.0, 0.0, 0.0], 12.0, 32, false));
     mesh.append(&disk([0.0, 0.0, 1.6], 9.5, 32, true));
-    mesh.append(&annulus(1.6, 12.0, 9.5, 32, true));
     mesh.append(&annulus(18.0, 12.0, 9.5, 32, true));
-    mesh
+    joined(mesh)
 }
 
 pub fn seat(mesh: &mut Mesh) {
@@ -201,13 +200,15 @@ pub fn seat(mesh: &mut Mesh) {
     mesh.translate([dx, dy, dz]);
 }
 
+/// A ball of `stacks` bands and `slices` segments, joined up: one corner
+/// at each pole and none repeated along the seam.
 pub fn uv_sphere(center: [f32; 3], radius: f32, stacks: usize, slices: usize) -> Mesh {
     let stacks = stacks.max(2);
     let slices = slices.max(3);
-    let mut vertices = Vec::new();
-    for stack in 0..=stacks {
+    let mut vertices = vec![[center[0], center[1], center[2] + radius]];
+    for stack in 1..stacks {
         let phi = std::f32::consts::PI * stack as f32 / stacks as f32;
-        for slice in 0..=slices {
+        for slice in 0..slices {
             let theta = TAU * slice as f32 / slices as f32;
             vertices.push([
                 center[0] + radius * phi.sin() * theta.cos(),
@@ -216,21 +217,35 @@ pub fn uv_sphere(center: [f32; 3], radius: f32, stacks: usize, slices: usize) ->
             ]);
         }
     }
-    let row = slices + 1;
+    vertices.push([center[0], center[1], center[2] - radius]);
+    let south = vertices.len() as u32 - 1;
+    let at = |stack: usize, slice: usize| -> u32 {
+        if stack == 0 {
+            0
+        } else if stack == stacks {
+            south
+        } else {
+            (1 + (stack - 1) * slices + slice % slices) as u32
+        }
+    };
     let mut indices = Vec::new();
     for stack in 0..stacks {
         for slice in 0..slices {
-            let a = stack * row + slice;
-            let b = a + row;
-            indices.extend_from_slice(&[a as u32, b as u32, (a + 1) as u32]);
-            indices.extend_from_slice(&[b as u32, (b + 1) as u32, (a + 1) as u32]);
+            let (a, a1) = (at(stack, slice), at(stack, slice + 1));
+            let (b, b1) = (at(stack + 1, slice), at(stack + 1, slice + 1));
+            if stack > 0 {
+                indices.extend_from_slice(&[a, b, a1]);
+            }
+            if stack + 1 < stacks {
+                indices.extend_from_slice(&[b, b1, a1]);
+            }
         }
     }
     Mesh { vertices, indices }
 }
 
 fn ring_point(radius: f32, i: usize, seg: usize, z: f32) -> [f32; 3] {
-    let theta = TAU * i as f32 / seg as f32;
+    let theta = TAU * (i % seg) as f32 / seg as f32;
     [radius * theta.cos(), radius * theta.sin(), z]
 }
 
@@ -276,13 +291,20 @@ fn annulus(z: f32, outer: f32, inner: f32, seg: usize, up: bool) -> Mesh {
         let i0 = ring_point(inner, i, seg, z);
         let i1 = ring_point(inner, i + 1, seg, z);
         if up {
-            push_tri(&mut mesh, o0, i0, i1);
-            push_tri(&mut mesh, o0, i1, o1);
-        } else {
             push_tri(&mut mesh, o0, i1, i0);
             push_tri(&mut mesh, o0, o1, i1);
+        } else {
+            push_tri(&mut mesh, o0, i0, i1);
+            push_tri(&mut mesh, o0, i1, o1);
         }
     }
+    mesh
+}
+
+/// Faces built one by one share their corners once joined up, so a new
+/// primitive is one closed surface with no loose corners.
+fn joined(mut mesh: Mesh) -> Mesh {
+    mesh.weld(1e-5);
     mesh
 }
 
@@ -326,6 +348,9 @@ mod tests {
             positive(name, &mesh);
             let (min, _) = mesh.bounds().unwrap();
             assert!(min[2].abs() < 0.05, "{name} not on the bed: {}", min[2]);
+            let (report, _) = crate::repair::check(&mesh, &Default::default());
+            assert!(report.sound(), "{name} needs fixing: {report:?}");
+            assert_eq!(report.parts, 1, "{name}");
         }
     }
 

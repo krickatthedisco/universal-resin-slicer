@@ -33,6 +33,7 @@ pub mod plate;
 pub mod printer;
 pub mod prusa_sla;
 pub mod qdt;
+pub mod repair;
 pub mod resins;
 pub mod scene;
 pub mod shapes;
@@ -54,6 +55,8 @@ pub fn start() -> anyhow::Result<()> {
         Some("slice") => return cli::run(&args[1..]),
         Some("printers") => return cli::list_printers(&args[1..]),
         Some("resins") => return cli::list_resins(&args[1..]),
+        Some("check") => return cli::check(&args[1..]),
+        Some("repair") => return cli::repair(&args[1..]),
         Some("--version" | "-V") => {
             println!("Amber {VERSION}");
             return Ok(());

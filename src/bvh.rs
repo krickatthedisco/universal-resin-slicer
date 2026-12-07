@@ -347,6 +347,39 @@ impl Bvh {
         }
     }
 
+    /// Every source triangle whose bounding box meets the box `min`–`max`,
+    /// unordered.
+    pub fn triangles_in_box(&self, min: Vec3, max: Vec3, out: &mut Vec<u32>) {
+        out.clear();
+        if self.nodes.is_empty() || !(min.is_finite() && max.is_finite()) {
+            return;
+        }
+        let mut stack = [0u32; 2 * MAX_DEPTH + 8];
+        let mut sp = 1;
+        while sp > 0 {
+            sp -= 1;
+            let node = &self.nodes[stack[sp] as usize];
+            if node.max.cmplt(min).any() || node.min.cmpgt(max).any() {
+                continue;
+            }
+            if node.count > 0 {
+                let start = node.first as usize;
+                for slot in start..start + node.count as usize {
+                    let [a, b, c] = self.tris[slot];
+                    let lo = a.min(b).min(c);
+                    let hi = a.max(b).max(c);
+                    if !(hi.cmplt(min).any() || lo.cmpgt(max).any()) {
+                        out.push(self.ids[slot]);
+                    }
+                }
+            } else if sp + 2 <= stack.len() {
+                stack[sp] = node.first;
+                stack[sp + 1] = node.first + 1;
+                sp += 2;
+            }
+        }
+    }
+
     /// True when no triangle comes within `radius` of the segment `a`–`b`.
     /// This is the test a support branch runs before it is allowed to exist.
     pub fn segment_clear(&self, a: Vec3, b: Vec3, radius: f32) -> bool {

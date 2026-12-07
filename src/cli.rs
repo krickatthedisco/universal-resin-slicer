@@ -5,6 +5,9 @@
 //!
 //! `amber printers [words]` and `amber resins [words] [--printer id]` list
 //! what the names can be.
+//!
+//! `amber check model.stl` reports what would stop a model printing right;
+//! `amber repair model.stl -o fixed.stl` mends it.
 
 use crate::catalog;
 use crate::formats::{self, format_from_extension};
@@ -49,8 +52,33 @@ amber printers [words]                     list printer ids
 amber resins [words] [--printer ID]        list resins; with a printer, mark
                                            the ones with published times on it";
 
-pub fn help() -> &'static str {
-    HELP
+const REPAIR_HELP: &str = "\
+amber check <model>... [options]           report holes, flipped faces, loose
+                                           parts and other problems, as Amber
+                                           opens the model; exits with status 1
+                                           when a model needs fixing
+  --deep                   also look for faces passing through others and
+                           for walls thinner than --thin; these are notes, as
+                           Amber prints them as they are
+  --thin MM                thinnest wall to allow (default 0.4)
+
+amber repair <model> [options]             fix what the check finds and save it
+  -o, --output FILE        where to write, .stl or .obj (default: the model's
+                           name with -fixed added)
+  --smooth                 patch holes to follow the curve round them
+  --join                   then join parts that pass through each other into
+                           one exact solid
+  --solid                  instead rebuild the model as one closed solid,
+                           whatever is wrong with it (rounds edges a little)
+  --detail N               grid steps along the longest side for --solid
+                           (default 256)
+
+  Both take --weld MM (join corners this close, default 0.001) and
+  --tiny PERCENT (remove loose parts smaller than this share of the
+  biggest, default 1).";
+
+pub fn help() -> String {
+    format!("{HELP}\n\n{REPAIR_HELP}")
 }
 
 #[derive(Default)]
@@ -492,12 +520,313 @@ pub fn list_resins(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn grouped(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The repair settings and the files named, from `check` and `repair`.
+struct RepairOptions {
+    inputs: Vec<PathBuf>,
+    output: Option<PathBuf>,
+    settings: crate::repair::Settings,
+    deep: bool,
+    join: bool,
+    solid: bool,
+}
+
+impl RepairOptions {
+    fn parse(args: &[String], repairing: bool) -> Result<Self> {
+        let mut opts = RepairOptions {
+            inputs: Vec::new(),
+            output: None,
+            settings: crate::repair::Settings::default(),
+            deep: false,
+            join: false,
+            solid: false,
+        };
+        let mut i = 0;
+        while i < args.len() {
+            let arg = args[i].as_str();
+            let mut value = || -> Result<&str> {
+                i += 1;
+                args.get(i)
+                    .map(String::as_str)
+                    .with_context(|| format!("{arg} needs a value"))
+            };
+            match arg {
+                "--weld" => {
+                    let mm: f32 = number(arg, value()?)?;
+                    if !(0.0..=1.0).contains(&mm) {
+                        bail!("--weld takes 0 to 1 mm");
+                    }
+                    opts.settings.join_mm = mm;
+                }
+                "--tiny" => {
+                    let percent: f32 = number(arg, value()?)?;
+                    if !(0.0..=50.0).contains(&percent) {
+                        bail!("--tiny takes 0 to 50 percent");
+                    }
+                    opts.settings.tiny_share = percent / 100.0;
+                }
+                "--thin" if !repairing => {
+                    let mm: f32 = number(arg, value()?)?;
+                    if !(mm > 0.0 && mm <= 20.0) {
+                        bail!("--thin takes a wall up to 20 mm");
+                    }
+                    opts.settings.thin_mm = mm;
+                }
+                "--deep" if !repairing => opts.deep = true,
+                "-o" | "--output" if repairing => opts.output = Some(PathBuf::from(value()?)),
+                "--smooth" if repairing => opts.settings.smooth_fill = true,
+                "--join" if repairing => opts.join = true,
+                "--solid" if repairing => opts.solid = true,
+                "--detail" if repairing => {
+                    let steps: u32 = number(arg, value()?)?;
+                    if !(16..=768).contains(&steps) {
+                        bail!("--detail takes 16 to 768 steps");
+                    }
+                    opts.settings.detail = steps;
+                }
+                _ if arg.starts_with('-') => bail!("unknown option {arg}.\n\n{REPAIR_HELP}"),
+                _ => opts.inputs.push(PathBuf::from(arg)),
+            }
+            i += 1;
+        }
+        if opts.join && opts.solid {
+            bail!("pick --join or --solid, not both");
+        }
+        Ok(opts)
+    }
+}
+
+fn print_report(name: &str, report: &crate::repair::Report) {
+    let parts = if report.parts == 1 { "part" } else { "parts" };
+    println!(
+        "{name}  {} triangles · {} {parts} · {:.2} ml",
+        grouped(report.triangles),
+        report.parts,
+        report.volume_mm3 / 1000.0
+    );
+    for row in report.rows() {
+        let detail = row.detail.map(|d| format!("  {d}")).unwrap_or_default();
+        println!("  {:<28}{:>9}{detail}", row.label, grouped(row.count));
+    }
+}
+
+/// `amber check model.stl ...`
+pub fn check(args: &[String]) -> Result<()> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{REPAIR_HELP}");
+        return Ok(());
+    }
+    let opts = RepairOptions::parse(args, false)?;
+    if opts.inputs.is_empty() {
+        bail!("name a model to check.\n\n{REPAIR_HELP}");
+    }
+    let mut needs_fixing = 0;
+    for path in &opts.inputs {
+        let meshes = crate::mesh::load_meshes(path)
+            .with_context(|| format!("could not read {}", path.display()))?;
+        let file = path.file_name().map_or_else(
+            || path.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        for (name, mesh) in &meshes {
+            let label = if meshes.len() > 1 {
+                format!("{file}: {name}")
+            } else {
+                file.clone()
+            };
+            let (report, _) = crate::repair::check(mesh, &opts.settings);
+            print_report(&label, &report);
+            let sound = report.sound();
+            let mut thin_only = false;
+            if opts.deep {
+                let (deep, _) =
+                    crate::repair::deep_check(mesh, glam::Vec3::ONE, &opts.settings, None)
+                        .context("the deep check stopped")?;
+                if deep.crossing > 0 {
+                    println!(
+                        "  {:<28}{:>9}  prints as it is; `amber repair --join` makes one solid of it",
+                        "Faces passing through others",
+                        grouped(deep.crossing)
+                    );
+                }
+                if deep.thin > 0 {
+                    let thinnest = deep
+                        .thinnest_mm
+                        .map(|t| format!("  thinnest {t:.2} mm"))
+                        .unwrap_or_default();
+                    println!(
+                        "  {:<28}{:>9}{thinnest}",
+                        format!("Faces on walls under {} mm", deep.thin_mm),
+                        grouped(deep.thin)
+                    );
+                }
+                thin_only = deep.thin > 0 || deep.crossing > 0;
+            }
+            if sound {
+                println!(
+                    "  {}",
+                    if thin_only {
+                        "nothing needs fixing to print; the notes above are yours to weigh"
+                    } else {
+                        "nothing needs fixing"
+                    }
+                );
+            } else {
+                needs_fixing += 1;
+            }
+        }
+    }
+    if needs_fixing > 0 {
+        let s = if needs_fixing == 1 {
+            " needs"
+        } else {
+            "s need"
+        };
+        bail!("{needs_fixing} model{s} fixing. `amber repair` mends them.");
+    }
+    Ok(())
+}
+
+/// `amber repair model.stl [-o fixed.stl]`
+pub fn repair(args: &[String]) -> Result<()> {
+    use crate::repair::{Fix, fix, join_overlaps, rebuild_solid};
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{REPAIR_HELP}");
+        return Ok(());
+    }
+    let opts = RepairOptions::parse(args, true)?;
+    let [input] = opts.inputs.as_slice() else {
+        bail!("name one model to repair.\n\n{REPAIR_HELP}");
+    };
+    let mesh = crate::mesh::load_mesh(input)
+        .with_context(|| format!("could not read {}", input.display()))?;
+    let output = opts.output.clone().unwrap_or_else(|| {
+        let stem = input
+            .file_stem()
+            .map_or_else(|| "model".into(), |s| s.to_string_lossy().into_owned());
+        let ext = match input.extension().and_then(|e| e.to_str()) {
+            Some(e) if e.eq_ignore_ascii_case("obj") => "obj",
+            _ => "stl",
+        };
+        input.with_file_name(format!("{stem}-fixed.{ext}"))
+    });
+    let before = mesh.triangle_count();
+    let (out, said) = if opts.solid {
+        let out = rebuild_solid(&mesh, opts.settings.detail, None).map_err(anyhow::Error::msg)?;
+        (
+            out,
+            format!(
+                "Rebuilt as one solid on a {}-step grid",
+                opts.settings.detail
+            ),
+        )
+    } else {
+        let (fixed, done) = fix(&mesh, Fix::All, &opts.settings);
+        if opts.join {
+            let joined = join_overlaps(&fixed, &opts.settings, None).map_err(anyhow::Error::msg)?;
+            (
+                joined,
+                format!("{}, then joined the parts into one solid", done.summary()),
+            )
+        } else {
+            (fixed, done.summary())
+        }
+    };
+    crate::mesh::save_mesh(&out, &output)?;
+    let (report, _) = crate::repair::check(&out, &opts.settings);
+    println!(
+        "{said}. {} triangles in, {} out; wrote {}",
+        grouped(before),
+        grouped(out.triangle_count()),
+        output.display()
+    );
+    if !report.sound() {
+        print_report("Still left:", &report);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn check_and_repair_read_their_flags() {
+        let o = RepairOptions::parse(
+            &args(&[
+                "a.stl", "--deep", "--thin", "0.3", "--weld", "0.01", "--tiny", "2",
+            ]),
+            false,
+        )
+        .unwrap();
+        assert!(o.deep);
+        assert_eq!(o.settings.thin_mm, 0.3);
+        assert_eq!(o.settings.join_mm, 0.01);
+        assert!((o.settings.tiny_share - 0.02).abs() < 1e-6);
+        let o = RepairOptions::parse(
+            &args(&[
+                "a.stl", "-o", "b.obj", "--smooth", "--solid", "--detail", "64",
+            ]),
+            true,
+        )
+        .unwrap();
+        assert_eq!(o.output.as_deref(), Some(std::path::Path::new("b.obj")));
+        assert!(o.settings.smooth_fill && o.solid);
+        assert_eq!(o.settings.detail, 64);
+        // Each command takes only its own flags.
+        assert!(RepairOptions::parse(&args(&["a.stl", "--solid"]), false).is_err());
+        assert!(RepairOptions::parse(&args(&["a.stl", "--deep"]), true).is_err());
+        assert!(RepairOptions::parse(&args(&["a.stl", "--join", "--solid"]), true).is_err());
+        assert!(RepairOptions::parse(&args(&["a.stl", "--weld", "3"]), true).is_err());
+    }
+
+    #[test]
+    fn repair_writes_a_file_check_passes() {
+        let dir = std::env::temp_dir().join(format!("amber-cli-repair-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A cube with its top missing.
+        let mut open = crate::mesh::box_mesh([0.0; 3], [10.0; 3]);
+        open.indices = open
+            .indices
+            .chunks_exact(3)
+            .filter(|t| !t.iter().all(|&v| open.vertices[v as usize][2] == 10.0))
+            .flat_map(|t| [t[0], t[1], t[2]])
+            .collect();
+        let broken = dir.join("open.stl");
+        crate::mesh::save_mesh(&open, &broken).unwrap();
+        let path = broken.to_string_lossy().into_owned();
+        assert!(check(&args(&[&path])).is_err(), "a hole needs fixing");
+        repair(&args(&[&path])).unwrap();
+        let fixed = dir.join("open-fixed.stl");
+        let out = crate::mesh::load_mesh(&fixed).unwrap();
+        assert!(out.health().closed());
+        assert!((out.volume_mm3() - 1000.0).abs() < 1e-2);
+        check(&args(&[&fixed.to_string_lossy()])).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn numbers_get_thousands_marks() {
+        assert_eq!(grouped(0), "0");
+        assert_eq!(grouped(999), "999");
+        assert_eq!(grouped(1000), "1,000");
+        assert_eq!(grouped(225_154), "225,154");
+        assert_eq!(grouped(12_345_678), "12,345,678");
     }
 
     #[test]
