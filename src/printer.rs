@@ -54,11 +54,13 @@ pub enum PrintFormat {
     Zcodex,
     /// Emake3D `.qdt` (Galaxy 1): vertical runs of lit pixels as text.
     Qdt,
+    /// Uniz `.zcode` (IBEE): PNG layers and a signed G-code script.
+    Zcode,
 }
 
 impl PrintFormat {
     /// Every container Amber writes, in the order the export menu lists them.
-    pub const ALL: [PrintFormat; 22] = [
+    pub const ALL: [PrintFormat; 23] = [
         Self::Photon,
         Self::AnycubicZip,
         Self::Ctb,
@@ -81,6 +83,7 @@ impl PrintFormat {
         Self::Jxs,
         Self::Zcodex,
         Self::Qdt,
+        Self::Zcode,
     ];
 
     pub fn label(self) -> &'static str {
@@ -107,6 +110,7 @@ impl PrintFormat {
             Self::Jxs => "UniFormation JXS",
             Self::Zcodex => "Zortrax ZCODEX",
             Self::Qdt => "Emake3D QDT",
+            Self::Zcode => "Uniz ZCODE",
         }
     }
 }
@@ -228,6 +232,7 @@ impl Machine {
             "JXS" => PrintFormat::Jxs,
             "ZCODEX" => PrintFormat::Zcodex,
             "QDT" => PrintFormat::Qdt,
+            "ZCODE" => PrintFormat::Zcode,
             _ => PrintFormat::Sl1,
         }
     }
@@ -291,6 +296,7 @@ impl Machine {
             PrintFormat::Jxs => "jxs",
             PrintFormat::Zcodex => "zcodex",
             PrintFormat::Qdt => "qdt",
+            PrintFormat::Zcode => "zcode",
         }
     }
 
@@ -325,6 +331,7 @@ impl Machine {
             PrintFormat::Jxs => self.format_name == "JXS",
             PrintFormat::Zcodex => self.format_name == "ZCODEX",
             PrintFormat::Qdt => self.format_name == "QDT",
+            PrintFormat::Zcode => self.format_name == "ZCODE",
         }
     }
 

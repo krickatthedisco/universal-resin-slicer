@@ -15,7 +15,7 @@
 //!
 //! Layout as documented by UVtools; the outlines are traced here.
 
-use crate::archive::num;
+use crate::archive::{num, xml_escape};
 use crate::printer::{Machine, PrintSettings};
 use crate::slice::{Slice, rle_bounds_from, rle_runs};
 use crate::thumbs;
@@ -418,22 +418,6 @@ fn layer_group(index: usize, rle: &[u8], width: u32, height: u32, screen: Screen
     }
     g.push_str("</g>\n");
     g
-}
-
-fn xml_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            c if c.is_control() => out.push(' '),
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 fn encode_into<W: Write>(

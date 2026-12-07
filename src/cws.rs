@@ -12,7 +12,7 @@
 //!
 //! Layout as documented by UVtools.
 
-use crate::archive::{self, PngKind, num};
+use crate::archive::{self, PngKind, num, xml_escape};
 use crate::printer::{Machine, PrintSettings, layer_motion};
 use crate::slice::Slice;
 use std::fmt::Write as _;
@@ -167,13 +167,6 @@ fn slice_conf(slice: &Slice, machine: Machine, s: &PrintSettings) -> String {
         let _ = writeln!(out, "{key:<24}= {value}");
     }
     out
-}
-
-fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
 }
 
 fn manifest(count: usize) -> String {

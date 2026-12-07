@@ -37,6 +37,7 @@ pub mod supports;
 pub mod svgx;
 pub mod thumbs;
 pub mod viewport;
+pub mod zcode;
 pub mod zcodex;
 
 pub fn start() -> anyhow::Result<()> {

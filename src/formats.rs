@@ -19,6 +19,7 @@ use crate::qdt;
 use crate::sl1::write_sl1;
 use crate::slice::Slice;
 use crate::svgx;
+use crate::zcode;
 use crate::zcodex;
 use std::path::Path;
 
@@ -64,6 +65,7 @@ pub fn write_print(
         PrintFormat::Jxs => jxs::write_jxs(path, slice, machine, settings),
         PrintFormat::Zcodex => zcodex::write_zcodex(path, slice, machine, settings),
         PrintFormat::Qdt => qdt::write_qdt(path, slice, settings),
+        PrintFormat::Zcode => zcode::write_zcode(path, slice, machine, settings),
     }
 }
 
@@ -108,6 +110,7 @@ pub fn format_from_extension(ext: &str) -> Option<PrintFormat> {
         "jxs" => Some(PrintFormat::Jxs),
         "zcodex" => Some(PrintFormat::Zcodex),
         "qdt" => Some(PrintFormat::Qdt),
+        "zcode" => Some(PrintFormat::Zcode),
         other if photon::EXTENSIONS.contains(&other) => Some(PrintFormat::Photon),
         other if lgs::EXTENSIONS.contains(&other) => Some(PrintFormat::Lgs),
         other if anycubic_zip::EXTENSIONS.contains(&other) => Some(PrintFormat::AnycubicZip),
@@ -163,17 +166,19 @@ mod tests {
         for p in PRINTERS {
             let machine = Machine::from_profile(p);
             let format = machine.default_format();
-            if !machine.reads_format(format) {
-                // A fallback for a container Amber does not write yet.
-                continue;
-            }
+            assert!(
+                machine.reads_format(format),
+                "{} reads {}, which Amber does not write",
+                p.id,
+                p.format_name
+            );
             let ext = machine.format_extension(format);
             let path = Path::new("print").with_extension(ext);
             assert_eq!(format_for_path(&path, format), format, "{}", p.id);
             assert_eq!(machine.extension, ext, "{}", p.id);
             checked += 1;
         }
-        assert!(checked > 150, "{checked}");
+        assert_eq!(checked, PRINTERS.len());
         let mini = Machine::from_profile(crate::catalog::find("phrozen-sonic-mini-8k-s").unwrap());
         assert_eq!(mini.extension, "prz");
         assert_eq!(format_from_extension("PRZ"), Some(PrintFormat::Goo));
