@@ -5,7 +5,7 @@ use crate::formats;
 use crate::mesh::{BooleanOp, calibration_cube, overhang_bridge};
 use crate::plate::{self, PlateData};
 use crate::printer::{Machine, PrintFormat, PrintSettings};
-use crate::resins::{self, Resin, ResinProfile};
+use crate::resins::{self, Resin};
 use crate::scene::{Document, Selection, VolumeKind};
 use crate::shapes;
 use crate::slice::{self, Slice};
@@ -37,6 +37,15 @@ enum Tool {
 enum View {
     Prepare,
     Preview,
+}
+
+/// A print file being written on its own thread.
+struct Export {
+    path: PathBuf,
+    format: PrintFormat,
+    bytes: usize,
+    started: std::time::Instant,
+    worker: std::thread::JoinHandle<std::io::Result<()>>,
 }
 
 struct Job {
@@ -225,8 +234,11 @@ pub struct AmberApp {
     draw_gen: u64,
     status: String,
     job: Option<Job>,
-    slice: Option<Slice>,
+    export: Option<Export>,
+    slice: Option<Arc<Slice>>,
     slice_gen: u64,
+    /// The picture the printer lists the file with, for the last slice.
+    screen_tex: Option<egui::TextureHandle>,
     /// Lowest island of each column from the last slice, while the models stay put.
     island_marks: Vec<(f32, f32, f32)>,
     island_stamp: u64,
@@ -306,6 +318,9 @@ pub struct AmberApp {
 
 impl AmberApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let mut fonts = egui::FontDefinitions::default();
+        egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+        cc.egui_ctx.set_fonts(fonts);
         let mut machine = Machine::photon_m3_max();
         let mut settings = PrintSettings::default();
         let mut preset = 1usize;
@@ -415,8 +430,10 @@ impl AmberApp {
             draw_gen: 0,
             status: gpu_note.unwrap_or(startup),
             job: None,
+            export: None,
             slice: None,
             slice_gen: 0,
+            screen_tex: None,
             island_marks: Vec::new(),
             island_stamp: 0,
             island_gen: 0,
@@ -485,6 +502,7 @@ impl AmberApp {
 
     fn invalidate_slice(&mut self) {
         self.slice = None;
+        self.screen_tex = None;
         self.preview_tex = None;
         self.preview_plate = None;
         self.preview_stamp = None;
@@ -544,7 +562,8 @@ impl AmberApp {
                         self.island_marks.len()
                     );
                 }
-                self.slice = Some(slice);
+                self.slice = Some(Arc::new(slice));
+                self.screen_tex = None;
                 self.slice_gen = generation;
                 self.preview_index = layers.saturating_sub(1);
                 self.preview_plate = None;
@@ -630,7 +649,8 @@ impl AmberApp {
             None => format!("{} (this printer)", auto.label()),
             Some(format) => format.label().to_string(),
         };
-        egui::ComboBox::from_label("File format")
+        ui.label("File format");
+        egui::ComboBox::from_id_salt("file-format")
             .selected_text(selected)
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut pick, None, format!("{} (this printer)", auto.label()));
@@ -737,6 +757,13 @@ impl AmberApp {
     }
 
     fn export_print(&mut self, force: Option<PrintFormat>) {
+        if let Some(export) = &self.export {
+            self.status = format!(
+                "Still writing {}. Export again when it is done.",
+                export.path.display()
+            );
+            return;
+        }
         let Some(slice) = &self.slice else {
             self.start_slice(true);
             return;
@@ -769,18 +796,82 @@ impl AmberApp {
             return;
         };
         let format = formats::format_for_path(&path, chosen);
-        let written = formats::write_print(&path, slice, self.machine, &self.settings, format);
-        match written {
-            Ok(()) => {
-                self.status = format!(
-                    "Wrote {} · {:.1} MB. {}",
-                    path.display(),
-                    slice_bytes(slice) as f64 / 1_048_576.0,
-                    formats::describe(self.machine, format)
-                );
-            }
-            Err(err) => self.status = format!("Could not write the file: {err}"),
+        let slice = Arc::clone(slice);
+        let bytes = slice_bytes(&slice);
+        let (machine, settings) = (self.machine, self.settings.clone());
+        let target = path.clone();
+        let worker = std::thread::spawn(move || {
+            formats::save_print(&target, &slice, machine, &settings, format)
+        });
+        self.status = format!("Writing {}…", path.display());
+        self.export = Some(Export {
+            path,
+            format,
+            bytes,
+            started: std::time::Instant::now(),
+            worker,
+        });
+    }
+
+    /// Report a finished export. While it runs, keep the status ticking.
+    fn poll_export(&mut self, ctx: &egui::Context) {
+        let Some(export) = &self.export else {
+            return;
+        };
+        if !export.worker.is_finished() {
+            let seconds = export.started.elapsed().as_secs();
+            self.status = format!("Writing {}… {seconds} s", export.path.display());
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            return;
         }
+        let Some(export) = self.export.take() else {
+            return;
+        };
+        let result = export
+            .worker
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("the writer stopped unexpectedly")));
+        self.status = match result {
+            Ok(()) => format!(
+                "Wrote {} · {:.1} MB in {:.1} s. {}",
+                export.path.display(),
+                export.bytes as f64 / 1_048_576.0,
+                export.started.elapsed().as_secs_f32(),
+                formats::describe(self.machine, export.format)
+            ),
+            Err(err) => format!("Could not write {}: {err}", export.path.display()),
+        };
+    }
+
+    /// The picture the printer lists the file with, once there is a slice.
+    fn screen_preview(&mut self, ui: &mut egui::Ui) {
+        let Some(slice) = &self.slice else {
+            return;
+        };
+        if slice.thumbnail.width == 0 {
+            return;
+        }
+        let (w, h) = (320usize, 240usize);
+        let tex = self.screen_tex.get_or_insert_with(|| {
+            let rgb: Vec<u8> = slice
+                .thumbnail
+                .fit(w as u32, h as u32)
+                .into_iter()
+                .flatten()
+                .collect();
+            ui.ctx().load_texture(
+                "screen-preview",
+                egui::ColorImage::from_rgb([w, h], &rgb),
+                egui::TextureOptions::LINEAR,
+            )
+        });
+        ui.label("The printer lists the file with this picture:");
+        let width = ui.available_width().min(w as f32);
+        ui.add(
+            egui::Image::new(&*tex)
+                .fit_to_exact_size(egui::vec2(width, width * h as f32 / w as f32))
+                .corner_radius(4.0),
+        );
     }
 
     fn export_layer_png(&mut self) {
@@ -887,7 +978,7 @@ impl AmberApp {
                 self.plate_path = Some(path.clone());
                 self.remember_recent(&path);
                 self.status = format!(
-                    "Saved the plate to {}. Open it later with File → Open plate.",
+                    "Saved the plate to {}. Open it later with File > Open plate.",
                     path.display()
                 );
             }
@@ -1396,6 +1487,11 @@ impl eframe::App for AmberApp {
     }
 
     fn on_exit(&mut self, gl: Option<&glow::Context>) {
+        // Let a file that is being written finish, so the stick is not left
+        // with a staging folder instead of the print.
+        if let Some(export) = self.export.take() {
+            let _ = export.worker.join();
+        }
         if let (Some(gl), Some(renderer)) = (gl, &self.renderer)
             && let Ok(gpu) = renderer.lock()
         {
@@ -1407,6 +1503,7 @@ impl eframe::App for AmberApp {
         let ctx = ui.ctx().clone();
         apply_theme(&ctx, self.theme_mode, self.shown_scheme());
         self.poll_job(&ctx);
+        self.poll_export(&ctx);
         self.handle_keys(&ctx);
         if !ctx.input(|i| i.pointer.primary_down() || i.pointer.secondary_down()) {
             self.gesture = false;
@@ -1726,13 +1823,19 @@ impl AmberApp {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let slicing = self.job.is_some();
+                let writing = self.export.is_some();
+                let export = format!("{}  Export", egui_phosphor::regular::EXPORT);
                 if ui
-                    .add_enabled(!slicing, egui::Button::new("Export"))
+                    .add_enabled(!slicing && !writing, egui::Button::new(export))
                     .clicked()
                 {
                     self.export_print(None);
                 }
-                let slice = egui::Button::new("Slice").fill(egui::Color32::from_rgb(224, 122, 47));
+                if writing || slicing {
+                    ui.spinner();
+                }
+                let label = format!("{}  Slice", egui_phosphor::regular::STACK);
+                let slice = egui::Button::new(label).fill(egui::Color32::from_rgb(224, 122, 47));
                 if ui.add_enabled(!slicing, slice).clicked() {
                     self.start_slice(false);
                 }
@@ -1742,47 +1845,68 @@ impl AmberApp {
 
     fn tool_rail(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().button_padding = egui::vec2(4.0, 8.0);
-        for (tool, label, tip) in [
+        use egui_phosphor::regular as icon;
+        for (tool, glyph, label, tip) in [
             (
                 Tool::Select,
+                icon::CURSOR,
                 "Select",
                 "Click a model. Left-drag moves it in X and Y. Right-drag orbits, including under the bed. A right-click opens the model menu. Shift-drag or middle-drag pans.",
             ),
             (
                 Tool::Move,
+                icon::ARROWS_OUT_CARDINAL,
                 "Move",
                 "Drag a model on the plate. Hold Shift to lift it.",
             ),
-            (Tool::Rotate, "Rotate", "Drag to turn the selected model."),
-            (Tool::Scale, "Scale", "Drag to scale the selected model."),
+            (
+                Tool::Rotate,
+                icon::ARROW_CLOCKWISE,
+                "Rotate",
+                "Drag to turn the selected model.",
+            ),
+            (
+                Tool::Scale,
+                icon::CORNERS_OUT,
+                "Scale",
+                "Drag to scale the selected model.",
+            ),
             (
                 Tool::Mirror,
+                icon::FLIP_HORIZONTAL,
                 "Mirror",
                 "Mirror the selected model. Turn on Keep original to leave a copy.",
             ),
             (
                 Tool::Hollow,
+                icon::CUBE_TRANSPARENT,
                 "Hollow",
                 "Hollow the selected model. The inside stays empty so resin can drain.",
             ),
             (
                 Tool::Drain,
+                icon::DROP,
                 "Hole",
                 "Click the outside of a hollow to punch a drain.",
             ),
             (
                 Tool::Support,
+                icon::TREE_STRUCTURE,
                 "Support",
                 "Generate supports, or click an underside to place a tip. Drag a tip to slide it, right-click it to remove it. 1 2 3 pick the tip size, E is the eraser. Orbit under the bed and the plate turns clear.",
             ),
             (
                 Tool::Measure,
+                icon::RULER,
                 "Measure",
                 "Click two points. Amber shows the distance in millimetres.",
             ),
         ] {
             let on = self.tool == tool;
-            let button = egui::Button::new(label).min_size(egui::vec2(88.0, 32.0));
+            let text = egui::RichText::new(format!("{glyph}  {label}"));
+            let button = egui::Button::new(text)
+                .min_size(egui::vec2(88.0, 32.0))
+                .wrap_mode(egui::TextWrapMode::Extend);
             let response = ui.add(if on {
                 button.fill(egui::Color32::from_rgb(176, 92, 32))
             } else {
@@ -2031,18 +2155,30 @@ impl AmberApp {
             }
         }
         ui.add_space(8.0);
-        ui.label("File name on the USB stick");
         self.format_combo(ui);
+        ui.label("File name on the USB stick");
         ui.text_edit_singleline(&mut self.export_name);
         ui.label("Keep it short. The Photon skips a very long name.");
         if ui.button("Save this plate…").clicked() {
             self.save_plate(true);
         }
         ui.label("That keeps the models and supports. It is not the file the printer reads.");
-        let slicing = self.job.is_some();
+        let busy = self.job.is_some() || self.export.is_some();
         let save = egui::Button::new("Slice and save…").fill(egui::Color32::from_rgb(224, 122, 47));
-        if ui.add_enabled(!slicing, save).clicked() {
-            self.start_slice(true);
+        ui.horizontal(|ui| {
+            if ui.add_enabled(!busy, save).clicked() {
+                self.start_slice(true);
+            }
+            if busy {
+                ui.spinner();
+            }
+        });
+        if let Some(job) = &self.job {
+            let frac = job.progress.load(Ordering::Relaxed) as f32 / job.total.max(1) as f32;
+            ui.add(egui::ProgressBar::new(frac).show_percentage());
+        }
+        if self.slice.is_some() && self.slice_gen == self.doc.changed {
+            self.screen_preview(ui);
         }
         ui.collapsing("Layer and exposure", |ui| {
             let mut changed = false;
@@ -3804,13 +3940,7 @@ impl AmberApp {
         };
         self.machine = Machine::from_profile(profile);
         self.export_as = None;
-        self.settings.light_off_s = profile.light_off_s;
-        self.settings.lift_mm = profile.lift_mm.max(1.0);
-        self.settings.lift_speed = profile.lift_speed;
-        self.settings.retract_speed = profile.retract_speed;
-        self.settings.bottom_lift_mm = self.settings.lift_mm;
-        self.settings.bottom_lift_speed = profile.lift_speed;
-        self.settings.bottom_retract_speed = profile.retract_speed;
+        self.settings.follow_printer(profile);
         self.camera = Camera::looking_at_plate(self.plate());
         self.doc.touch();
         self.export_name = default_export_name(&self.doc, self.machine.extension);
@@ -3825,20 +3955,7 @@ impl AmberApp {
             self.invalidate_slice();
             return;
         };
-        self.settings.resin = resin.name.to_string();
-        self.settings.density_g_ml = resin.density_g_ml;
-        if let Some(profile) = lookup_profile(resin.id, self.machine.id, self.settings.layer_mm) {
-            self.settings.layer_mm = profile.layer_mm;
-            self.settings.exposure_s = profile.exposure_s;
-            self.settings.bottom_exposure_s = profile.bottom_exposure_s;
-            self.settings.bottom_layers = profile.bottom_layers;
-            self.settings.light_off_s = profile.light_off_s;
-            self.settings.lift_mm = profile.lift_mm;
-            self.settings.lift_speed = profile.lift_speed;
-            self.settings.retract_speed = profile.retract_speed;
-            self.settings.bottom_lift_mm = profile.lift_mm;
-            self.settings.bottom_lift_speed = profile.lift_speed;
-            self.settings.bottom_retract_speed = profile.retract_speed;
+        if let Some(profile) = self.settings.follow_resin(resin, self.machine.id) {
             self.profile_note = profile.source.to_string();
             self.status = format!(
                 "{} on {}: {:.2} s normal, {:.0} s bottom.",
@@ -4135,6 +4252,7 @@ impl AmberApp {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let slicing = self.job.is_some();
+            let writing = self.export.is_some();
             if ui
                 .add_enabled(!slicing, egui::Button::new("Slice"))
                 .clicked()
@@ -4146,10 +4264,13 @@ impl AmberApp {
                 self.machine.format_extension(self.chosen_format())
             );
             if ui
-                .add_enabled(!slicing, egui::Button::new(export_label))
+                .add_enabled(!slicing && !writing, egui::Button::new(export_label))
                 .clicked()
             {
                 self.export_print(None);
+            }
+            if writing {
+                ui.spinner();
             }
             if slicing
                 && ui.button("Cancel").clicked()
@@ -4161,6 +4282,10 @@ impl AmberApp {
         if let Some(job) = &self.job {
             let frac = job.progress.load(Ordering::Relaxed) as f32 / job.total.max(1) as f32;
             ui.add(egui::ProgressBar::new(frac).show_percentage());
+        }
+        if self.slice.is_some() && self.slice_gen == self.doc.changed {
+            ui.add_space(6.0);
+            self.screen_preview(ui);
         }
     }
 
@@ -4194,7 +4319,7 @@ impl AmberApp {
         let step = self.settings.layer_mm.max(0.01);
         ui.label("Top");
         if ui
-            .add(egui::Button::new("▲").min_size(egui::vec2(64.0, 26.0)))
+            .add(arrow_button(true, egui::vec2(64.0, 26.0)))
             .on_hover_text("Raise the top cut by one layer")
             .clicked()
         {
@@ -4205,7 +4330,7 @@ impl AmberApp {
         let (min_z, max_z) = self.cut_limits();
         self.dual_cut_slider(ui, min_z, max_z, slider_h);
         if ui
-            .add(egui::Button::new("▼").min_size(egui::vec2(64.0, 26.0)))
+            .add(arrow_button(false, egui::vec2(64.0, 26.0)))
             .on_hover_text("Lower the top cut by one layer")
             .clicked()
         {
@@ -4924,11 +5049,11 @@ impl AmberApp {
                 ui.label("3. If the model is hollow, punch a hole at the bottom so resin can drain.");
                 ui.label("4. If a part floats or has a steep underside, add supports. They lift the model off the bed.");
                 ui.label("5. Slice and save. Copy that file onto a USB stick and print it from the printer.");
-                ui.label("File → Save plate keeps the models, supports, and holes in an .amber file. Ctrl+Shift+S saves it again. That is not the file the printer reads.");
+                ui.label("File > Save plate keeps the models, supports, and holes in an .amber file. Ctrl+Shift+S saves it again. That is not the file the printer reads.");
                 ui.separator();
                 ui.label("Simple is the short path. Workshop is every control: rafts, rest times, compensation, and the rest.");
                 ui.label("Right-click a model for the same edits. Right-drag orbits, and you can swing under the bed. The bed turns clear so you can click an underside.");
-                ui.label("The bar on the right of Prepare cuts the model. The top handle starts at the top of the part so you can drag down through it, and the bottom handle cuts up from the base. Each cut is one solid face, the way a model viewer caps a clip, so the opening stays smooth. View → Cut the view is the same pair of heights. The checkbox beside a model hides it in the view. It still prints. Tips only draws the contact points. After a slice, red marks on the plate are islands. Click one with Support to plant a tip there.");
+                ui.label("The bar on the right of Prepare cuts the model. The top handle starts at the top of the part so you can drag down through it, and the bottom handle cuts up from the base. Each cut is one solid face, the way a model viewer caps a clip, so the opening stays smooth. View > Cut the view is the same pair of heights. The checkbox beside a model hides it in the view. It still prints. Tips only draws the contact points. After a slice, red marks on the plate are islands. Click one with Support to plant a tip there.");
                 ui.label("The Hole tool draws the punch under the pointer. Perpendicular to the model follows the surface. Perpendicular to the screen follows the camera. Keep Hole saves the removed resin as its own model, set beside the part, so you can print it and glue it back.");
                 ui.separator();
                 ui.label("Ctrl+O open    Ctrl+Shift+S save the plate    Ctrl+S save the sliced file");
@@ -4950,9 +5075,13 @@ impl AmberApp {
                     ));
                 }
                 ui.separator();
+                let makers: HashSet<&str> = catalog::PRINTERS.iter().map(|p| p.vendor).collect();
                 ui.label(format!(
-                    "Amber {}  ·  built for the Anycubic Photon M3 Max, and the other printers in the list.",
-                    crate::VERSION
+                    "Amber {}  ·  {} printers from {} makers, {} resins.",
+                    crate::VERSION,
+                    catalog::PRINTERS.len(),
+                    makers.len(),
+                    resins::all_resins().count()
                 ));
             });
         self.help_open = open;
@@ -5445,7 +5574,7 @@ impl AmberApp {
     fn layer_bar(&mut self, ui: &mut egui::Ui, count: usize) {
         ui.label("Layer");
         if ui
-            .add(egui::Button::new("▲").min_size(egui::vec2(64.0, 28.0)))
+            .add(arrow_button(true, egui::vec2(64.0, 28.0)))
             .on_hover_text("Up one layer")
             .clicked()
         {
@@ -5465,7 +5594,7 @@ impl AmberApp {
         );
         self.preview_index = layer;
         if ui
-            .add(egui::Button::new("▼").min_size(egui::vec2(64.0, 28.0)))
+            .add(arrow_button(false, egui::vec2(64.0, 28.0)))
             .on_hover_text("Down one layer")
             .clicked()
         {
@@ -5698,6 +5827,36 @@ impl AmberApp {
     }
 }
 
+/// A step button with a drawn arrow, so it does not depend on the font
+/// having a triangle.
+fn arrow_button(up: bool, size: egui::Vec2) -> impl egui::Widget {
+    move |ui: &mut egui::Ui| {
+        let response = ui.add(egui::Button::new("").min_size(size));
+        let c = response.rect.center();
+        let (w, h) = (7.0, 4.5);
+        let points = if up {
+            vec![
+                c + egui::vec2(0.0, -h),
+                c + egui::vec2(w, h),
+                c + egui::vec2(-w, h),
+            ]
+        } else {
+            vec![
+                c + egui::vec2(-w, -h),
+                c + egui::vec2(w, -h),
+                c + egui::vec2(0.0, h),
+            ]
+        };
+        let color = ui.style().interact(&response).fg_stroke.color;
+        ui.painter().add(egui::Shape::convex_polygon(
+            points,
+            color,
+            egui::Stroke::NONE,
+        ));
+        response
+    }
+}
+
 fn grid_drag(
     ui: &mut egui::Ui,
     value: &mut Vec3,
@@ -5820,14 +5979,6 @@ fn resin_catalog() -> impl Iterator<Item = &'static Resin> {
 
 fn find_resin(name: &str) -> Option<&'static Resin> {
     resins::find_name(name)
-}
-
-fn lookup_profile(
-    resin_id: &str,
-    machine_id: &str,
-    layer_mm: f32,
-) -> Option<&'static ResinProfile> {
-    resins::profile_for(resin_id, machine_id, layer_mm)
 }
 
 fn slice_eta(started: std::time::Instant, done: u32, total: u32) -> String {

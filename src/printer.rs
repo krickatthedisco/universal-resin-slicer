@@ -3,6 +3,7 @@
 use crate::catalog::{self, PrinterProfile};
 use crate::ctb::CtbKind;
 use crate::photon;
+use crate::resins::{self, Resin, ResinProfile};
 use serde::{Deserialize, Serialize};
 
 /// A file Amber can actually write. The printer's own suffix is used when
@@ -450,6 +451,42 @@ impl PrintSettings {
             price_per_liter: 0.0,
             fill_voids: false,
         }
+    }
+
+    /// The printer's own lift and light-off, as its maker ships them.
+    pub fn follow_printer(&mut self, profile: &PrinterProfile) {
+        self.light_off_s = profile.light_off_s;
+        self.lift_mm = profile.lift_mm.max(1.0);
+        self.lift_speed = profile.lift_speed;
+        self.retract_speed = profile.retract_speed;
+        self.bottom_lift_mm = self.lift_mm;
+        self.bottom_lift_speed = profile.lift_speed;
+        self.bottom_retract_speed = profile.retract_speed;
+    }
+
+    /// The bottle's density, and its published times on this printer at the
+    /// nearest layer height. Returns the row used; with none, the times stay
+    /// as they are.
+    pub fn follow_resin(
+        &mut self,
+        resin: &Resin,
+        machine_id: &str,
+    ) -> Option<&'static ResinProfile> {
+        self.resin = resin.name.to_string();
+        self.density_g_ml = resin.density_g_ml;
+        let profile = resins::profile_for(resin.id, machine_id, self.layer_mm)?;
+        self.layer_mm = profile.layer_mm;
+        self.exposure_s = profile.exposure_s;
+        self.bottom_exposure_s = profile.bottom_exposure_s;
+        self.bottom_layers = profile.bottom_layers;
+        self.light_off_s = profile.light_off_s;
+        self.lift_mm = profile.lift_mm;
+        self.lift_speed = profile.lift_speed;
+        self.retract_speed = profile.retract_speed;
+        self.bottom_lift_mm = profile.lift_mm;
+        self.bottom_lift_speed = profile.lift_speed;
+        self.bottom_retract_speed = profile.retract_speed;
+        Some(profile)
     }
 
     pub fn sanitized(&self) -> Self {

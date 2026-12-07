@@ -189,7 +189,7 @@ pub fn encode_cxdlp(
 
     // Previews.
     for (w, h) in PREVIEWS {
-        for px in thumbs::fit_rgb(&slice.thumbnail, 224, 168, w, h) {
+        for px in slice.thumbnail.fit(w, h) {
             out.extend_from_slice(&thumbs::rgb565(px).to_be_bytes());
         }
         out.extend_from_slice(&BREAK);
@@ -436,7 +436,7 @@ pub fn encode_cxdlp_v4(
             addr_preview_large
         };
         out[slot..slot + 4].copy_from_slice(&at.to_le_bytes());
-        let data = preview_rle15(&slice.thumbnail, 224, 168, w, h);
+        let data = preview_rle15(&slice.thumbnail, w, h);
         for v in [w, h, at + 32, data.len() as u32, 0, 0, 0, 0] {
             le32(&mut out, v);
         }

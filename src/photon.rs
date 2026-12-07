@@ -447,8 +447,9 @@ fn encode_into<W: Write + Seek>(
     Ok(())
 }
 
-fn rgb565_le(thumbnail: &[u8], w: u32, h: u32) -> Vec<u8> {
-    thumbs::fit_rgb(thumbnail, 224, 168, w, h)
+fn rgb565_le(thumbnail: &thumbs::Picture, w: u32, h: u32) -> Vec<u8> {
+    thumbnail
+        .fit(w, h)
         .into_iter()
         .flat_map(|px| thumbs::rgb565(px).to_le_bytes())
         .collect()

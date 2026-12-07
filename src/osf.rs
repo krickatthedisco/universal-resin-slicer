@@ -178,7 +178,9 @@ fn encode_into<W: Write>(
     let previews: Vec<Vec<u8>> = PREVIEWS
         .iter()
         .map(|&(pw, ph)| {
-            thumbs::fit_rgb(&slice.thumbnail, 224, 168, pw, ph)
+            slice
+                .thumbnail
+                .fit(pw, ph)
                 .into_iter()
                 .flat_map(|px| thumbs::rgb565(px).to_le_bytes())
                 .collect()

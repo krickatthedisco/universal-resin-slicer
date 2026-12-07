@@ -214,7 +214,9 @@ fn encode_into<W: Write>(
     debug_assert_eq!(h.len(), HEADER);
     w.write_all(&h)?;
 
-    let preview: Vec<u8> = thumbs::fit_rgb(&slice.thumbnail, 224, 168, PREVIEW.0, PREVIEW.1)
+    let preview: Vec<u8> = slice
+        .thumbnail
+        .fit(PREVIEW.0, PREVIEW.1)
         .into_iter()
         .flat_map(|px| thumbs::rgb565(px).to_be_bytes())
         .collect();

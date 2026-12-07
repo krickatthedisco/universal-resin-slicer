@@ -839,16 +839,17 @@ fn put_preview<W: Write + Seek>(
 }
 
 /// The printer's file list shows these: 400×300 and 200×125.
-fn previews(thumbnail: &[u8]) -> (Vec<u8>, Vec<u8>) {
+fn previews(thumbnail: &thumbs::Picture) -> (Vec<u8>, Vec<u8>) {
     (
-        preview_rle15(thumbnail, 224, 168, 400, 300),
-        preview_rle15(thumbnail, 224, 168, 200, 125),
+        preview_rle15(thumbnail, 400, 300),
+        preview_rle15(thumbnail, 200, 125),
     )
 }
 
 /// The slice picture fitted to `dw`×`dh` and packed as RGB565 runs.
-pub(crate) fn preview_rle15(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
-    let pixels: Vec<u16> = thumbs::fit_rgb(src, sw, sh, dw, dh)
+pub(crate) fn preview_rle15(picture: &thumbs::Picture, dw: u32, dh: u32) -> Vec<u8> {
+    let pixels: Vec<u16> = picture
+        .fit(dw, dh)
         .into_iter()
         .map(thumbs::rgb565)
         .collect();
@@ -1149,12 +1150,7 @@ pub(crate) mod tests {
                 seals_cavity_px: 0,
             })
             .collect();
-        let mut thumb = vec![0u8; 224 * 168];
-        for y in 40..120 {
-            for x in 60..160 {
-                thumb[y * 224 + x] = 255;
-            }
-        }
+        let thumb = thumbs::Picture::filled(100, 80, [220, 140, 40, 255]);
         let slice = Slice {
             width: w as u32,
             height: h as u32,

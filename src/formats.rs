@@ -22,6 +22,7 @@ use crate::svgx;
 use crate::zcode;
 use crate::zcodex;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub fn write_print(
     path: &Path,
@@ -67,6 +68,42 @@ pub fn write_print(
         PrintFormat::Qdt => qdt::write_qdt(path, slice, settings),
         PrintFormat::Zcode => zcode::write_zcode(path, slice, machine, settings),
     }
+}
+
+/// Write the print in a hidden folder beside `path`, then move it into
+/// place once it is whole, so a failed or interrupted export never leaves
+/// half a file under the name the printer lists. The file keeps its own name
+/// while it is written, since some containers record it inside. Where no
+/// folder can be made, the file is written in place.
+pub fn save_print(
+    path: &Path,
+    slice: &Slice,
+    machine: Machine,
+    settings: &PrintSettings,
+    format: PrintFormat,
+) -> std::io::Result<()> {
+    static STAGES: AtomicU64 = AtomicU64::new(0);
+    let Some(name) = path.file_name() else {
+        return write_print(path, slice, machine, settings, format);
+    };
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let stage = dir.join(format!(
+        ".amber-{}-{}",
+        std::process::id(),
+        STAGES.fetch_add(1, Ordering::Relaxed)
+    ));
+    if std::fs::create_dir(&stage).is_err() {
+        return write_print(path, slice, machine, settings, format);
+    }
+    let staged = stage.join(name);
+    let result = write_print(&staged, slice, machine, settings, format)
+        .and_then(|()| std::fs::rename(&staged, path));
+    let _ = std::fs::remove_file(&staged);
+    let _ = std::fs::remove_dir(&stage);
+    result
 }
 
 /// The container for a path the user typed. A suffix several containers
@@ -192,6 +229,36 @@ mod tests {
         let gkone = Machine::from_profile(crate::catalog::find("uniformation-gkone").unwrap());
         assert_eq!(gkone.default_format(), PrintFormat::Jxs);
         assert!(gkone.reads_format(PrintFormat::Jxs));
+    }
+
+    /// The finished file replaces the old one whole; a failed write leaves
+    /// the old file and no stray folder behind.
+    #[test]
+    fn saving_replaces_the_file_only_when_it_is_whole() {
+        let dir = std::env::temp_dir().join(format!("amber-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cube.sl1");
+        std::fs::write(&path, b"old").unwrap();
+        let (slice, _) = crate::ctb::tests::sample_slice();
+        let machine = Machine::photon_m3_max();
+        let settings = PrintSettings::default();
+        save_print(&path, &slice, machine, &settings, PrintFormat::Sl1).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.starts_with(b"PK"), "a zip replaced the old file");
+        let empty = crate::slice::Slice {
+            layers: Vec::new(),
+            ..slice
+        };
+        std::fs::write(&path, b"old").unwrap();
+        assert!(save_print(&path, &empty, machine, &settings, PrintFormat::Qdt).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("cube.sl1")]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

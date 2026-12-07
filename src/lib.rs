@@ -42,16 +42,21 @@ pub mod zcodex;
 
 pub fn start() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some("slice") {
-        return cli::run(&args[1..]);
-    }
-    if args.first().map(String::as_str) == Some("--help")
-        || args.first().map(String::as_str) == Some("--version")
-    {
-        println!("Amber {VERSION}");
-        println!("  amber [files...]      open the window, with these models or .amber plates");
-        println!("  amber slice <mesh> -o <file.pm3m> [--printer anycubic-photon-m3-max]");
-        return Ok(());
+    match args.first().map(String::as_str) {
+        Some("slice") => return cli::run(&args[1..]),
+        Some("printers") => return cli::list_printers(&args[1..]),
+        Some("resins") => return cli::list_resins(&args[1..]),
+        Some("--version" | "-V") => {
+            println!("Amber {VERSION}");
+            return Ok(());
+        }
+        Some("--help" | "-h" | "help") => {
+            println!("Amber {VERSION}\n");
+            println!("amber [files...]    open the window, with these models or .amber plates\n");
+            println!("{}", cli::help());
+            return Ok(());
+        }
+        _ => {}
     }
     let files = args
         .iter()

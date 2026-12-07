@@ -16,7 +16,6 @@
 
 use crate::printer::{Machine, PrintSettings};
 use crate::slice::{Slice, rle_bounds_from, rle_runs};
-use crate::thumbs;
 use rayon::prelude::*;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
@@ -152,7 +151,7 @@ pub(crate) fn encode_layer(rle: &[u8], width: u32, height: u32) -> (Vec<u8>, u64
 fn preview(slice: &Slice) -> Vec<u8> {
     let (w, h) = PREVIEW;
     let mut out = BMP_HEADER.to_vec();
-    for [r, g, b] in thumbs::fit_rgb(&slice.thumbnail, 224, 168, w, h) {
+    for [r, g, b] in slice.thumbnail.fit(w, h) {
         let v = ((b as u16 >> 3) << 11) | ((g as u16 >> 2) << 5) | (r as u16 >> 3);
         out.extend_from_slice(&v.to_le_bytes());
     }

@@ -631,7 +631,7 @@ mod tests {
     /// Directed edges that are not matched by the same edge running the
     /// other way, with points merged to 0.1 µm. Zero means every piece is a
     /// closed, consistently wound shell.
-    fn open_edges(m: &Mesh) -> usize {
+    pub(super) fn open_edges(m: &Mesh) -> usize {
         use std::collections::HashMap;
         let q = |v: [f32; 3]| {
             (

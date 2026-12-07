@@ -155,7 +155,7 @@ fn encode_into<W: Write + Seek>(
     out.put(&[0; HEADER])?;
     let mut previews = [0u32; 2];
     for (k, (pw, ph)) in [(200u32, 125u32), (400, 300)].into_iter().enumerate() {
-        let data = preview_rle15(&slice.thumbnail, 224, 168, pw, ph);
+        let data = preview_rle15(&slice.thumbnail, pw, ph);
         let at = small_low(out.pos)?;
         let mut rec = [0u8; PREVIEW];
         put_u32(&mut rec, 0, pw);

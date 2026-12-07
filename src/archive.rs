@@ -7,7 +7,6 @@
 //! a full-size bitmap.
 
 use crate::slice::{Slice, rle_runs};
-use crate::thumbs;
 use rayon::prelude::*;
 use std::io::{self, Cursor, Seek, Write};
 use zip::write::SimpleFileOptions;
@@ -144,7 +143,7 @@ pub fn rgb_png(pixels: &[[u8; 3]], width: u32, height: u32) -> io::Result<Vec<u8
 
 /// The slice's preview fitted to `w`×`h`, as a PNG.
 pub fn preview_png(slice: &Slice, w: u32, h: u32) -> io::Result<Vec<u8>> {
-    rgb_png(&thumbs::fit_rgb(&slice.thumbnail, 224, 168, w, h), w, h)
+    rgb_png(&slice.thumbnail.fit(w, h), w, h)
 }
 
 /// Add every layer as a PNG entry, named by `name(index)`.

@@ -18,7 +18,6 @@
 use crate::archive::{num, xml_escape};
 use crate::printer::{Machine, PrintSettings};
 use crate::slice::{Slice, rle_bounds_from, rle_runs};
-use crate::thumbs;
 use rayon::prelude::*;
 use std::fmt::Write as _;
 use std::io::{self, BufWriter, Write};
@@ -57,7 +56,7 @@ pub fn encode_svgx(
 
 /// A preview as a BMP file: bottom-up rows of blue, green, red.
 fn bmp(slice: &Slice, w: u32, h: u32) -> Vec<u8> {
-    let pixels = thumbs::fit_rgb(&slice.thumbnail, 224, 168, w, h);
+    let pixels = slice.thumbnail.fit(w, h);
     let stride = (w as usize * 3).next_multiple_of(4);
     let size = stride * h as usize;
     let mut out = Vec::with_capacity(BMP_HEADER + size);

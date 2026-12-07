@@ -130,11 +130,11 @@ fn encode_into<W: Write>(
         .u16(s.anti_alias as u16)
         .u16(1)
         .u16(s.image_blur as u16);
-    for px in thumbs::fit_rgb(&slice.thumbnail, 224, 168, SMALL, SMALL) {
+    for px in slice.thumbnail.fit(SMALL, SMALL) {
         h.u16(thumbs::rgb565(px));
     }
     h.bytes(&DELIMITER);
-    for px in thumbs::fit_rgb(&slice.thumbnail, 224, 168, BIG, BIG) {
+    for px in slice.thumbnail.fit(BIG, BIG) {
         h.u16(thumbs::rgb565(px));
     }
     h.bytes(&DELIMITER)

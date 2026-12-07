@@ -236,7 +236,7 @@ mod tests {
             weight_g: 1.65,
             seconds: 600,
             warnings: Vec::new(),
-            thumbnail: vec![0; 224 * 168],
+            thumbnail: crate::thumbs::Picture::default(),
             cavity_ml: 0.0,
             sealed_layers: 0,
         }
