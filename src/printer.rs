@@ -48,11 +48,13 @@ pub enum PrintFormat {
     Svgx,
     /// Anet `.n4` and `.n7`.
     Anet,
+    /// UniFormation GKone `.jxs`: PNG layers and the action list the board runs.
+    Jxs,
 }
 
 impl PrintFormat {
     /// Every container Amber writes, in the order the export menu lists them.
-    pub const ALL: [PrintFormat; 19] = [
+    pub const ALL: [PrintFormat; 20] = [
         Self::Photon,
         Self::AnycubicZip,
         Self::Ctb,
@@ -72,6 +74,7 @@ impl PrintFormat {
         Self::Osf,
         Self::Svgx,
         Self::Anet,
+        Self::Jxs,
     ];
 
     pub fn label(self) -> &'static str {
@@ -95,6 +98,7 @@ impl PrintFormat {
             Self::Osf => "Peopoly OSF",
             Self::Svgx => "FlashForge SVGX",
             Self::Anet => "Anet N4 / N7",
+            Self::Jxs => "UniFormation JXS",
         }
     }
 }
@@ -207,6 +211,7 @@ impl Machine {
             "OSF" => PrintFormat::Osf,
             "SVGX" => PrintFormat::Svgx,
             "N4" | "N7" => PrintFormat::Anet,
+            "JXS" => PrintFormat::Jxs,
             _ => PrintFormat::Sl1,
         }
     }
@@ -267,6 +272,7 @@ impl Machine {
                     "n7"
                 }
             }
+            PrintFormat::Jxs => "jxs",
         }
     }
 
@@ -298,6 +304,7 @@ impl Machine {
             PrintFormat::Osf => self.format_name == "OSF",
             PrintFormat::Svgx => self.format_name == "SVGX",
             PrintFormat::Anet => matches!(self.format_name, "N4" | "N7"),
+            PrintFormat::Jxs => self.format_name == "JXS",
         }
     }
 

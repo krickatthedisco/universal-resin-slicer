@@ -8,6 +8,7 @@ use crate::cws::write_cws;
 use crate::cxdlp::{write_cxdlp, write_cxdlp_v4};
 use crate::gcode_zip::{Flavor, write_gcode_zip};
 use crate::goo::write_goo;
+use crate::jxs;
 use crate::lgs;
 use crate::nanodlp;
 use crate::osf;
@@ -58,6 +59,7 @@ pub fn write_print(
         PrintFormat::Osf => osf::write_osf(path, slice, machine, settings),
         PrintFormat::Svgx => svgx::write_svgx(path, slice, machine, settings),
         PrintFormat::Anet => anet::write_anet(path, slice, machine, settings),
+        PrintFormat::Jxs => jxs::write_jxs(path, slice, machine, settings),
     }
 }
 
@@ -72,6 +74,8 @@ pub fn format_for_path(path: &Path, chosen: PrintFormat) -> PrintFormat {
     let shared: &[PrintFormat] = match ext.as_str() {
         "ctb" => &[PrintFormat::Ctb, PrintFormat::CtbEncrypted],
         "zip" => &[PrintFormat::ChituZip, PrintFormat::KlipperZip],
+        // The GK3 lists encrypted CTB under this name too.
+        "jxs" => &[PrintFormat::Jxs, PrintFormat::CtbEncrypted],
         _ => &[],
     };
     if shared.contains(&chosen) {
@@ -97,6 +101,7 @@ pub fn format_from_extension(ext: &str) -> Option<PrintFormat> {
         "osf" => Some(PrintFormat::Osf),
         "svgx" => Some(PrintFormat::Svgx),
         "n4" | "n7" => Some(PrintFormat::Anet),
+        "jxs" => Some(PrintFormat::Jxs),
         other if photon::EXTENSIONS.contains(&other) => Some(PrintFormat::Photon),
         other if lgs::EXTENSIONS.contains(&other) => Some(PrintFormat::Lgs),
         other if anycubic_zip::EXTENSIONS.contains(&other) => Some(PrintFormat::AnycubicZip),
@@ -159,5 +164,15 @@ mod tests {
         let mini = Machine::from_profile(crate::catalog::find("phrozen-sonic-mini-8k-s").unwrap());
         assert_eq!(mini.extension, "prz");
         assert_eq!(format_from_extension("PRZ"), Some(PrintFormat::Goo));
+        // A GK3 file saved as .jxs stays encrypted CTB; the GKone's is the zip.
+        let jxs = Path::new("print.jxs");
+        assert_eq!(
+            format_for_path(jxs, PrintFormat::CtbEncrypted),
+            PrintFormat::CtbEncrypted
+        );
+        assert_eq!(format_for_path(jxs, PrintFormat::Sl1), PrintFormat::Jxs);
+        let gkone = Machine::from_profile(crate::catalog::find("uniformation-gkone").unwrap());
+        assert_eq!(gkone.default_format(), PrintFormat::Jxs);
+        assert!(gkone.reads_format(PrintFormat::Jxs));
     }
 }

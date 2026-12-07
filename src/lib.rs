@@ -17,6 +17,7 @@ pub mod cxdlp;
 pub mod formats;
 pub mod gcode_zip;
 pub mod goo;
+pub mod jxs;
 pub mod lgs;
 pub mod mesh;
 pub mod nanodlp;
