@@ -104,7 +104,9 @@ impl AmberApp {
         let slot = Arc::clone(&done);
         std::thread::spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&token)))
-                .unwrap_or_else(|_| Err("The geometry could not be worked out. Nothing was changed.".into()));
+                .unwrap_or_else(|_| {
+                    Err("The geometry could not be worked out. Nothing was changed.".into())
+                });
             if let Ok(mut slot) = slot.lock() {
                 *slot = Some(result);
             }
@@ -175,7 +177,10 @@ impl AmberApp {
     fn note_lost_tips(&mut self, gone: usize) {
         if gone > 0 {
             let s = if gone == 1 { "" } else { "s" };
-            self.status = format!("{} {gone} tip{s} lost the surface they held and went.", self.status);
+            self.status = format!(
+                "{} {gone} tip{s} lost the surface they held and went.",
+                self.status
+            );
         }
     }
 
@@ -215,14 +220,22 @@ impl AmberApp {
         let (min, max) = Document::display_bounds(self.doc.object(id)?)?;
         let center = (min + max) * 0.5;
         let at = lo + self.cad.through.clamp(0.0, 1.0) * (hi - lo);
-        Some((Frame::new(center + normal * (at - center.dot(normal)), normal), lo, hi))
+        Some((
+            Frame::new(center + normal * (at - center.dot(normal)), normal),
+            lo,
+            hi,
+        ))
     }
 
     /// Names for the two sides of the cut as it stands.
     fn cut_sides(&self) -> (&'static str, &'static str) {
         let n = self.cut_normal();
         if n.z.abs() >= 0.5 {
-            if n.z > 0.0 { ("upper", "lower") } else { ("lower", "upper") }
+            if n.z > 0.0 {
+                ("upper", "lower")
+            } else {
+                ("lower", "upper")
+            }
         } else {
             ("far", "near")
         }
@@ -247,20 +260,39 @@ impl AmberApp {
             ui.spacing_mut().slider_width = (ui.available_width() - 120.0).clamp(100.0, 400.0);
             ui.add(
                 egui::Slider::new(&mut self.cad.through, 0.0..=1.0)
+                    .update_while_editing(false)
                     .show_value(false)
                     .text(format!("{at:.1} of {span:.1} mm")),
             )
-            .on_hover_text("How far up the model the plane is, from the side the plane faces away from.");
+            .on_hover_text(
+                "How far up the model the plane is, from the side the plane faces away from.",
+            );
         });
         ui.horizontal(|ui| {
             ui.label("Tilt");
-            ui.add(egui::DragValue::new(&mut self.cad.tilt[0]).range(-90.0..=90.0).speed(0.5).suffix("° X"))
-                .on_hover_text("Tips the plane forward or back, about the plate's X axis.");
-            ui.add(egui::DragValue::new(&mut self.cad.tilt[1]).range(-90.0..=90.0).speed(0.5).suffix("° Y"))
-                .on_hover_text("Tips the plane left or right, about the plate's Y axis.");
+            ui.add(
+                egui::DragValue::new(&mut self.cad.tilt[0])
+                    .update_while_editing(false)
+                    .range(-90.0..=90.0)
+                    .speed(0.5)
+                    .suffix("° X"),
+            )
+            .on_hover_text("Tips the plane forward or back, about the plate's X axis.");
+            ui.add(
+                egui::DragValue::new(&mut self.cad.tilt[1])
+                    .update_while_editing(false)
+                    .range(-90.0..=90.0)
+                    .speed(0.5)
+                    .suffix("° Y"),
+            )
+            .on_hover_text("Tips the plane left or right, about the plate's Y axis.");
         });
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Level").on_hover_text("A flat, horizontal cut.").clicked() {
+            if ui
+                .button("Level")
+                .on_hover_text("A flat, horizontal cut.")
+                .clicked()
+            {
                 self.cad.tilt = [0.0, 0.0];
             }
             if ui.button("Upright, across X").clicked() {
@@ -275,9 +307,19 @@ impl AmberApp {
         ui.horizontal_wrapped(|ui| {
             ui.label("Keep");
             ui.radio_value(&mut self.cad.keep, CutKeep::Both, "both pieces")
-                .on_hover_text("The new piece is set beside the other, 5 mm clear, so they print apart.");
-            ui.radio_value(&mut self.cad.keep, CutKeep::Ahead, format!("the {ahead} piece"));
-            ui.radio_value(&mut self.cad.keep, CutKeep::Behind, format!("the {behind} piece"));
+                .on_hover_text(
+                    "The new piece is set beside the other, 5 mm clear, so they print apart.",
+                );
+            ui.radio_value(
+                &mut self.cad.keep,
+                CutKeep::Ahead,
+                format!("the {ahead} piece"),
+            );
+            ui.radio_value(
+                &mut self.cad.keep,
+                CutKeep::Behind,
+                format!("the {behind} piece"),
+            );
         });
         ui.checkbox(&mut self.cad.lay_flat, "Lay the pieces on their cut faces")
             .on_hover_text("Each piece turns so its flat cut face rests on the plate, and they are set side by side. A piece with pegs stays as it is.");
@@ -306,11 +348,17 @@ impl AmberApp {
         });
         match c.kind {
             ConnectorKind::None => {
-                ui.label(egui::RichText::new("Pegs or pins line the pieces up when you glue them.").weak());
+                ui.label(
+                    egui::RichText::new("Pegs or pins line the pieces up when you glue them.")
+                        .weak(),
+                );
                 return;
             }
             ConnectorKind::Plug => {
-                ui.label(egui::RichText::new("Pegs grow out of one piece and fit sockets in the other.").weak());
+                ui.label(
+                    egui::RichText::new("Pegs grow out of one piece and fit sockets in the other.")
+                        .weak(),
+                );
             }
             ConnectorKind::Dowel => {
                 ui.label(
@@ -325,27 +373,36 @@ impl AmberApp {
             }
         });
         let mut count = c.count as u32;
-        ui.add(egui::Slider::new(&mut count, 1..=6).text("how many"));
+        ui.add(
+            egui::Slider::new(&mut count, 1..=6)
+                .update_while_editing(false)
+                .text("how many"),
+        );
         c.count = count as usize;
         ui.add(
             egui::Slider::new(&mut c.size_mm, 1.0..=20.0)
+                .update_while_editing(false)
                 .text("across")
                 .suffix(" mm")
                 .max_decimals(1),
         );
         ui.add(
             egui::Slider::new(&mut c.depth_mm, 1.0..=30.0)
+                .update_while_editing(false)
                 .text("long")
                 .suffix(" mm")
                 .max_decimals(1),
         );
         ui.add(
             egui::Slider::new(&mut c.clearance_mm, 0.0..=0.6)
+                .update_while_editing(false)
                 .text("room to fit")
                 .suffix(" mm")
                 .max_decimals(2),
         )
-        .on_hover_text("Added all round each socket. 0.1 to 0.2 mm suits most resins; more for a looser fit.");
+        .on_hover_text(
+            "Added all round each socket. 0.1 to 0.2 mm suits most resins; more for a looser fit.",
+        );
     }
 
     fn run_cut(&mut self, id: u64, frame: Frame) {
@@ -471,14 +528,25 @@ impl AmberApp {
         };
         // The model kept: the one clicked first, or the one picked below.
         let first = self.cad.base.filter(|id| picked.contains(id)).or(selected);
-        let others: Vec<u64> = picked.iter().copied().filter(|&id| Some(id) != first).collect();
+        let others: Vec<u64> = picked
+            .iter()
+            .copied()
+            .filter(|&id| Some(id) != first)
+            .collect();
         ui.strong("Two or more models");
         match (first, others.len()) {
             (Some(first), n) if n > 0 => {
-                let name = self.doc.object(first).map_or("the model", |o| o.name.as_str()).to_string();
+                let name = self
+                    .doc
+                    .object(first)
+                    .map_or("the model", |o| o.name.as_str())
+                    .to_string();
                 ui.label("Keep the name, settings and supports of:");
                 for &id in &picked {
-                    let label = self.doc.object(id).map_or(String::new(), |o| o.name.clone());
+                    let label = self
+                        .doc
+                        .object(id)
+                        .map_or(String::new(), |o| o.name.clone());
                     if ui.radio(id == first, label).clicked() {
                         self.cad.base = Some(id);
                     }
@@ -586,7 +654,9 @@ impl AmberApp {
             if self.picked_ids().len() >= 2
                 && ui
                     .button("Make the picked models parts of one")
-                    .on_hover_text("They move and print together; a cut-out among them cuts the rest.")
+                    .on_hover_text(
+                        "They move and print together; a cut-out among them cuts the rest.",
+                    )
                     .clicked()
             {
                 let ids = self.picked_ids();
@@ -664,7 +734,8 @@ impl AmberApp {
             }
         };
         self.start_shape_job("Baking the parts", move |cancel| {
-            let mesh = csg::combine(&shapes.parts, &shapes.cuts, Some(cancel)).map_err(|err| err.to_string())?;
+            let mesh = csg::combine(&shapes.parts, &shapes.cuts, Some(cancel))
+                .map_err(|err| err.to_string())?;
             Ok(Box::new(move |app: &mut AmberApp| {
                 let gone = app.doc.finish_combine(&shapes, mesh);
                 app.picked.clear();
@@ -684,7 +755,12 @@ impl AmberApp {
         let hole = &mut self.cad.hole;
         let preset = HOLE_PRESETS
             .iter()
-            .find(|p| p.1 == hole.shape && (p.2 - hole.size_mm).abs() < 1e-3 && (p.3 - hole.depth_mm).abs() < 1e-3 && p.4 == hole.through)
+            .find(|p| {
+                p.1 == hole.shape
+                    && (p.2 - hole.size_mm).abs() < 1e-3
+                    && (p.3 - hole.depth_mm).abs() < 1e-3
+                    && p.4 == hole.through
+            })
             .map_or("Your own size", |p| p.0);
         egui::ComboBox::from_label("hole")
             .selected_text(preset)
@@ -707,7 +783,7 @@ impl AmberApp {
             }
         });
         ui.add(
-            egui::Slider::new(&mut hole.size_mm, 0.5..=40.0)
+            egui::Slider::new(&mut hole.size_mm, 0.5..=40.0).update_while_editing(false)
                 .logarithmic(true)
                 .text("across")
                 .suffix(" mm")
@@ -717,6 +793,7 @@ impl AmberApp {
         ui.add_enabled(
             !hole.through,
             egui::Slider::new(&mut hole.depth_mm, 0.2..=60.0)
+                .update_while_editing(false)
                 .logarithmic(true)
                 .text("deep")
                 .suffix(" mm")
@@ -772,7 +849,8 @@ impl AmberApp {
         let axis = self.drill_axis(normal);
         self.doc.selection = Selection::Object(id);
         self.start_shape_job("Drilling", move |cancel| {
-            let mesh = csg::drill(&world, point, axis, &hole, Some(cancel)).map_err(|err| err.to_string())?;
+            let mesh = csg::drill(&world, point, axis, &hole, Some(cancel))
+                .map_err(|err| err.to_string())?;
             Ok(Box::new(move |app: &mut AmberApp| {
                 let gone = app.doc.finish_reshape(id, mesh);
                 app.status = format!(
@@ -829,7 +907,7 @@ impl AmberApp {
         ui.separator();
         ui.strong("Simplify");
         ui.add(
-            egui::Slider::new(&mut self.cad.simplify_mm, 0.005..=1.0)
+            egui::Slider::new(&mut self.cad.simplify_mm, 0.005..=1.0).update_while_editing(false)
                 .logarithmic(true)
                 .text("stay within")
                 .suffix(" mm")
@@ -838,7 +916,9 @@ impl AmberApp {
         .on_hover_text("Every point of the surface stays this close to where it was. 0.02 mm is finer than a layer; 0.2 mm loses small detail.");
         if ui
             .button(format!("{}  Simplify", icon::ARROWS_IN))
-            .on_hover_text("Fewer triangles where they add nothing: a lighter file and a quicker slice.")
+            .on_hover_text(
+                "Fewer triangles where they add nothing: a lighter file and a quicker slice.",
+            )
             .clicked()
         {
             self.run_local_edit(id, MeshEdit::Simplify(self.cad.simplify_mm));
@@ -846,10 +926,15 @@ impl AmberApp {
         ui.separator();
         ui.strong("Smooth");
         let mut steps = self.cad.smooth_steps;
-        ui.add(egui::Slider::new(&mut steps, 2..=6).text("finer by"));
+        ui.add(
+            egui::Slider::new(&mut steps, 2..=6)
+                .update_while_editing(false)
+                .text("finer by"),
+        );
         self.cad.smooth_steps = steps;
         ui.add(
             egui::Slider::new(&mut self.cad.sharp_deg, 0.0..=180.0)
+                .update_while_editing(false)
                 .text("keep edges sharper than")
                 .suffix("°")
                 .max_decimals(0),
@@ -943,7 +1028,10 @@ impl AmberApp {
             return Vec::new();
         };
         let (origin, dir) = self.ray_at(response, pos);
-        let Some((id, _, _, face)) = self.doc.raycast_face(origin, dir, &self.hidden_models, self.view_clip()) else {
+        let Some((id, _, _, face)) =
+            self.doc
+                .raycast_face(origin, dir, &self.hidden_models, self.view_clip())
+        else {
             return Vec::new();
         };
         let Some(obj) = self.doc.object(id) else {
@@ -972,11 +1060,15 @@ impl AmberApp {
             let n = (q - p).cross(r - p);
             let area2 = n.length();
             // Within about a degree of the face, and in its plane.
-            if area2 < 1e-12 || n.dot(normal) < 0.9998 * area2 || (normal.dot(p) - plane).abs() > 0.02 {
+            if area2 < 1e-12
+                || n.dot(normal) < 0.9998 * area2
+                || (normal.dot(p) - plane).abs() > 0.02
+            {
                 continue;
             }
             let base = flat.vertices.len() as u32;
-            flat.vertices.extend([p + lift, q + lift, r + lift].map(|v| v.to_array()));
+            flat.vertices
+                .extend([p + lift, q + lift, r + lift].map(|v| v.to_array()));
             flat.indices.extend([base, base + 1, base + 2]);
         }
         viewport::colored_tris(&flat, [0.35, 0.78, 1.0])

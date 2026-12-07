@@ -5,12 +5,12 @@ mod modeling;
 
 use crate::catalog;
 use crate::formats;
+use crate::label::Label;
 use crate::mesh::{BooleanOp, calibration_cube, overhang_bridge};
+use crate::paint;
 use crate::plate::{self, PlateData};
 use crate::printer::{Machine, PrintFormat, PrintSettings};
 use crate::resins::{self, Resin};
-use crate::label::Label;
-use crate::paint;
 use crate::scene::{Document, Object, Selection, VolumeKind};
 use crate::shapes;
 use crate::slice::{self, Slice};
@@ -145,7 +145,8 @@ fn art_preview(ui: &mut egui::Ui, drawing: &crate::art::Drawing, mirror: bool) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 96.0), egui::Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 4.0, ui.visuals().extreme_bg_color);
-    let scale = ((rect.width() - 12.0) / drawing.size[0]).min((rect.height() - 12.0) / drawing.size[1]);
+    let scale =
+        ((rect.width() - 12.0) / drawing.size[0]).min((rect.height() - 12.0) / drawing.size[1]);
     if !(scale.is_finite() && scale > 0.0) {
         return;
     }
@@ -154,7 +155,10 @@ fn art_preview(ui: &mut egui::Ui, drawing: &crate::art::Drawing, mirror: bool) {
     let mut mesh = egui::Mesh::default();
     for p in &drawing.flat.points {
         let x = if mirror { -p[0] } else { p[0] };
-        mesh.colored_vertex(egui::pos2(centre.x + x * scale, centre.y - p[1] * scale), colour);
+        mesh.colored_vertex(
+            egui::pos2(centre.x + x * scale, centre.y - p[1] * scale),
+            colour,
+        );
     }
     for &[a, b, c] in &drawing.flat.tris {
         mesh.add_triangle(a, b, c);
@@ -482,7 +486,8 @@ impl AmberApp {
         // panel wider than it was given. egui has this in debug builds only.
         #[cfg(debug_assertions)]
         if std::env::var_os("AMBER_DEBUG_LAYOUT").is_some() {
-            cc.egui_ctx.all_styles_mut(|s| s.debug.show_expand_width = true);
+            cc.egui_ctx
+                .all_styles_mut(|s| s.debug.show_expand_width = true);
         }
         let mut machine = Machine::photon_m3_max();
         let mut settings = PrintSettings::default();
@@ -1248,7 +1253,10 @@ impl AmberApp {
     fn open_dialog(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
             .add_filter("Meshes", &["stl", "obj", "3mf", "STL", "OBJ", "3MF"])
-            .add_filter("SVG drawings to raise on a model", &["svg", "svgz", "SVG", "SVGZ"])
+            .add_filter(
+                "SVG drawings to raise on a model",
+                &["svg", "svgz", "SVG", "SVGZ"],
+            )
             .pick_file()
         {
             self.import_path(path);
@@ -1432,7 +1440,8 @@ impl AmberApp {
         };
         let save_plate = shortcut(Modifiers::COMMAND | Modifiers::SHIFT, Key::S);
         let save = shortcut(Modifiers::COMMAND, Key::S);
-        let redo = shortcut(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) | shortcut(Modifiers::COMMAND, Key::Y);
+        let redo = shortcut(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
+            | shortcut(Modifiers::COMMAND, Key::Y);
         let undo = shortcut(Modifiers::COMMAND, Key::Z);
         let duplicate = shortcut(Modifiers::COMMAND, Key::D);
         let open = shortcut(Modifiers::COMMAND, Key::O);
@@ -1781,7 +1790,9 @@ impl eframe::App for AmberApp {
         // routed again every frame. They are routed once the drag ends.
         let live = self.gesture && matches!(self.doc.selection, Selection::Object(_));
         let cut_key = if self.view == View::Design && self.tool == Tool::Cut {
-            self.doc.edit_target().map_or(1, |id| id.wrapping_mul(2) + 2)
+            self.doc
+                .edit_target()
+                .map_or(1, |id| id.wrapping_mul(2) + 2)
         } else {
             0
         };
@@ -2265,7 +2276,11 @@ impl AmberApp {
 
     fn tool_rail(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().button_padding = egui::vec2(4.0, 8.0);
-        let view = if self.view == View::Preview { View::Prepare } else { self.view };
+        let view = if self.view == View::Preview {
+            View::Prepare
+        } else {
+            self.view
+        };
         for (tool, glyph, label, tip) in Self::rail(view) {
             let on = self.tool == tool;
             let text = egui::RichText::new(format!("{glyph}  {label}"));
@@ -2303,7 +2318,12 @@ impl AmberApp {
         // lowest point is off the bed and none of it has supports.
         let floating = self.doc.objects.iter().any(|obj| {
             let group = obj.assembly_id();
-            let members = || self.doc.objects.iter().filter(move |o| o.assembly_id() == group);
+            let members = || {
+                self.doc
+                    .objects
+                    .iter()
+                    .filter(move |o| o.assembly_id() == group)
+            };
             let lowest = members()
                 .filter_map(Document::display_bounds)
                 .map(|(min, _)| min.z)
@@ -2379,7 +2399,11 @@ impl AmberApp {
                 .len();
             let cutouts = solids().filter(|o| o.kind == VolumeKind::Negative).count();
             let count = |n: usize, one: &str, many: &str| {
-                if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }
+                if n == 1 {
+                    format!("1 {one}")
+                } else {
+                    format!("{n} {many}")
+                }
             };
             let mut extra = String::new();
             for (n, one, many) in [
@@ -2675,10 +2699,12 @@ impl AmberApp {
         let editing = match self.doc.selection {
             Selection::Object(id) => self.doc.object(id).and_then(|obj| {
                 let label = obj.label.as_deref()?.clone();
-                label
-                    .art
-                    .is_none()
-                    .then_some((id, label, obj.kind == VolumeKind::Negative, obj.label_host()))
+                label.art.is_none().then_some((
+                    id,
+                    label,
+                    obj.kind == VolumeKind::Negative,
+                    obj.label_host(),
+                ))
             }),
             _ => None,
         };
@@ -2734,7 +2760,11 @@ impl AmberApp {
                         self.text_note.clear();
                         self.status = "Deleted the text. Undo puts it back.".into();
                     }
-                    if ui.button("Done").on_hover_text("Let go of this text.").clicked() {
+                    if ui
+                        .button("Done")
+                        .on_hover_text("Let go of this text.")
+                        .clicked()
+                    {
                         self.doc.selection = Selection::None;
                         self.doc.touch_xform();
                     }
@@ -2747,7 +2777,10 @@ impl AmberApp {
                 if self.label_fields(ui, &mut label, &mut engrave, true) {
                     self.text_template = label;
                     self.text_engrave = engrave;
-                    self.text_note = match crate::text::layout(&self.text_template.text, &self.text_template.style) {
+                    self.text_note = match crate::text::layout(
+                        &self.text_template.text,
+                        &self.text_template.style,
+                    ) {
                         Ok(laid) => missing_note(&laid.missing),
                         Err(err) => err.to_string(),
                     };
@@ -2762,7 +2795,8 @@ impl AmberApp {
                     match self.doc.add_text_model(&template, self.text_engrave) {
                         Ok(id) => {
                             self.doc.drop_object(id);
-                            self.doc.center_on_plate(id, self.machine.size_x, self.machine.size_y);
+                            self.doc
+                                .center_on_plate(id, self.machine.size_x, self.machine.size_y);
                             self.invalidate_slice();
                             self.text_note.clear();
                             self.status = "Added the text as its own model.".into();
@@ -2779,7 +2813,13 @@ impl AmberApp {
     }
 
     /// The text settings. Returns true when anything changed.
-    fn label_fields(&mut self, ui: &mut egui::Ui, label: &mut Label, engrave: &mut bool, on_model: bool) -> bool {
+    fn label_fields(
+        &mut self,
+        ui: &mut egui::Ui,
+        label: &mut Label,
+        engrave: &mut bool,
+        on_model: bool,
+    ) -> bool {
         let mut changed = false;
         let edit = ui.add(
             egui::TextEdit::multiline(&mut label.text)
@@ -2810,7 +2850,7 @@ impl AmberApp {
                 ui.label("Letter height");
                 changed |= ui
                     .add(
-                        egui::DragValue::new(&mut label.style.height_mm)
+                        egui::DragValue::new(&mut label.style.height_mm).update_while_editing(false)
                             .range(0.5..=300.0)
                             .speed(0.05)
                             .suffix(" mm"),
@@ -2821,7 +2861,7 @@ impl AmberApp {
                 ui.label(if *engrave { "Depth" } else { "Raised by" });
                 changed |= ui
                     .add(
-                        egui::DragValue::new(&mut label.depth_mm)
+                        egui::DragValue::new(&mut label.depth_mm).update_while_editing(false)
                             .range(0.1..=30.0)
                             .speed(0.02)
                             .suffix(" mm"),
@@ -2837,7 +2877,7 @@ impl AmberApp {
                         default
                     };
                     if ui
-                        .add(egui::Slider::new(&mut weight, lo..=hi).step_by(10.0))
+                        .add(egui::Slider::new(&mut weight, lo..=hi).update_while_editing(false).step_by(10.0))
                         .on_hover_text("Thin to heavy. This font can take any weight in between.")
                         .changed()
                     {
@@ -2849,7 +2889,7 @@ impl AmberApp {
                 ui.label("Letter spacing");
                 changed |= ui
                     .add(
-                        egui::DragValue::new(&mut label.style.spacing_mm)
+                        egui::DragValue::new(&mut label.style.spacing_mm).update_while_editing(false)
                             .range(-5.0..=20.0)
                             .speed(0.02)
                             .suffix(" mm"),
@@ -2860,7 +2900,7 @@ impl AmberApp {
                     ui.label("Line spacing");
                     changed |= ui
                         .add(
-                            egui::DragValue::new(&mut label.style.line_gap)
+                            egui::DragValue::new(&mut label.style.line_gap).update_while_editing(false)
                                 .range(0.5..=3.0)
                                 .speed(0.01)
                                 .suffix(" ×"),
@@ -2871,7 +2911,7 @@ impl AmberApp {
                 ui.label("Slant");
                 changed |= ui
                     .add(
-                        egui::DragValue::new(&mut label.style.skew_deg)
+                        egui::DragValue::new(&mut label.style.skew_deg).update_while_editing(false)
                             .range(-30.0..=30.0)
                             .speed(0.2)
                             .suffix("°"),
@@ -2883,7 +2923,7 @@ impl AmberApp {
                     ui.label("Turn");
                     changed |= ui
                         .add(
-                            egui::Slider::new(&mut label.angle_deg, -180.0..=180.0)
+                            egui::Slider::new(&mut label.angle_deg, -180.0..=180.0).update_while_editing(false)
                                 .step_by(1.0)
                                 .suffix("°"),
                         )
@@ -2899,7 +2939,9 @@ impl AmberApp {
                 (crate::text::Align::Center, "Centre"),
                 (crate::text::Align::Right, "Right"),
             ] {
-                changed |= ui.selectable_value(&mut label.style.align, align, name).changed();
+                changed |= ui
+                    .selectable_value(&mut label.style.align, align, name)
+                    .changed();
             }
         });
         if on_model {
@@ -2928,7 +2970,8 @@ impl AmberApp {
                 match crate::text::system_fonts() {
                     None => {
                         ui.label("Looking for this computer's fonts…");
-                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(200));
                     }
                     Some(list) if list.is_empty() => {
                         ui.label("No other fonts found. Use the folder button for a font file.");
@@ -2939,17 +2982,24 @@ impl AmberApp {
                                 .hint_text(format!("Find among {} fonts", list.len())),
                         );
                         let filter = self.font_filter.to_lowercase();
-                        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                            for entry in list
-                                .iter()
-                                .filter(|e| filter.is_empty() || e.name.to_lowercase().contains(&filter))
-                                .take(500)
-                            {
-                                if ui.selectable_label(style.font == entry.key, &entry.name).clicked() {
-                                    picked = Some(entry.key.clone());
+                        egui::ScrollArea::vertical()
+                            .max_height(260.0)
+                            .show(ui, |ui| {
+                                for entry in list
+                                    .iter()
+                                    .filter(|e| {
+                                        filter.is_empty() || e.name.to_lowercase().contains(&filter)
+                                    })
+                                    .take(500)
+                                {
+                                    if ui
+                                        .selectable_label(style.font == entry.key, &entry.name)
+                                        .clicked()
+                                    {
+                                        picked = Some(entry.key.clone());
+                                    }
                                 }
-                            }
-                        });
+                            });
                     }
                 }
             });
@@ -2980,10 +3030,12 @@ impl AmberApp {
         let editing = match self.doc.selection {
             Selection::Object(id) => self.doc.object(id).and_then(|obj| {
                 let label = obj.label.as_deref()?.clone();
-                label
-                    .art
-                    .is_some()
-                    .then_some((id, label, obj.kind == VolumeKind::Negative, obj.label_host()))
+                label.art.is_some().then_some((
+                    id,
+                    label,
+                    obj.kind == VolumeKind::Negative,
+                    obj.label_host(),
+                ))
             }),
             _ => None,
         };
@@ -3085,7 +3137,11 @@ impl AmberApp {
                         match self.doc.add_text_model(&template, engrave) {
                             Ok(id) => {
                                 self.doc.drop_object(id);
-                                self.doc.center_on_plate(id, self.machine.size_x, self.machine.size_y);
+                                self.doc.center_on_plate(
+                                    id,
+                                    self.machine.size_x,
+                                    self.machine.size_y,
+                                );
                                 self.invalidate_slice();
                                 self.status = "Added the drawing as its own model.".into();
                             }
@@ -3119,7 +3175,11 @@ impl AmberApp {
         self.load_svg(&path, keep)
     }
 
-    fn load_svg(&mut self, path: &std::path::Path, keep: Option<&crate::art::Art>) -> Option<crate::art::Art> {
+    fn load_svg(
+        &mut self,
+        path: &std::path::Path,
+        keep: Option<&crate::art::Art>,
+    ) -> Option<crate::art::Art> {
         let read = std::fs::read(path)
             .map_err(|e| format!("Could not read {}: {e}", path.display()))
             .and_then(|bytes| crate::art::svg_text(&bytes))
@@ -3127,9 +3187,10 @@ impl AmberApp {
         match read {
             Ok((svg, drawing)) => {
                 self.text_note = drawing.note().unwrap_or_default().to_string();
-                let name = path
-                    .file_name()
-                    .map_or_else(|| "drawing.svg".to_string(), |n| n.to_string_lossy().into_owned());
+                let name = path.file_name().map_or_else(
+                    || "drawing.svg".to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                );
                 Some(crate::art::Art {
                     name,
                     svg: svg.into(),
@@ -3146,7 +3207,13 @@ impl AmberApp {
     }
 
     /// The drawing's settings. Returns true when anything changed.
-    fn art_fields(&mut self, ui: &mut egui::Ui, label: &mut Label, engrave: &mut bool, on_model: bool) -> bool {
+    fn art_fields(
+        &mut self,
+        ui: &mut egui::Ui,
+        label: &mut Label,
+        engrave: &mut bool,
+        on_model: bool,
+    ) -> bool {
         let mut changed = false;
         let Label {
             art: Some(art),
@@ -3181,7 +3248,7 @@ impl AmberApp {
                 ui.label("Width");
                 changed |= ui
                     .add(
-                        egui::DragValue::new(&mut art.width_mm)
+                        egui::DragValue::new(&mut art.width_mm).update_while_editing(false)
                             .range(1.0..=500.0)
                             .speed(0.1)
                             .max_decimals(2)
@@ -3193,7 +3260,7 @@ impl AmberApp {
                 let mut height = art.width_mm * aspect;
                 if ui
                     .add(
-                        egui::DragValue::new(&mut height)
+                        egui::DragValue::new(&mut height).update_while_editing(false)
                             .range(0.5..=500.0)
                             .speed(0.1)
                             .max_decimals(2)
@@ -3210,7 +3277,7 @@ impl AmberApp {
                 ui.label(if *engrave { "Depth" } else { "Raised by" });
                 changed |= ui
                     .add(
-                        egui::DragValue::new(depth_mm)
+                        egui::DragValue::new(depth_mm).update_while_editing(false)
                             .range(0.1..=30.0)
                             .speed(0.02)
                             .suffix(" mm"),
@@ -3221,7 +3288,7 @@ impl AmberApp {
                 if on_model {
                     ui.label("Turn");
                     changed |= ui
-                        .add(egui::Slider::new(angle_deg, -180.0..=180.0).step_by(1.0).suffix("°"))
+                        .add(egui::Slider::new(angle_deg, -180.0..=180.0).update_while_editing(false).step_by(1.0).suffix("°"))
                         .on_hover_text("Turn the drawing on the surface.")
                         .changed();
                     ui.end_row();
@@ -3234,7 +3301,9 @@ impl AmberApp {
         if on_model {
             changed |= ui
                 .checkbox(follow_surface, "Follow the surface")
-                .on_hover_text("Bend the drawing over a curved surface. Off keeps its top flat, like a stamp.")
+                .on_hover_text(
+                    "Bend the drawing over a curved surface. Off keeps its top flat, like a stamp.",
+                )
                 .changed();
         }
         changed
@@ -3536,7 +3605,11 @@ impl AmberApp {
             self.pick_model(id, shift);
             // Text and drawings are edited with their own tools.
             if let Some(label) = self.doc.object(id).and_then(|o| o.label.as_deref()) {
-                self.tool = if label.art.is_some() { Tool::Svg } else { Tool::Text };
+                self.tool = if label.art.is_some() {
+                    Tool::Svg
+                } else {
+                    Tool::Text
+                };
                 self.view = View::Design;
             }
         }
@@ -3806,14 +3879,16 @@ impl AmberApp {
             self.gesture = true;
         }
         if changed {
-            if let Some(obj) = self.doc.object_mut(id) {
-                match kind {
-                    "pos" => obj.position = value,
-                    "rot" => obj.rotation_deg = value,
-                    _ => {
-                        obj.scale = Vec3::new(nonzero(value.x), nonzero(value.y), nonzero(value.z))
+            match kind {
+                "pos" => {
+                    if let Some(obj) = self.doc.object_mut(id) {
+                        obj.position = value;
                     }
                 }
+                "rot" => self.doc.keep_floor(id, |obj| obj.rotation_deg = value),
+                _ => self.doc.keep_floor(id, |obj| {
+                    obj.scale = Vec3::new(nonzero(value.x), nonzero(value.y), nonzero(value.z))
+                }),
             }
             self.doc.touch_xform();
             self.invalidate_slice();
@@ -3852,9 +3927,9 @@ impl AmberApp {
             let mut changed = false;
             ui.horizontal(|ui| {
                 ui.label("X");
-                let rx = ui.add(egui::DragValue::new(&mut x).speed(0.05).suffix(" mm"));
+                let rx = ui.add(egui::DragValue::new(&mut x).update_while_editing(false).speed(0.05).suffix(" mm"));
                 ui.label("Y");
-                let ry = ui.add(egui::DragValue::new(&mut y).speed(0.05).suffix(" mm"));
+                let ry = ui.add(egui::DragValue::new(&mut y).update_while_editing(false).speed(0.05).suffix(" mm"));
                 started = rx.drag_started() || ry.drag_started();
                 changed = rx.changed() || ry.changed();
             });
@@ -4010,13 +4085,11 @@ impl AmberApp {
 
     fn turn(&mut self, id: u64, axis: usize, deg: f32) {
         self.doc.push_xform_undo(id);
-        if let Some(obj) = self.doc.object_mut(id) {
-            match axis {
-                0 => obj.rotation_deg.x += deg,
-                1 => obj.rotation_deg.y += deg,
-                _ => obj.rotation_deg.z += deg,
-            }
-        }
+        self.doc.keep_floor(id, |obj| match axis {
+            0 => obj.rotation_deg.x += deg,
+            1 => obj.rotation_deg.y += deg,
+            _ => obj.rotation_deg.z += deg,
+        });
         self.doc.touch_xform();
         self.invalidate_slice();
     }
@@ -4031,9 +4104,7 @@ impl AmberApp {
         self.edit_vec(ui, id, "scale", 0.005, "");
         if ui.button("Reset to 100%").clicked() {
             self.doc.push_xform_undo(id);
-            if let Some(obj) = self.doc.object_mut(id) {
-                obj.scale = Vec3::ONE;
-            }
+            self.doc.keep_floor(id, |obj| obj.scale = Vec3::ONE);
             self.doc.touch_xform();
             self.invalidate_slice();
         }
@@ -4076,6 +4147,7 @@ impl AmberApp {
                 ui.label(label);
                 let response = ui.add(
                     egui::DragValue::new(value)
+                        .update_while_editing(false)
                         .speed(0.1)
                         .range(0.1..=2000.0)
                         .suffix(" mm"),
@@ -4090,14 +4162,14 @@ impl AmberApp {
             self.gesture = true;
         }
         if changed {
-            if let Some(obj) = self.doc.object_mut(id) {
-                let sign = |s: f32| if s < 0.0 { -1.0 } else { 1.0 };
+            let sign = |s: f32| if s < 0.0 { -1.0 } else { 1.0 };
+            self.doc.keep_floor(id, |obj| {
                 obj.scale = Vec3::new(
                     sign(signs[0]) * (size.x / local[0]).max(0.01),
                     sign(signs[1]) * (size.y / local[1]).max(0.01),
                     sign(signs[2]) * (size.z / local[2]).max(0.01),
                 );
-            }
+            });
             self.doc.touch_xform();
             self.invalidate_slice();
         }
@@ -4445,7 +4517,12 @@ impl AmberApp {
                     [240, 77, 61],
                     "Red: no automatic tip touches here. Good for faces that must stay smooth.",
                 ),
-                (PaintAction::Erase, "Erase", [150, 150, 150], "Take support paint off."),
+                (
+                    PaintAction::Erase,
+                    "Erase",
+                    [150, 150, 150],
+                    "Take support paint off.",
+                ),
             ],
             PaintKind::Texture => &[
                 (
@@ -4454,7 +4531,12 @@ impl AmberApp {
                     [77, 204, 163],
                     "Green: the texture is pressed in here.",
                 ),
-                (PaintAction::Erase, "Erase", [150, 150, 150], "Take texture paint off."),
+                (
+                    PaintAction::Erase,
+                    "Erase",
+                    [150, 150, 150],
+                    "Take texture paint off.",
+                ),
             ],
         };
         ui.horizontal_wrapped(|ui| {
@@ -4494,16 +4576,20 @@ impl AmberApp {
         if self.paint_fill {
             ui.add(
                 egui::Slider::new(&mut self.paint_angle, 1.0..=60.0)
+                    .update_while_editing(false)
                     .text("stop at edges sharper than")
                     .suffix("°")
                     .max_decimals(0),
             )
-            .on_hover_text("A low number fills one flat face. A high number runs over gentle curves too.");
+            .on_hover_text(
+                "A low number fills one flat face. A high number runs over gentle curves too.",
+            );
         } else {
             let mut size = self.paint_radius * 2.0;
             if ui
                 .add(
                     egui::Slider::new(&mut size, 0.4..=40.0)
+                        .update_while_editing(false)
                         .logarithmic(true)
                         .text("brush size")
                         .suffix(" mm")
@@ -4608,7 +4694,8 @@ impl AmberApp {
             self.doc
                 .raycast_face(origin, dir, &self.hidden_models, self.view_clip())?;
         if self.doc.object(id).is_some_and(|obj| obj.label.is_some()) {
-            self.status = "Paint goes on models. Text and drawings take the Text and SVG tools.".into();
+            self.status =
+                "Paint goes on models. Text and drawings take the Text and SVG tools.".into();
             return None;
         }
         Some((id, point, face))
@@ -4631,7 +4718,8 @@ impl AmberApp {
                 return false;
             }
             self.paint_last = Some(point);
-            self.doc.paint_dab(id, point, self.paint_radius, mask, value)
+            self.doc
+                .paint_dab(id, point, self.paint_radius, mask, value)
         };
         if changed {
             self.invalidate_slice();
@@ -4642,13 +4730,16 @@ impl AmberApp {
     /// Paint tool input: a drag that starts on a model paints it, a drag
     /// that starts off the models turns the view, a click paints one dab.
     fn paint_input(&mut self, response: &egui::Response) {
-        let erase = response.ctx.input(|i| i.modifiers.shift) || self.paint_action == PaintAction::Erase;
+        let erase =
+            response.ctx.input(|i| i.modifiers.shift) || self.paint_action == PaintAction::Erase;
         if response.drag_started_by(egui::PointerButton::Primary)
             && self.paint_stroke.is_none()
             && !self.support_orbit
         {
             let press = response.ctx.input(|i| i.pointer.press_origin());
-            let ray = self.press_ray(response).or_else(|| self.pointer_ray(response));
+            let ray = self
+                .press_ray(response)
+                .or_else(|| self.pointer_ray(response));
             match ray.and_then(|(o, d)| self.paint_target(o, d)) {
                 Some((id, point, face)) => {
                     self.doc.begin_paint(id);
@@ -4690,7 +4781,10 @@ impl AmberApp {
         }
         if response.clicked_by(egui::PointerButton::Primary) {
             self.part_menu = None;
-            match self.pointer_ray(response).and_then(|(o, d)| self.paint_target(o, d)) {
+            match self
+                .pointer_ray(response)
+                .and_then(|(o, d)| self.paint_target(o, d))
+            {
                 Some((id, point, face)) => {
                     self.doc.begin_paint(id);
                     self.adopt_texture(id);
@@ -5257,6 +5351,7 @@ impl AmberApp {
         if ui
             .add(
                 egui::Slider::new(&mut max_tips, 1..=32)
+                    .update_while_editing(false)
                     .text("Tips per trunk")
                     .clamping(egui::SliderClamping::Always),
             )
@@ -5874,7 +5969,10 @@ impl AmberApp {
             && response.dragged_by(egui::PointerButton::Primary)
             && !shift;
         if response.dragged_by(egui::PointerButton::Secondary)
-            || (response.dragged_by(egui::PointerButton::Primary) && selecting && !select_move && !shift)
+            || (response.dragged_by(egui::PointerButton::Primary)
+                && selecting
+                && !select_move
+                && !shift)
         {
             self.orbit(response.drag_delta());
         }
@@ -5892,10 +5990,14 @@ impl AmberApp {
         {
             self.drag_transform(&response);
         }
-        if response.dragged_by(egui::PointerButton::Primary) && self.tool == Tool::Support && !busy {
+        if response.dragged_by(egui::PointerButton::Primary) && self.tool == Tool::Support && !busy
+        {
             self.drag_support(&response);
         }
-        if response.dragged_by(egui::PointerButton::Primary) && matches!(self.tool, Tool::Text | Tool::Svg) && !busy {
+        if response.dragged_by(egui::PointerButton::Primary)
+            && matches!(self.tool, Tool::Text | Tool::Svg)
+            && !busy
+        {
             self.drag_label(&response);
         }
         if matches!(self.tool, Tool::Paint | Tool::Texture) && !busy {
@@ -6051,8 +6153,10 @@ impl AmberApp {
             Tool::Move | Tool::Select | Tool::Combine => {
                 let shift = response.ctx.input(|i| i.modifiers.shift);
                 if shift {
-                    if let Some(obj) = self.doc.object_mut(id) {
-                        obj.position.z = (obj.position.z - delta.y * 0.05).max(0.0);
+                    // Lifts by the floor, which never goes below the plate.
+                    let floor = self.doc.object(id).and_then(Document::floor_z);
+                    if let (Some(floor), Some(obj)) = (floor, self.doc.object_mut(id)) {
+                        obj.position.z += (floor - delta.y * 0.05).max(0.0) - floor;
                     }
                 } else if let Some(pointer) = response.interact_pointer_pos() {
                     let rel_x = (pointer.x - response.rect.left()) / response.rect.width().max(1.0);
@@ -6079,23 +6183,23 @@ impl AmberApp {
             }
             Tool::Rotate => {
                 let snap = response.ctx.input(|i| i.modifiers.command);
-                if let Some(obj) = self.doc.object_mut(id) {
+                self.doc.keep_floor(id, |obj| {
                     obj.rotation_deg.z += delta.x * 0.4;
                     obj.rotation_deg.x += delta.y * 0.4;
                     if snap {
                         obj.rotation_deg.x = (obj.rotation_deg.x / 15.0).round() * 15.0;
                         obj.rotation_deg.z = (obj.rotation_deg.z / 15.0).round() * 15.0;
                     }
-                }
+                });
             }
             Tool::Scale => {
-                if let Some(obj) = self.doc.object_mut(id) {
+                self.doc.keep_floor(id, |obj| {
                     let factor = 1.0 - delta.y * 0.005;
                     obj.scale *= factor;
                     obj.scale.x = nonzero(obj.scale.x);
                     obj.scale.y = nonzero(obj.scale.y);
                     obj.scale.z = nonzero(obj.scale.z);
-                }
+                });
             }
             _ => {}
         }
@@ -6353,16 +6457,27 @@ impl AmberApp {
         } else {
             (self.text_template.clone(), self.text_engrave)
         };
-        match self.doc.add_label(id, point, normal, self.camera.up(), &template, engrave) {
+        match self
+            .doc
+            .add_label(id, point, normal, self.camera.up(), &template, engrave)
+        {
             Ok((_, notes)) => {
                 self.picked.clear();
                 self.invalidate_slice();
                 self.text_note = relief_note(&template, &notes);
-                let what = if template.art.is_some() { "drawing" } else { "text" };
-                self.status = if engrave {
-                    format!("Sunk the {what} into the model. Edit it in the panel, drag it to slide it.")
+                let what = if template.art.is_some() {
+                    "drawing"
                 } else {
-                    format!("Raised the {what} on the model. Edit it in the panel, drag it to slide it.")
+                    "text"
+                };
+                self.status = if engrave {
+                    format!(
+                        "Sunk the {what} into the model. Edit it in the panel, drag it to slide it."
+                    )
+                } else {
+                    format!(
+                        "Raised the {what} on the model. Edit it in the panel, drag it to slide it."
+                    )
                 };
             }
             Err(err) => self.status = err,
@@ -6392,12 +6507,15 @@ impl AmberApp {
                 && self.visible_hit(o, d).is_some_and(|(id, point, _)| {
                     id == selected
                         || (Some(id) == host
-                            && near.is_some_and(|(lo, hi)| point.cmpge(lo).all() && point.cmple(hi).all()))
+                            && near.is_some_and(|(lo, hi)| {
+                                point.cmpge(lo).all() && point.cmple(hi).all()
+                            }))
                 });
             if on_text {
                 self.text_dragging = true;
                 self.text_armed = false;
-                self.status = "Sliding the text. Let go to keep it there. Undo puts it back.".into();
+                self.status =
+                    "Sliding the text. Let go to keep it there. Undo puts it back.".into();
             } else {
                 self.support_orbit = true;
             }
@@ -6416,7 +6534,11 @@ impl AmberApp {
         let Some(hit) = surface.raycast(origin, dir, f32::MAX) else {
             return;
         };
-        let normal = if hit.normal.dot(dir) > 0.0 { -hit.normal } else { hit.normal };
+        let normal = if hit.normal.dot(dir) > 0.0 {
+            -hit.normal
+        } else {
+            hit.normal
+        };
         let undo = !self.text_armed;
         match self.doc.slide_label(selected, hit.point, normal, undo) {
             Ok(notes) => {
@@ -6797,9 +6919,7 @@ impl AmberApp {
         }
         if click(ui, "Reset scale to 100%") {
             self.doc.push_xform_undo(id);
-            if let Some(obj) = self.doc.object_mut(id) {
-                obj.scale = Vec3::ONE;
-            }
+            self.doc.keep_floor(id, |obj| obj.scale = Vec3::ONE);
             self.doc.touch_xform();
             self.invalidate_slice();
             close = true;
@@ -7199,6 +7319,7 @@ impl AmberApp {
         let mut layer = self.preview_index;
         ui.add(
             egui::Slider::new(&mut layer, 0..=count - 1)
+                .update_while_editing(false)
                 .vertical()
                 .show_value(false),
         );
@@ -7482,7 +7603,12 @@ fn grid_drag(
             ("Z", &mut value.z),
         ] {
             ui.label(label);
-            let response = ui.add(egui::DragValue::new(slot).speed(speed).suffix(suffix));
+            let response = ui.add(
+                egui::DragValue::new(slot)
+                    .update_while_editing(false)
+                    .speed(speed)
+                    .suffix(suffix),
+            );
             *started |= response.drag_started();
             *changed |= response.changed();
         }
@@ -7493,6 +7619,7 @@ fn hole_field(ui: &mut egui::Ui, label: &str, value: &mut f32, min: f32, max: f3
     ui.label(label);
     ui.add(
         egui::DragValue::new(value)
+            .update_while_editing(false)
             .speed(0.01)
             .range(min..=max)
             .fixed_decimals(3)
@@ -7514,6 +7641,7 @@ fn drag_f32(
         ui.label(label);
         ui.add(
             egui::DragValue::new(value)
+                .update_while_editing(false)
                 .speed(speed)
                 .range(min..=max)
                 .suffix(suffix),

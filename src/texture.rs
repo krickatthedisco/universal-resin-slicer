@@ -11,11 +11,16 @@
 //! the edge of the paint stay where they are, so the texture blends into the
 //! untouched surface without a crack.
 //!
-//! Flat patterns and pictures are laid on the model one of two ways: as a box
-//! (on the three axis planes, blended by how much the surface faces each), or
-//! wrapped around an axis like a label on a can, which gives knobs and
-//! handles an even pattern all the way round. Nature and noise patterns are
-//! solid: they fill space, so they meet any shape without a seam.
+//! Flat patterns and pictures are laid on the model by a mapping: triplanar
+//! (the three axis planes, blended by how much the surface faces each),
+//! cuboid (each face takes one plane, only the seams blend), cylindrical
+//! round an axis like a label on a can, along the outline seen from above,
+//! spherical like a globe, or planar straight through from one side. Each
+//! can be stretched, shifted, turned and softened, and the wrapped ones
+//! close round the model a whole number of times so they meet without a
+//! seam. Nature and noise patterns are solid: they fill space, so they meet
+//! any shape without a seam. Faces pointing up or down can be left plain,
+//! and a texture can stand out, sink in, or go both ways about mid grey.
 
 use crate::mesh::Mesh;
 use crate::paint::{Paint, TEXTURE};
@@ -131,7 +136,10 @@ impl Category {
     /// The patterns on this shelf. Mine holds the pictures added so far.
     pub fn patterns(self) -> Vec<Pattern> {
         match self {
-            Category::Mine => pictures().into_iter().map(|(id, _)| Pattern::Custom(id)).collect(),
+            Category::Mine => pictures()
+                .into_iter()
+                .map(|(id, _)| Pattern::Custom(id))
+                .collect(),
             _ => Pattern::BUILT_IN
                 .into_iter()
                 .filter(|p| p.category() == self)
@@ -188,7 +196,9 @@ impl Pattern {
     /// someone added.
     pub fn name(self) -> String {
         match self {
-            Pattern::Custom(id) => picture(id).map_or_else(|| "Missing picture".into(), |m| m.name.clone()),
+            Pattern::Custom(id) => {
+                picture(id).map_or_else(|| "Missing picture".into(), |m| m.name.clone())
+            }
             _ => self.label().into(),
         }
     }
@@ -244,88 +254,288 @@ impl Pattern {
     pub fn turns(self) -> bool {
         !matches!(
             self,
-            Pattern::Fuzzy | Pattern::Perlin | Pattern::Billow | Pattern::Ridged | Pattern::Voronoi | Pattern::Sand
+            Pattern::Fuzzy
+                | Pattern::Perlin
+                | Pattern::Billow
+                | Pattern::Ridged
+                | Pattern::Voronoi
+                | Pattern::Sand
         )
     }
 
     fn info(self) -> (&'static str, Category, &'static str, f32) {
         use Category::*;
         match self {
-            Pattern::Knurl => ("Diamond knurl", Grip, "Crossed diagonal grooves that leave small pyramids, like a knurled knob.", 6.0),
-            Pattern::StraightKnurl => ("Straight knurl", Grip, "Sharp parallel ridges, like the edge of a coin.", 8.0),
+            Pattern::Knurl => (
+                "Diamond knurl",
+                Grip,
+                "Crossed diagonal grooves that leave small pyramids, like a knurled knob.",
+                6.0,
+            ),
+            Pattern::StraightKnurl => (
+                "Straight knurl",
+                Grip,
+                "Sharp parallel ridges, like the edge of a coin.",
+                8.0,
+            ),
             Pattern::CrossHatch => ("Cross-hatch", Grip, "Square pyramids in a grid.", 6.0),
             Pattern::Bumps => ("Bumps", Grip, "Round domes in a grid.", 6.0),
             Pattern::Dots => ("Dots", Grip, "Small domes packed in staggered rows.", 7.0),
-            Pattern::TreadPlate => ("Tread plate", Grip, "Raised bars that alternate direction, like a steel step.", 9.0),
-            Pattern::Serrated => ("Serrated", Grip, "Sloped teeth that grip one way, like a file.", 10.0),
+            Pattern::TreadPlate => (
+                "Tread plate",
+                Grip,
+                "Raised bars that alternate direction, like a steel step.",
+                9.0,
+            ),
+            Pattern::Serrated => (
+                "Serrated",
+                Grip,
+                "Sloped teeth that grip one way, like a file.",
+                10.0,
+            ),
             Pattern::Ribs => ("Ribs", Lines, "Smooth parallel ridges.", 6.0),
-            Pattern::Pinstripe => ("Pinstripe", Lines, "Thin raised lines with flat gaps.", 12.0),
+            Pattern::Pinstripe => (
+                "Pinstripe",
+                Lines,
+                "Thin raised lines with flat gaps.",
+                12.0,
+            ),
             Pattern::Waves => ("Waves", Lines, "Ridges that wander from side to side.", 8.0),
             Pattern::Chevron => ("Chevron", Lines, "Zigzag bands.", 9.0),
-            Pattern::Honeycomb => ("Honeycomb", Tiles, "Hexagon tiles with grooves between them.", 9.0),
-            Pattern::Squares => ("Squares", Tiles, "Square tiles with grooves between them.", 9.0),
+            Pattern::Honeycomb => (
+                "Honeycomb",
+                Tiles,
+                "Hexagon tiles with grooves between them.",
+                9.0,
+            ),
+            Pattern::Squares => (
+                "Squares",
+                Tiles,
+                "Square tiles with grooves between them.",
+                9.0,
+            ),
             Pattern::Bricks => ("Bricks", Tiles, "Staggered bricks with mortar lines.", 10.0),
-            Pattern::Triangles => ("Triangles", Tiles, "Triangle tiles with grooves between them.", 10.0),
+            Pattern::Triangles => (
+                "Triangles",
+                Tiles,
+                "Triangle tiles with grooves between them.",
+                10.0,
+            ),
             Pattern::Diamonds => ("Diamonds", Tiles, "Diamond tiles, like argyle.", 9.0),
             Pattern::Studs => ("Studs", Tiles, "Flat round studs in a grid.", 9.0),
-            Pattern::Scales => ("Scales", Tiles, "Overlapping round scales, like a fish or a dragon.", 9.0),
-            Pattern::Quilted => ("Quilted", Tiles, "Padded diamonds, like a quilted jacket.", 6.0),
-            Pattern::EggCrate => ("Egg crate", Tiles, "Smooth bumps and hollows in a grid.", 6.0),
-            Pattern::Cubes => ("Cubes", Tiles, "Tumbling blocks: cube corners in a honeycomb.", 9.0),
-            Pattern::WoodGrain => ("Wood grain", Nature, "Growth rings and fibres, running along the model's X axis.", 9.0),
-            Pattern::Stone => ("Stone", Nature, "Rounded cobbles with gaps between them.", 9.0),
+            Pattern::Scales => (
+                "Scales",
+                Tiles,
+                "Overlapping round scales, like a fish or a dragon.",
+                9.0,
+            ),
+            Pattern::Quilted => (
+                "Quilted",
+                Tiles,
+                "Padded diamonds, like a quilted jacket.",
+                6.0,
+            ),
+            Pattern::EggCrate => (
+                "Egg crate",
+                Tiles,
+                "Smooth bumps and hollows in a grid.",
+                6.0,
+            ),
+            Pattern::Cubes => (
+                "Cubes",
+                Tiles,
+                "Tumbling blocks: cube corners in a honeycomb.",
+                9.0,
+            ),
+            Pattern::WoodGrain => (
+                "Wood grain",
+                Nature,
+                "Growth rings and fibres, running along the model's X axis.",
+                9.0,
+            ),
+            Pattern::Stone => (
+                "Stone",
+                Nature,
+                "Rounded cobbles with gaps between them.",
+                9.0,
+            ),
             Pattern::Leather => ("Leather", Nature, "Pebbled grain with soft creases.", 10.0),
-            Pattern::Hammered => ("Hammered", Nature, "Shallow dents, like hammered metal.", 8.0),
-            Pattern::Crackle => ("Crackle", Nature, "Thin cracks, like dried mud or old glaze.", 14.0),
-            Pattern::Bark => ("Bark", Nature, "Deep furrows along the model's Z axis.", 9.0),
+            Pattern::Hammered => (
+                "Hammered",
+                Nature,
+                "Shallow dents, like hammered metal.",
+                8.0,
+            ),
+            Pattern::Crackle => (
+                "Crackle",
+                Nature,
+                "Thin cracks, like dried mud or old glaze.",
+                14.0,
+            ),
+            Pattern::Bark => (
+                "Bark",
+                Nature,
+                "Deep furrows along the model's Z axis.",
+                9.0,
+            ),
             Pattern::Sand => ("Sand", Nature, "Fine even grain.", 10.0),
-            Pattern::Weave => ("Basket weave", Fabric, "Bands of strands that go over and under.", 12.0),
-            Pattern::Twill => ("Twill", Fabric, "Diagonal ribs of a woven twill, like denim.", 16.0),
-            Pattern::CarbonFibre => ("Carbon fibre", Fabric, "Two-by-two twill of flat tows.", 12.0),
+            Pattern::Weave => (
+                "Basket weave",
+                Fabric,
+                "Bands of strands that go over and under.",
+                12.0,
+            ),
+            Pattern::Twill => (
+                "Twill",
+                Fabric,
+                "Diagonal ribs of a woven twill, like denim.",
+                16.0,
+            ),
+            Pattern::CarbonFibre => (
+                "Carbon fibre",
+                Fabric,
+                "Two-by-two twill of flat tows.",
+                12.0,
+            ),
             Pattern::Canvas => ("Canvas", Fabric, "A fine plain weave.", 14.0),
             Pattern::Knit => ("Knit", Fabric, "Rows of V stitches, like a jumper.", 12.0),
             Pattern::Net => ("Net", Fabric, "Raised lines in a diamond mesh.", 14.0),
-            Pattern::Fuzzy => ("Classic", Noise, "A random height at every point, the fuzzy skin of FDM slicers. Repeat sets how far apart the points are.", 1.5),
+            Pattern::Fuzzy => (
+                "Classic",
+                Noise,
+                "A random height at every point, the fuzzy skin of FDM slicers. Repeat sets how far apart the points are.",
+                1.5,
+            ),
             Pattern::Perlin => ("Perlin", Noise, "Smooth rolling noise.", 8.0),
-            Pattern::Billow => ("Billow", Noise, "Puffy rounded lumps with creases between them.", 8.0),
+            Pattern::Billow => (
+                "Billow",
+                Noise,
+                "Puffy rounded lumps with creases between them.",
+                8.0,
+            ),
             Pattern::Ridged => ("Ridged", Noise, "Sharp crests, like a mountain range.", 8.0),
-            Pattern::Voronoi => ("Voronoi", Noise, "Flat facets at random heights, like a cut crystal.", 8.0),
-            Pattern::Custom(_) => ("Picture", Mine, "Your picture: white stands highest, black lowest.", 12.0),
+            Pattern::Voronoi => (
+                "Voronoi",
+                Noise,
+                "Flat facets at random heights, like a cut crystal.",
+                8.0,
+            ),
+            Pattern::Custom(_) => (
+                "Picture",
+                Mine,
+                "Your picture: white stands highest, black lowest.",
+                12.0,
+            ),
         }
     }
 }
 
-/// How a flat pattern or picture is laid on the model.
+/// How a flat pattern or picture is laid on the model. All of them work in
+/// the model's own frame, so turning the model on the plate later does not
+/// move the pattern on it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Mapping {
-    /// On the three axis planes, blended by how much the surface faces each.
+    /// Triplanar: on the three axis planes, blended by how much the surface
+    /// faces each.
     #[default]
     Box,
-    /// Around the model's own X axis, like a label on a can.
+    /// Cylindrical round the model's own X axis, like a label on a can.
     WrapX,
     WrapY,
     WrapZ,
+    /// Cuboid: each face takes the one plane it faces most, so flat sides
+    /// get the pattern unblended; only the seams between them blend.
+    Cube,
+    /// Planar, straight down from above through the whole model.
+    FlatZ,
+    /// Planar from the front, along Y.
+    FlatY,
+    /// Planar from the side, along X.
+    FlatX,
+    /// Spherical round the model's middle, like a globe.
+    Sphere,
+    /// Along the outline seen from above, round Z: repeats keep their size
+    /// along flat walls and round corners.
+    Outline,
 }
 
 impl Mapping {
-    pub const ALL: [Mapping; 4] = [Mapping::Box, Mapping::WrapX, Mapping::WrapY, Mapping::WrapZ];
+    /// In the order the menu shows them.
+    pub const ALL: [Mapping; 10] = [
+        Mapping::Box,
+        Mapping::Cube,
+        Mapping::WrapZ,
+        Mapping::WrapX,
+        Mapping::WrapY,
+        Mapping::Outline,
+        Mapping::Sphere,
+        Mapping::FlatZ,
+        Mapping::FlatY,
+        Mapping::FlatX,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
-            Mapping::Box => "Box",
-            Mapping::WrapX => "Wrap around X",
-            Mapping::WrapY => "Wrap around Y",
-            Mapping::WrapZ => "Wrap around Z",
+            Mapping::Box => "Triplanar",
+            Mapping::Cube => "Cuboid (six sides)",
+            Mapping::WrapZ => "Cylindrical around Z",
+            Mapping::WrapX => "Cylindrical around X",
+            Mapping::WrapY => "Cylindrical around Y",
+            Mapping::Outline => "Outline around Z",
+            Mapping::Sphere => "Spherical",
+            Mapping::FlatZ => "Planar from above (XY)",
+            Mapping::FlatY => "Planar from the front (XZ)",
+            Mapping::FlatX => "Planar from the side (YZ)",
+        }
+    }
+
+    /// What it suits, in a line.
+    pub fn about(self) -> &'static str {
+        match self {
+            Mapping::Box => {
+                "Laid on from three sides and blended by which way the surface faces. Suits almost any shape."
+            }
+            Mapping::Cube => {
+                "Each face takes the side it faces most, so flat sides get a clean pattern and only the corners blend. Suits boxy parts."
+            }
+            Mapping::WrapZ | Mapping::WrapX | Mapping::WrapY => {
+                "Wrapped round the axis like a label on a can, even all the way round. Suits knobs, handles, bottles and grips."
+            }
+            Mapping::Outline => {
+                "Follows the outline seen from above, so repeats stay the same size along flat walls and round the corners. Suits boxes with rounded corners, trays and walls."
+            }
+            Mapping::Sphere => {
+                "Wrapped round the middle like a globe. Suits balls and domes; it bunches up at the top and bottom."
+            }
+            Mapping::FlatZ | Mapping::FlatY | Mapping::FlatX => {
+                "Pressed straight through from one direction. Suits a flat face; walls running along that direction get streaks."
+            }
         }
     }
 
     fn axis(self) -> Option<Vec3> {
         match self {
-            Mapping::Box => None,
             Mapping::WrapX => Some(Vec3::X),
             Mapping::WrapY => Some(Vec3::Y),
             Mapping::WrapZ => Some(Vec3::Z),
+            _ => None,
         }
+    }
+
+    /// Changes plane somewhere, so the seam blend matters.
+    pub fn blends(self) -> bool {
+        !matches!(
+            self,
+            Mapping::FlatZ | Mapping::FlatY | Mapping::FlatX | Mapping::Sphere
+        )
+    }
+
+    /// Wraps round an axis, with flat end caps.
+    pub fn has_caps(self) -> bool {
+        matches!(
+            self,
+            Mapping::WrapX | Mapping::WrapY | Mapping::WrapZ | Mapping::Outline
+        )
     }
 }
 
@@ -335,6 +545,14 @@ fn default_octaves() -> u8 {
 
 fn default_persistence() -> f32 {
     0.5
+}
+
+fn default_blend() -> f32 {
+    0.5
+}
+
+fn default_cap() -> f32 {
+    45.0
 }
 
 /// How a model's painted texture looks.
@@ -362,6 +580,35 @@ pub struct Texture {
     /// How strong each finer layer is next to the one before.
     #[serde(default = "default_persistence")]
     pub persistence: f32,
+    /// The height of one repeat when it differs from its width; zero keeps
+    /// the repeat square.
+    #[serde(default)]
+    pub size_v_mm: f32,
+    /// Shifts the pattern across and up, in repeats.
+    #[serde(default)]
+    pub offset: [f32; 2],
+    /// How softly the planes blend where the mapping changes from one to
+    /// the next: 0 is a hard seam, 1 a wide blend.
+    #[serde(default = "default_blend")]
+    pub blend: f32,
+    /// Wrapped mappings: a surface within this many degrees of facing along
+    /// the axis is an end, and takes the pattern flat.
+    #[serde(default = "default_cap")]
+    pub cap_deg: f32,
+    /// Mid grey is the surface itself: light parts stand out and dark parts
+    /// sink in, so the part keeps about the same volume.
+    #[serde(default)]
+    pub both_ways: bool,
+    /// Rounds off the pattern's sharp edges, 0 to 1.
+    #[serde(default)]
+    pub soften: f32,
+    /// Faces pointing within this many degrees of straight up, in the
+    /// model's own frame, stay plain. Zero textures them too.
+    #[serde(default)]
+    pub plain_top_deg: f32,
+    /// The same for faces pointing down, such as a base that sits flat.
+    #[serde(default)]
+    pub plain_bottom_deg: f32,
 }
 
 impl Default for Texture {
@@ -376,20 +623,56 @@ impl Default for Texture {
             invert: false,
             octaves: default_octaves(),
             persistence: default_persistence(),
+            size_v_mm: 0.0,
+            offset: [0.0; 2],
+            blend: default_blend(),
+            cap_deg: default_cap(),
+            both_ways: false,
+            soften: 0.0,
+            plain_top_deg: 0.0,
+            plain_bottom_deg: 0.0,
         }
     }
 }
 
 impl Texture {
     fn sanitized(self) -> Texture {
-        let finite = |v: f32, lo: f32, hi: f32, or: f32| if v.is_finite() { v.clamp(lo, hi) } else { or };
+        let finite =
+            |v: f32, lo: f32, hi: f32, or: f32| if v.is_finite() { v.clamp(lo, hi) } else { or };
+        let size_mm = finite(self.size_mm, 0.2, 50.0, 1.6);
         Texture {
             depth_mm: finite(self.depth_mm, 0.02, 5.0, 0.4),
-            size_mm: finite(self.size_mm, 0.2, 50.0, 1.6),
+            size_mm,
             angle_deg: finite(self.angle_deg, -180.0, 180.0, 0.0),
             octaves: self.octaves.clamp(1, 8),
             persistence: finite(self.persistence, 0.05, 0.95, 0.5),
+            size_v_mm: if self.size_v_mm > 0.0 {
+                finite(self.size_v_mm, 0.2, 50.0, size_mm)
+            } else {
+                0.0
+            },
+            offset: self.offset.map(|o| {
+                if o.is_finite() {
+                    o.rem_euclid(1.0)
+                } else {
+                    0.0
+                }
+            }),
+            blend: finite(self.blend, 0.0, 1.0, default_blend()),
+            cap_deg: finite(self.cap_deg, 0.0, 90.0, default_cap()),
+            soften: finite(self.soften, 0.0, 1.0, 0.0),
+            plain_top_deg: finite(self.plain_top_deg, 0.0, 90.0, 0.0),
+            plain_bottom_deg: finite(self.plain_bottom_deg, 0.0, 90.0, 0.0),
             ..self
+        }
+    }
+
+    /// The height of one repeat.
+    pub fn size_v(&self) -> f32 {
+        if self.size_v_mm > 0.0 {
+            self.size_v_mm
+        } else {
+            self.size_mm
         }
     }
 
@@ -399,14 +682,34 @@ impl Texture {
         let mut h = crate::supports::Fnv::new();
         let (code, picture) = match t.pattern {
             Pattern::Custom(id) => (u64::MAX, id),
-            p => (Pattern::BUILT_IN.iter().position(|&b| b == p).unwrap_or(0) as u64, 0),
+            p => (
+                Pattern::BUILT_IN.iter().position(|&b| b == p).unwrap_or(0) as u64,
+                0,
+            ),
         };
         h.u64(code);
         h.u64(picture);
         h.f32(t.depth_mm);
         h.f32(t.size_mm);
-        h.u64(u64::from(t.sunken) | u64::from(t.invert) << 1 | (t.mapping as u64) << 2);
+        h.u64(
+            u64::from(t.sunken)
+                | u64::from(t.invert) << 1
+                | u64::from(t.both_ways) << 2
+                | (t.mapping as u64) << 3,
+        );
         h.f32(t.angle_deg);
+        for v in [
+            t.size_v_mm,
+            t.offset[0],
+            t.offset[1],
+            t.blend,
+            t.cap_deg,
+            t.soften,
+            t.plain_top_deg,
+            t.plain_bottom_deg,
+        ] {
+            h.f32(v);
+        }
         if t.pattern.layered() {
             h.u64(u64::from(t.octaves));
             h.f32(t.persistence);
@@ -435,7 +738,8 @@ impl Heightmap {
     /// Reads a PNG, JPEG, BMP, WebP, TGA, TIFF or GIF picture. Colour turns
     /// to grey, and see-through parts count as black.
     pub fn from_picture(bytes: &[u8], name: &str) -> Result<Heightmap, String> {
-        let picture = image::load_from_memory(bytes).map_err(|e| format!("That picture could not be read ({e})."))?;
+        let picture = image::load_from_memory(bytes)
+            .map_err(|e| format!("That picture could not be read ({e})."))?;
         let grey = picture.into_luma_alpha16();
         let (w, h) = grey.dimensions();
         if w < 2 || h < 2 {
@@ -509,7 +813,8 @@ impl Heightmap {
                     .find(|t| t.keyword == "Title")
                     .map(|t| t.text.clone())
             });
-        let plain = info.color_type == png::ColorType::Grayscale && info.bit_depth == png::BitDepth::Sixteen;
+        let plain = info.color_type == png::ColorType::Grayscale
+            && info.bit_depth == png::BitDepth::Sixteen;
         let (w, h) = (info.width, info.height);
         if plain && let Some(size) = reader.output_buffer_size() {
             let mut reader = reader;
@@ -601,7 +906,12 @@ pub fn pictures() -> Vec<(u64, Arc<Heightmap>)> {
         .read()
         .map(|p| p.iter().map(|(id, m)| (*id, Arc::clone(m))).collect())
         .unwrap_or_default();
-    all.sort_by(|a, b| a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()).then(a.0.cmp(&b.0)));
+    all.sort_by(|a, b| {
+        a.1.name
+            .to_lowercase()
+            .cmp(&b.1.name.to_lowercase())
+            .then(a.0.cmp(&b.0))
+    });
     all
 }
 
@@ -623,7 +933,9 @@ pub fn load_pictures(dir: &std::path::Path) -> usize {
 /// Every picture in the library folder, read. Amber keeps its own as PNG,
 /// but a picture dropped in the folder by hand counts too.
 fn library_files(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Option<Heightmap>)> {
-    const KINDS: [&str; 9] = ["png", "jpg", "jpeg", "bmp", "webp", "tga", "tif", "tiff", "gif"];
+    const KINDS: [&str; 9] = [
+        "png", "jpg", "jpeg", "bmp", "webp", "tga", "tif", "tiff", "gif",
+    ];
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -640,7 +952,11 @@ fn library_files(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Option<Heigh
     found
         .into_iter()
         .map(|path| {
-            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Picture").to_string();
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Picture")
+                .to_string();
             let png = path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -703,7 +1019,9 @@ fn mix(mut x: u32) -> u32 {
 }
 
 fn hash3(x: i32, y: i32, z: i32) -> u32 {
-    mix((x as u32).wrapping_mul(0x8da6_b343) ^ (y as u32).wrapping_mul(0xd816_3841) ^ (z as u32).wrapping_mul(0xcb1a_b31f))
+    mix((x as u32).wrapping_mul(0x8da6_b343)
+        ^ (y as u32).wrapping_mul(0xd816_3841)
+        ^ (z as u32).wrapping_mul(0xcb1a_b31f))
 }
 
 /// A hash as a number in 0..1.
@@ -777,7 +1095,11 @@ struct Cells {
 
 fn feature(c: [i32; 3]) -> (Vec3, u32) {
     let h = hash3(c[0], c[1], c[2]);
-    let jitter = Vec3::new(unit(mix(h ^ 0x9e37_79b9)), unit(mix(h ^ 0x7f4a_7c15)), unit(mix(h ^ 0x94d0_49bb)));
+    let jitter = Vec3::new(
+        unit(mix(h ^ 0x9e37_79b9)),
+        unit(mix(h ^ 0x7f4a_7c15)),
+        unit(mix(h ^ 0x94d0_49bb)),
+    );
     (
         Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32) + Vec3::splat(0.1) + jitter * 0.8,
         h,
@@ -832,15 +1154,25 @@ fn cells(p: Vec3) -> Cells {
 /// across, and the offset from it.
 fn hex_cell(p: Vec2) -> (Vec2, Vec2) {
     let a = Vec2::new(p.x.round(), (p.y / SQRT_3).round() * SQRT_3);
-    let b = Vec2::new((p.x - 0.5).round() + 0.5, ((p.y / SQRT_3) - 0.5).round() * SQRT_3 + 0.5 * SQRT_3);
+    let b = Vec2::new(
+        (p.x - 0.5).round() + 0.5,
+        ((p.y / SQRT_3) - 0.5).round() * SQRT_3 + 0.5 * SQRT_3,
+    );
     let (da, db) = (p - a, p - b);
-    if da.length_squared() < db.length_squared() { (a, da) } else { (b, db) }
+    if da.length_squared() < db.length_squared() {
+        (a, da)
+    } else {
+        (b, db)
+    }
 }
 
 /// How far inside its hexagon an offset from the middle is, 0.5 at the
 /// middle and 0 on the edge.
 fn hex_inside(o: Vec2) -> f32 {
-    let k = o.x.abs().max((0.5 * o.x + 0.5 * SQRT_3 * o.y).abs()).max((-0.5 * o.x + 0.5 * SQRT_3 * o.y).abs());
+    let k =
+        o.x.abs()
+            .max((0.5 * o.x + 0.5 * SQRT_3 * o.y).abs())
+            .max((-0.5 * o.x + 0.5 * SQRT_3 * o.y).abs());
     0.5 - k
 }
 
@@ -951,7 +1283,8 @@ fn flat(pattern: Pattern, u: f32, v: f32) -> f32 {
             smooth(0.025, 0.08, d)
         }
         Pattern::Diamonds => {
-            let d = (0.5 - (fract(u + v) - 0.5).abs()).min(0.5 - (fract(u - v) - 0.5).abs()) * FRAC_1_SQRT_2;
+            let d = (0.5 - (fract(u + v) - 0.5).abs()).min(0.5 - (fract(u - v) - 0.5).abs())
+                * FRAC_1_SQRT_2;
             smooth(0.025, 0.07, d)
         }
         Pattern::Studs => smooth(0.36, 0.3, (fract(u) - 0.5).hypot(fract(v) - 0.5)),
@@ -995,7 +1328,11 @@ fn flat(pattern: Pattern, u: f32, v: f32) -> f32 {
             // quarter from block to block.
             let (bu, bv) = (u * 2.0, v * 2.0);
             let cell = (bu.floor() + bv.floor()) as i64;
-            let (across, along) = if cell.rem_euclid(2) == 0 { (bu, fract(bv)) } else { (bv, fract(bu)) };
+            let (across, along) = if cell.rem_euclid(2) == 0 {
+                (bu, fract(bv))
+            } else {
+                (bv, fract(bu))
+            };
             let strand = (fract(across * 3.0) * PI).sin().max(0.0).sqrt();
             let ends = smooth(0.0, 0.12, along) * smooth(1.0, 0.88, along);
             0.2 + 0.8 * strand * (0.6 + 0.4 * ends)
@@ -1056,7 +1393,10 @@ fn stone(p: Vec3) -> f32 {
     let c = cells(p);
     let inside = c.wall / (c.wall + c.near).max(1e-6);
     let crown = (1.0 - (1.0 - inside).powi(2)).max(0.0).sqrt();
-    smooth(0.0, 0.06, c.wall) * (0.5 + 0.5 * crown) * (0.8 + 0.2 * c.value) * (0.92 + 0.08 * value_noise(p * 4.0))
+    smooth(0.0, 0.06, c.wall)
+        * (0.5 + 0.5 * crown)
+        * (0.8 + 0.2 * c.value)
+        * (0.92 + 0.08 * value_noise(p * 4.0))
 }
 
 fn leather(p: Vec3) -> f32 {
@@ -1081,12 +1421,17 @@ fn bark(p: Vec3) -> f32 {
     // Noise stretched long in Z, folded into ridges where it crosses zero.
     let q = p * Vec3::new(1.4, 1.4, 0.22);
     let a = 1.0 - (perlin(q) / (2.5 * PERLIN_SD)).abs().min(1.0);
-    let b = 1.0 - (perlin(q * 2.3 + Vec3::splat(7.1)) / (2.5 * PERLIN_SD)).abs().min(1.0);
+    let b = 1.0
+        - (perlin(q * 2.3 + Vec3::splat(7.1)) / (2.5 * PERLIN_SD))
+            .abs()
+            .min(1.0);
     (0.7 * a + 0.3 * b).powf(1.6)
 }
 
 fn sand(p: Vec3) -> f32 {
-    let n = 0.5 * value_noise(p * 2.0) + 0.3 * value_noise(p * 4.7 + Vec3::splat(3.3)) + 0.2 * value_noise(p * 9.3 + Vec3::splat(8.9));
+    let n = 0.5 * value_noise(p * 2.0)
+        + 0.3 * value_noise(p * 4.7 + Vec3::splat(3.3))
+        + 0.2 * value_noise(p * 9.3 + Vec3::splat(8.9));
     ((n - 0.5) * 2.0 + 0.5).clamp(0.0, 1.0)
 }
 
@@ -1105,13 +1450,82 @@ struct Wrap {
     around: f32,
 }
 
+/// The middle and size of a spherical mapping.
+#[derive(Clone, Copy, Debug)]
+struct Globe {
+    center: Vec3,
+    radius: f32,
+    /// Repeats round the equator: a whole number, so the ends meet.
+    around: f32,
+}
+
+/// The outline seen from above that an outline mapping follows: a convex
+/// loop, with the distance along it to each corner.
+#[derive(Clone, Debug)]
+struct Loop {
+    corners: Vec<Vec2>,
+    run: Vec<f32>,
+    length: f32,
+    /// Repeats round the loop: a whole number, so the ends meet.
+    around: f32,
+}
+
+impl Loop {
+    /// How far along the loop the point nearest `p` lies.
+    fn at(&self, p: Vec2) -> f32 {
+        let mut best = (f32::MAX, 0.0);
+        for (i, &a) in self.corners.iter().enumerate() {
+            let b = self.corners[(i + 1) % self.corners.len()];
+            let ab = b - a;
+            let len2 = ab.length_squared();
+            let t = if len2 > 0.0 {
+                ((p - a).dot(ab) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let d = (a + ab * t - p).length_squared();
+            if d < best.0 {
+                best = (d, self.run[i] + t * len2.sqrt());
+            }
+        }
+        best.1
+    }
+}
+
+/// What a mapping follows on one model, worked out once from the paint.
+#[derive(Clone, Debug, Default)]
+enum Laid {
+    #[default]
+    Plain,
+    Wrap(Wrap),
+    Globe(Globe),
+    Loop(Loop),
+}
+
+/// Six directions round a circle, for softening.
+const RING: [(f32, f32); 6] = [
+    (1.0, 0.0),
+    (0.5, 0.866_025_4),
+    (-0.5, 0.866_025_4),
+    (-1.0, 0.0),
+    (-0.5, -0.866_025_4),
+    (0.5, -0.866_025_4),
+];
+
 /// Everything needed to read a texture's height at a point.
 struct Sampler {
     t: Texture,
     cos: f32,
     sin: f32,
+    /// One repeat across and up, in millimetres.
+    size_u: f32,
+    size_v: f32,
+    /// How far softening reaches, in repeats.
+    soft: f32,
+    /// How sharply the triplanar mapping favours the plane faced most.
+    power: f32,
     map: Option<Arc<Heightmap>>,
-    wrap: Option<Wrap>,
+    laid: Laid,
 }
 
 impl Sampler {
@@ -1126,9 +1540,29 @@ impl Sampler {
             t,
             cos,
             sin,
+            size_u: t.size_mm,
+            size_v: t.size_v(),
+            soft: t.soften * 0.12,
+            // A blend of one half gives the fourth power the box always had.
+            power: 2f32.powf(4.0 * (1.0 - t.blend)),
             map,
-            wrap: None,
+            laid: Laid::Plain,
         }
+    }
+
+    /// Finds the axis, middle or outline the mapping follows: `spots` are
+    /// points on the painted surface with their areas, `corners` the corners
+    /// of the painted faces, all in printed millimetres.
+    fn fit(&mut self, spots: &[(Vec3, f32)], corners: &[Vec3]) {
+        if !self.t.pattern.uses_mapping() || spots.is_empty() {
+            return;
+        }
+        self.laid = match (self.t.mapping, self.t.mapping.axis()) {
+            (_, Some(axis)) => Laid::Wrap(fit_wrap(axis, spots, self.size_u)),
+            (Mapping::Sphere, _) => Laid::Globe(fit_globe(spots, self.size_u)),
+            (Mapping::Outline, _) => fit_loop(corners, self.size_u).map_or(Laid::Plain, Laid::Loop),
+            _ => Laid::Plain,
+        };
     }
 
     fn flat(&self, u: f32, v: f32) -> f32 {
@@ -1138,14 +1572,40 @@ impl Sampler {
         }
     }
 
-    fn turned(&self, u: f32, v: f32) -> f32 {
-        self.flat(u * self.cos + v * self.sin, -u * self.sin + v * self.cos)
+    /// The pattern at (u, v) in repeats, shifted, and softened when asked.
+    fn rep(&self, u: f32, v: f32) -> f32 {
+        let (u, v) = (u + self.t.offset[0], v + self.t.offset[1]);
+        if self.soft <= 0.0 {
+            return self.flat(u, v);
+        }
+        let mut sum = 2.0 * self.flat(u, v);
+        for (c, s) in RING {
+            sum += self.flat(u + self.soft * c, v + self.soft * s);
+        }
+        sum / 8.0
+    }
+
+    /// The pattern at (x, y) millimetres on a plane: turned by the angle,
+    /// then stretched to the repeat.
+    fn tile(&self, x: f32, y: f32) -> f32 {
+        let (u, v) = (x * self.cos + y * self.sin, -x * self.sin + y * self.cos);
+        self.rep(u / self.size_u, v / self.size_v)
+    }
+
+    /// The angle leans a wrapped pattern into a spiral, which still meets
+    /// itself all the way round: repeats across per repeat up.
+    fn lean(&self) -> f32 {
+        (self.sin / self.cos.max(0.2)).clamp(-5.0, 5.0)
     }
 
     /// A solid pattern's height at `p`, in repeats.
     fn solid(&self, p: Vec3) -> f32 {
         // Turned about Z, and nudged off the noise lattice.
-        let p = Vec3::new(p.x * self.cos + p.y * self.sin, -p.x * self.sin + p.y * self.cos, p.z) + Vec3::new(0.37, 0.71, 0.13);
+        let p = Vec3::new(
+            p.x * self.cos + p.y * self.sin,
+            -p.x * self.sin + p.y * self.cos,
+            p.z,
+        ) + Vec3::new(0.37, 0.71, 0.13);
         match self.t.pattern {
             Pattern::WoodGrain => wood(p),
             Pattern::Stone => stone(p),
@@ -1173,7 +1633,9 @@ impl Sampler {
     fn layers(&self, p: Vec3, shape: impl Fn(f32) -> f32) -> f32 {
         let (mut sum, mut amp, mut power, mut q) = (0.0, 1.0, 0.0, p);
         for o in 0..self.t.octaves {
-            sum += shape(perlin(q + Vec3::new(o as f32 * 17.3, o as f32 * 5.9, o as f32 * 11.1))) * amp;
+            sum += shape(perlin(
+                q + Vec3::new(o as f32 * 17.3, o as f32 * 5.9, o as f32 * 11.1),
+            )) * amp;
             power += amp * amp;
             amp *= self.t.persistence;
             q *= 2.0;
@@ -1184,25 +1646,34 @@ impl Sampler {
     /// The height in 0..1 at `q` (printed millimetres, in the model's frame)
     /// on a surface facing `n`.
     fn at(&self, q: Vec3, n: Vec3) -> f32 {
-        let size = self.t.size_mm;
         let h = match self.t.pattern.kind() {
             Kind::Points => {
                 let k = (q * 1000.0).round();
                 unit(hash3(k.x as i32, k.y as i32, k.z as i32))
             }
-            Kind::Solid => self.solid(q / size),
-            Kind::Flat | Kind::Picture => match &self.wrap {
-                Some(w) => self.wrapped(w, q, n),
-                None => self.boxed(q / size, n),
-            },
+            Kind::Solid => self.solid(q / self.size_u),
+            Kind::Flat | Kind::Picture => self.laid_at(q, n),
         };
         if self.t.invert { 1.0 - h } else { h }
     }
 
-    /// Laid on the three axis planes, each read the right way round from
-    /// outside, and blended by how much the surface faces each.
-    fn boxed(&self, p: Vec3, n: Vec3) -> f32 {
-        let w = n.abs().powf(4.0);
+    /// A flat pattern or picture, laid by the mapping.
+    fn laid_at(&self, q: Vec3, n: Vec3) -> f32 {
+        match (&self.laid, self.t.mapping) {
+            (Laid::Wrap(w), _) => self.wrapped(w, q, n),
+            (Laid::Globe(g), _) => self.globe(g, q),
+            (Laid::Loop(l), _) => self.outline(l, q, n),
+            (_, Mapping::FlatZ) => self.tile(q.x, q.y),
+            (_, Mapping::FlatY) => self.tile(q.x, q.z),
+            (_, Mapping::FlatX) => self.tile(q.y, q.z),
+            (_, Mapping::Cube) => self.planes(q, n, self.cube_weights(n)),
+            _ => self.planes(q, n, n.abs().powf(self.power)),
+        }
+    }
+
+    /// The three axis planes, each read the right way round from outside,
+    /// mixed by the weights `w`.
+    fn planes(&self, q: Vec3, n: Vec3, w: Vec3) -> f32 {
         let sum = w.x + w.y + w.z;
         if sum < 1e-9 {
             return 0.0;
@@ -1210,44 +1681,211 @@ impl Sampler {
         let sign = |c: f32| if c < 0.0 { -1.0 } else { 1.0 };
         let mut h = 0.0;
         if w.x > 1e-4 * sum {
-            h += w.x * self.turned(p.y * sign(n.x), p.z);
+            h += w.x * self.tile(q.y * sign(n.x), q.z);
         }
         if w.y > 1e-4 * sum {
-            h += w.y * self.turned(-p.x * sign(n.y), p.z);
+            h += w.y * self.tile(-q.x * sign(n.y), q.z);
         }
         if w.z > 1e-4 * sum {
-            h += w.z * self.turned(p.x * sign(n.z), p.y);
+            h += w.z * self.tile(q.x * sign(n.z), q.y);
         }
         h / sum
     }
 
-    /// Wrapped round the axis; ends facing along it take the pattern flat.
-    fn wrapped(&self, w: &Wrap, q: Vec3, n: Vec3) -> f32 {
-        let size = self.t.size_mm;
-        let r = q - w.center;
-        let along = r.dot(w.axis) / size;
-        let (x, y) = (r.dot(w.e1) / size, r.dot(w.e2) / size);
-        let up = n.dot(w.axis);
-        let cap = up.powi(4);
-        let side = (1.0 - up * up).max(0.0).powi(2);
-        let sum = cap + side;
-        if sum < 1e-9 {
+    /// Cuboid: the plane a surface faces most takes it whole, but for a
+    /// band either side of the seams, as wide as the blend asks.
+    fn cube_weights(&self, n: Vec3) -> Vec3 {
+        let a = n.abs();
+        let band = 0.01 + 0.2 * self.t.blend;
+        Vec3::new(
+            smooth(-band, band, a.x - a.y.max(a.z)),
+            smooth(-band, band, a.y - a.x.max(a.z)),
+            smooth(-band, band, a.z - a.x.max(a.y)),
+        )
+    }
+
+    /// How much a surface whose normal runs `up` along a wrap's axis
+    /// counts as an end cap rather than a side, 0..1.
+    fn cap_share(&self, up: f32) -> f32 {
+        if self.t.cap_deg <= 0.0 {
             return 0.0;
         }
-        let mut h = 0.0;
-        if side > 1e-4 * sum {
-            // The angle leans the pattern into a helix, which still meets
-            // itself all the way round.
-            let lean = (self.sin / self.cos.max(0.2)).clamp(-5.0, 5.0);
-            let u = y.atan2(x) / TAU * w.around + along * lean;
-            h += side * self.flat(u, along);
-        }
-        if cap > 1e-4 * sum {
-            let s = if up < 0.0 { -1.0 } else { 1.0 };
-            h += cap * self.turned(x * s, y);
-        }
-        h / sum
+        let at = self.t.cap_deg.to_radians().cos();
+        let band = (0.02 + 0.2 * self.t.blend).min(1.0 - at).max(1e-3);
+        smooth(at - band, at + band, up.abs())
     }
+
+    /// Wrapped round the axis; ends facing along it take the pattern flat.
+    fn wrapped(&self, w: &Wrap, q: Vec3, n: Vec3) -> f32 {
+        let r = q - w.center;
+        let (x, y) = (r.dot(w.e1), r.dot(w.e2));
+        let up = n.dot(w.axis);
+        let cap = self.cap_share(up);
+        let mut h = 0.0;
+        if cap < 1.0 {
+            let v = r.dot(w.axis) / self.size_v;
+            let u = y.atan2(x) / TAU * w.around + v * self.lean();
+            h += (1.0 - cap) * self.rep(u, v);
+        }
+        if cap > 0.0 {
+            let s = if up < 0.0 { -1.0 } else { 1.0 };
+            h += cap * self.tile(x * s, y);
+        }
+        h
+    }
+
+    /// Round the middle like a globe: across is the longitude, up the
+    /// distance along the meridian.
+    fn globe(&self, g: &Globe, q: Vec3) -> f32 {
+        let r = q - g.center;
+        let len = r.length();
+        if len < 1e-6 {
+            return self.rep(0.0, 0.0);
+        }
+        let v = (r.z / len).clamp(-1.0, 1.0).asin() * g.radius / self.size_v;
+        let u = r.y.atan2(r.x) / TAU * g.around + v * self.lean();
+        self.rep(u, v)
+    }
+
+    /// Along the outline seen from above; tops and bottoms take the
+    /// pattern flat.
+    fn outline(&self, l: &Loop, q: Vec3, n: Vec3) -> f32 {
+        let cap = self.cap_share(n.z);
+        let mut h = 0.0;
+        if cap < 1.0 {
+            let v = q.z / self.size_v;
+            let u = l.at(Vec2::new(q.x, q.y)) / l.length * l.around + v * self.lean();
+            h += (1.0 - cap) * self.rep(u, v);
+        }
+        if cap > 0.0 {
+            let s = if n.z < 0.0 { -1.0 } else { 1.0 };
+            h += cap * self.tile(q.x * s, q.y);
+        }
+        h
+    }
+}
+
+/// Fits a sphere to the painted surface, so a dome painted only on top
+/// still finds its middle. Falls back on the middle of the paint.
+fn fit_globe(points: &[(Vec3, f32)], size: f32) -> Globe {
+    let total: f32 = points.iter().map(|(_, w)| w).sum::<f32>().max(1e-12);
+    let mean = points.iter().fold(Vec3::ZERO, |acc, (p, w)| acc + *p * *w) / total;
+    // Least squares for |d|² + a·d + b = 0, about the mean.
+    let mut m = [[0.0f64; 4]; 4];
+    let mut rhs = [0.0f64; 4];
+    for (p, w) in points {
+        let d = *p - mean;
+        let row = [f64::from(d.x), f64::from(d.y), f64::from(d.z), 1.0];
+        let z = f64::from(d.length_squared());
+        let w = f64::from(*w);
+        for i in 0..4 {
+            for j in 0..4 {
+                m[i][j] += w * row[i] * row[j];
+            }
+            rhs[i] -= w * row[i] * z;
+        }
+    }
+    let fitted = solve4(m, rhs).and_then(|x| {
+        let c = Vec3::new(
+            (-x[0] / 2.0) as f32,
+            (-x[1] / 2.0) as f32,
+            (-x[2] / 2.0) as f32,
+        );
+        let r2 = (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]) / 4.0 - x[3];
+        let r = r2.max(0.0).sqrt() as f32;
+        (r2 > 0.0 && c.is_finite() && c.length() < 1e4 && r > 1e-3 && r < 1e4)
+            .then_some((mean + c, r))
+    });
+    let (center, radius) = fitted.unwrap_or_else(|| {
+        let r = points
+            .iter()
+            .map(|(p, w)| (*p - mean).length() * w)
+            .sum::<f32>()
+            / total;
+        (mean, r.max(1e-3))
+    });
+    Globe {
+        center,
+        radius,
+        around: (TAU * radius / size).round().max(1.0),
+    }
+}
+
+/// Solves a 4 by 4 system by elimination, or `None` when it has no single
+/// answer.
+fn solve4(mut m: [[f64; 4]; 4], mut b: [f64; 4]) -> Option<[f64; 4]> {
+    let scale = m
+        .iter()
+        .flatten()
+        .fold(0.0f64, |a, v| a.max(v.abs()))
+        .max(1e-300);
+    for col in 0..4 {
+        let pivot = (col..4).max_by(|&i, &j| m[i][col].abs().total_cmp(&m[j][col].abs()))?;
+        if m[pivot][col].abs() < 1e-12 * scale {
+            return None;
+        }
+        m.swap(col, pivot);
+        b.swap(col, pivot);
+        let (top, rest) = m.split_at_mut(col + 1);
+        let lead = top[col];
+        for (offset, line) in rest.iter_mut().enumerate() {
+            let f = line[col] / lead[col];
+            for (cell, &above) in line.iter_mut().zip(&lead).skip(col) {
+                *cell -= f * above;
+            }
+            b[col + 1 + offset] -= f * b[col];
+        }
+    }
+    let mut x = [0.0; 4];
+    for row in (0..4).rev() {
+        let mut sum = b[row];
+        for k in row + 1..4 {
+            sum -= m[row][k] * x[k];
+        }
+        x[row] = sum / m[row][row];
+    }
+    x.iter().all(|v| v.is_finite()).then_some(x)
+}
+
+/// The convex outline of the painted surface seen from above, from the
+/// corners of the painted faces.
+fn fit_loop(corners: &[Vec3], size: f32) -> Option<Loop> {
+    let mut pts: Vec<Vec2> = corners.iter().map(|p| Vec2::new(p.x, p.y)).collect();
+    pts.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+    pts.dedup_by(|a, b| (*a - *b).length_squared() < 1e-10);
+    if pts.len() < 3 {
+        return None;
+    }
+    // Monotone chain: the lower hull left to right, then the upper back.
+    let turn = |o: Vec2, a: Vec2, b: Vec2| (a - o).perp_dot(b - o);
+    let mut hull: Vec<Vec2> = Vec::with_capacity(pts.len());
+    for pass in [&pts[..], &pts.iter().rev().copied().collect::<Vec<_>>()[..]] {
+        let start = hull.len();
+        for &p in pass {
+            while hull.len() >= start + 2
+                && turn(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.0
+            {
+                hull.pop();
+            }
+            hull.push(p);
+        }
+        hull.pop();
+    }
+    if hull.len() < 3 {
+        return None;
+    }
+    let mut run = Vec::with_capacity(hull.len());
+    let mut length = 0.0;
+    for (i, &a) in hull.iter().enumerate() {
+        run.push(length);
+        length += (hull[(i + 1) % hull.len()] - a).length();
+    }
+    (length > 1e-3).then(|| Loop {
+        corners: hull,
+        run,
+        length,
+        around: (length / size).round().max(1.0),
+    })
 }
 
 /// Fits the wrap axis to the painted surface: a circle through the painted
@@ -1277,7 +1915,8 @@ fn fit_wrap(axis: Vec3, points: &[(Vec3, f32)], size: f32) -> Wrap {
         }
     }
     let det = |m: &[[f64; 3]; 3]| {
-        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
             + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
     };
     let d = det(&m);
@@ -1350,14 +1989,35 @@ pub fn apply(mesh: &Mesh, paint: &Paint, texture: &Texture, scale: Vec3) -> Opti
     );
     let flips = scale.x * scale.y * scale.z < 0.0;
     // Faces with any texture on them are split down to the pattern's grain.
+    // Faces facing straight up or down can be left plain, in the model's
+    // own frame.
+    let up_limit = |deg: f32| (deg > 0.0).then(|| deg.to_radians().cos() - 1e-6);
+    let (top, bottom) = (
+        up_limit(texture.plain_top_deg),
+        up_limit(texture.plain_bottom_deg),
+    );
+    let plain = |n: Vec3| {
+        let n = n.normalize_or_zero();
+        top.is_some_and(|c| n.z >= c) || bottom.is_some_and(|c| -n.z >= c)
+    };
+    let facing = |a: Vec3, b: Vec3, c: Vec3| {
+        let n = (b - a).cross(c - a);
+        if flips { -n } else { n }
+    };
     let mut textured = vec![false; mesh.indices.len() / 3];
     let mut painted_area = 0.0;
     let mut spots = Vec::new();
+    let mut corners = Vec::new();
     paint.pieces(mesh, TEXTURE, |[a, b, c], face, _| {
+        let (a, b, c) = (a * scale, b * scale, c * scale);
+        if plain(facing(a, b, c)) {
+            return;
+        }
         textured[face as usize] = true;
-        let area = ((b - a) * scale).cross((c - a) * scale).length() * 0.5;
+        let area = (b - a).cross(c - a).length() * 0.5;
         painted_area += area;
-        spots.push(((a + b + c) * scale / 3.0, area));
+        spots.push(((a + b + c) / 3.0, area));
+        corners.extend([a, b, c]);
     });
     // Weld corners so neighbouring faces share their split points.
     let mut ids: HashMap<[i64; 3], u32> = HashMap::new();
@@ -1422,14 +2082,14 @@ pub fn apply(mesh: &Mesh, paint: &Paint, texture: &Texture, scale: Vec3) -> Opti
     let mut normals = vec![Vec3::ZERO; points.len()];
     let mut faces_on = Vec::with_capacity(pieces.len());
     for piece in &pieces {
-        let middle = [0, 1, 2].map(|i| (piece.bary[0][i] + piece.bary[1][i] + piece.bary[2][i]) / 3.0);
-        let on = textured[piece.face as usize] && paint.state(piece.face, middle) & TEXTURE != 0;
-        faces_on.push(on);
+        let middle =
+            [0, 1, 2].map(|i| (piece.bary[0][i] + piece.bary[1][i] + piece.bary[2][i]) / 3.0);
         let [a, b, c] = piece.v.map(|i| points[i as usize]);
-        let mut n = (b - a).cross(c - a);
-        if flips {
-            n = -n;
-        }
+        let n = facing(a, b, c);
+        let on = textured[piece.face as usize]
+            && paint.state(piece.face, middle) & TEXTURE != 0
+            && !plain(n);
+        faces_on.push(on);
         for &i in &piece.v {
             painted[i as usize] &= on;
             touched[i as usize] = true;
@@ -1437,11 +2097,7 @@ pub fn apply(mesh: &Mesh, paint: &Paint, texture: &Texture, scale: Vec3) -> Opti
         }
     }
     let mut sampler = Sampler::new(texture);
-    if texture.pattern.uses_mapping()
-        && let Some(axis) = texture.mapping.axis()
-    {
-        sampler.wrap = Some(fit_wrap(axis, &spots, texture.size_mm));
-    }
+    sampler.fit(&spots, &corners);
     let sign = if texture.sunken { -1.0 } else { 1.0 };
     let moved: Vec<Vec3> = points
         .par_iter()
@@ -1454,7 +2110,9 @@ pub fn apply(mesh: &Mesh, paint: &Paint, texture: &Texture, scale: Vec3) -> Opti
                 return *q / scale;
             };
             let h = sampler.at(*q, n);
-            (*q + n * (sign * texture.depth_mm * h)) / scale
+            // Both ways, mid grey stays on the surface.
+            let lift = if texture.both_ways { h - 0.5 } else { sign * h };
+            (*q + n * (texture.depth_mm * lift)) / scale
         })
         .collect();
     let mut out = Mesh {
@@ -1538,38 +2196,51 @@ pub fn swatch(texture: &Texture, px: usize, dark: bool) -> Vec<u8> {
         Pattern::Fuzzy => 5.0,
         Pattern::Leather => 6.0,
         Pattern::Stone | Pattern::Hammered | Pattern::Crackle | Pattern::Voronoi => 4.0,
-        Pattern::WoodGrain | Pattern::Bark | Pattern::Sand | Pattern::Perlin | Pattern::Billow | Pattern::Ridged => 3.0,
+        Pattern::WoodGrain
+        | Pattern::Bark
+        | Pattern::Sand
+        | Pattern::Perlin
+        | Pattern::Billow
+        | Pattern::Ridged => 3.0,
         _ => 2.0,
     };
     let step = span / px as f32;
     let n = px + 2;
     let mut heights = vec![0.0f32; n * n];
-    heights.par_chunks_mut(n).enumerate().for_each(|(row, out)| {
-        let v = (px as f32 - row as f32 + 0.5) * step;
-        for (col, h) in out.iter_mut().enumerate() {
-            let u = (col as f32 - 0.5) * step;
-            let raw = match t.pattern.kind() {
-                Kind::Flat | Kind::Picture => sampler.turned(u, v),
-                // Seen from the front, so wood and bark show their grain.
-                Kind::Solid => sampler.solid(Vec3::new(u, 0.43, v)),
-                Kind::Points => {
-                    // Random corners of even triangles joined by flat facets.
-                    let p = Vec2::new(u, v) * 4.0;
-                    let (a, b) = (p.x - p.y / SQRT_3, p.y * 2.0 / SQRT_3);
-                    let (i, j) = (a.floor(), b.floor());
-                    let (fa, fb) = (a - i, b - j);
-                    let at = |di: f32, dj: f32| unit(hash3((i + di) as i32, (j + dj) as i32, 7));
-                    if fa + fb < 1.0 {
-                        at(0.0, 0.0) + (at(1.0, 0.0) - at(0.0, 0.0)) * fa + (at(0.0, 1.0) - at(0.0, 0.0)) * fb
-                    } else {
-                        at(1.0, 1.0) + (at(0.0, 1.0) - at(1.0, 1.0)) * (1.0 - fa) + (at(1.0, 0.0) - at(1.0, 1.0)) * (1.0 - fb)
+    heights
+        .par_chunks_mut(n)
+        .enumerate()
+        .for_each(|(row, out)| {
+            let v = (px as f32 - row as f32 + 0.5) * step;
+            for (col, h) in out.iter_mut().enumerate() {
+                let u = (col as f32 - 0.5) * step;
+                let raw = match t.pattern.kind() {
+                    Kind::Flat | Kind::Picture => sampler.tile(u * t.size_mm, v * t.size_mm),
+                    // Seen from the front, so wood and bark show their grain.
+                    Kind::Solid => sampler.solid(Vec3::new(u, 0.43, v)),
+                    Kind::Points => {
+                        // Random corners of even triangles joined by flat facets.
+                        let p = Vec2::new(u, v) * 4.0;
+                        let (a, b) = (p.x - p.y / SQRT_3, p.y * 2.0 / SQRT_3);
+                        let (i, j) = (a.floor(), b.floor());
+                        let (fa, fb) = (a - i, b - j);
+                        let at =
+                            |di: f32, dj: f32| unit(hash3((i + di) as i32, (j + dj) as i32, 7));
+                        if fa + fb < 1.0 {
+                            at(0.0, 0.0)
+                                + (at(1.0, 0.0) - at(0.0, 0.0)) * fa
+                                + (at(0.0, 1.0) - at(0.0, 0.0)) * fb
+                        } else {
+                            at(1.0, 1.0)
+                                + (at(0.0, 1.0) - at(1.0, 1.0)) * (1.0 - fa)
+                                + (at(1.0, 0.0) - at(1.0, 1.0)) * (1.0 - fb)
+                        }
                     }
-                }
-            };
-            let raw = if t.invert { 1.0 - raw } else { raw };
-            *h = if t.sunken { 1.0 - raw } else { raw };
-        }
-    });
+                };
+                let raw = if t.invert { 1.0 - raw } else { raw };
+                *h = if t.sunken { 1.0 - raw } else { raw };
+            }
+        });
     // Relief about a fifth of a repeat tall, lit from the upper left.
     let relief = 0.2 / step;
     let light = Vec3::new(-0.5, 0.55, 0.67).normalize();
@@ -1612,7 +2283,8 @@ mod tests {
         let top: Vec<u32> = (0..12u32)
             .filter(|&f| {
                 let t = &mesh.indices[f as usize * 3..f as usize * 3 + 3];
-                t.iter().all(|&i| mesh.vertices[i as usize][2] > size - 0.01)
+                t.iter()
+                    .all(|&i| mesh.vertices[i as usize][2] > size - 0.01)
             })
             .collect();
         paint.fill(&mesh, &top, TEXTURE, TEXTURE);
@@ -1671,7 +2343,10 @@ mod tests {
                 // A whole repeat along u lands on the same height, so a
                 // wrapped pattern meets itself.
                 let again = flat(p, u + 1.0, v);
-                assert!((h - again).abs() < 2e-3, "{p:?} does not repeat in u at ({u}, {v}): {h} vs {again}");
+                assert!(
+                    (h - again).abs() < 2e-3,
+                    "{p:?} does not repeat in u at ({u}, {v}): {h} vs {again}"
+                );
             }
             assert!(hi - lo > 0.6, "{p:?} only spans {lo}..{hi}");
         }
@@ -1703,7 +2378,10 @@ mod tests {
             }
             let mean = sum / count as f32;
             assert!(hi - lo > 0.6, "{p:?} only spans {lo}..{hi}");
-            assert!((0.05..0.97).contains(&mean), "{p:?} sits at {mean} on average");
+            assert!(
+                (0.05..0.97).contains(&mean),
+                "{p:?} sits at {mean} on average"
+            );
         }
     }
 
@@ -1711,7 +2389,8 @@ mod tests {
     fn noise_layers_keep_their_spread() {
         // The constants scaling each layer match the noise they scale.
         let count = 40_000;
-        let (mut s, mut s2, mut a, mut a2, mut r, mut r2) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let (mut s, mut s2, mut a, mut a2, mut r, mut r2) =
+            (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
         for i in 0..count {
             let q = Vec3::new(
                 (i as f32 * 0.6180339).fract() * 40.0,
@@ -1723,7 +2402,9 @@ mod tests {
             s2 += n * n;
             a += n.abs();
             a2 += n * n;
-            let ridge = (1.0 - n.abs() / (2.5 * f64::from(PERLIN_SD))).max(0.0).powi(2);
+            let ridge = (1.0 - n.abs() / (2.5 * f64::from(PERLIN_SD)))
+                .max(0.0)
+                .powi(2);
             r += ridge;
             r2 += ridge * ridge;
         }
@@ -1763,11 +2444,20 @@ mod tests {
                     // Something cut below the top somewhere.
                     assert!(out.vertices.iter().any(|v| v[2] < 19.8), "{pattern:?}");
                 } else {
-                    assert!(max[2] > 20.2 && max[2] <= 20.5 + 1e-4, "{pattern:?} top {}", max[2]);
+                    assert!(
+                        max[2] > 20.2 && max[2] <= 20.5 + 1e-4,
+                        "{pattern:?} top {}",
+                        max[2]
+                    );
                 }
                 // The sides and bottom did not move.
                 for v in &out.vertices {
-                    assert!(v[0] >= -1e-4 && v[0] <= 20.0 + 1e-4 && v[1] >= -1e-4 && v[1] <= 20.0 + 1e-4);
+                    assert!(
+                        v[0] >= -1e-4
+                            && v[0] <= 20.0 + 1e-4
+                            && v[1] >= -1e-4
+                            && v[1] <= 20.0 + 1e-4
+                    );
                 }
             }
         }
@@ -1799,7 +2489,13 @@ mod tests {
     fn support_paint_alone_textures_nothing() {
         let mesh = box_mesh([0.0; 3], [10.0; 3]);
         let mut paint = Paint::new(&mesh);
-        paint.brush(&mesh, Vec3::new(5.0, 5.0, 10.0), 3.0, SUPPORTS, crate::paint::BLOCK);
+        paint.brush(
+            &mesh,
+            Vec3::new(5.0, 5.0, 10.0),
+            3.0,
+            SUPPORTS,
+            crate::paint::BLOCK,
+        );
         assert!(apply(&mesh, &paint, &Texture::default(), Vec3::ONE).is_none());
     }
 
@@ -1814,7 +2510,9 @@ mod tests {
         };
         // Twice the size on the plate: in model units the ribs are half as
         // tall and half as far apart.
-        let out = apply(&mesh, &paint, &texture, Vec3::splat(2.0)).unwrap().mesh;
+        let out = apply(&mesh, &paint, &texture, Vec3::splat(2.0))
+            .unwrap()
+            .mesh;
         let (_, max) = out.bounds().unwrap();
         assert!((max[2] - 10.25).abs() < 0.02, "{}", max[2]);
     }
@@ -1830,7 +2528,9 @@ mod tests {
             size_mm: 2.0,
             ..Texture::default()
         };
-        let out = apply(&mesh, &paint, &texture, Vec3::new(1.0, 1.0, 0.5)).unwrap().mesh;
+        let out = apply(&mesh, &paint, &texture, Vec3::new(1.0, 1.0, 0.5))
+            .unwrap()
+            .mesh;
         let (_, max) = out.bounds().unwrap();
         assert!((max[2] - 11.0).abs() < 0.02, "{}", max[2]);
     }
@@ -1846,7 +2546,12 @@ mod tests {
         };
         let out = apply(&mesh, &paint, &texture, Vec3::ONE).unwrap().mesh;
         assert!(out.health().closed());
-        let tops: Vec<f32> = out.vertices.iter().filter(|v| v[2] > 20.0 + 1e-4).map(|v| v[2]).collect();
+        let tops: Vec<f32> = out
+            .vertices
+            .iter()
+            .filter(|v| v[2] > 20.0 + 1e-4)
+            .map(|v| v[2])
+            .collect();
         assert!(tops.len() > 200);
         let mean = tops.iter().sum::<f32>() / tops.len() as f32;
         assert!((mean - 20.15).abs() < 0.05, "{mean}");
@@ -1856,7 +2561,9 @@ mod tests {
     fn a_wrapped_pattern_goes_round_a_can_a_whole_number_of_times() {
         let mesh = cylinder(10.0, 20.0, 96);
         let mut paint = Paint::new(&mesh);
-        let side: Vec<u32> = (0..mesh.indices.len() as u32 / 3).filter(|f| f % 4 < 2).collect();
+        let side: Vec<u32> = (0..mesh.indices.len() as u32 / 3)
+            .filter(|f| f % 4 < 2)
+            .collect();
         paint.fill(&mesh, &side, TEXTURE, TEXTURE);
         let texture = Texture {
             pattern: Pattern::Ribs,
@@ -1888,11 +2595,18 @@ mod tests {
         let pts: Vec<(Vec3, f32)> = (0..50)
             .map(|i| {
                 let a = i as f32 / 49.0 * PI;
-                (Vec3::new(30.0 + 6.0 * a.cos(), 12.0 + 6.0 * a.sin(), i as f32 * 0.1), 1.0)
+                (
+                    Vec3::new(30.0 + 6.0 * a.cos(), 12.0 + 6.0 * a.sin(), i as f32 * 0.1),
+                    1.0,
+                )
             })
             .collect();
         let wrap = fit_wrap(Vec3::Z, &pts, 1.0);
-        assert!((wrap.center.x - 30.0).abs() < 1e-2 && (wrap.center.y - 12.0).abs() < 1e-2, "{:?}", wrap.center);
+        assert!(
+            (wrap.center.x - 30.0).abs() < 1e-2 && (wrap.center.y - 12.0).abs() < 1e-2,
+            "{:?}",
+            wrap.center
+        );
         assert_eq!(wrap.around, (TAU * 6.0).round());
     }
 
@@ -1957,7 +2671,11 @@ mod tests {
         std::fs::write(dir.join("notes.txt"), "not a picture").unwrap();
         let found = library_files(&dir);
         assert_eq!(found.len(), 2);
-        let names: Vec<String> = found.iter().filter_map(|(_, m)| m.as_ref()).map(|m| m.name.clone()).collect();
+        let names: Vec<String> = found
+            .iter()
+            .filter_map(|(_, m)| m.as_ref())
+            .map(|m| m.name.clone())
+            .collect();
         assert!(names.contains(&"Oak bark".to_string()), "{names:?}");
         assert!(names.contains(&"Linen".to_string()), "{names:?}");
         assert_eq!(load_pictures(&dir), 2);
@@ -2022,15 +2740,37 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for t in [
             a,
-            Texture { angle_deg: 30.0, ..a },
-            Texture { mapping: Mapping::WrapZ, ..a },
+            Texture {
+                angle_deg: 30.0,
+                ..a
+            },
+            Texture {
+                mapping: Mapping::WrapZ,
+                ..a
+            },
             Texture { invert: true, ..a },
             Texture { sunken: true, ..a },
-            Texture { pattern: Pattern::Ribs, ..a },
-            Texture { pattern: Pattern::Custom(7), ..a },
-            Texture { pattern: Pattern::Custom(8), ..a },
-            Texture { pattern: Pattern::Perlin, ..a },
-            Texture { pattern: Pattern::Perlin, octaves: 6, ..a },
+            Texture {
+                pattern: Pattern::Ribs,
+                ..a
+            },
+            Texture {
+                pattern: Pattern::Custom(7),
+                ..a
+            },
+            Texture {
+                pattern: Pattern::Custom(8),
+                ..a
+            },
+            Texture {
+                pattern: Pattern::Perlin,
+                ..a
+            },
+            Texture {
+                pattern: Pattern::Perlin,
+                octaves: 6,
+                ..a
+            },
         ] {
             assert!(seen.insert(t.key()), "{t:?}");
         }
@@ -2038,10 +2778,346 @@ mod tests {
         assert_eq!(a.key(), Texture { octaves: 7, ..a }.key());
     }
 
+    /// A box with every face painted.
+    fn all_painted(lo: [f32; 3], hi: [f32; 3]) -> (Mesh, Paint) {
+        let mesh = box_mesh(lo, hi);
+        let mut paint = Paint::new(&mesh);
+        let faces: Vec<u32> = (0..mesh.indices.len() as u32 / 3).collect();
+        paint.fill(&mesh, &faces, TEXTURE, TEXTURE);
+        (mesh, paint)
+    }
+
+    #[test]
+    fn every_mapping_keeps_the_model_closed_and_the_relief_in_range() {
+        for mapping in Mapping::ALL {
+            for pattern in [Pattern::Squares, Pattern::Ribs, Pattern::Honeycomb] {
+                let (mesh, paint) = all_painted([0.0; 3], [20.0, 14.0, 10.0]);
+                let texture = Texture {
+                    pattern,
+                    mapping,
+                    depth_mm: 0.4,
+                    size_mm: 2.5,
+                    ..Texture::default()
+                };
+                let out = apply(&mesh, &paint, &texture, Vec3::ONE).unwrap().mesh;
+                let health = out.health();
+                assert!(health.closed(), "{mapping:?} {pattern:?}: {health:?}");
+                let (lo, hi) = out.bounds().unwrap();
+                assert!(
+                    lo.iter()
+                        .zip([0.0, 0.0, 0.0])
+                        .all(|(a, b)| *a >= b - 0.4 - 1e-3),
+                    "{mapping:?} {lo:?}"
+                );
+                assert!(
+                    hi.iter()
+                        .zip([20.0, 14.0, 10.0])
+                        .all(|(a, b)| *a <= b + 0.4 + 1e-3),
+                    "{mapping:?} {hi:?}"
+                );
+                // Something stands out on every mapping, on some side.
+                let out_of_box =
+                    (0..3).any(|k| lo[k] < -0.05 || hi[k] > [20.0, 14.0, 10.0][k] + 0.05);
+                assert!(out_of_box, "{mapping:?} {pattern:?} left it flat");
+            }
+        }
+    }
+
+    /// The sampler set up for `texture` on a painted mesh, as `apply` sets it.
+    fn fitted(texture: Texture, mesh: &Mesh) -> Sampler {
+        let mut spots = Vec::new();
+        let mut corners = Vec::new();
+        for t in mesh.indices.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|k| Vec3::from_array(mesh.vertices[t[k] as usize]));
+            spots.push(((a + b + c) / 3.0, (b - a).cross(c - a).length() * 0.5));
+            corners.extend([a, b, c]);
+        }
+        let mut sampler = Sampler::new(texture);
+        sampler.fit(&spots, &corners);
+        sampler
+    }
+
+    #[test]
+    fn wrapped_globe_and_outline_patterns_meet_themselves_at_the_seam() {
+        let can = cylinder(10.0, 20.0, 96);
+        let side = Vec3::X;
+        for (mapping, mesh) in [
+            (Mapping::WrapZ, can.clone()),
+            (Mapping::Sphere, can.clone()),
+            (
+                Mapping::Outline,
+                box_mesh([-15.0, -10.0, 0.0], [15.0, 10.0, 20.0]),
+            ),
+        ] {
+            let sampler = fitted(
+                Texture {
+                    pattern: Pattern::Squares,
+                    mapping,
+                    size_mm: 2.3,
+                    ..Texture::default()
+                },
+                &mesh,
+            );
+            // Either side of the seam behind the model, on its back wall.
+            for z in [3.0, 7.7, 12.1] {
+                let (a, b) = match mapping {
+                    Mapping::Outline => (Vec3::new(-15.0, -0.001, z), Vec3::new(-15.0, 0.001, z)),
+                    _ => (Vec3::new(-10.0, -0.001, z), Vec3::new(-10.0, 0.001, z)),
+                };
+                let n = if mapping == Mapping::Outline {
+                    -side
+                } else {
+                    a.normalize() * Vec3::new(1.0, 1.0, 0.0)
+                };
+                let (ha, hb) = (sampler.at(a, n), sampler.at(b, n));
+                assert!(
+                    (ha - hb).abs() < 0.05,
+                    "{mapping:?} at z {z}: {ha} against {hb}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_outline_keeps_its_repeat_along_the_walls_and_round_the_corners() {
+        let mesh = box_mesh([0.0, 0.0, 0.0], [30.0, 20.0, 10.0]);
+        let corners: Vec<Vec3> = mesh.vertices.iter().map(|v| Vec3::from_array(*v)).collect();
+        let outline = fit_loop(&corners, 4.0).unwrap();
+        assert!((outline.length - 100.0).abs() < 1e-3, "{}", outline.length);
+        assert_eq!(outline.around, 25.0);
+        // Walking along the walls moves along the loop at the same pace,
+        // corners included.
+        let walk = [
+            (Vec2::new(5.0, 0.0), Vec2::new(25.0, 0.0)),
+            (Vec2::new(30.0, 4.0), Vec2::new(30.0, 16.0)),
+            (Vec2::new(29.0, 0.0), Vec2::new(30.0, 1.0)),
+        ];
+        for (a, b) in walk {
+            let (sa, sb) = (outline.at(a), outline.at(b));
+            let along = (sb - sa).rem_euclid(outline.length);
+            let expect = if a.y == 0.0 && b.y == 0.0 {
+                b.x - a.x
+            } else if a.x == b.x {
+                b.y - a.y
+            } else {
+                2.0
+            };
+            assert!((along - expect).abs() < 1e-3, "{a} to {b}: {along}");
+        }
+    }
+
+    #[test]
+    fn a_globe_finds_the_middle_of_a_dome_painted_on_top() {
+        let mut pts = Vec::new();
+        for i in 0..40 {
+            for j in 0..10 {
+                let (lon, lat) = (i as f32 / 40.0 * TAU, 0.2 + j as f32 / 10.0 * 1.2);
+                let d = Vec3::new(lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin());
+                pts.push((Vec3::new(50.0, 40.0, 5.0) + d * 12.0, 1.0));
+            }
+        }
+        let globe = fit_globe(&pts, 2.0);
+        assert!(
+            (globe.center - Vec3::new(50.0, 40.0, 5.0)).length() < 1e-2,
+            "{:?}",
+            globe.center
+        );
+        assert!((globe.radius - 12.0).abs() < 1e-2);
+        assert_eq!(globe.around, (TAU * 12.0 / 2.0).round());
+        // A flat patch has no sphere: it falls back on its middle.
+        let flat: Vec<(Vec3, f32)> = (0..30)
+            .map(|i| (Vec3::new(i as f32, (i * 7 % 5) as f32, 0.0), 1.0))
+            .collect();
+        assert!(fit_globe(&flat, 2.0).center.is_finite());
+    }
+
+    #[test]
+    fn a_cuboid_gives_each_face_one_plane_and_blends_only_the_seams() {
+        let sampler = Sampler::new(Texture {
+            mapping: Mapping::Cube,
+            ..Texture::default()
+        });
+        let w = sampler.cube_weights(Vec3::new(0.9, 0.43, 0.0).normalize());
+        assert!(w.x > 0.999 && w.y < 1e-3 && w.z < 1e-3, "{w}");
+        let w = sampler.cube_weights(Vec3::new(1.0, 1.0, 0.0).normalize());
+        assert!(
+            (w.x - 0.5).abs() < 1e-4 && (w.y - 0.5).abs() < 1e-4 && w.z < 1e-3,
+            "{w}"
+        );
+        // Triplanar blends the same face.
+        let tri = Vec3::new(0.9, 0.43, 0.0)
+            .normalize()
+            .abs()
+            .powf(Sampler::new(Texture::default()).power);
+        assert!(tri.y / (tri.x + tri.y) > 0.03);
+    }
+
+    #[test]
+    fn planar_mappings_press_straight_through() {
+        for (mapping, along) in [
+            (Mapping::FlatZ, Vec3::Z),
+            (Mapping::FlatY, Vec3::Y),
+            (Mapping::FlatX, Vec3::X),
+        ] {
+            let sampler = Sampler::new(Texture {
+                pattern: Pattern::Squares,
+                mapping,
+                size_mm: 3.0,
+                ..Texture::default()
+            });
+            for i in 0..50 {
+                let q = Vec3::new(i as f32 * 0.37, i as f32 * 0.61, i as f32 * 0.29);
+                let n = Vec3::new(0.3, -0.5, 0.8).normalize();
+                assert!(
+                    (sampler.at(q, n) - sampler.at(q + along * 7.3, -n)).abs() < 1e-5,
+                    "{mapping:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stretch_shift_and_soften_change_the_tile() {
+        let base = Texture {
+            pattern: Pattern::Pinstripe,
+            size_mm: 2.0,
+            ..Texture::default()
+        };
+        let tall = Sampler::new(Texture {
+            size_v_mm: 5.0,
+            ..base
+        });
+        for i in 0..40 {
+            let (x, y) = (i as f32 * 0.31, i as f32 * 0.17);
+            assert!((tall.tile(x, y) - tall.tile(x + 2.0, y + 5.0)).abs() < 1e-4);
+        }
+        let plain = Sampler::new(base);
+        let moved = Sampler::new(Texture {
+            offset: [0.25, 0.5],
+            ..base
+        });
+        for i in 0..40 {
+            let (u, v) = (i as f32 * 0.131, i as f32 * 0.071);
+            assert!((moved.rep(u, v) - plain.rep(u + 0.25, v + 0.5)).abs() < 1e-5);
+        }
+        // Softened, the stripes lose their sharp tops and floors.
+        let soft = Sampler::new(Texture {
+            soften: 1.0,
+            ..base
+        });
+        let range = |s: &Sampler| {
+            let hs: Vec<f32> = (0..400).map(|i| s.rep(i as f32 / 400.0, 0.3)).collect();
+            let lo = hs.iter().copied().fold(f32::MAX, f32::min);
+            let hi = hs.iter().copied().fold(f32::MIN, f32::max);
+            hi - lo
+        };
+        assert!(
+            range(&soft) < range(&plain) - 0.05,
+            "{} vs {}",
+            range(&soft),
+            range(&plain)
+        );
+    }
+
+    #[test]
+    fn plain_top_and_bottom_stay_flat() {
+        let (mesh, paint) = all_painted([0.0; 3], [20.0, 20.0, 10.0]);
+        let texture = Texture {
+            pattern: Pattern::Bumps,
+            depth_mm: 0.5,
+            size_mm: 2.0,
+            plain_top_deg: 20.0,
+            plain_bottom_deg: 20.0,
+            ..Texture::default()
+        };
+        let out = apply(&mesh, &paint, &texture, Vec3::ONE).unwrap();
+        assert!(out.mesh.health().closed());
+        let (lo, hi) = out.mesh.bounds().unwrap();
+        assert!(
+            lo[2].abs() < 1e-5 && (hi[2] - 10.0).abs() < 1e-5,
+            "{lo:?} {hi:?}"
+        );
+        // The walls still stand out.
+        assert!(hi[0] > 20.2 && lo[1] < -0.2, "{lo:?} {hi:?}");
+    }
+
+    #[test]
+    fn both_ways_keeps_about_the_same_volume() {
+        let (mesh, paint) = all_painted([0.0; 3], [20.0, 20.0, 20.0]);
+        let volume = |both_ways: bool, sunken: bool| {
+            let texture = Texture {
+                pattern: Pattern::EggCrate,
+                depth_mm: 1.0,
+                size_mm: 2.0,
+                both_ways,
+                sunken,
+                ..Texture::default()
+            };
+            apply(&mesh, &paint, &texture, Vec3::ONE)
+                .unwrap()
+                .mesh
+                .signed_volume_mm3()
+        };
+        let plain = 8000.0;
+        let both = volume(true, false);
+        assert!((both - plain).abs() < plain * 0.01, "{both}");
+        assert!(volume(false, false) > plain + 500.0);
+        assert!(volume(false, true) < plain - 500.0);
+    }
+
+    #[test]
+    fn new_texture_settings_change_the_key_and_old_plates_get_defaults() {
+        let a = Texture::default();
+        for b in [
+            Texture {
+                mapping: Mapping::Cube,
+                ..a
+            },
+            Texture {
+                size_v_mm: 3.0,
+                ..a
+            },
+            Texture {
+                offset: [0.2, 0.0],
+                ..a
+            },
+            Texture { blend: 0.9, ..a },
+            Texture { cap_deg: 30.0, ..a },
+            Texture {
+                both_ways: true,
+                ..a
+            },
+            Texture { soften: 0.4, ..a },
+            Texture {
+                plain_top_deg: 10.0,
+                ..a
+            },
+            Texture {
+                plain_bottom_deg: 10.0,
+                ..a
+            },
+        ] {
+            assert_ne!(a.key(), b.key(), "{b:?}");
+        }
+        let old: Texture =
+            serde_json::from_str(r#"{"pattern":"Knurl","depth_mm":0.4,"size_mm":1.6}"#).unwrap();
+        assert_eq!(old.blend, 0.5);
+        assert_eq!(old.cap_deg, 45.0);
+        assert_eq!(old.size_v(), 1.6);
+        assert!(!old.both_ways && old.plain_bottom_deg == 0.0);
+    }
+
     #[test]
     fn every_swatch_is_drawn_with_light_and_shade() {
         for pattern in Pattern::BUILT_IN {
-            let rgba = swatch(&Texture { pattern, ..Texture::default() }, 48, true);
+            let rgba = swatch(
+                &Texture {
+                    pattern,
+                    ..Texture::default()
+                },
+                48,
+                true,
+            );
             assert_eq!(rgba.len(), 48 * 48 * 4);
             let lum: Vec<u8> = rgba.chunks_exact(4).map(|p| p[1]).collect();
             let lo = *lum.iter().min().unwrap();
@@ -2070,7 +3146,14 @@ mod sheet {
         let (w, h) = (cols * (px + 4), rows * (px + 4));
         let mut sheet = vec![30u8; w * h * 4];
         for (i, pattern) in all.iter().enumerate() {
-            let rgba = swatch(&Texture { pattern: *pattern, ..Texture::default() }, px, true);
+            let rgba = swatch(
+                &Texture {
+                    pattern: *pattern,
+                    ..Texture::default()
+                },
+                px,
+                true,
+            );
             let (ox, oy) = ((i % cols) * (px + 4) + 2, (i / cols) * (px + 4) + 2);
             for y in 0..px {
                 let src = &rgba[y * px * 4..(y + 1) * px * 4];
@@ -2082,6 +3165,10 @@ mod sheet {
         let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), w as u32, h as u32);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
-        encoder.write_header().unwrap().write_image_data(&sheet).unwrap();
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&sheet)
+            .unwrap();
     }
 }

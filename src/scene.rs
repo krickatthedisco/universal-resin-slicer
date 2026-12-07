@@ -3,7 +3,6 @@
 use crate::bvh::Bvh;
 
 mod modeling;
-pub use modeling::{AssemblyShapes, CutKeep};
 use crate::label::{self, Label};
 use crate::mesh::{BooleanOp, Mesh, face_normal, load_mesh};
 use crate::paint::{self, Paint};
@@ -12,6 +11,7 @@ use crate::supports::{self, Support, SupportStyle, TipSize};
 use crate::texture::{self, Texture};
 use anyhow::Result;
 use glam::{EulerRot, Mat3, Mat4, Quat, Vec3};
+pub use modeling::{AssemblyShapes, CutKeep};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -506,9 +506,17 @@ impl Document {
     /// Adds a solid at `at` on the plate. Joined to a host, it becomes
     /// another part of the host's object: one that adds resin, or a
     /// negative that cuts the other parts.
-    pub fn add_solid(&mut self, name: String, mesh: Mesh, at: Vec3, join: Option<(u64, VolumeKind)>) -> u64 {
+    pub fn add_solid(
+        &mut self,
+        name: String,
+        mesh: Mesh,
+        at: Vec3,
+        join: Option<(u64, VolumeKind)>,
+    ) -> u64 {
         let id = self.spawn_object(name, mesh);
-        let assembly = join.and_then(|(host, _)| self.object(host)).map(|host| host.assembly_id());
+        let assembly = join
+            .and_then(|(host, _)| self.object(host))
+            .map(|host| host.assembly_id());
         if let Some(obj) = self.object_mut(id) {
             obj.position = at;
             if let (Some(assembly), Some((_, kind))) = (assembly, join) {
@@ -539,12 +547,18 @@ impl Document {
         }
         let old = Self::matrix(obj);
         if let Some(obj) = self.object_mut(id) {
-            obj.mesh = obj.mesh.transformed(|p| (Vec3::from_array(p) - centre).to_array());
+            obj.mesh = obj
+                .mesh
+                .transformed(|p| (Vec3::from_array(p) - centre).to_array());
             obj.position += old.transform_vector3(centre);
             obj.mesh_rev = next_mesh_rev();
             cache_bounds(obj);
         }
-        for s in self.supports.iter_mut().filter(|s| s.object_id == id && s.local) {
+        for s in self
+            .supports
+            .iter_mut()
+            .filter(|s| s.object_id == id && s.local)
+        {
             s.x -= centre.x;
             s.y -= centre.y;
             s.z_top -= centre.z;
@@ -780,6 +794,44 @@ impl Document {
         Some((Vec3::from_array(min), Vec3::from_array(max)))
     }
 
+    /// Height of the model's lowest point on the plate. Reads the corners
+    /// through the transform without building the turned mesh, so it is
+    /// cheap enough to run on every frame of a drag.
+    pub fn floor_z(obj: &Object) -> Option<f32> {
+        use rayon::prelude::*;
+        let row = Self::matrix(obj).row(2);
+        let height = |p: &[f32; 3]| row.x * p[0] + row.y * p[1] + row.z * p[2] + row.w;
+        let floor = if obj.mesh.vertices.len() > 50_000 {
+            obj.mesh
+                .vertices
+                .par_iter()
+                .map(height)
+                .reduce(|| f32::INFINITY, f32::min)
+        } else {
+            obj.mesh
+                .vertices
+                .iter()
+                .map(height)
+                .fold(f32::INFINITY, f32::min)
+        };
+        floor.is_finite().then_some(floor)
+    }
+
+    /// Makes `change` to model `id`, then sets its lowest point back where
+    /// it was: turning or resizing a model on the plate keeps it on the
+    /// plate, and one raised for supports keeps its height. Its middle
+    /// stays put across the plate.
+    pub fn keep_floor(&mut self, id: u64, change: impl FnOnce(&mut Object)) {
+        let Some(obj) = self.object_mut(id) else {
+            return;
+        };
+        let before = Self::floor_z(obj);
+        change(obj);
+        if let (Some(before), Some(after)) = (before, Self::floor_z(obj)) {
+            obj.position.z += before - after;
+        }
+    }
+
     /// Eight corners of the cached local bounds, after the transform.
     pub fn display_bounds(obj: &Object) -> Option<(Vec3, Vec3)> {
         if obj.mesh.vertices.is_empty() {
@@ -866,7 +918,10 @@ impl Document {
         match edit {
             Undo::Placed(list) => Some(Undo::Placed(
                 list.iter()
-                    .filter_map(|(id, _)| self.object(*id).map(|o| (*id, [o.position, o.rotation_deg, o.scale])))
+                    .filter_map(|(id, _)| {
+                        self.object(*id)
+                            .map(|o| (*id, [o.position, o.rotation_deg, o.scale]))
+                    })
                     .collect(),
             )),
             Undo::Xform { id, .. } => {
@@ -1262,7 +1317,11 @@ impl Document {
         self.push_undo(self.plate_snapshot());
         let tips = self.tips_on_plate(&[id]);
         let old_matrix = Self::matrix(&obj);
-        let base = obj.name.trim_end_matches(" upper").trim_end_matches(" lower").to_string();
+        let base = obj
+            .name
+            .trim_end_matches(" upper")
+            .trim_end_matches(" lower")
+            .to_string();
         let added = self.alloc();
         if let Some(lower) = self.object_mut(id) {
             set_world_mesh(lower, below);
@@ -1535,9 +1594,7 @@ impl Document {
         }
         if with_text {
             // One undo step: the snapshot taken first puts everything back.
-            while self.undo.len() > 1
-                && !matches!(self.undo.last(), Some(Undo::Plate { .. }))
-            {
+            while self.undo.len() > 1 && !matches!(self.undo.last(), Some(Undo::Plate { .. })) {
                 self.undo.pop();
             }
         }
@@ -1638,11 +1695,18 @@ impl Document {
             row_h = row_h.max(h);
         }
         // The rows go in the middle of the plate, as far as they fit.
-        let centre = |lo: f32, hi: f32, size: f32| ((size - (hi - lo)) * 0.5 - lo).max(gap - lo).min(0.0f32.max(size - hi));
+        let centre = |lo: f32, hi: f32, size: f32| {
+            ((size - (hi - lo)) * 0.5 - lo)
+                .max(gap - lo)
+                .min(0.0f32.max(size - hi))
+        };
         let (sx, sy) = if moves.is_empty() {
             (0.0, 0.0)
         } else {
-            (centre(used.0.x, used.1.x, plate_x), centre(used.0.y, used.1.y, plate_y))
+            (
+                centre(used.0.x, used.1.x, plate_x),
+                centre(used.0.y, used.1.y, plate_y),
+            )
         };
         for (id, dx, dy) in moves {
             for obj in &mut self.objects {
@@ -1661,13 +1725,13 @@ impl Document {
         self.objects.iter().any(|obj| {
             obj.kind != VolumeKind::Negative
                 && Self::display_bounds(obj).is_some_and(|(min, max)| {
-                min.x < -0.05
-                    || min.y < -0.05
-                    || max.x > plate.x + 0.05
-                    || max.y > plate.y + 0.05
-                    || max.z > plate.z + 0.05
-                    || min.z < -0.05
-            })
+                    min.x < -0.05
+                        || min.y < -0.05
+                        || max.x > plate.x + 0.05
+                        || max.y > plate.y + 0.05
+                        || max.z > plate.z + 0.05
+                        || min.z < -0.05
+                })
         })
     }
 
@@ -1865,7 +1929,11 @@ impl Document {
         let Some((_, q, face, _)) = bvh.closest_point(p, 0.5) else {
             return 0;
         };
-        let Some(t) = obj.mesh.indices.get(face as usize * 3..face as usize * 3 + 3) else {
+        let Some(t) = obj
+            .mesh
+            .indices
+            .get(face as usize * 3..face as usize * 3 + 3)
+        else {
             return 0;
         };
         let tri = [0, 1, 2].map(|k| Vec3::from_array(obj.mesh.vertices[t[k] as usize]));
@@ -3021,7 +3089,11 @@ impl Document {
                 && best.map(|(bt, ..)| hit.t < bt).unwrap_or(true)
             {
                 // Report the normal facing the camera, like a picked face would.
-                let n = if hit.normal.dot(dir) > 0.0 { -hit.normal } else { hit.normal };
+                let n = if hit.normal.dot(dir) > 0.0 {
+                    -hit.normal
+                } else {
+                    hit.normal
+                };
                 best = Some((hit.t, obj.id, hit.point, n, hit.tri));
             }
         }
@@ -3105,7 +3177,8 @@ impl Document {
             return Err("Text cannot go on other text. Click the model itself.".into());
         }
         let matrix = Self::matrix(host_obj);
-        let (position, rotation_deg, scale) = (host_obj.position, host_obj.rotation_deg, host_obj.scale);
+        let (position, rotation_deg, scale) =
+            (host_obj.position, host_obj.rotation_deg, host_obj.scale);
         let (assembly, support) = (host_obj.assembly_id(), host_obj.support);
         let mut label = template.clone();
         label.host = host;
@@ -3372,8 +3445,9 @@ fn cache_bounds(obj: &mut Object) {
 
 /// The middle of a mesh's box.
 fn box_centre(mesh: &Mesh) -> Vec3 {
-    mesh.bounds()
-        .map_or(Vec3::ZERO, |(lo, hi)| (Vec3::from_array(lo) + Vec3::from_array(hi)) * 0.5)
+    mesh.bounds().map_or(Vec3::ZERO, |(lo, hi)| {
+        (Vec3::from_array(lo) + Vec3::from_array(hi)) * 0.5
+    })
 }
 
 /// Gives `obj` a mesh given in plate coordinates, with no turn or scale.
@@ -3795,11 +3869,21 @@ mod tests {
         assert!(doc.redo());
         assert_eq!(doc.objects.len(), 2);
         // Both pieces stand on the plate, side by side, 5 mm apart.
-        let boxes: Vec<(Vec3, Vec3)> = doc.objects.iter().filter_map(Document::world_bounds).collect();
+        let boxes: Vec<(Vec3, Vec3)> = doc
+            .objects
+            .iter()
+            .filter_map(Document::world_bounds)
+            .collect();
         let heights: Vec<f32> = boxes.iter().map(|(lo, hi)| hi.z - lo.z).collect();
         assert!(boxes.iter().all(|(lo, _)| lo.z.abs() < 1e-4), "{boxes:?}");
-        assert!(heights.iter().any(|z| (*z - 8.0).abs() < 0.2), "{heights:?}");
-        assert!(heights.iter().any(|z| (*z - 12.0).abs() < 0.2), "{heights:?}");
+        assert!(
+            heights.iter().any(|z| (*z - 8.0).abs() < 0.2),
+            "{heights:?}"
+        );
+        assert!(
+            heights.iter().any(|z| (*z - 12.0).abs() < 0.2),
+            "{heights:?}"
+        );
         let ((a_lo, a_hi), (b_lo, b_hi)) = (boxes[0], boxes[1]);
         let gap = (b_lo.x - a_hi.x).max(a_lo.x - b_hi.x);
         assert!((gap - 5.0).abs() < 1e-3, "{gap}");
@@ -3905,7 +3989,10 @@ mod tests {
 
     fn block_with_text(engrave: bool) -> (Document, u64, u64) {
         let mut doc = Document::new();
-        let block = doc.add_mesh("block".into(), box_mesh([10.0, 10.0, 0.0], [50.0, 30.0, 10.0]));
+        let block = doc.add_mesh(
+            "block".into(),
+            box_mesh([10.0, 10.0, 0.0], [50.0, 30.0, 10.0]),
+        );
         let template = Label {
             text: "AMBER".into(),
             depth_mm: 1.0,
@@ -3913,7 +4000,14 @@ mod tests {
         };
         // On top of the block, reading along +X.
         let (text, notes) = doc
-            .add_label(block, Vec3::new(30.0, 20.0, 10.0), Vec3::Z, Vec3::Y, &template, engrave)
+            .add_label(
+                block,
+                Vec3::new(30.0, 20.0, 10.0),
+                Vec3::Z,
+                Vec3::Y,
+                &template,
+                engrave,
+            )
             .unwrap();
         assert_eq!(notes, label::Notes::default());
         (doc, block, text)
@@ -3926,7 +4020,12 @@ mod tests {
         assert_eq!(obj.assembly_id(), doc.object(block).unwrap().assembly_id());
         assert!(obj.mesh.health().closed());
         let (min, max) = Document::world_bounds(obj).unwrap();
-        assert!(min.z < 10.0 && max.z > 10.5, "text from {} to {}", min.z, max.z);
+        assert!(
+            min.z < 10.0 && max.z > 10.5,
+            "text from {} to {}",
+            min.z,
+            max.z
+        );
         assert!((max.x - min.x) > 15.0 && (max.x - min.x) < 40.0);
         // Move and turn the block: the text goes along.
         doc.push_xform_undo(block);
@@ -3963,7 +4062,10 @@ mod tests {
         for engrave in [false, true] {
             let (doc, _, _) = block_with_text(engrave);
             let solids = doc.solids();
-            assert_eq!(solids.iter().filter(|s| s.negative).count(), usize::from(engrave));
+            assert_eq!(
+                solids.iter().filter(|s| s.negative).count(),
+                usize::from(engrave)
+            );
             let sliced = slice(Request {
                 solids: &solids,
                 drains: &[],
@@ -3988,9 +4090,15 @@ mod tests {
         }
         let (full, under, over) = counts[0];
         assert_eq!(full, under, "raised text leaves the block whole");
-        assert!(over > 0 && over < full / 4, "raised letters print above: {over}");
+        assert!(
+            over > 0 && over < full / 4,
+            "raised letters print above: {over}"
+        );
         let (full, under, over) = counts[1];
-        assert!(under < full && under > full / 2, "sunken letters cut the top: {under} of {full}");
+        assert!(
+            under < full && under > full / 2,
+            "sunken letters cut the top: {under} of {full}"
+        );
         assert_eq!(over, 0, "nothing prints above the block");
     }
 
@@ -4038,18 +4146,25 @@ mod tests {
         assert_eq!(obj.label.as_ref().unwrap().text, "AMBER AMBER");
         assert!(obj.name.contains("AMBER AMBER"));
         assert!(doc.undo());
-        assert_eq!(doc.object(text).unwrap().label.as_ref().unwrap().text, "AMBER");
+        assert_eq!(
+            doc.object(text).unwrap().label.as_ref().unwrap().text,
+            "AMBER"
+        );
         // Empty text is refused and the old text stays.
         let mut empty = doc.object(text).unwrap().label.as_deref().cloned().unwrap();
         empty.text = " ".into();
         assert!(doc.edit_label(text, empty, false, true).is_err());
-        assert_eq!(doc.object(text).unwrap().label.as_ref().unwrap().text, "AMBER");
+        assert_eq!(
+            doc.object(text).unwrap().label.as_ref().unwrap().text,
+            "AMBER"
+        );
     }
 
     #[test]
     fn text_slides_over_its_model_and_switches_to_sunken() {
         let (mut doc, _, text) = block_with_text(false);
-        doc.slide_label(text, Vec3::new(20.0, 20.0, 10.0), Vec3::Z, true).unwrap();
+        doc.slide_label(text, Vec3::new(20.0, 20.0, 10.0), Vec3::Z, true)
+            .unwrap();
         let (min, max) = Document::world_bounds(doc.object(text).unwrap()).unwrap();
         assert!(((min.x + max.x) * 0.5 - 20.0).abs() < 1.5);
         let label = doc.object(text).unwrap().label.as_deref().cloned().unwrap();
@@ -4069,10 +4184,16 @@ mod tests {
         // The text was on top, so it now sits on the upper piece and moved
         // with it when it came down beside the lower piece.
         assert_eq!(doc.object(text).unwrap().label_host(), Some(upper));
-        let moved = Document::world_bounds(doc.object(upper).unwrap()).unwrap().1 - top.1;
+        let moved = Document::world_bounds(doc.object(upper).unwrap())
+            .unwrap()
+            .1
+            - top.1;
         let after = Document::world_bounds(doc.object(text).unwrap()).unwrap();
         assert!((moved.z + 4.0).abs() < 1e-3, "{moved}");
-        assert!((after.0 - before.0 - moved).length() < 1e-3 && (after.1 - before.1 - moved).length() < 1e-3);
+        assert!(
+            (after.0 - before.0 - moved).length() < 1e-3
+                && (after.1 - before.1 - moved).length() < 1e-3
+        );
         assert!(doc.undo());
         assert_eq!(doc.object(text).unwrap().label_host(), Some(block));
         assert_eq!(doc.objects.len(), 2);
@@ -4094,7 +4215,10 @@ mod tests {
         use crate::printer::{Machine, PrintSettings};
         use crate::slice::{Request, slice};
         let mut doc = Document::new();
-        let block = doc.add_mesh("block".into(), box_mesh([10.0, 10.0, 0.0], [50.0, 30.0, 10.0]));
+        let block = doc.add_mesh(
+            "block".into(),
+            box_mesh([10.0, 10.0, 0.0], [50.0, 30.0, 10.0]),
+        );
         // A 10 mm square with a 4 mm square hole.
         let template = Label {
             art: Some(crate::art::Art {
@@ -4109,7 +4233,14 @@ mod tests {
             ..Label::default()
         };
         let (art, _) = doc
-            .add_label(block, Vec3::new(30.0, 20.0, 10.0), Vec3::Z, Vec3::Y, &template, true)
+            .add_label(
+                block,
+                Vec3::new(30.0, 20.0, 10.0),
+                Vec3::Z,
+                Vec3::Y,
+                &template,
+                true,
+            )
             .unwrap();
         assert_eq!(doc.object(art).unwrap().kind, VolumeKind::Negative);
         let settings = PrintSettings {
@@ -4131,7 +4262,12 @@ mod tests {
             progress: None,
         })
         .unwrap();
-        let at = |z: f32| out.layers.iter().find(|l| l.z_top_mm >= z).map_or(0, |l| l.nonzero);
+        let at = |z: f32| {
+            out.layers
+                .iter()
+                .find(|l| l.z_top_mm >= z)
+                .map_or(0, |l| l.nonzero)
+        };
         let below = at(8.5);
         let cut = at(9.6);
         // In the top millimetre the frame (100 - 16 = 84 mm²) is cut away.
@@ -4382,7 +4518,13 @@ mod tests {
         doc.begin_paint(id);
         for y in [min.y + 5.0, min.y + 15.0, min.y + 25.0] {
             for x in [min.x, min.x + 7.0] {
-                doc.paint_dab(id, Vec3::new(x, y, min.z), 9.0, paint::SUPPORTS, paint::BLOCK);
+                doc.paint_dab(
+                    id,
+                    Vec3::new(x, y, min.z),
+                    9.0,
+                    paint::SUPPORTS,
+                    paint::BLOCK,
+                );
             }
         }
         doc.end_paint();
@@ -4419,13 +4561,21 @@ mod tests {
             let obj = doc.object(id).unwrap();
             let (_, bvh) = doc.shape(obj);
             let hit = bvh
-                .raycast(Vec3::new(min.x - 5.0, (min.y + max.y) * 0.5, (min.z + max.z) * 0.5), Vec3::X, 20.0)
+                .raycast(
+                    Vec3::new(min.x - 5.0, (min.y + max.y) * 0.5, (min.z + max.z) * 0.5),
+                    Vec3::X,
+                    20.0,
+                )
                 .unwrap();
             hit.tri
         };
         assert!(doc.paint_fill(id, face, 20.0, paint::SUPPORTS, paint::ENFORCE));
         assert!(doc.add_auto_supports());
-        assert!(on_wall(&doc) >= 2, "{} tips on the painted wall", on_wall(&doc));
+        assert!(
+            on_wall(&doc) >= 2,
+            "{} tips on the painted wall",
+            on_wall(&doc)
+        );
         // Clearing the paint is one more undo step.
         assert!(doc.clear_paint(id, paint::SUPPORTS));
         assert!(doc.object(id).unwrap().paint.is_none());
@@ -4440,7 +4590,13 @@ mod tests {
         doc.begin_paint(id);
         // Erasing bare surface, and a dab in the air.
         doc.paint_dab(id, Vec3::new(120.0, 80.0, 3.0), 2.0, paint::SUPPORTS, 0);
-        doc.paint_dab(id, Vec3::new(0.0, 0.0, 90.0), 2.0, paint::SUPPORTS, paint::BLOCK);
+        doc.paint_dab(
+            id,
+            Vec3::new(0.0, 0.0, 90.0),
+            2.0,
+            paint::SUPPORTS,
+            paint::BLOCK,
+        );
         doc.end_paint();
         assert_eq!(doc.undo.len(), before);
         assert!(doc.object(id).unwrap().paint.is_none());
@@ -4459,13 +4615,16 @@ mod tests {
         let place = Document::matrix(obj);
         let mut area = 0.0;
         let mut far = 0.0f32;
-        obj.paint.as_ref().unwrap().pieces(&obj.mesh, paint::TEXTURE, |tri, _, _| {
-            let w = tri.map(|p| place.transform_point3(p));
-            area += (w[1] - w[0]).cross(w[2] - w[0]).length() * 0.5;
-            for p in w {
-                far = far.max((p - centre).length());
-            }
-        });
+        obj.paint
+            .as_ref()
+            .unwrap()
+            .pieces(&obj.mesh, paint::TEXTURE, |tri, _, _| {
+                let w = tri.map(|p| place.transform_point3(p));
+                area += (w[1] - w[0]).cross(w[2] - w[0]).length() * 0.5;
+                for p in w {
+                    far = far.max((p - centre).length());
+                }
+            });
         let disc = std::f32::consts::PI * 16.0;
         assert!((area - disc).abs() < disc * 0.12, "{area} vs {disc}");
         assert!(far < 4.0 * 1.25, "paint reaches {far} mm out");
@@ -4484,9 +4643,13 @@ mod tests {
         let face = {
             let obj = doc.object(id).unwrap();
             let (_, bvh) = doc.shape(obj);
-            bvh.raycast(Vec3::new(max.x + 5.0, (min.y + max.y) * 0.5, 5.0), -Vec3::X, 20.0)
-                .unwrap()
-                .tri
+            bvh.raycast(
+                Vec3::new(max.x + 5.0, (min.y + max.y) * 0.5, 5.0),
+                -Vec3::X,
+                20.0,
+            )
+            .unwrap()
+            .tri
         };
         assert!(doc.paint_fill(id, face, 10.0, paint::TEXTURE, paint::TEXTURE));
         let texture = Texture {
@@ -4501,7 +4664,11 @@ mod tests {
         let printed = doc.printed_mesh(obj);
         assert!(printed.health().closed());
         let (pmin, pmax) = printed.bounds().unwrap();
-        assert!(pmax[0] > max.x + 0.7 && pmax[0] < max.x + 0.85, "{}", pmax[0]);
+        assert!(
+            pmax[0] > max.x + 0.7 && pmax[0] < max.x + 0.85,
+            "{}",
+            pmax[0]
+        );
         assert!((pmin[0] - min.x).abs() < 1e-3);
         // The ribs are in the slice: the layer is wider than the plain block.
         let settings = PrintSettings {
