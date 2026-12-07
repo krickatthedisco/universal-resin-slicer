@@ -36,6 +36,7 @@ pub mod supports;
 pub mod svgx;
 pub mod thumbs;
 pub mod viewport;
+pub mod zcodex;
 
 pub fn start() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();

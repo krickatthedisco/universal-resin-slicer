@@ -50,11 +50,13 @@ pub enum PrintFormat {
     Anet,
     /// UniFormation GKone `.jxs`: PNG layers and the action list the board runs.
     Jxs,
+    /// Zortrax Z-SUITE `.zcodex` (Inkspire).
+    Zcodex,
 }
 
 impl PrintFormat {
     /// Every container Amber writes, in the order the export menu lists them.
-    pub const ALL: [PrintFormat; 20] = [
+    pub const ALL: [PrintFormat; 21] = [
         Self::Photon,
         Self::AnycubicZip,
         Self::Ctb,
@@ -75,6 +77,7 @@ impl PrintFormat {
         Self::Svgx,
         Self::Anet,
         Self::Jxs,
+        Self::Zcodex,
     ];
 
     pub fn label(self) -> &'static str {
@@ -99,6 +102,7 @@ impl PrintFormat {
             Self::Svgx => "FlashForge SVGX",
             Self::Anet => "Anet N4 / N7",
             Self::Jxs => "UniFormation JXS",
+            Self::Zcodex => "Zortrax ZCODEX",
         }
     }
 }
@@ -212,6 +216,7 @@ impl Machine {
             "SVGX" => PrintFormat::Svgx,
             "N4" | "N7" => PrintFormat::Anet,
             "JXS" => PrintFormat::Jxs,
+            "ZCODEX" => PrintFormat::Zcodex,
             _ => PrintFormat::Sl1,
         }
     }
@@ -273,6 +278,7 @@ impl Machine {
                 }
             }
             PrintFormat::Jxs => "jxs",
+            PrintFormat::Zcodex => "zcodex",
         }
     }
 
@@ -305,6 +311,7 @@ impl Machine {
             PrintFormat::Svgx => self.format_name == "SVGX",
             PrintFormat::Anet => matches!(self.format_name, "N4" | "N7"),
             PrintFormat::Jxs => self.format_name == "JXS",
+            PrintFormat::Zcodex => self.format_name == "ZCODEX",
         }
     }
 
