@@ -316,6 +316,37 @@ impl Bvh {
         ))
     }
 
+    /// Every source triangle that comes within `radius` of `p`, unordered.
+    pub fn triangles_near(&self, p: Vec3, radius: f32, out: &mut Vec<u32>) {
+        out.clear();
+        if self.nodes.is_empty() || radius.is_nan() || radius < 0.0 {
+            return;
+        }
+        let r2 = radius * radius;
+        let mut stack = [0u32; 2 * MAX_DEPTH + 8];
+        let mut sp = 1;
+        while sp > 0 {
+            sp -= 1;
+            let node = &self.nodes[stack[sp] as usize];
+            if box_dist2(node.min, node.max, p) > r2 {
+                continue;
+            }
+            if node.count > 0 {
+                let start = node.first as usize;
+                for slot in start..start + node.count as usize {
+                    let [a, b, c] = self.tris[slot];
+                    if (closest_on_triangle(p, a, b, c) - p).length_squared() <= r2 {
+                        out.push(self.ids[slot]);
+                    }
+                }
+            } else if sp + 2 <= stack.len() {
+                stack[sp] = node.first;
+                stack[sp + 1] = node.first + 1;
+                sp += 2;
+            }
+        }
+    }
+
     /// True when no triangle comes within `radius` of the segment `a`–`b`.
     /// This is the test a support branch runs before it is allowed to exist.
     pub fn segment_clear(&self, a: Vec3, b: Vec3, radius: f32) -> bool {
@@ -876,6 +907,25 @@ mod tests {
         assert!(bvh.inside(Vec3::new(5.0, 3.0, -2.0)));
         assert!(!bvh.inside(Vec3::new(11.0, 0.0, 0.0)));
         assert!(!bvh.inside(Vec3::new(0.0, 0.0, 30.0)));
+    }
+
+    #[test]
+    fn triangles_near_matches_brute_force() {
+        let (v, i) = sphere(10.0, 32);
+        let bvh = Bvh::build(&v, &i);
+        let mut near = Vec::new();
+        for (p, r) in [(Vec3::new(10.0, 0.0, 0.0), 2.0), (Vec3::ZERO, 9.5), (Vec3::new(0.0, 0.0, 30.0), 3.0)] {
+            bvh.triangles_near(p, r, &mut near);
+            near.sort_unstable();
+            let mut want = Vec::new();
+            for (f, t) in i.chunks_exact(3).enumerate() {
+                let [a, b, c] = [0, 1, 2].map(|k| Vec3::from_array(v[t[k] as usize]));
+                if (closest_on_triangle(p, a, b, c) - p).length_squared() <= r * r {
+                    want.push(f as u32);
+                }
+            }
+            assert_eq!(near, want, "{p} {r}");
+        }
     }
 
     #[test]

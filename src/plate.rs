@@ -4,15 +4,18 @@
 //! Each mesh is a little-endian `AMSH` blob so a round trip does not
 //! move a vertex.
 
-use crate::mesh::Mesh;
-use crate::printer::PrintSettings;
 use crate::label::Label;
-use crate::scene::{DrainHole, ModelSupport, Object, VolumeKind};
+use crate::mesh::Mesh;
+use crate::paint::Paint;
+use crate::printer::PrintSettings;
+use crate::scene::{DrainHole, ModelSupport, Object, VolumeKind, next_mesh_rev};
 use crate::supports::Support;
+use crate::texture::Texture;
 use anyhow::{Context, Result, anyhow};
 use glam::Vec3;
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
@@ -54,6 +57,11 @@ struct ObjectJson {
     /// Text settings, so the lettering can be edited after a reload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     label: Option<Label>,
+    /// The zip entry holding the support and texture paint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    paint: Option<String>,
+    #[serde(default)]
+    texture: Texture,
 }
 
 pub struct PlateData {
@@ -77,6 +85,15 @@ pub fn write_plate(path: &Path, plate: &PlateData) -> Result<()> {
         let name = format!("meshes/{}.amsh", obj.id);
         zip.start_file(&name, opts)?;
         zip.write_all(&encode_mesh(&obj.mesh))?;
+        let paint = match obj.paint.as_deref() {
+            Some(paint) if paint.fits(&obj.mesh) && !paint.is_empty() => {
+                let entry = format!("paint/{}.bin", obj.id);
+                zip.start_file(&entry, opts)?;
+                zip.write_all(&paint.to_bytes())?;
+                Some(entry)
+            }
+            _ => None,
+        };
         objects.push(ObjectJson {
             id: obj.id,
             name: obj.name.clone(),
@@ -92,6 +109,8 @@ pub fn write_plate(path: &Path, plate: &PlateData) -> Result<()> {
             support: obj.support,
             mesh: name,
             label: obj.label.as_deref().cloned(),
+            paint,
+            texture: obj.texture,
         });
     }
     let json = PlateJson {
@@ -139,6 +158,13 @@ pub fn read_plate(path: &Path) -> Result<PlateData> {
             entry.read_to_end(&mut raw)?;
             decode_mesh(&raw).with_context(|| format!("bad mesh {}", saved.mesh))?
         };
+        // Paint that cannot be read, or no longer fits its mesh, is left
+        // off rather than failing the whole plate.
+        let paint = saved.paint.as_ref().and_then(|entry| {
+            let mut raw = Vec::new();
+            zip.by_name(entry).ok()?.read_to_end(&mut raw).ok()?;
+            Paint::from_bytes(&raw).filter(|paint| paint.fits(&mesh))
+        });
         objects.push(Object {
             id: saved.id,
             name: saved.name,
@@ -157,6 +183,9 @@ pub fn read_plate(path: &Path) -> Result<PlateData> {
             bounds_min: [0.0; 3],
             bounds_max: [0.0; 3],
             label: saved.label.map(Box::new),
+            paint: paint.map(Arc::new),
+            paint_rev: next_mesh_rev(),
+            texture: saved.texture,
         });
     }
     Ok(PlateData {

@@ -7,10 +7,12 @@ use crate::plate::{self, PlateData};
 use crate::printer::{Machine, PrintFormat, PrintSettings};
 use crate::resins::{self, Resin};
 use crate::label::Label;
+use crate::paint;
 use crate::scene::{Document, Selection, VolumeKind};
 use crate::shapes;
 use crate::slice::{self, Slice};
 use crate::supports::{PRESETS, SectionShape, SupportMode, TipSize};
+use crate::texture;
 use crate::viewport::{self, Camera, PlateFrame, PlateView, Renderer, ViewCache};
 use eframe::egui;
 use glam::Vec3;
@@ -34,6 +36,24 @@ enum Tool {
     Measure,
     Text,
     Svg,
+    Paint,
+}
+
+/// What the Paint tool paints.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PaintKind {
+    Supports,
+    Texture,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PaintAction {
+    /// Supports must go here.
+    Enforce,
+    /// No support may touch here.
+    Block,
+    Texture,
+    Erase,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -389,6 +409,24 @@ pub struct AmberApp {
     art_template: Option<Label>,
     /// The next drawing is sunken (engraved) rather than raised.
     art_engrave: bool,
+    paint_kind: PaintKind,
+    paint_action: PaintAction,
+    /// Smart fill instead of the round brush.
+    paint_fill: bool,
+    /// Brush radius on the model.
+    paint_radius: f32,
+    /// Smart fill stops at edges sharper than this.
+    paint_angle: f32,
+    /// The model this stroke paints.
+    paint_stroke: Option<u64>,
+    /// Where the last dab of the stroke landed, to space the dabs.
+    paint_last: Option<Vec3>,
+    /// Faces a fill stroke already painted.
+    paint_filled: HashSet<u32>,
+    /// Where the pointer was at the last dab, to fill a fast stroke's gaps.
+    paint_pointer: Option<egui::Pos2>,
+    /// This texture slider drag already has its undo step.
+    paint_armed: bool,
 }
 
 impl AmberApp {
@@ -583,6 +621,16 @@ impl AmberApp {
             font_filter: String::new(),
             art_template: None,
             art_engrave: false,
+            paint_kind: PaintKind::Supports,
+            paint_action: PaintAction::Enforce,
+            paint_fill: false,
+            paint_radius: 2.0,
+            paint_angle: 20.0,
+            paint_stroke: None,
+            paint_last: None,
+            paint_filled: HashSet::new(),
+            paint_pointer: None,
+            paint_armed: false,
         }
     }
 
@@ -1439,6 +1487,20 @@ impl AmberApp {
         if self.view == View::Prepare && self.tool == Tool::Support {
             self.support_keys(ctx);
         }
+        if self.view == View::Prepare && self.tool == Tool::Paint {
+            let (smaller, bigger) = ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::OpenBracket),
+                    i.key_pressed(egui::Key::CloseBracket),
+                )
+            });
+            if smaller {
+                self.paint_radius = (self.paint_radius / 1.25).max(0.2);
+            }
+            if bigger {
+                self.paint_radius = (self.paint_radius * 1.25).min(20.0);
+            }
+        }
     }
 
     /// 1, 2 and 3 pick the tip size, E the eraser, N the next problem tip.
@@ -1617,6 +1679,12 @@ impl eframe::App for AmberApp {
             self.stroke_saved = false;
             self.support_orbit = false;
             self.text_dragging = false;
+            if self.paint_stroke.take().is_some() {
+                self.doc.end_paint();
+                self.paint_last = None;
+                self.paint_filled.clear();
+                self.paint_pointer = None;
+            }
             if !self.text_typing {
                 self.text_armed = false;
             }
@@ -1631,6 +1699,18 @@ impl eframe::App for AmberApp {
                 self.fit_cuts_to_models();
             }
             self.cuts_fit_gen = self.doc.changed;
+        }
+        let shown = match self.tool {
+            Tool::Paint => match self.paint_kind {
+                PaintKind::Supports => paint::SUPPORTS,
+                PaintKind::Texture => paint::TEXTURE,
+            },
+            Tool::Support => paint::SUPPORTS,
+            _ => 0,
+        };
+        if shown != self.plate_view.paint_shown {
+            self.plate_view.paint_shown = shown;
+            self.view_rev = self.view_rev.wrapping_add(1);
         }
         // While a model is dragged its supports ride along instead of being
         // routed again every frame. They are routed once the drag ends.
@@ -2024,6 +2104,12 @@ impl AmberApp {
                 icon::FILE_SVG,
                 "SVG",
                 "Raise or sink an SVG drawing on a model: a logo, a symbol, a signature. Open a drawing, then click a model.",
+            ),
+            (
+                Tool::Paint,
+                icon::PAINT_BRUSH,
+                "Paint",
+                "Paint where supports must go or must stay off, or where a texture is pressed into the surface. Drag on a model to paint, Shift-drag to erase.",
             ),
         ] {
             let on = self.tool == tool;
@@ -3427,6 +3513,7 @@ impl AmberApp {
             Tool::Measure => self.measure_ui(ui),
             Tool::Text => self.text_ui(ui),
             Tool::Svg => self.svg_ui(ui),
+            Tool::Paint => self.paint_ui(ui),
         }
     }
 
@@ -4125,6 +4212,487 @@ impl AmberApp {
             .unwrap_or_default()
     }
 
+    /// The Paint tool's panel: support paint or texture, the brush, and the
+    /// selected model's texture.
+    fn paint_ui(&mut self, ui: &mut egui::Ui) {
+        use egui_phosphor::regular as icon;
+        ui.heading(format!("{}  Paint", icon::PAINT_BRUSH));
+        ui.horizontal(|ui| {
+            for (kind, label, tip) in [
+                (
+                    PaintKind::Supports,
+                    "Supports",
+                    "Paint where automatic supports must go, or must stay off.",
+                ),
+                (
+                    PaintKind::Texture,
+                    "Texture",
+                    "Paint where a texture is pressed into the surface: knurling, ribs, bumps, a woven or fuzzy finish.",
+                ),
+            ] {
+                if ui
+                    .selectable_label(self.paint_kind == kind, label)
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    self.set_paint_kind(kind);
+                }
+            }
+        });
+        ui.separator();
+        let actions: &[(PaintAction, &str, [u8; 3], &str)] = match self.paint_kind {
+            PaintKind::Supports => &[
+                (
+                    PaintAction::Enforce,
+                    "Needs support",
+                    [56, 133, 245],
+                    "Blue: Amber puts tips here when it generates supports, even where the slope would not ask for them.",
+                ),
+                (
+                    PaintAction::Block,
+                    "No support",
+                    [240, 77, 61],
+                    "Red: no automatic tip touches here. Good for faces that must stay smooth.",
+                ),
+                (PaintAction::Erase, "Erase", [150, 150, 150], "Take support paint off."),
+            ],
+            PaintKind::Texture => &[
+                (
+                    PaintAction::Texture,
+                    "Texture",
+                    [77, 204, 163],
+                    "Green: the texture is pressed in here.",
+                ),
+                (PaintAction::Erase, "Erase", [150, 150, 150], "Take texture paint off."),
+            ],
+        };
+        ui.horizontal_wrapped(|ui| {
+            for &(action, label, [r, g, b], tip) in actions {
+                let on = self.paint_action == action;
+                // Room on the left for a swatch of the paint's colour.
+                let response = ui
+                    .selectable_label(on, format!("      {label}"))
+                    .on_hover_text(tip);
+                let swatch = egui::Rect::from_center_size(
+                    response.rect.left_center() + egui::vec2(12.0, 0.0),
+                    egui::vec2(10.0, 10.0),
+                );
+                ui.painter()
+                    .rect_filled(swatch, 2.0, egui::Color32::from_rgb(r, g, b));
+                if response.clicked() {
+                    self.paint_action = action;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui
+                .selectable_label(!self.paint_fill, format!("{}  Brush", icon::PAINT_BRUSH))
+                .on_hover_text("A round brush. Drag over the model.")
+                .clicked()
+            {
+                self.paint_fill = false;
+            }
+            if ui
+                .selectable_label(self.paint_fill, format!("{}  Smart fill", icon::PAINT_BUCKET))
+                .on_hover_text("Paints the whole face you click, and everything smooth with it, up to the next sharp edge.")
+                .clicked()
+            {
+                self.paint_fill = true;
+            }
+        });
+        if self.paint_fill {
+            ui.add(
+                egui::Slider::new(&mut self.paint_angle, 1.0..=60.0)
+                    .text("stop at edges sharper than")
+                    .suffix("°")
+                    .max_decimals(0),
+            )
+            .on_hover_text("A low number fills one flat face. A high number runs over gentle curves too.");
+        } else {
+            let mut size = self.paint_radius * 2.0;
+            if ui
+                .add(
+                    egui::Slider::new(&mut size, 0.4..=40.0)
+                        .logarithmic(true)
+                        .text("brush size")
+                        .suffix(" mm")
+                        .max_decimals(1),
+                )
+                .on_hover_text("Across the brush, on the model. [ and ] change it too.")
+                .changed()
+            {
+                self.paint_radius = (size * 0.5).clamp(0.2, 20.0);
+            }
+        }
+        ui.label(
+            egui::RichText::new(
+                "Drag on a model to paint. Shift-drag erases. Drag off the model to turn the view.",
+            )
+            .weak(),
+        );
+        ui.separator();
+        let Some(id) = self.doc.edit_target().map(|id| self.doc.owner(id)) else {
+            ui.label("Click a model to paint it.");
+            return;
+        };
+        match self.paint_kind {
+            PaintKind::Supports => self.paint_supports_ui(ui, id),
+            PaintKind::Texture => self.paint_texture_ui(ui, id),
+        }
+    }
+
+    fn paint_supports_ui(&mut self, ui: &mut egui::Ui, id: u64) {
+        use egui_phosphor::regular as icon;
+        let (enforced, blocked) = self
+            .doc
+            .object(id)
+            .map(|obj| {
+                (
+                    obj.painted(paint::ENFORCE).is_some(),
+                    obj.painted(paint::BLOCK).is_some(),
+                )
+            })
+            .unwrap_or((false, false));
+        ui.label(match (enforced, blocked) {
+            (false, false) => "Nothing painted on this model yet.",
+            (true, false) => "Blue areas will get tips.",
+            (false, true) => "Red areas will stay clear of tips.",
+            (true, true) => "Blue areas will get tips, red areas stay clear.",
+        });
+        ui.label(
+            egui::RichText::new(
+                "Tips reach up from below, so blue on a face that looks up does nothing. Tips you place by hand go anywhere.",
+            )
+            .weak(),
+        );
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button(format!("{}  Generate supports", icon::TREE_STRUCTURE))
+                .on_hover_text("Place this model's tips again, following the paint. Tips you placed by hand stay.")
+                .clicked()
+            {
+                self.generate_supports();
+            }
+            if ui
+                .add_enabled(enforced || blocked, egui::Button::new("Clear support paint"))
+                .clicked()
+                && self.doc.clear_paint(id, paint::SUPPORTS)
+            {
+                self.status = "Support paint cleared. Undo puts it back.".into();
+            }
+        });
+    }
+
+    fn paint_texture_ui(&mut self, ui: &mut egui::Ui, id: u64) {
+        let Some(obj) = self.doc.object(id) else {
+            return;
+        };
+        let painted = obj.painted(paint::TEXTURE).is_some();
+        let mut texture = obj.texture;
+        let before = texture;
+        let mut settled = true;
+        egui::ComboBox::from_label("pattern")
+            .selected_text(texture.pattern.label())
+            .show_ui(ui, |ui| {
+                for pattern in texture::Pattern::ALL {
+                    ui.selectable_value(&mut texture.pattern, pattern, pattern.label());
+                }
+            });
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut texture.sunken, false, "Raised")
+                .on_hover_text("The pattern stands out of the surface.");
+            ui.radio_value(&mut texture.sunken, true, "Sunken")
+                .on_hover_text("The pattern cuts into the surface.");
+        });
+        for (value, range, text, tip) in [
+            (
+                &mut texture.depth_mm,
+                0.05..=2.0,
+                "depth",
+                "How far the pattern stands out, or cuts in. 0.3 to 0.6 mm reads well and still feels smooth enough to hold.",
+            ),
+            (
+                &mut texture.size_mm,
+                0.3..=12.0,
+                "repeat",
+                "One repeat of the pattern on the printed part.",
+            ),
+        ] {
+            let response = ui
+                .add(
+                    egui::Slider::new(value, range)
+                        .logarithmic(true)
+                        .text(text)
+                        .suffix(" mm")
+                        .max_decimals(2),
+                )
+                .on_hover_text(tip);
+            if response.dragged() {
+                settled = false;
+            }
+        }
+        if texture != before {
+            if !self.paint_armed {
+                self.doc.remember_paint(id);
+                self.paint_armed = true;
+            }
+            self.doc.set_texture(id, texture);
+            self.invalidate_slice();
+        }
+        if settled && !ui.ctx().input(|i| i.pointer.primary_down()) {
+            self.paint_armed = false;
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button("Texture the whole model")
+                .on_hover_text("Paint every face. Erase where you want it plain.")
+                .clicked()
+                && self.doc.paint_all(id, paint::TEXTURE, paint::TEXTURE)
+            {
+                self.invalidate_slice();
+                self.status = "The whole model is textured. Undo takes it off.".into();
+            }
+            if ui
+                .add_enabled(painted, egui::Button::new("Clear texture"))
+                .clicked()
+                && self.doc.clear_paint(id, paint::TEXTURE)
+            {
+                self.invalidate_slice();
+                self.status = "Texture cleared. Undo puts it back.".into();
+            }
+        });
+        let mut relief = self.plate_view.relief;
+        if ui
+            .checkbox(&mut relief, "Show the texture")
+            .on_hover_text("Off shows only where the paint is, which is quicker on a big model.")
+            .changed()
+        {
+            self.plate_view.relief = relief;
+            self.view_rev = self.view_rev.wrapping_add(1);
+        }
+        let supported = self.doc.supports.iter().any(|s| s.object_id == id);
+        if painted && supported {
+            ui.label(
+                egui::RichText::new(
+                    "Tips land on the plain surface. Leave the underside they hold untextured, most of all with a sunken pattern.",
+                )
+                .weak(),
+            );
+        }
+        if painted {
+            ui.label(
+                egui::RichText::new(
+                    "The texture prints with the model. Cut, split and the booleans press it in for good.",
+                )
+                .weak(),
+            );
+        }
+    }
+
+    fn set_paint_kind(&mut self, kind: PaintKind) {
+        self.paint_kind = kind;
+        self.paint_action = match (kind, self.paint_action) {
+            (_, PaintAction::Erase) => PaintAction::Erase,
+            (PaintKind::Supports, PaintAction::Texture) => PaintAction::Enforce,
+            (PaintKind::Texture, _) => PaintAction::Texture,
+            (PaintKind::Supports, action) => action,
+        };
+        self.view_rev = self.view_rev.wrapping_add(1);
+    }
+
+    /// The paint bits a stroke sets, and what it sets them to.
+    fn paint_bits(&self, erase: bool) -> (u8, u8) {
+        let mask = match self.paint_kind {
+            PaintKind::Supports => paint::SUPPORTS,
+            PaintKind::Texture => paint::TEXTURE,
+        };
+        if erase {
+            return (mask, 0);
+        }
+        let value = match self.paint_action {
+            PaintAction::Enforce => paint::ENFORCE,
+            PaintAction::Block => paint::BLOCK,
+            PaintAction::Texture => paint::TEXTURE,
+            PaintAction::Erase => 0,
+        };
+        (mask, value & mask)
+    }
+
+    /// The model surface under a ray, if paint may go there.
+    fn paint_target(&mut self, origin: Vec3, dir: Vec3) -> Option<(u64, Vec3, u32)> {
+        let (id, point, _, face) =
+            self.doc
+                .raycast_face(origin, dir, &self.hidden_models, self.view_clip())?;
+        if self.doc.object(id).is_some_and(|obj| obj.label.is_some()) {
+            self.status = "Paint goes on models. Text and drawings take the Text and SVG tools.".into();
+            return None;
+        }
+        Some((id, point, face))
+    }
+
+    /// One dab, or one fill, where the stroke is now.
+    fn paint_here(&mut self, id: u64, point: Vec3, face: u32, erase: bool) -> bool {
+        let (mask, value) = self.paint_bits(erase);
+        let changed = if self.paint_fill {
+            if self.paint_filled.contains(&face) {
+                return false;
+            }
+            let patch = self.doc.fill_patch(id, face, self.paint_angle);
+            self.paint_filled.extend(patch.iter().copied());
+            self.doc.paint_faces(id, &patch, mask, value)
+        } else {
+            if let Some(last) = self.paint_last
+                && last.distance(point) < self.paint_radius * 0.3
+            {
+                return false;
+            }
+            self.paint_last = Some(point);
+            self.doc.paint_dab(id, point, self.paint_radius, mask, value)
+        };
+        if changed {
+            self.invalidate_slice();
+        }
+        changed
+    }
+
+    /// Paint tool input: a drag that starts on a model paints it, a drag
+    /// that starts off the models turns the view, a click paints one dab.
+    fn paint_input(&mut self, response: &egui::Response) {
+        let erase = response.ctx.input(|i| i.modifiers.shift) || self.paint_action == PaintAction::Erase;
+        if response.drag_started_by(egui::PointerButton::Primary)
+            && self.paint_stroke.is_none()
+            && !self.support_orbit
+        {
+            let press = response.ctx.input(|i| i.pointer.press_origin());
+            let ray = self.press_ray(response).or_else(|| self.pointer_ray(response));
+            match ray.and_then(|(o, d)| self.paint_target(o, d)) {
+                Some((id, point, face)) => {
+                    self.doc.begin_paint(id);
+                    self.paint_stroke = Some(id);
+                    self.paint_last = None;
+                    self.paint_filled.clear();
+                    self.paint_pointer = press;
+                    if self.doc.selection != Selection::Object(id) {
+                        self.doc.selection = Selection::Object(id);
+                        self.picked.clear();
+                        self.doc.touch_xform();
+                    }
+                    self.paint_here(id, point, face, erase);
+                }
+                None => self.support_orbit = true,
+            }
+        }
+        if response.dragged_by(egui::PointerButton::Primary) {
+            if self.support_orbit {
+                self.orbit(response.drag_delta());
+            } else if let Some(id) = self.paint_stroke
+                && let Some(now) = response.interact_pointer_pos()
+            {
+                // Fill the gap a fast stroke leaves between two frames.
+                let from = self.paint_pointer.unwrap_or(now);
+                let steps = ((now - from).length() / 3.0).ceil().clamp(1.0, 48.0) as usize;
+                for k in 1..=steps {
+                    let at = from + (now - from) * (k as f32 / steps as f32);
+                    let (o, d) = self.screen_ray(response.rect, at);
+                    if let Some((hit, point, face)) = self.paint_target(o, d)
+                        && hit == id
+                    {
+                        self.paint_here(id, point, face, erase);
+                    }
+                }
+                self.paint_pointer = Some(now);
+            }
+        }
+        if response.clicked_by(egui::PointerButton::Primary) {
+            self.part_menu = None;
+            match self.pointer_ray(response).and_then(|(o, d)| self.paint_target(o, d)) {
+                Some((id, point, face)) => {
+                    self.doc.begin_paint(id);
+                    self.paint_last = None;
+                    self.paint_filled.clear();
+                    if self.doc.selection != Selection::Object(id) {
+                        self.doc.selection = Selection::Object(id);
+                        self.picked.clear();
+                        self.doc.touch_xform();
+                    }
+                    self.paint_here(id, point, face, erase);
+                    self.doc.end_paint();
+                }
+                None => {
+                    self.doc.selection = Selection::None;
+                    self.picked.clear();
+                    self.doc.touch_xform();
+                }
+            }
+        }
+    }
+
+    /// The camera ray through a point on the screen.
+    fn screen_ray(&self, rect: egui::Rect, at: egui::Pos2) -> (Vec3, Vec3) {
+        let rel_x = (at.x - rect.left()) / rect.width().max(1.0);
+        let rel_y = (at.y - rect.top()) / rect.height().max(1.0);
+        let aspect = (rect.width() / rect.height().max(1.0)).clamp(0.2, 5.0);
+        self.camera.ray(rel_x, rel_y, aspect)
+    }
+
+    /// Where a plate point lands on the screen.
+    fn to_screen(&self, rect: egui::Rect, p: Vec3) -> Option<egui::Pos2> {
+        let aspect = (rect.width() / rect.height().max(1.0)).clamp(0.2, 5.0);
+        let clip = self.camera.view_proj(aspect) * p.extend(1.0);
+        if clip.w <= 1e-6 {
+            return None;
+        }
+        let ndc = clip.truncate() / clip.w;
+        Some(egui::pos2(
+            rect.left() + (ndc.x * 0.5 + 0.5) * rect.width(),
+            rect.top() + (0.5 - ndc.y * 0.5) * rect.height(),
+        ))
+    }
+
+    /// The brush outline under the pointer, on the model.
+    fn paint_cursor(&self, ui: &egui::Ui, response: &egui::Response) {
+        let Some(at) = response.hover_pos() else {
+            return;
+        };
+        let (o, d) = self.screen_ray(response.rect, at);
+        let Some((_, point, normal)) = self.visible_hit(o, d) else {
+            return;
+        };
+        let erase = ui.input(|i| i.modifiers.shift) || self.paint_action == PaintAction::Erase;
+        let color = if erase {
+            egui::Color32::from_gray(220)
+        } else {
+            match self.paint_action {
+                PaintAction::Enforce => egui::Color32::from_rgb(90, 160, 255),
+                PaintAction::Block => egui::Color32::from_rgb(255, 110, 90),
+                _ => egui::Color32::from_rgb(110, 225, 180),
+            }
+        };
+        let painter = ui.painter_at(response.rect);
+        let Some(centre) = self.to_screen(response.rect, point) else {
+            return;
+        };
+        if self.paint_fill {
+            painter.circle_stroke(centre, 6.0, egui::Stroke::new(2.0, color));
+            painter.circle_filled(centre, 2.0, color);
+            return;
+        }
+        // The rim of the brush, in the plane of the surface.
+        let n = normal.normalize_or(Vec3::Z);
+        let u = n.any_orthonormal_vector();
+        let v = n.cross(u);
+        let mut rim = Vec::with_capacity(49);
+        for k in 0..=48 {
+            let a = k as f32 / 48.0 * std::f32::consts::TAU;
+            let p = point + (u * a.cos() + v * a.sin()) * self.paint_radius + n * 0.02;
+            if let Some(s) = self.to_screen(response.rect, p) {
+                rim.push(s);
+            }
+        }
+        painter.add(egui::Shape::line(rim, egui::Stroke::new(1.6, color)));
+        painter.circle_filled(centre, 1.6, color);
+    }
+
     /// Generate supports for the selected model with its own settings.
     fn generate_supports(&mut self) {
         let Some(id) = self.doc.edit_target() else {
@@ -4142,6 +4710,15 @@ impl AmberApp {
                 )
             } else if gaps > 0 {
                 format!("Placed {} tips. {gaps} spots still want one.", stats.tips)
+            } else if self
+                .doc
+                .object(id)
+                .is_some_and(|obj| obj.painted(paint::BLOCK).is_some())
+            {
+                format!(
+                    "Placed {} tips. Red paint keeps them off part of the model.",
+                    stats.tips
+                )
             } else {
                 format!("Placed {} tips. Every overhang has one.", stats.tips)
             };
@@ -5235,6 +5812,9 @@ impl AmberApp {
         if response.dragged_by(egui::PointerButton::Primary) && matches!(self.tool, Tool::Text | Tool::Svg) {
             self.drag_label(&response);
         }
+        if self.tool == Tool::Paint {
+            self.paint_input(&response);
+        }
         if response.clicked_by(egui::PointerButton::Secondary) {
             let tip = if self.tool == Tool::Support {
                 self.pointer_ray(&response)
@@ -5320,6 +5900,9 @@ impl AmberApp {
             })),
         };
         ui.painter().add(callback);
+        if self.tool == Tool::Paint && !self.support_orbit {
+            self.paint_cursor(ui, &response);
+        }
         if self.doc.objects.is_empty() {
             ui.painter().text(
                 rect.center(),

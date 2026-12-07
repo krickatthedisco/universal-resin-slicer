@@ -26,6 +26,8 @@ use std::collections::HashMap;
 /// Why a spot needs support, most important first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Reason {
+    /// Painted by hand to need support. Placed first.
+    Painted,
     Island,
     Ridge,
     Rim,
@@ -35,6 +37,7 @@ pub enum Reason {
 impl Reason {
     pub fn label(self) -> &'static str {
         match self {
+            Reason::Painted => "painted area",
             Reason::Island => "island",
             Reason::Ridge => "ridge",
             Reason::Rim => "overhang edge",
