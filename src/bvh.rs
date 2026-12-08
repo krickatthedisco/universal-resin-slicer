@@ -899,10 +899,11 @@ mod tests {
                 let a = Vec3::from_array(v[tri[0] as usize]);
                 let b = Vec3::from_array(v[tri[1] as usize]);
                 let c = Vec3::from_array(v[tri[2] as usize]);
-                if let Some(t) = ray_triangle(o, d, a, b, c) {
-                    if t > 1e-6 && t < brute {
-                        brute = t;
-                    }
+                if let Some(t) = ray_triangle(o, d, a, b, c)
+                    && t > 1e-6
+                    && t < brute
+                {
+                    brute = t;
                 }
             }
             let got = bvh.raycast(o, d, f32::MAX).map(|h| h.t).unwrap_or(f32::MAX);

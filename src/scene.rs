@@ -4685,7 +4685,7 @@ mod tests {
             let out = slice(Request {
                 solids: &solids,
                 drains: &[],
-                machine: machine.clone(),
+                machine,
                 settings: &settings,
                 cancel: None,
                 progress: None,

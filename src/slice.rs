@@ -4008,7 +4008,7 @@ mod tests {
         shut.fill_voids = true;
         let slice_of = |settings: &PrintSettings| {
             slice(Request {
-                solids: &[hollowed.clone()],
+                solids: std::slice::from_ref(&hollowed),
                 drains: &[],
                 machine: machine_no_flip(),
                 settings,
@@ -4294,7 +4294,7 @@ mod tests {
         rested.rest_after_lift_s = 0.5;
         let run = |settings: &PrintSettings| {
             slice(Request {
-                solids: &[solid.clone()],
+                solids: std::slice::from_ref(&solid),
                 drains: &[],
                 machine: machine_no_flip(),
                 settings,
@@ -4355,7 +4355,7 @@ mod tests {
         for p in pixels.iter_mut() {
             seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
             *p = match (seed >> 16) % 7 {
-                0 | 1 | 2 => 0,
+                0..=2 => 0,
                 3 => 255,
                 4 | 5 => 255,
                 _ => (seed >> 8) as u8,
@@ -4523,7 +4523,7 @@ mod tests {
     #[test]
     fn a_zoomed_out_preview_keeps_a_single_white_pixel() {
         let mut src = vec![0u8; 8 * 8];
-        src[1 * 8 + 1] = 255;
+        src[8 + 1] = 255;
         let mut out = Vec::new();
         preview_window(&src, 8, 8, 2, 2, [4.0, 4.0], 0.25, &[], &mut out);
         assert_eq!(
@@ -4537,7 +4537,7 @@ mod tests {
     #[test]
     fn a_one_to_one_preview_does_not_bleed_into_the_next_pixel() {
         let mut src = vec![0u8; 8 * 8];
-        src[1 * 8 + 1] = 255;
+        src[8 + 1] = 255;
         let mut out = Vec::new();
         preview_window(&src, 8, 8, 8, 8, [4.0, 4.0], 1.0, &[], &mut out);
         let at = |x: u32, y: u32| out[((y * 8 + x) * 4) as usize];
