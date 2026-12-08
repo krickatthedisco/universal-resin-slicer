@@ -27,6 +27,7 @@ pub mod label;
 pub mod lgs;
 pub mod mesh;
 pub mod nanodlp;
+pub mod open;
 pub mod osf;
 pub mod own;
 pub mod paint;
@@ -62,6 +63,8 @@ pub fn start() -> anyhow::Result<()> {
         Some("slice") => return cli::run(&args[1..]),
         Some("printers") => return cli::list_printers(&args[1..]),
         Some("resins") => return cli::list_resins(&args[1..]),
+        Some("info") => return cli::info(&args[1..]),
+        Some("convert") => return cli::convert(&args[1..]),
         Some("check") => return cli::check(&args[1..]),
         Some("repair") => return cli::repair(&args[1..]),
         Some("texture") => return cli::texture(&args[1..]),

@@ -25,11 +25,11 @@ use sha2::{Digest, Sha256};
 use std::io::{self, BufWriter, Cursor, Seek, SeekFrom, Write};
 use std::path::Path;
 
-const MAGIC_CBDDLP: u32 = 0x12FD_0019;
-const MAGIC_CTB: u32 = 0x12FD_0086;
-const MAGIC_CTB_V4: u32 = 0x12FD_0106;
-const MAGIC_GKTWO: u32 = 0xFF22_0810;
-const MAGIC_ENCRYPTED: u32 = 0x12FD_0107;
+pub(crate) const MAGIC_CBDDLP: u32 = 0x12FD_0019;
+pub(crate) const MAGIC_CTB: u32 = 0x12FD_0086;
+pub(crate) const MAGIC_CTB_V4: u32 = 0x12FD_0106;
+pub(crate) const MAGIC_GKTWO: u32 = 0xFF22_0810;
+pub(crate) const MAGIC_ENCRYPTED: u32 = 0x12FD_0107;
 
 /// Layer data past 4 GiB is addressed as page and offset.
 const PAGE: u64 = 1 << 32;
@@ -42,11 +42,11 @@ const PARAMS_V4: usize = 464;
 const LAYER_DEF: usize = 36;
 const LAYER_DEF_EX: usize = 84;
 
-const ENC_HEADER: usize = 48;
-const ENC_SETTINGS: usize = 288;
+pub(crate) const ENC_HEADER: usize = 48;
+pub(crate) const ENC_SETTINGS: usize = 288;
 const ENC_PREVIEW: usize = 16;
 const ENC_POINTER: usize = 16;
-const ENC_LAYER: usize = 88;
+pub(crate) const ENC_LAYER: usize = 88;
 const ENC_LAYER_KEY: u32 = 0xEFBE_ADDE;
 const ENC_CHECKSUM: u64 = 0xCAFE_BABE;
 
@@ -224,7 +224,7 @@ impl<'a> Job<'a> {
         // Exposure ramps and dynamic lift only reach the printer when it
         // reads each layer's own values; otherwise it uses the bottom/normal
         // pair.
-        let per_layer = version >= 3 && (s.transition_layers > 0 || slice.moves_vary(&s, support));
+        let per_layer = version >= 3 && slice.layers_vary(&s, support);
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| (d.as_secs() / 60) as u32)
@@ -991,7 +991,7 @@ fn push_rle7(out: &mut Vec<u8>, v: u8, mut n: usize) {
 
 /// XOR a layer with the keystream seeded by the file key and layer index.
 /// Applying it twice restores the data. A zero key leaves it plain.
-fn xor_layer(seed: u32, index: u32, data: &mut [u8]) {
+pub(crate) fn xor_layer(seed: u32, index: u32, data: &mut [u8]) {
     if seed == 0 {
         return;
     }
@@ -1029,6 +1029,22 @@ fn cbc_encrypt(data: &mut [u8]) {
     }
 }
 
+/// AES-256-CBC decryption of whole blocks, the inverse of [`cbc_encrypt`].
+pub(crate) fn cbc_decrypt(data: &mut [u8]) {
+    use aes::cipher::BlockCipherDecrypt;
+    let cipher = Aes256::new(&Array::from(KEY));
+    let mut prev = IV;
+    for chunk in data.chunks_exact_mut(16) {
+        let saved: [u8; 16] = chunk.try_into().expect("16 bytes");
+        let mut block = Array::from(saved);
+        cipher.decrypt_block(&mut block);
+        for (b, (d, p)) in chunk.iter_mut().zip(block.iter().zip(prev)) {
+            *b = d ^ p;
+        }
+        prev = saved;
+    }
+}
+
 /// The encrypted file ends with the SHA-256 of its checksum, encrypted.
 fn signature(checksum: u64) -> Vec<u8> {
     let mut hash = Sha256::digest(checksum.to_le_bytes()).to_vec();
@@ -1041,27 +1057,11 @@ pub(crate) mod tests {
     use super::*;
     use crate::printer::PrintSettings;
     use crate::slice::{Layer, decode_rle};
-    use aes::cipher::BlockCipherDecrypt;
-
     fn rd32(b: &[u8], at: usize) -> u32 {
         u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
     }
     fn rdf(b: &[u8], at: usize) -> f32 {
         f32::from_le_bytes(b[at..at + 4].try_into().unwrap())
-    }
-
-    fn cbc_decrypt(data: &mut [u8]) {
-        let cipher = Aes256::new(&Array::from(KEY));
-        let mut prev = IV;
-        for chunk in data.chunks_exact_mut(16) {
-            let saved: [u8; 16] = chunk.try_into().unwrap();
-            let mut block = Array::from(saved);
-            cipher.decrypt_block(&mut block);
-            for i in 0..16 {
-                chunk[i] = block[i] ^ prev[i];
-            }
-            prev = saved;
-        }
     }
 
     pub(crate) fn decode_rle7(data: &[u8], n: usize) -> Vec<u8> {

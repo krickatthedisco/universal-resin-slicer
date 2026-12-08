@@ -584,6 +584,40 @@ impl Move {
         }
     }
 
+    /// The trip a file describes as two lift stages and two retract stages
+    /// of (height, mm/s), in the order the printer takes them: the inverse
+    /// of [`Move::lift_stages`] and [`Move::retract_stages`]. A file that
+    /// keeps one stage has zero second heights. The lift's height is the
+    /// two lift stages together; the way down covers the same height, its
+    /// second stage being the slow approach.
+    pub fn from_stages(lift: [(f32, f32); 2], retract: [(f32, f32); 2]) -> Self {
+        let speed = |v: f32, or: f32| if v > 0.0 { v } else { or };
+        let [(l1, u1), (l2, u2)] = lift.map(|(mm, v)| (mm.max(0.0), v));
+        let [(r1, d1), (r2, d2)] = retract.map(|(mm, v)| (mm.max(0.0), v));
+        let up = speed(u1, speed(u2, 1.0));
+        let down = speed(d1, speed(d2, up));
+        let lift_mm = l1 + l2;
+        let mut m = Self::one_stage(lift_mm, up, down);
+        if l1 > 0.0 && l2 > 0.0 && speed(u2, up) != up {
+            m.peel_mm = l1;
+            m.peel_speed = up;
+            m.lift_speed = speed(u2, up);
+        } else if l1 <= 0.0 {
+            m.lift_speed = speed(u2, up);
+        }
+        let slow = r2.min(lift_mm);
+        if slow > 0.0 && speed(d2, down) != down {
+            if r1 > 0.0 || slow < lift_mm {
+                m.approach_mm = slow;
+                m.approach_speed = speed(d2, down);
+            } else {
+                // All of the way down at the second speed.
+                m.retract_speed = speed(d2, down);
+            }
+        }
+        m.canonical()
+    }
+
     /// Seconds up and back down.
     pub fn seconds(&self) -> f32 {
         let leg = |(mm, speed): (f32, f32)| {
@@ -818,6 +852,25 @@ impl PrintSettings {
     /// A layer's bottom or normal trip, before dynamic lift.
     pub fn layer_move(&self, index: u32) -> Move {
         self.stored_move(index).canonical()
+    }
+
+    /// Take the bottom layers' and the normal layers' trips from a file.
+    pub fn set_moves(&mut self, bottom: Move, normal: Move) {
+        let (b, n) = (bottom.canonical(), normal.canonical());
+        self.bottom_lift_mm = b.lift_mm;
+        self.bottom_lift_speed = b.lift_speed;
+        self.bottom_peel_mm = b.peel_mm;
+        self.bottom_peel_speed = b.peel_speed;
+        self.bottom_retract_speed = b.retract_speed;
+        self.bottom_approach_mm = b.approach_mm;
+        self.bottom_approach_speed = b.approach_speed;
+        self.lift_mm = n.lift_mm;
+        self.lift_speed = n.lift_speed;
+        self.peel_mm = n.peel_mm;
+        self.peel_speed = n.peel_speed;
+        self.retract_speed = n.retract_speed;
+        self.approach_mm = n.approach_mm;
+        self.approach_speed = n.approach_speed;
     }
 
     fn stored_move(&self, index: u32) -> Move {

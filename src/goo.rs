@@ -17,7 +17,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
 const VERSION: &[u8; 4] = b"V3.0";
-const MAGIC: [u8; 8] = [0x07, 0x00, 0x00, 0x00, 0x44, 0x4C, 0x50, 0x00];
+pub(crate) const MAGIC: [u8; 8] = [0x07, 0x00, 0x00, 0x00, 0x44, 0x4C, 0x50, 0x00];
 const DELIMITER: [u8; 2] = [0x0D, 0x0A];
 const LAYER_MAGIC: u8 = 0x55;
 const SMALL: u32 = 116;
@@ -129,7 +129,7 @@ fn encode_into<W: Write>(
     let [lift, up, lift2, up2, down_mm, down, retract2, down2] = stages(normal);
     // Each layer's own values are read in advanced mode, which exposure
     // ramps and dynamic lift need.
-    let advanced = s.transition_layers > 0 || slice.moves_vary(&s, LiftSupport::ALL);
+    let advanced = slice.layers_vary(&s, LiftSupport::ALL);
     // Pauses are absolute waits (wait-time mode). The light-off field gets
     // the equivalent "including motion" figure for readers that use it.
     let before_cure = s.light_off_s + s.rest_before_s;
@@ -498,6 +498,7 @@ mod tests {
             ..PrintSettings::default()
         };
         slice.apply_moves(&s);
+        slice.apply_exposures(&s);
         let b = encode_goo(&slice, machine, &s).unwrap();
         let p = 194 + 116 * 116 * 2 + 2 + 290 * 290 * 2 + 2;
         let header: Vec<f32> = (0..16).map(|k| bef(&b, p + 67 + 4 * k)).collect();

@@ -6,6 +6,10 @@
 //! `amber printers [words]` and `amber resins [words] [--printer id]` list
 //! what the names can be.
 //!
+//! `amber info print.ctb` describes a print file from any slicer;
+//! `amber convert print.ctb -o print.goo --exposure 2.2` saves it again in
+//! another container, for another printer or with other times.
+//!
 //! `amber check model.stl` reports what would stop a model printing right;
 //! `amber repair model.stl -o fixed.stl` mends it.
 //!
@@ -20,7 +24,7 @@ pub mod network;
 use crate::catalog;
 use crate::formats::{self, format_from_extension};
 use crate::plate;
-use crate::printer::{Machine, PrintFormat, PrintSettings};
+use crate::printer::{Machine, Move, PrintFormat, PrintSettings};
 use crate::resins;
 use crate::scene::{Document, Selection};
 use crate::slice::{Request, slice};
@@ -47,6 +51,8 @@ amber slice <model.stl|obj|3mf|plate.amber>... [options]
   --exposure S             normal exposure
   --bottom-exposure S      bottom exposure
   --bottom-layers N        how many bottom layers
+  --transition N           layers that step from the bottom time to the
+                           normal one
   --lift MM                lift distance
   --lift-speed MM/S        lift speed (the fast part, with two stages)
   --retract-speed MM/S     retract speed (the fast part, with two stages)
@@ -132,9 +138,36 @@ amber texture <words>... [options]         draw a texture from a description,
   --seed N                 the same seed draws the same picture again
   --size PX                picture side for --ai (default 512)";
 
+const PRINT_FILE_HELP: &str = "\
+amber info <print file>... [--layers]      describe print files that Amber or
+                                           other slicers wrote: the printer,
+                                           screen, layers, times, lifts, resin
+  --layers                 also list each layer's height, time, lift and area
+
+amber convert <print file> [options]       save a print file again: in another
+                                           container, for another printer, or
+                                           with other times and lifts
+  -o, --output FILE        where to write; the suffix picks the container
+                           (default: the file's own name and container, with
+                           -amber added; with --printer, the container that
+                           printer reads)
+  --printer ID             save for this printer; layers drawn for another
+                           screen are redrawn at the same size (default: the
+                           printer the file names, or one with its screen)
+  --format NAME            the container, as for `amber slice`
+  --resin NAME             the times the printer's table gives this resin
+  --exposure S, --bottom-exposure S, --bottom-layers N, --transition N,
+  --light-off S, --lift MM, --lift-speed MM/S, --retract-speed MM/S,
+  --two-stage, --peel MM, --peel-speed MM/S, --approach MM,
+  --approach-speed MM/S, --dynamic-lift, --small-lift MM,
+  --small-lift-speed MM/S, --send PRINTER, --print
+                           as for `amber slice`. Layers the file gives times
+                           or lifts of their own keep them unless times or
+                           lifts are changed here";
+
 pub fn help() -> String {
     format!(
-        "{HELP}\n\n{REPAIR_HELP}\n\n{TEXTURE_HELP}\n\n{}",
+        "{HELP}\n\n{PRINT_FILE_HELP}\n\n{REPAIR_HELP}\n\n{TEXTURE_HELP}\n\n{}",
         network::HELP
     )
 }
@@ -151,6 +184,7 @@ struct Options {
     exposure: Option<f32>,
     bottom_exposure: Option<f32>,
     bottom_layers: Option<u32>,
+    transition: Option<u32>,
     lift: Option<f32>,
     lift_speed: Option<f32>,
     retract_speed: Option<f32>,
@@ -241,6 +275,7 @@ impl Options {
                 "--exposure" => o.exposure = Some(number(arg, value()?)?),
                 "--bottom-exposure" => o.bottom_exposure = Some(number(arg, value()?)?),
                 "--bottom-layers" => o.bottom_layers = Some(number(arg, value()?)?),
+                "--transition" => o.transition = Some(number(arg, value()?)?),
                 "--lift" => o.lift = Some(number(arg, value()?)?),
                 "--lift-speed" => o.lift_speed = Some(number(arg, value()?)?),
                 "--retract-speed" => o.retract_speed = Some(number(arg, value()?)?),
@@ -381,19 +416,7 @@ pub fn run(args: &[String]) -> Result<()> {
         }
     }
     if let Some(name) = &opts.resin {
-        let resin = resins::find_name(name)
-            .or_else(|| {
-                let lower = name.to_ascii_lowercase();
-                let mut hits = resins::all_resins()
-                    .filter(|r| resins::label(r).to_ascii_lowercase().contains(&lower));
-                let first = hits.next();
-                first.filter(|_| hits.next().is_none())
-            })
-            .with_context(|| {
-                format!(
-                    "no single resin matches {name}. `amber resins {name}` lists the candidates."
-                )
-            })?;
+        let resin = find_resin(name)?;
         note = Some(match settings.follow_resin(resin, machine.id) {
             Some(row) => format!(
                 "{} on {}: {:.2} s, bottom {:.0} s × {} layers, {:.3} mm layers ({})",
@@ -416,65 +439,7 @@ pub fn run(args: &[String]) -> Result<()> {
             settings.layer_mm = layer;
         }
     }
-    let set = |value: Option<f32>, field: &mut f32| {
-        if let Some(v) = value {
-            *field = v;
-        }
-    };
-    set(opts.exposure, &mut settings.exposure_s);
-    set(opts.bottom_exposure, &mut settings.bottom_exposure_s);
-    set(opts.lift, &mut settings.lift_mm);
-    set(opts.lift, &mut settings.bottom_lift_mm);
-    set(opts.lift_speed, &mut settings.lift_speed);
-    set(opts.lift_speed, &mut settings.bottom_lift_speed);
-    set(opts.retract_speed, &mut settings.retract_speed);
-    set(opts.retract_speed, &mut settings.bottom_retract_speed);
-    let staged = [
-        opts.peel,
-        opts.peel_speed,
-        opts.approach,
-        opts.approach_speed,
-    ];
-    if opts.two_stage || staged.iter().any(Option::is_some) {
-        settings.set_two_stage(true);
-    }
-    for (value, normal, bottom) in [
-        (
-            opts.peel,
-            &mut settings.peel_mm,
-            &mut settings.bottom_peel_mm,
-        ),
-        (
-            opts.peel_speed,
-            &mut settings.peel_speed,
-            &mut settings.bottom_peel_speed,
-        ),
-        (
-            opts.approach,
-            &mut settings.approach_mm,
-            &mut settings.bottom_approach_mm,
-        ),
-        (
-            opts.approach_speed,
-            &mut settings.approach_speed,
-            &mut settings.bottom_approach_speed,
-        ),
-    ] {
-        set(value, normal);
-        set(value, bottom);
-    }
-    if opts.dynamic_lift || opts.small_lift.is_some() || opts.small_lift_speed.is_some() {
-        settings.dynamic_lift = true;
-    }
-    set(opts.small_lift, &mut settings.small_lift_mm);
-    set(opts.small_lift_speed, &mut settings.small_lift_speed);
-    set(opts.light_off, &mut settings.light_off_s);
-    if let Some(n) = opts.bottom_layers {
-        settings.bottom_layers = n;
-    }
-    if let Some(aa) = opts.anti_alias {
-        settings.anti_alias = aa;
-    }
+    apply_options(&opts, &mut settings);
 
     let mut added = Vec::new();
     for path in &meshes {
@@ -588,6 +553,389 @@ pub fn run(args: &[String]) -> Result<()> {
             "{islands} island regions start in mid-air. Pass --supports medium, or use Support islands in the window."
         );
     }
+    if let Some(target) = &target {
+        network::send(target, &output, None, opts.print)?;
+    }
+    Ok(())
+}
+
+/// The resin a name or part of a name picks out.
+fn find_resin(name: &str) -> Result<&'static resins::Resin> {
+    resins::find_name(name)
+        .or_else(|| {
+            let lower = name.to_ascii_lowercase();
+            let mut hits = resins::all_resins()
+                .filter(|r| resins::label(r).to_ascii_lowercase().contains(&lower));
+            let first = hits.next();
+            first.filter(|_| hits.next().is_none())
+        })
+        .with_context(|| {
+            format!("no single resin matches {name}. `amber resins {name}` lists the candidates.")
+        })
+}
+
+/// Puts the times, trips and waits the options give into `s`.
+fn apply_options(o: &Options, s: &mut PrintSettings) {
+    let set = |value: Option<f32>, field: &mut f32| {
+        if let Some(v) = value {
+            *field = v;
+        }
+    };
+    set(o.exposure, &mut s.exposure_s);
+    set(o.bottom_exposure, &mut s.bottom_exposure_s);
+    set(o.lift, &mut s.lift_mm);
+    set(o.lift, &mut s.bottom_lift_mm);
+    set(o.lift_speed, &mut s.lift_speed);
+    set(o.lift_speed, &mut s.bottom_lift_speed);
+    set(o.retract_speed, &mut s.retract_speed);
+    set(o.retract_speed, &mut s.bottom_retract_speed);
+    let staged = [o.peel, o.peel_speed, o.approach, o.approach_speed];
+    if o.two_stage || staged.iter().any(Option::is_some) {
+        s.set_two_stage(true);
+    }
+    for (value, normal, bottom) in [
+        (o.peel, &mut s.peel_mm, &mut s.bottom_peel_mm),
+        (o.peel_speed, &mut s.peel_speed, &mut s.bottom_peel_speed),
+        (o.approach, &mut s.approach_mm, &mut s.bottom_approach_mm),
+        (
+            o.approach_speed,
+            &mut s.approach_speed,
+            &mut s.bottom_approach_speed,
+        ),
+    ] {
+        set(value, normal);
+        set(value, bottom);
+    }
+    if o.dynamic_lift || o.small_lift.is_some() || o.small_lift_speed.is_some() {
+        s.dynamic_lift = true;
+    }
+    set(o.small_lift, &mut s.small_lift_mm);
+    set(o.small_lift_speed, &mut s.small_lift_speed);
+    set(o.light_off, &mut s.light_off_s);
+    if let Some(n) = o.bottom_layers {
+        s.bottom_layers = n;
+    }
+    if let Some(aa) = o.anti_alias {
+        s.anti_alias = aa;
+    }
+    if let Some(n) = o.transition {
+        s.transition_layers = n;
+    }
+}
+
+/// `seconds` as "2 h 05 min" or "7 min".
+fn hours(seconds: u32) -> String {
+    let (h, m) = (seconds / 3600, (seconds / 60) % 60);
+    if h > 0 {
+        format!("{h} h {m:02} min")
+    } else {
+        format!("{m} min")
+    }
+}
+
+/// A trip as people set it: how high, how fast up and how fast down, with
+/// the slow parts of a two-stage trip.
+fn trip_words(m: Move) -> String {
+    let [(up1, v1), (up2, v2)] = m.lift_stages();
+    let [(down1, d1), (down2, d2)] = m.retract_stages();
+    if m.two_stage() {
+        format!(
+            "{:.2} mm: up {up1:.2} mm at {v1:.2} then {up2:.2} mm at {v2:.2} mm/s, down {down1:.2} mm at {d1:.2} then {down2:.2} mm at {d2:.2} mm/s",
+            m.lift_mm
+        )
+    } else {
+        format!(
+            "{:.2} mm at {:.2} mm/s, down at {:.2} mm/s",
+            m.lift_mm, m.lift_speed, m.retract_speed
+        )
+    }
+}
+
+pub fn info(args: &[String]) -> Result<()> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{PRINT_FILE_HELP}");
+        return Ok(());
+    }
+    let every_layer = args.iter().any(|a| a == "--layers");
+    let paths: Vec<&String> = args.iter().filter(|a| *a != "--layers").collect();
+    if let Some(flag) = paths.iter().find(|a| a.starts_with('-') && a.len() > 1) {
+        bail!("unknown option {flag}");
+    }
+    if paths.is_empty() {
+        bail!("name a print file.\n\n{PRINT_FILE_HELP}");
+    }
+    for (n, path) in paths.iter().enumerate() {
+        if n > 0 && !emit("") {
+            break;
+        }
+        let file = crate::open::open(std::path::Path::new(path))?;
+        if !describe_print(path, &file, every_layer) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Writes what `amber info` tells about a file; false once stdout is gone.
+fn describe_print(path: &str, file: &crate::open::PrintFile, every_layer: bool) -> bool {
+    let s = &file.settings;
+    let slice = &file.slice;
+    let machine = crate::open::machine_for(file);
+    let [sx, sy, sz] = file.size_mm;
+    let (w, h) = (slice.width, slice.height);
+    let (px, py) = (sx / w as f32, sy / h as f32);
+    let pixel_mm2 = px as f64 * py as f64;
+    let count = slice.layers.len();
+    let top = slice.layers.last().map_or(0.0, |l| l.z_top_mm);
+    let own_times = slice
+        .layers
+        .iter()
+        .filter(|l| (l.exposure_s - s.layer_exposure(l.index)).abs() > 1e-3)
+        .count();
+    let own_trips = slice
+        .layers
+        .iter()
+        .filter(|l| l.motion != s.layer_move(l.index).canonical())
+        .count();
+    let named = if file.printer.is_empty() {
+        "not named".to_string()
+    } else {
+        file.printer.clone()
+    };
+    let printer = if machine.id == "opened-print-file" {
+        format!("{named} (no printer in Amber's list has this screen)")
+    } else {
+        format!(
+            "{named} (Amber saves it for {}, {})",
+            machine.name, machine.id
+        )
+    };
+    let mut lines = vec![
+        format!("{path}: {}", file.kind),
+        format!("  printer     {printer}"),
+        format!(
+            "  screen      {w} × {h} px, {sx:.2} × {sy:.2} mm, {:.1} × {:.1} µm pixels, {sz:.0} mm high",
+            px * 1000.0,
+            py * 1000.0
+        ),
+        format!(
+            "  layers      {count} of {:.3} mm, {top:.2} mm high",
+            s.layer_mm
+        ),
+        format!(
+            "  exposure    {:.2} s; bottom {:.1} s for {} layers{}",
+            s.exposure_s,
+            s.bottom_exposure_s,
+            s.bottom_layers,
+            if s.transition_layers > 0 {
+                format!(", then {} transition layers", s.transition_layers)
+            } else {
+                String::new()
+            }
+        ),
+        format!(
+            "  waits       light off {:.1} s, rest before cure {:.1} s, after lift {:.1} s",
+            s.light_off_s, s.rest_before_s, s.rest_after_lift_s
+        ),
+        format!("  bottom lift {}", trip_words(s.layer_move(0))),
+        format!(
+            "  lift        {}",
+            trip_words(s.layer_move(s.bottom_layers.max(1)))
+        ),
+    ];
+    if own_times > 0 {
+        lines.push(format!(
+            "  own times   {own_times} layers keep an exposure of their own"
+        ));
+    }
+    if own_trips > 0 {
+        lines.push(format!(
+            "  own lifts   {own_trips} layers keep a lift of their own"
+        ));
+    }
+    lines.push(format!(
+        "  anti-alias  {}",
+        match s.anti_alias {
+            0 | 1 => "off".to_string(),
+            n => format!("{n}×"),
+        }
+    ));
+    let resin = if s.resin.is_empty() {
+        String::new()
+    } else {
+        format!("{}; ", s.resin)
+    };
+    lines.push(format!(
+        "  resin       {resin}{:.2} ml, about {:.1} g",
+        slice.cured_ml, slice.weight_g
+    ));
+    lines.push(format!("  print time  about {}", hours(slice.seconds)));
+    for warning in &slice.warnings {
+        lines.push(format!("  note        {warning}"));
+    }
+    for line in &lines {
+        if !emit(line) {
+            return false;
+        }
+    }
+    if every_layer {
+        if !emit("  layer    top mm  exposure s  area mm²  lift") {
+            return false;
+        }
+        for layer in &slice.layers {
+            let line = format!(
+                "  {:>5}  {:>8.3}  {:>10.2}  {:>8.1}  {}",
+                layer.index + 1,
+                layer.z_top_mm,
+                layer.exposure_s,
+                layer.coverage * pixel_mm2,
+                trip_words(layer.motion)
+            );
+            if !emit(&line) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn convert(args: &[String]) -> Result<()> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{PRINT_FILE_HELP}");
+        return Ok(());
+    }
+    let opts = Options::parse(args)?;
+    let slicing_only = [
+        (opts.layer.is_some(), "--layer"),
+        (opts.anti_alias.is_some(), "--anti-alias"),
+        (opts.supports.is_some(), "--supports"),
+        (opts.hollow.is_some(), "--hollow"),
+        (opts.orient, "--orient"),
+        (opts.copies > 1, "--copies"),
+        (opts.keep_place, "--keep-place"),
+        (opts.saved.is_some(), "--settings"),
+    ];
+    if let Some((_, flag)) = slicing_only.iter().find(|(on, _)| *on) {
+        bail!(
+            "{flag} changes how a model is sliced, and a print file's layers are already drawn. Slice the model again with `amber slice` for that."
+        );
+    }
+    let [input] = opts.inputs.as_slice() else {
+        bail!("name one print file to convert.\n\n{PRINT_FILE_HELP}");
+    };
+    if opts.print && opts.send.is_none() {
+        bail!("--print goes with --send PRINTER");
+    }
+    let target = match &opts.send {
+        Some(word) => Some(network::reach(word, None, None, None)?),
+        None => None,
+    };
+    let mut file = crate::open::open(input)?;
+    let source = crate::open::machine_for(&file);
+    let chosen = opts.printer.clone().or_else(|| {
+        target
+            .as_ref()
+            .map(|p| p.machine.clone())
+            .filter(|m| !m.is_empty())
+    });
+    let machine =
+        match &chosen {
+            Some(id) => Machine::from_profile(catalog::find(id).with_context(|| {
+                format!("unknown printer {id}. `amber printers` lists the ids.")
+            })?),
+            None => source,
+        };
+    let count = file.slice.layers.len();
+    let before = file.settings.clone();
+    let mut settings = before.clone();
+    let mut note = None;
+    if let Some(name) = &opts.resin {
+        let resin = find_resin(name)?;
+        let layer_mm = settings.layer_mm;
+        note = Some(match settings.follow_resin(resin, machine.id) {
+            Some(row) => format!(
+                "{} on {}: {:.2} s, bottom {:.0} s × {} layers ({})",
+                resins::label(resin),
+                machine.name,
+                row.exposure_s,
+                row.bottom_exposure_s,
+                row.bottom_layers,
+                row.source
+            ),
+            None => format!(
+                "No published times for {} on {}; the file's times stay.",
+                resins::label(resin),
+                machine.name
+            ),
+        });
+        // The layers are drawn: their height stays whatever the table says.
+        settings.layer_mm = layer_mm;
+    }
+    apply_options(&opts, &mut settings);
+    if crate::open::times_differ(&before, &settings, count) {
+        file.slice.apply_exposures(&settings);
+    }
+    if crate::open::trips_differ(&before, &settings, count) {
+        file.slice.apply_moves(&settings);
+    }
+    if !crate::open::same_screen(source, machine)
+        || file.slice.width != machine.res_x
+        || file.slice.height != machine.res_y
+    {
+        file.slice = crate::open::refit(&file.slice, source, machine);
+        println!(
+            "Redrew the layers for {}'s {} × {} screen, keeping their size.",
+            machine.name, machine.res_x, machine.res_y
+        );
+    }
+    file.slice.weight_g = file.slice.cured_ml * settings.density_g_ml;
+    file.slice.seconds = crate::open::estimate_seconds(&file.slice, &settings);
+
+    let keep = (chosen.is_none() && machine.reads_format(file.format)).then_some(file.format);
+    let format = opts
+        .format
+        .or(keep)
+        .unwrap_or_else(|| machine.default_format());
+    let output = opts.output.clone().unwrap_or_else(|| {
+        let ext = if keep == Some(format) && !file.extension.is_empty() {
+            file.extension.clone()
+        } else {
+            machine.format_extension(format).to_string()
+        };
+        let plain = input.with_extension(&ext);
+        if plain == *input {
+            let stem = input
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("print");
+            input.with_file_name(format!("{stem}-amber.{ext}"))
+        } else {
+            plain
+        }
+    });
+    let format = match opts.format {
+        Some(format) => format,
+        None => formats::format_for_path(&output, format),
+    };
+    formats::save_print(&output, &file.slice, machine, &settings, format)
+        .with_context(|| format!("could not write {}", output.display()))?;
+    if let Some(note) = note {
+        println!("{note}");
+    }
+    if !machine.reads_format(format) {
+        println!("{}", formats::describe(machine, format));
+    }
+    for warning in &file.slice.warnings {
+        println!("{warning}");
+    }
+    println!(
+        "wrote {}  {} layers  {:.2} ml  {}  for {}",
+        output.display(),
+        count,
+        file.slice.cured_ml,
+        hours(file.slice.seconds),
+        machine.name
+    );
     if let Some(target) = &target {
         network::send(target, &output, None, opts.print)?;
     }

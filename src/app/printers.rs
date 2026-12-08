@@ -431,11 +431,11 @@ impl AmberApp {
         let file = remote::file_name(&sanitize_filename(&self.export_name, ext));
         let path =
             std::env::temp_dir().join(format!("amber-send-{}-{file}", remote::random_hex(6)));
-        let slice = Arc::clone(slice);
+        let (slice, from) = self.slice_to_write(slice);
         let (machine, settings) = (self.machine, self.settings.clone());
         let target = path.clone();
         let worker = std::thread::spawn(move || {
-            formats::save_print(&target, &slice, machine, &settings, format)
+            super::write_print(&target, slice, from, machine, &settings, format)
         });
         self.status = format!("Writing {file} for {}…", printer.name);
         self.printers.writing = Some(Writing {

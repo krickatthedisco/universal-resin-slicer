@@ -209,7 +209,7 @@ fn encode_into<W: Write + Seek>(
     // skips the stages still lifts clear and peels gently.
     let normal = support.global(s.layer_move(s.bottom_layers)).single();
     // Each layer's own lift counts only when the file says so.
-    let per_layer = slice.moves_vary(&s, support);
+    let per_layer = slice.moves_vary(&s, support) || slice.exposures_vary(&s);
     let tables = match version {
         1 => 4,
         515 => 5,
@@ -707,6 +707,7 @@ mod tests {
             ..PrintSettings::default()
         };
         slice.apply_moves(&s);
+        slice.apply_exposures(&s);
         let b = encode_photon(&slice, machine(), &s, 516, "pwmb").unwrap();
         let extra = rd32(&b, 40) as usize;
         let f = |k: usize| rdf(&b, extra + 20 + 4 * k);

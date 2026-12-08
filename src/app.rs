@@ -106,6 +106,27 @@ struct Export {
     worker: std::thread::JoinHandle<std::io::Result<()>>,
 }
 
+/// A print file opened to look through, change and save again.
+struct OpenedPrint {
+    path: PathBuf,
+    /// The container and version, as "CTB v4".
+    kind: String,
+    /// The printer the file's layers were drawn for.
+    machine: Machine,
+    /// The settings the file came with, and each layer's own exposure and
+    /// trip, given back when the settings return to the file's.
+    settings: PrintSettings,
+    stamps: Vec<(f32, crate::printer::Move)>,
+    /// The printer, settings, format and file name the window had before,
+    /// given back when the file is closed.
+    before: (Machine, PrintSettings, Option<PrintFormat>, String),
+}
+
+type Opening = (
+    PathBuf,
+    std::thread::JoinHandle<anyhow::Result<crate::open::PrintFile>>,
+);
+
 struct Job {
     progress: Arc<AtomicU32>,
     total: u32,
@@ -486,6 +507,10 @@ pub struct AmberApp {
     send_after: Option<(String, bool)>,
     /// Your own printers and saved settings.
     yours: yours::Yours,
+    /// The print file shown in Preview instead of a slice of the plate.
+    opened: Option<OpenedPrint>,
+    /// A print file being read.
+    opening: Option<Opening>,
 }
 
 impl AmberApp {
@@ -715,6 +740,8 @@ impl AmberApp {
             printers: printers::Printers::default(),
             send_after: None,
             yours: yours::Yours::default(),
+            opened: None,
+            opening: None,
         }
     }
 
@@ -727,11 +754,253 @@ impl AmberApp {
     }
 
     fn invalidate_slice(&mut self) {
+        if self.opened.is_some() {
+            if self.slice.is_some() && self.slice_gen == self.doc.changed {
+                // The settings changed: the opened file's layers take them.
+                self.restamp_print_file();
+                return;
+            }
+            // The plate changed: a slice of it takes the file's place.
+            self.close_print_file();
+        }
         self.slice = None;
         self.screen_tex = None;
         self.preview_tex = None;
         self.preview_plate = None;
         self.preview_stamp = None;
+    }
+
+    /// The printer the shown layers were drawn for: an opened file's, else
+    /// the chosen one.
+    fn layer_machine(&self) -> Machine {
+        self.opened.as_ref().map_or(self.machine, |o| o.machine)
+    }
+
+    /// The slice to write, and the printer its layers were drawn for when
+    /// they do not fit the chosen one, so the writer redraws them first.
+    fn slice_to_write(&self, slice: &Arc<Slice>) -> (Arc<Slice>, Option<Machine>) {
+        let from = self.opened.as_ref().map(|o| o.machine).filter(|&from| {
+            !crate::open::same_screen(from, self.machine)
+                || slice.width != self.machine.res_x
+                || slice.height != self.machine.res_y
+        });
+        (Arc::clone(slice), from)
+    }
+
+    fn open_print_dialog(&mut self) {
+        let extensions = crate::open::extensions();
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Print files", &extensions)
+            .pick_file()
+        {
+            self.open_print_file(path);
+        }
+    }
+
+    /// Read a print file in the background; Preview shows it when read.
+    fn open_print_file(&mut self, path: PathBuf) {
+        if let Some((reading, _)) = &self.opening {
+            self.status = format!("Still opening {}.", reading.display());
+            return;
+        }
+        let target = path.clone();
+        let worker = std::thread::spawn(move || crate::open::open(&target));
+        self.status = format!("Opening {}…", path.display());
+        self.opening = Some((path, worker));
+    }
+
+    fn poll_opening(&mut self, ctx: &egui::Context) {
+        let Some((_, worker)) = &self.opening else {
+            return;
+        };
+        if !worker.is_finished() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
+        let Some((path, worker)) = self.opening.take() else {
+            return;
+        };
+        match worker.join() {
+            Ok(Ok(file)) => self.show_print_file(path, file),
+            Ok(Err(err)) => self.status = format!("{err:#}"),
+            Err(_) => self.status = "Reading the file stopped unexpectedly.".into(),
+        }
+    }
+
+    /// Put an opened print file in Preview, with its printer and settings.
+    fn show_print_file(&mut self, path: PathBuf, file: crate::open::PrintFile) {
+        if let Some(job) = self.job.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        self.send_after = None;
+        let before = match self.opened.take() {
+            Some(opened) => opened.before,
+            None => (
+                self.machine,
+                self.settings.clone(),
+                self.export_as,
+                self.export_name.clone(),
+            ),
+        };
+        let machine = crate::open::machine_for(&file);
+        let mut settings = file.settings.clone();
+        settings.price_per_liter = before.1.price_per_liter;
+        self.machine = machine;
+        self.export_as = (machine.default_format() != file.format).then_some(file.format);
+        self.settings = settings.clone();
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("print")
+            .to_string();
+        let ext = if self.export_as.is_some() || machine.id == "opened-print-file" {
+            file.extension.clone()
+        } else {
+            machine.format_extension(self.chosen_format()).to_string()
+        };
+        self.export_name = format!("{stem}.{ext}");
+        let slice = file.slice;
+        let layers = slice.layers.len();
+        let named = if machine.id == "opened-print-file" {
+            "a printer Amber does not list".to_string()
+        } else {
+            machine.name.to_string()
+        };
+        self.status = format!(
+            "Opened {} · {} for {named} · {layers} layers · {:.2} ml · {} min. Change its times and lifts under Slice; Export saves it again.",
+            path.display(),
+            file.kind,
+            slice.cured_ml,
+            slice.seconds / 60
+        );
+        for warning in &slice.warnings {
+            self.status = format!("{} {warning}", self.status);
+        }
+        self.remember_recent(&path);
+        self.opened = Some(OpenedPrint {
+            path,
+            kind: file.kind,
+            machine,
+            stamps: slice
+                .layers
+                .iter()
+                .map(|l| (l.exposure_s, l.motion))
+                .collect(),
+            settings,
+            before,
+        });
+        self.slice = Some(Arc::new(slice));
+        self.slice_gen = self.doc.changed;
+        self.screen_tex = None;
+        self.preview_tex = None;
+        self.preview_plate = None;
+        self.preview_stamp = None;
+        self.island_marks.clear();
+        self.island_gen = self.island_gen.wrapping_add(1);
+        self.preview_index = layers.saturating_sub(1);
+        self.preview_zoom = 0.0;
+        self.view = View::Preview;
+    }
+
+    /// Close the opened print file and give the window back the printer,
+    /// settings and file name it had before.
+    fn close_print_file(&mut self) {
+        let Some(opened) = self.opened.take() else {
+            return;
+        };
+        let (machine, settings, export_as, export_name) = opened.before;
+        self.machine = machine;
+        self.settings = settings;
+        self.export_as = export_as;
+        self.export_name = export_name;
+        self.slice = None;
+        self.screen_tex = None;
+        self.preview_tex = None;
+        self.preview_plate = None;
+        self.preview_stamp = None;
+        self.status = format!(
+            "Closed {}. Back to {} and your settings.",
+            opened.path.display(),
+            self.machine.name
+        );
+    }
+
+    /// The settings changed while a print file is open: its layers take the
+    /// new times and trips, or their own again where the settings went back
+    /// to the file's. Their height and anti-aliasing are drawn in and stay.
+    fn restamp_print_file(&mut self) {
+        let Some(opened) = &self.opened else {
+            return;
+        };
+        self.settings.layer_mm = opened.settings.layer_mm;
+        self.settings.anti_alias = opened.settings.anti_alias;
+        let Some(shared) = self.slice.as_mut() else {
+            return;
+        };
+        let slice = Arc::make_mut(shared);
+        let n = slice.layers.len();
+        let new_times = crate::open::times_differ(&opened.settings, &self.settings, n);
+        let new_trips = crate::open::trips_differ(&opened.settings, &self.settings, n);
+        for (layer, &(exposure, motion)) in slice.layers.iter_mut().zip(&opened.stamps) {
+            layer.exposure_s = exposure;
+            layer.motion = motion;
+        }
+        if new_times {
+            slice.apply_exposures(&self.settings);
+        }
+        if new_trips {
+            slice.apply_moves(&self.settings);
+        }
+        slice.seconds = crate::open::estimate_seconds(slice, &self.settings);
+        slice.weight_g = slice.cured_ml * self.settings.density_g_ml;
+        self.status = format!(
+            "{} · {} layers · {:.2} ml · {} min with these settings.",
+            opened.path.display(),
+            n,
+            slice.cured_ml,
+            slice.seconds / 60
+        );
+    }
+
+    /// What the Slice panel says while a print file is open.
+    fn print_file_note(&mut self, ui: &mut egui::Ui) {
+        let Some(opened) = &self.opened else {
+            return;
+        };
+        let name = opened
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("the file")
+            .to_string();
+        let drawn = if opened.machine.id == "opened-print-file" {
+            format!("{}×{} pixels", opened.machine.res_x, opened.machine.res_y)
+        } else {
+            opened.machine.name.to_string()
+        };
+        let refit = !crate::open::same_screen(opened.machine, self.machine);
+        let mut close = false;
+        ui.group(|ui| {
+            ui.strong(format!("{name} · {}", opened.kind));
+            ui.label(format!("Layers drawn for {drawn}. The times, lifts and waits below apply to them; their height and anti-aliasing are drawn in. Export saves the file again in any format."));
+            if refit {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!(
+                        "Export redraws the layers for {}'s screen, at the same size.",
+                        self.machine.name
+                    ),
+                );
+            }
+            close = ui
+                .button("Close the print file")
+                .on_hover_text("Back to the plate, with the printer and settings you had before.")
+                .clicked();
+        });
+        if close {
+            self.close_print_file();
+            self.view = View::Prepare;
+        }
     }
 
     fn poll_job(&mut self, ctx: &egui::Context) {
@@ -817,9 +1086,16 @@ impl AmberApp {
             return;
         }
         if self.doc.objects.is_empty() && self.doc.supports.is_empty() {
-            self.status = "Put a model on the plate first.".into();
+            self.status = if self.opened.is_some() {
+                "These layers come from a print file. Put a model on the plate to slice it instead."
+                    .into()
+            } else {
+                "Put a model on the plate first.".into()
+            };
             return;
         }
+        // Slicing the plate puts its layers where the opened file's were.
+        self.close_print_file();
         let solids = self.doc.solids();
         let drains = self.doc.drain_inputs();
         let machine = self.machine;
@@ -1029,12 +1305,12 @@ impl AmberApp {
             return;
         };
         let format = formats::format_for_path(&path, chosen);
-        let slice = Arc::clone(slice);
-        let bytes = slice_bytes(&slice);
+        let bytes = slice_bytes(slice);
+        let (slice, from) = self.slice_to_write(slice);
         let (machine, settings) = (self.machine, self.settings.clone());
         let target = path.clone();
         let worker = std::thread::spawn(move || {
-            formats::save_print(&target, &slice, machine, &settings, format)
+            write_print(&target, slice, from, machine, &settings, format)
         });
         self.status = format!("Writing {}…", path.display());
         self.export = Some(Export {
@@ -1119,7 +1395,7 @@ impl AmberApp {
             self.status = "Could not decode that layer.".into();
             return;
         };
-        let (flip_x, flip_y) = slice::plate_axis_flips(self.machine);
+        let (flip_x, flip_y) = slice::plate_axis_flips(self.layer_machine());
         slice::flip_rgba(&mut rgba, w, h, flip_x, flip_y);
         let Some(path) = rfd::FileDialog::new()
             .set_file_name(format!("layer_{:04}.png", layer.index))
@@ -1144,6 +1420,10 @@ impl AmberApp {
             self.open_plate_file(path);
             return;
         }
+        if crate::open::can_open(&path) {
+            self.open_print_file(path);
+            return;
+        }
         if ext == "svg" || ext == "svgz" {
             let keep = self.art_template.as_ref().and_then(|t| t.art.clone());
             if let Some(art) = self.load_svg(&path, keep.as_ref()) {
@@ -1153,6 +1433,7 @@ impl AmberApp {
             }
             return;
         }
+        self.close_print_file();
         match self.doc.import(&path) {
             Ok(id) => {
                 self.doc
@@ -1247,6 +1528,7 @@ impl AmberApp {
                 return;
             }
         };
+        self.close_print_file();
         let count = data.objects.len();
         let supports = data.supports.len();
         if let Some(profile) = catalog::find(&data.machine_id) {
@@ -1296,6 +1578,7 @@ impl AmberApp {
     }
 
     fn add_builtin(&mut self, kind: &str) {
+        self.close_print_file();
         let plate = self.plate();
         let (name, mesh) = if kind == "cube" {
             ("20 mm cube".to_string(), calibration_cube(plate.x, plate.y))
@@ -1313,6 +1596,7 @@ impl AmberApp {
     }
 
     fn add_shape(&mut self, name: &str, mesh: crate::mesh::Mesh) {
+        self.close_print_file();
         let mut mesh = mesh;
         let plate = self.plate();
         fit_on_plate(&mut mesh, plate);
@@ -1783,6 +2067,7 @@ impl eframe::App for AmberApp {
         apply_theme(&ctx, self.theme_mode, self.shown_scheme());
         self.poll_job(&ctx);
         self.poll_export(&ctx);
+        self.poll_opening(&ctx);
         self.poll_printers(&ctx);
         self.poll_shape_job(&ctx);
         self.poll_mesh_check(&ctx);
@@ -1899,6 +2184,14 @@ impl AmberApp {
                 }
                 if ui.button("Open plate…").clicked() {
                     self.open_plate_dialog();
+                    ui.close();
+                }
+                if ui
+                    .button("Open print file…")
+                    .on_hover_text("A sliced file from Amber or another slicer: look through its layers, change its times and lifts, and save it again in any format or for another printer.")
+                    .clicked()
+                {
+                    self.open_print_dialog();
                     ui.close();
                 }
                 if ui.button("Save plate…").clicked() {
@@ -2352,6 +2645,12 @@ impl AmberApp {
         if self.job.is_some() {
             return "Slicing. The bar shows how far along it is.".into();
         }
+        if self.opened.is_some() {
+            return format!(
+                "Next: check the times, then Export saves the file for {}.",
+                self.machine.name
+            );
+        }
         if self.doc.objects.is_empty() {
             return "Next: open a model, or drop an STL, OBJ, or 3MF on the plate.".into();
         }
@@ -2601,6 +2900,38 @@ impl AmberApp {
             self.simple_page = 2;
         }
         ui.separator();
+        if self.opened.is_some() {
+            self.print_file_note(ui);
+            let s = &mut self.settings;
+            let mut changed = false;
+            changed |= drag_f32(ui, "Exposure", &mut s.exposure_s, 0.05, 0.5, 20.0, "s");
+            changed |= drag_f32(
+                ui,
+                "Bottom exposure",
+                &mut s.bottom_exposure_s,
+                0.5,
+                5.0,
+                80.0,
+                "s",
+            );
+            changed |= drag_int(ui, "Bottom layers", &mut s.bottom_layers, 0.1, 1, 20, "");
+            changed |= drag_f32(ui, "Light-off", &mut s.light_off_s, 0.05, 0.0, 20.0, "s");
+            if changed {
+                self.invalidate_slice();
+            }
+            ui.label("Workshop, in the top bar, has the lifts and every other setting.");
+            let ext = self.machine.format_extension(self.chosen_format());
+            if ui
+                .add_enabled(
+                    self.export.is_none(),
+                    egui::Button::new(format!("Export .{ext}")),
+                )
+                .clicked()
+            {
+                self.export_print(None);
+            }
+            return;
+        }
         if self.doc.objects.is_empty() {
             ui.label("Start with a model. Drop an STL, OBJ, or 3MF on the window, or open one.");
             if ui.button("Open a model…").clicked() {
@@ -2608,6 +2939,13 @@ impl AmberApp {
             }
             if ui.button("Add a 20 mm test cube").clicked() {
                 self.add_builtin("cube");
+            }
+            if ui
+                .button("Open a print file…")
+                .on_hover_text("A sliced file from Amber or another slicer, to look through, change and save again.")
+                .clicked()
+            {
+                self.open_print_dialog();
             }
             return;
         }
@@ -5545,6 +5883,7 @@ impl AmberApp {
 
     fn slice_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Slice");
+        self.print_file_note(ui);
         ui.label("Times are filled from a published table for this printer. With no row, they stay as they are — run a RERF.");
         let px = if (self.machine.pixel_um - self.machine.pixel_um_y).abs() < 0.05 {
             format!("{:.0} µm", self.machine.pixel_um)
@@ -6285,7 +6624,7 @@ impl AmberApp {
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "Drop an STL or OBJ here",
+                "Drop a model or a print file here",
                 egui::FontId::proportional(22.0),
                 egui::Color32::from_rgb(180, 164, 140),
             );
@@ -7709,7 +8048,8 @@ impl AmberApp {
         // The file may be rotated or mirrored for the printer. Show the
         // layer the way the part sits on the bed, so the preview matches
         // the top view instead of the raw exposure.
-        let gray = slice::orient_gray_to_plate(&gray, slice.width, slice.height, self.machine);
+        let machine = self.layer_machine();
+        let gray = slice::orient_gray_to_plate(&gray, slice.width, slice.height, machine);
         let islands = layer
             .islands
             .iter()
@@ -7719,7 +8059,7 @@ impl AmberApp {
                     island.bbox,
                     slice.width as i32,
                     slice.height as i32,
-                    self.machine,
+                    machine,
                 );
                 island
             })
@@ -7736,6 +8076,23 @@ impl AmberApp {
         self.preview_stamp = None;
         true
     }
+}
+
+/// Write a print file, redrawing its layers first when they were drawn for
+/// another printer's screen.
+fn write_print(
+    path: &std::path::Path,
+    slice: Arc<Slice>,
+    from: Option<Machine>,
+    machine: Machine,
+    settings: &PrintSettings,
+    format: PrintFormat,
+) -> std::io::Result<()> {
+    let slice = match from {
+        Some(from) => Arc::new(crate::open::refit(&slice, from, machine)),
+        None => slice,
+    };
+    formats::save_print(path, &slice, machine, settings, format)
 }
 
 /// A step button with a drawn arrow, so it does not depend on the font

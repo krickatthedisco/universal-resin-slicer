@@ -1001,7 +1001,7 @@ pub fn orient_bbox_to_plate(bbox: [i32; 4], width: i32, height: i32, machine: Ma
     [x0, y0, x1, y1]
 }
 
-fn to_px(p: [f32; 2], machine: Machine) -> [f32; 2] {
+pub(crate) fn to_px(p: [f32; 2], machine: Machine) -> [f32; 2] {
     let w = machine.res_x as f32;
     let h = machine.res_y as f32;
     let mut x = p[0] / machine.pixel_mm();
@@ -1019,7 +1019,7 @@ fn to_px(p: [f32; 2], machine: Machine) -> [f32; 2] {
     [x, y]
 }
 
-fn from_px(x: f32, y: f32, machine: Machine) -> [f32; 2] {
+pub(crate) fn from_px(x: f32, y: f32, machine: Machine) -> [f32; 2] {
     let w = machine.res_x as f32;
     let h = machine.res_y as f32;
     let mut px = x;
@@ -2942,6 +2942,30 @@ impl Slice {
             let global = s.layer_move(layer.index);
             support.written(layer.motion, global) != support.global(global)
         })
+    }
+
+    /// True when some layer cures for longer or shorter than the bottom,
+    /// transition and normal times of `s` give it, as in a file another tool
+    /// edited layer by layer. Such a file has to mark its layers as carrying
+    /// their own values.
+    pub fn exposures_vary(&self, s: &PrintSettings) -> bool {
+        self.layers
+            .iter()
+            .any(|layer| (layer.exposure_s - s.layer_exposure(layer.index)).abs() > 1e-3)
+    }
+
+    /// True when a file with `support` must mark its layers as carrying
+    /// their own exposure and trip.
+    pub fn layers_vary(&self, s: &PrintSettings, support: LiftSupport) -> bool {
+        s.transition_layers > 0 || self.moves_vary(s, support) || self.exposures_vary(s)
+    }
+
+    /// Give every layer the exposure `s` sets for it: the bottom time, the
+    /// transition ramp, then the normal time.
+    pub fn apply_exposures(&mut self, s: &PrintSettings) {
+        for layer in &mut self.layers {
+            layer.exposure_s = s.layer_exposure(layer.index);
+        }
     }
 
     /// Give every layer the trip `s` sets for it, as a fresh slice would,

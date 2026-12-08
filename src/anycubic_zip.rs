@@ -135,7 +135,12 @@ fn encode_into<W: Write + Seek>(
     archive::write_text(
         &mut zip,
         "anycubic_photon_resins.pwsp",
-        &json(&manifest(machine, &s, ext, slice.moves_vary(&s, SUPPORT)))?,
+        &json(&manifest(
+            machine,
+            &s,
+            ext,
+            slice.moves_vary(&s, SUPPORT) || slice.exposures_vary(&s),
+        ))?,
     )?;
     archive::write_text(
         &mut zip,
@@ -858,8 +863,9 @@ mod tests {
 
     #[test]
     fn zip_holds_settings_layers_and_tables() {
-        let (slice, _) = sample_slice();
+        let (mut slice, _) = sample_slice();
         let settings = PrintSettings::default();
+        slice.apply_exposures(&settings);
         let bytes = encode_anycubic_zip(&slice, machine(), &settings, "pwsz").unwrap();
         let mut zip = zip::ZipArchive::new(io::Cursor::new(bytes)).unwrap();
 
@@ -964,6 +970,7 @@ mod tests {
             ..PrintSettings::default()
         };
         slice.apply_moves(&s);
+        slice.apply_exposures(&s);
         let read = |slice: &Slice, s: &PrintSettings| {
             let bytes = encode_anycubic_zip(slice, machine(), s, "pwsz").unwrap();
             let mut zip = zip::ZipArchive::new(io::Cursor::new(bytes)).unwrap();

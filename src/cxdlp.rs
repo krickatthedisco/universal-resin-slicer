@@ -24,7 +24,7 @@ use rayon::prelude::*;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
-const MAGIC: &[u8; 9] = b"CXSW3DV2\0";
+pub(crate) const MAGIC: &[u8; 9] = b"CXSW3DV2\0";
 const BREAK: [u8; 2] = [0x0D, 0x0A];
 /// Version-3 previews, RGB565 big-endian, each followed by a line break.
 const PREVIEWS: [(u32, u32); 3] = [(116, 116), (290, 290), (290, 290)];
@@ -489,7 +489,7 @@ pub fn encode_cxdlp_v4(
         lef(&mut out, v);
     }
     // Each layer's own values count for exposure ramps and dynamic lift.
-    let per_layer = s.transition_layers > 0 || slice.moves_vary(&s, LiftSupport::ALL);
+    let per_layer = slice.layers_vary(&s, LiftSupport::ALL);
     le32(&mut out, u32::from(per_layer));
     let minutes = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -753,6 +753,7 @@ mod tests {
             ..PrintSettings::default()
         };
         slice.apply_moves(&s);
+        slice.apply_exposures(&s);
         let b = encode_cxdlp_v4(&slice, m, &s).unwrap();
         let h = 19 + be32(&b, 15) as usize;
         let params = le32(&b, h + 52) as usize;
