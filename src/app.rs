@@ -2891,9 +2891,14 @@ impl AmberApp {
                 ui.colored_label(egui::Color32::from_rgb(220, 120, 90), overlap);
             }
             ui.separator();
-            ui.label(&self.status);
+            // The version keeps its corner; a long message is cut short with
+            // an ellipsis and shown whole under the pointer.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(format!("Amber {}", crate::VERSION));
+                ui.add_space(8.0);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(&self.status).truncate());
+                });
             });
         });
     }
@@ -3104,7 +3109,7 @@ impl AmberApp {
         self.format_combo(ui);
         ui.label("File name on the USB stick");
         ui.text_edit_singleline(&mut self.export_name);
-        ui.label("Keep it short. The Photon skips a very long name.");
+        ui.label("Keep it short. Some printers skip a file with a very long name.");
         if ui.button("Save this plate…").clicked() {
             self.save_plate(true);
         }
