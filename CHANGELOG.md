@@ -1,5 +1,105 @@
 # Changelog
 
+## 1.0.0
+
+Amber now slices for 167 printers from 21 makers and writes the file each
+one's firmware reads.
+
+### Print files
+
+- 23 kinds of print file, all written natively: Photon Workshop v1 and
+  515 to 518, Anycubic zip (M7, M7 Max, M7 Pro, P1, P1 Max, Mono 4 Ultra),
+  CTB v2 to v5, encrypted CTB, Elegoo GOO (and .prz), CBDDLP and Photon,
+  Phrozen PHZ, Voxelab FDG, Longer LGS, NanoDLP, NovaMaker and Creation
+  Workshop CWS, Creality CXDLP v2, v3 and v4, Chitubox zip, Klipper zip,
+  Prusa SL1, Peopoly OSF, FlashForge SVGX, Anet N4 and N7, UniFormation
+  JXS, Zortrax ZCODEX, Emake3D QDT and Uniz ZCODE. Printers that used to
+  fall back to .sl1 now get their own file.
+- Every file carries a shaded 3D picture of the plate as its preview.
+- Export runs in the background and writes to a staging file that is
+  renamed at the end, so a failed export never leaves half a file.
+- Open print files that Amber or another slicer wrote (CTB, encrypted CTB,
+  CBDDLP, GOO, Photon Workshop, Anycubic zip, CXDLP, SL1, Chitubox and
+  Klipper zip): see the layers, change times and lifts, and save again in
+  any format or for another printer. Layers for another screen are redrawn
+  at the same size and place.
+- Two-stage lift (slow peel, fast travel, slow approach) and dynamic lift
+  (small layers lift less and faster), written into the files that keep
+  them and counted in the time estimate.
+
+### Supports
+
+- Automatic supports are rebuilt: tips come from the mesh itself (islands,
+  ridges, overhang rims and sampled areas), necks lean clear of the model,
+  nearby tips share branches and trunks, and a tip with no way down lands
+  on the model or shows red. Supports follow the model when it moves,
+  turns, scales or mirrors.
+- Editing by hand: a ghost shows where a click puts a tip, drag tips, type
+  their position, erase in a radius, draw a line of tips or fill an area,
+  and press N to visit tips that need attention.
+- Paint support enforcers and blockers onto the model.
+- Overlapping supports slice as one solid, and skate rafts are always
+  closed.
+
+### Hollowing
+
+- Walls are measured in 3D, so sloped roofs and floors keep their full
+  thickness.
+- Pillars or a lattice can stay inside a hollow, as rods that leave it one
+  space that drains.
+
+### Design tab
+
+- A new tab for changing the models themselves: Shapes, Text (raised or
+  sunken lettering that follows the surface), SVG logos and drawings,
+  Texture, Cut (any angle, with pegs or pins), Combine (exact union,
+  subtract, intersect), Drill (magnets, screws, nut traps) and Mesh.
+- Textures: 39 built-in patterns and your own pictures, pressed into the
+  surface as real geometry, with triplanar, box, cylindrical, spherical,
+  planar from any direction and follow-the-surface mappings. Describe a
+  texture in words and Amber draws it, or use a local image model you
+  install.
+- Mesh check and repair: holes, flipped faces, loose and tiny parts,
+  inside walls, doubled edges, faces passing through others and thin
+  walls, each marked on the model, with Fix all as one undo step.
+  Simplify, smooth, wrap in a hull.
+
+### Printers and resins
+
+- New printers and makers, including ApexMaker, UniFormation GK3, Creality
+  HALOT-MAGE S, Elegoo Jupiter SE, Phrozen Sonic Mega 8K S and V2,
+  Concepts3D Athena II and Nova3D Whale4 Ultra 16K.
+- 390 resins with about 1,480 published starting points, including the
+  PrusaSlicer SLA material presets for the SL1 and SL1S.
+- Add your own printer by its screen, height, image flips and file type,
+  and save print settings by name for one printer or all.
+
+### Network
+
+- Find printers on the network, watch prints live, send and start a slice,
+  pause, resume and stop, and manage the files on the printer: SDCP 1 and
+  3 (Elegoo and other Chitu WiFi boards), early Chitu UDP boards, Anycubic
+  WiFi, Creality HALOT, PrusaLink and NanoDLP.
+
+### More
+
+- Import PLY. Export the plate as 3MF, STL or OBJ with its supports.
+- A command line for everything: `amber slice`, `info`, `convert`,
+  `printers`, `resins`, `check`, `repair`, `texture` and `remote`.
+- Slicing is several times faster on plates with many models, and large
+  layers are encoded across cores.
+- Rust 2024 and current versions of egui and the other libraries.
+
+### Fixes
+
+- Slicing no longer crashes when hollow infill spacing is below 0.4 mm,
+  and the cut sliders no longer crash after a model shrinks under them.
+- Settings, command-line numbers and G-code scripts reject NaN and
+  infinity.
+- Opening a file Amber can only write now says so plainly.
+- An output name without a suffix gets the container's suffix.
+- Long status messages no longer run into the version number.
+
 ## 0.2.8
 
 - The layer preview matches the plate. +X is to the right and +Y is toward the top, the same as the top view. Rotate 180°, Mirror X, and Mirror Y still change the file the printer reads, and the Photon M3 Max default stays rotate 180°. Turning that off no longer leaves the preview mirrored.

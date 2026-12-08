@@ -46,7 +46,7 @@ dependencies = [
 
 [[package]]
 name = "amber"
-version = "0.2.8"
+version = "1.0.0"
 dependencies = [
  "aes",
  "anyhow",

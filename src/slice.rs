@@ -423,8 +423,13 @@ pub fn slice(req: Request<'_>) -> Result<Slice, String> {
     let cured_ml = (cured_mm3 / 1000.0) as f32;
     let cavity_ml = (cavity_px_layers * pixel_area * h as f64 / 1000.0) as f32;
     if sealed_layers > 0 {
+        let which = if sealed_layers == 1 {
+            "1 layer seals".to_string()
+        } else {
+            format!("{sealed_layers} layers seal")
+        };
         warnings.push(format!(
-            "{sealed_layers} layers seal an interior pocket ({cavity_ml:.2} ml of air in the slice). Add a drain at the bottom of a hollow, or it can suction onto the film."
+            "{which} an interior pocket ({cavity_ml:.2} ml of air in the slice). Add a drain at the bottom of a hollow, or it can suction onto the film."
         ));
     }
     Ok(Slice {

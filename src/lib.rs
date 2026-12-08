@@ -1,7 +1,7 @@
 //! Amber is a desktop resin slicer. It knows hundreds of printers and
 //! writes each one's native print file.
 
-pub const VERSION: &str = "0.2.8";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod ai;
 pub mod anet;

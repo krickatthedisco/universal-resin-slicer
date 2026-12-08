@@ -1,0 +1,109 @@
+# How Amber compares
+
+This page lists what desktop resin slicers commonly offer, free and paid
+(Chitubox Basic and Pro, Lychee, VoxelDance Tango, PrusaSlicer, UVtools, and
+the makers' own slicers such as Photon Workshop and HALOT BOX), and where
+Amber 1.0 stands on each. It is a checklist of capabilities, not a review of
+those programs; their editions and features change often.
+
+**Have** means Amber does it today. **Partly** says what is missing.
+**Not yet** is a known gap.
+
+## Models and plate
+
+| Capability | Amber 1.0 |
+| --- | --- |
+| Import STL, OBJ, 3MF | Have |
+| Import PLY | Have |
+| Several models per plate, copies, fill the plate, arrange | Have |
+| Move, rotate, scale, mirror, lay a face flat, drop to bed | Have |
+| Auto-orient | Have |
+| Mesh check and repair (holes, normals, loose parts, self-intersection) | Have |
+| Simplify, smooth | Have |
+| Boolean union, subtract, intersect | Have (exact) |
+| Split into parts, negative volumes | Have |
+| Cut on a plane with pegs or pins | Have |
+| Drill holes for magnets, screws, nut traps | Have |
+| Text and logo emboss or engrave | Have |
+| Surface textures (knurl, patterns, your own pictures) | Have |
+| Save the whole plate as a project | Have (`.amber`) |
+| Export the plate as a mesh with supports | Have (3MF, STL, OBJ) |
+| Lithophane from a photo | Not yet |
+
+## Supports
+
+| Capability | Amber 1.0 |
+| --- | --- |
+| Automatic supports with presets (light to heavy) | Have |
+| Tree / branching supports that share trunks | Have |
+| Supports that land on the model when the plate is blocked | Have |
+| Manual tips: click, drag, type a position, nudge, erase | Have |
+| Draw a line of tips, fill an area | Have |
+| Paint where supports must and must not go | Have |
+| Island detection and one-click tips on islands | Have |
+| Braces between trunks | Have |
+| Contact shape and size, neck, trunk, foot settings | Have |
+| Raft | Partly: a skate raft with a lip; no solid or grid raft |
+| Supports only from the plate | Have |
+
+## Hollowing and drains
+
+| Capability | Amber 1.0 |
+| --- | --- |
+| Hollow with wall thickness | Have (measured in 3D) |
+| Infill inside the hollow | Have (pillars, lattice) |
+| Drain holes with plug kept as a model | Have |
+| Warning for sealed pockets (suction cups) | Have |
+
+## Slicing and settings
+
+| Capability | Amber 1.0 |
+| --- | --- |
+| Anti-aliasing, image blur | Have |
+| XY offset, elephant-foot compensation, shrink compensation | Have |
+| Bottom, transition and normal exposure | Have |
+| Two-stage lift (TSMC) | Have |
+| Lift by layer area (dynamic lift) | Have |
+| Rest and light-off times | Have |
+| Resin profiles from manufacturers | Have (390 resins, about 1,480 rows) |
+| Your own printers and saved settings | Have |
+| Variable layer height | Not yet |
+| Different exposure for parts of one layer | Not yet |
+| Exposure test generator | Partly: copies on the Anycubic RERF grid, links to known test models |
+
+## Print files
+
+| Capability | Amber 1.0 |
+| --- | --- |
+| Native file for every printer in the catalog | Have (23 kinds, 167 printers) |
+| Encrypted CTB | Have |
+| Previews in the file | Have (shaded 3D render) |
+| Open print files from other slicers | Partly: 11 of the 23 kinds |
+| Convert between formats and printers | Have |
+| Re-time an existing file | Have |
+| Edit single layers pixel by pixel | Not yet |
+
+## Printing
+
+| Capability | Amber 1.0 |
+| --- | --- |
+| Send to the printer over the local network | Have (SDCP 1 and 3, early Chitu, PrusaLink, NanoDLP) |
+| Watch progress live, pause, resume, stop | Have (also Anycubic WiFi and HALOT) |
+| Files on the printer: list, start, delete | Have, where the printer allows |
+| Camera | Partly: the link, where the printer offers one |
+| Makers' cloud services | Not planned: Amber talks to printers directly |
+
+## Other
+
+| Capability | Amber 1.0 |
+| --- | --- |
+| Command line for slicing and conversion | Have |
+| Volume, weight, cost and time estimate | Have |
+| Windows and Linux | Have |
+| macOS | Not yet: no macOS build is published |
+
+## What is next
+
+The gaps above, roughly in order of how often they come up: variable layer
+height, a solid or grid raft, opening the remaining file kinds, a lithophane
+tool, an exposure test generator, and per-pixel layer editing.
