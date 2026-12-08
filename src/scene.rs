@@ -2878,6 +2878,7 @@ impl Document {
                 hollow,
                 negative: false,
                 watertight: closed,
+                support: false,
             });
             for member in &members {
                 if member.kind != VolumeKind::Negative {
@@ -2890,6 +2891,7 @@ impl Document {
                     hollow: None,
                     negative: true,
                     watertight: self.mesh_closed(member),
+                    support: false,
                 });
             }
         }
@@ -2901,6 +2903,7 @@ impl Document {
                 hollow: None,
                 negative: false,
                 watertight: true,
+                support: true,
             });
         }
         if forest.triangle_count() > 0 {
@@ -2910,6 +2913,7 @@ impl Document {
                 hollow: None,
                 negative: false,
                 watertight: true,
+                support: true,
             });
         }
         solids

@@ -48,6 +48,7 @@ pub struct PrintFile {
 pub fn extensions() -> Vec<&'static str> {
     let mut list = vec![
         "ctb", "cbddlp", "photon", "gktwo", "goo", "prz", "cxdlp", "cxdlpv4", "sl1", "sl1s", "zip",
+        "jxs",
     ];
     for ext in crate::photon::EXTENSIONS
         .iter()
@@ -83,15 +84,15 @@ pub fn open_bytes(data: &[u8], ext: &str) -> Result<PrintFile> {
     read_bytes(data, ext).map_err(|err| match crate::formats::format_from_extension(ext) {
         Some(format) if !READS.contains(&format) => anyhow::anyhow!(
             "Amber saves .{ext} files but cannot open them yet. It opens CTB (encrypted \
-                 too), CBDDLP and Photon, GOO, Photon Workshop, Anycubic zip, CXDLP, SL1 and \
-                 Chitubox or Klipper zip files."
+                 too), CBDDLP and Photon, GOO, Photon Workshop, Anycubic zip, CXDLP, SL1, \
+                 UniFormation JXS and Chitubox or Klipper zip files."
         ),
         _ => err,
     })
 }
 
 /// The containers [`open`] reads.
-pub const READS: [PrintFormat; 11] = [
+pub const READS: [PrintFormat; 12] = [
     PrintFormat::Ctb,
     PrintFormat::CtbEncrypted,
     PrintFormat::Cbddlp,
@@ -103,6 +104,7 @@ pub const READS: [PrintFormat; 11] = [
     PrintFormat::Sl1,
     PrintFormat::ChituZip,
     PrintFormat::KlipperZip,
+    PrintFormat::Jxs,
 ];
 
 fn read_bytes(data: &[u8], ext: &str) -> Result<PrintFile> {
@@ -391,14 +393,15 @@ fn finish(parts: Parts, extension: &str) -> Result<PrintFile> {
             layer_mm * (i + 1) as f32
         };
         misfits += usize::from(!px.fits);
+        let thickness_mm = if top > below { top - below } else { layer_mm };
         layers.push(Layer {
             index: i as u32,
             z_top_mm: top,
-            thickness_mm: if top > below { top - below } else { layer_mm },
+            thickness_mm,
             exposure_s: if step.exposure_s > 0.0 {
                 step.exposure_s
             } else {
-                settings.layer_exposure(i as u32)
+                settings.exposure_at(i as u32, thickness_mm)
             },
             motion: step.motion.canonical(),
             rle: px.rle,
@@ -434,6 +437,10 @@ fn finish(parts: Parts, extension: &str) -> Result<PrintFile> {
         sealed_layers: 0,
     };
     slice.seconds = estimate_seconds(&slice, &settings);
+    let mut settings = settings;
+    if slice.heights_vary() {
+        note_variable_layers(&slice, &mut settings);
+    }
     Ok(PrintFile {
         format,
         kind,
@@ -444,6 +451,34 @@ fn finish(parts: Parts, extension: &str) -> Result<PrintFile> {
         settings,
         slice,
     })
+}
+
+/// Settings for a print whose layers are not all one thickness: variable
+/// layers over the range it holds, and the cure depth its own times follow
+/// when they grow with thickness, so new times keep that curve.
+fn note_variable_layers(slice: &Slice, s: &mut PrintSettings) {
+    let (thin, thick) = slice.thickness_range();
+    s.variable_layers = true;
+    s.min_layer_mm = thin;
+    s.max_layer_mm = thick;
+    let first = s.bottom_layers + s.transition_layers;
+    let mut depths: Vec<f32> = slice
+        .layers
+        .iter()
+        .filter(|l| l.index >= first && s.exposure_s > 0.0 && l.exposure_s > 0.0)
+        .filter_map(|l| {
+            let d = l.thickness_mm - s.layer_mm;
+            let fold = (l.exposure_s / s.exposure_s).ln();
+            // Only layers clearly off the layer height, timed the way their
+            // thickness says.
+            (d.abs() > 0.002 && fold.abs() > 1e-3 && d.signum() == fold.signum()).then(|| d / fold)
+        })
+        .collect();
+    if depths.is_empty() {
+        return;
+    }
+    depths.sort_by(f32::total_cmp);
+    s.cure_depth_mm = depths[depths.len() / 2].clamp(0.03, 1.0);
 }
 
 /// Exposure, waits and every layer's own trip, as the slicer counts them.
@@ -658,9 +693,10 @@ fn words(name: &str) -> Vec<String> {
 }
 
 /// True when `a` and `b` give one of the first `layers` layers another
-/// exposure time.
+/// exposure time, or another for a layer thicker or thinner than the rest.
 pub fn times_differ(a: &PrintSettings, b: &PrintSettings, layers: usize) -> bool {
-    (0..layers as u32).any(|i| (a.layer_exposure(i) - b.layer_exposure(i)).abs() > 1e-4)
+    (a.cure_depth_mm - b.cure_depth_mm).abs() > 1e-6
+        || (0..layers as u32).any(|i| (a.layer_exposure(i) - b.layer_exposure(i)).abs() > 1e-4)
 }
 
 /// True when `a` and `b` give one of the first `layers` layers another trip.

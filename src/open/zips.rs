@@ -1,10 +1,12 @@
 //! Zips of layer pictures: Prusa `.sl1`, Chitubox `.zip` and Klipper `.zip`
-//! with their G-code, and Anycubic's zip (read in [`super::anycubic`]).
+//! with their G-code, UniFormation `.jxs` with its action list, and
+//! Anycubic's zip (read in [`super::anycubic`]).
 
 use super::{Parts, Pixels, Runs, Step, anti_alias, base_settings, picture_file};
 use crate::printer::{Move, PrintFormat};
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
 use zip::ZipArchive;
@@ -57,6 +59,10 @@ pub(super) fn read(data: &[u8], ext: &str) -> Result<Parts> {
     if zip.has("anycubic_photon_resins.pwsp") {
         return super::anycubic::read_zip(&mut zip, ext);
     }
+    // A JXS keeps a config.ini too, beside the action list.
+    if zip.has("control.json") {
+        return jxs(&mut zip);
+    }
     if zip.has("config.ini") {
         return sl1(&mut zip, ext);
     }
@@ -73,7 +79,9 @@ pub(super) fn read(data: &[u8], ext: &str) -> Result<Parts> {
         let script = String::from_utf8_lossy(&zip.bytes(&name)?).into_owned();
         return gcode(&mut zip, &script, PrintFormat::KlipperZip);
     }
-    bail!("the zip holds no print Amber knows: no layer settings, config.ini or G-code")
+    bail!(
+        "the zip holds no print Amber knows: no layer settings, config.ini, action list or G-code"
+    )
 }
 
 /// A layer picture, row by row into runs, so a 16K layer never needs a
@@ -346,23 +354,30 @@ fn parse_script(script: &str) -> (HashMap<String, String>, Vec<ScriptLayer>) {
     (header, layers)
 }
 
-/// The trip of a layer from its Z moves, starting at the layer below:
-/// up to the top in one or two legs, the first being the slow peel, then
-/// down in one or two, the last being the slow approach.
-fn script_move(from: f32, z: f32, moves: &[(f32, f32)]) -> Move {
+/// The trip of a layer at `z` from its Z moves, starting at the layer below
+/// (`from`): up to the top in one or two legs, the first being the slow
+/// peel, then down in one or two, the last being the slow approach. The
+/// lift counts from `base`: the new layer for scripts that move to heights,
+/// the layer just cured for those that move by distances.
+fn script_move(from: f32, z: f32, base: f32, moves: &[(f32, f32)]) -> Move {
     let mm_s = |feed: f32| feed / 60.0;
     let top = moves.iter().map(|m| m.0).fold(z, f32::max);
-    let lift = top - z;
-    // Not a number, as from "Z nan" in a broken script, counts as no lift.
-    if lift.is_nan() || lift <= 1e-4 {
+    // Not a number, as from "Z nan" in a broken script, counts as no lift,
+    // and so does a plate that never rises past the layer.
+    if top.is_nan() || top - z <= 1e-4 {
         let speed = mm_s(moves.last().map_or(60.0, |m| m.1));
         return Move::one_stage(0.0, speed, speed);
     }
+    // Scripts give heights to the micron, and differences of heights far
+    // up the axis carry float noise below that: without it, layers that
+    // lift alike compare equal.
+    let micron = |mm: f32| (mm * 1000.0).round() / 1000.0;
+    let lift = micron(top - base.min(z));
     let peak = moves.iter().position(|m| m.0 >= top - 1e-4).unwrap_or(0);
     let (ups, downs) = (&moves[..=peak], &moves[peak + 1..]);
     let (first, last) = (ups[0], ups[ups.len() - 1]);
     let up = if ups.len() >= 2 {
-        let peel = (first.0 - from).clamp(0.0, lift);
+        let peel = micron(first.0 - from).clamp(0.0, lift);
         [(peel, mm_s(first.1)), (lift - peel, mm_s(last.1))]
     } else {
         [(lift, mm_s(first.1)), (0.0, mm_s(first.1))]
@@ -371,7 +386,7 @@ fn script_move(from: f32, z: f32, moves: &[(f32, f32)]) -> Move {
         [] => [(lift, up[0].1), (0.0, up[0].1)],
         [one] => [(lift, mm_s(one.1)), (0.0, mm_s(one.1))],
         [fast, .., slow] => {
-            let approach = (downs[downs.len() - 2].0 - z).clamp(0.0, lift);
+            let approach = micron(downs[downs.len() - 2].0 - z).clamp(0.0, lift);
             [(lift - approach, mm_s(fast.1)), (approach, mm_s(slow.1))]
         }
     };
@@ -424,7 +439,7 @@ fn gcode(zip: &mut Archive, script: &str, format: PrintFormat) -> Result<Parts> 
         steps.push(Step {
             z_top_mm: z,
             exposure_s: layer.exposure_ms / 1000.0,
-            motion: script_move(below, z, &layer.moves),
+            motion: script_move(below, z, z, &layer.moves),
         });
         below = z;
     }
@@ -469,4 +484,271 @@ fn gcode(zip: &mut Archive, script: &str, format: PrintFormat) -> Result<Parts> 
         pixels,
         preview,
     })
+}
+
+/// UniFormation `.jxs`: `config.ini`, layer pictures and `control.json`, the
+/// action list the printer runs in order. Z moves are relative after `G91`,
+/// lifts count from the layer just cured, and the board does not wait for a
+/// move to finish, so a delay as long as the move follows it.
+fn jxs(zip: &mut Archive) -> Result<Parts> {
+    let config = ini(&String::from_utf8_lossy(&zip.bytes("config.ini")?));
+    let control: Value =
+        serde_json::from_slice(&zip.bytes("control.json")?).context("control.json is damaged")?;
+    let actions = control
+        .get("action_list")
+        .and_then(Value::as_array)
+        .context("control.json has no action list")?;
+    let relative = config.get("GcodeHeader").is_some_and(|header| {
+        header
+            .split('|')
+            .any(|code| code.trim().eq_ignore_ascii_case("G91"))
+    });
+    let layers = jxs_layers(actions, relative);
+    ensure!(!layers.is_empty(), "the action list shows no layers");
+    let get = |keys: &[&str]| number(&config, keys);
+    let mut s = base_settings();
+    s.layer_mm = get(&["layerHeight"]).unwrap_or(0.05);
+    s.exposure_s = get(&["LayerTime"]).map_or(s.exposure_s, |ms| ms / 1000.0);
+    s.bottom_exposure_s = get(&["FirstLayerTime"]).map_or(s.bottom_exposure_s, |ms| ms / 1000.0);
+    s.bottom_layers = get(&["NumBottomLayers"]).unwrap_or(1.0).max(0.0) as u32;
+    s.transition_layers = get(&["NumFade"]).unwrap_or(0.0).max(0.0) as u32;
+    let mut steps = Vec::with_capacity(layers.len());
+    let mut below = 0.0f32;
+    for (i, layer) in layers.iter().enumerate() {
+        let z = if layer.z > 0.0 {
+            layer.z
+        } else {
+            s.layer_mm * (i + 1) as f32
+        };
+        steps.push(Step {
+            z_top_mm: z,
+            exposure_s: layer.exposure_ms / 1000.0,
+            motion: script_move(below, z, below, &layer.moves),
+        });
+        below = z;
+    }
+    let normal_at = (s.bottom_layers as usize).min(layers.len() - 1);
+    s.set_moves(steps[0].motion, steps[normal_at].motion);
+    s.light_off_s = layers[normal_at].before_cure_ms / 1000.0;
+    s.rest_after_lift_s = layers[normal_at].after_lift_ms / 1000.0;
+    if s.light_off_s <= 0.0 {
+        s.light_off_s = get(&["ZMoveTimeCompensation"]).map_or(0.0, |ms| ms / 1000.0);
+    }
+    let blobs = layers
+        .iter()
+        .map(|layer| zip.bytes(layer.image.as_deref().unwrap_or_default()))
+        .collect::<Result<Vec<_>>>()?;
+    let (width, height, pixels) = png_layers(&blobs)?;
+    Ok(Parts {
+        format: PrintFormat::Jxs,
+        kind: "JXS".into(),
+        printer: String::new(),
+        size_mm: [0.0; 3],
+        version: 0,
+        settings: s,
+        width,
+        height,
+        steps,
+        pixels,
+        preview: None,
+    })
+}
+
+/// Every layer a JXS action list cures: the moves into it as heights, its
+/// picture, its light time and the waits before it. A move after a cure
+/// starts the trip into the next layer.
+fn jxs_layers(actions: &[Value], relative: bool) -> Vec<ScriptLayer> {
+    let mut run = JxsRun {
+        relative,
+        ..JxsRun::default()
+    };
+    for action in actions {
+        let (Some(kind), Some(value)) = (action.get(0).and_then(Value::as_str), action.get(1))
+        else {
+            continue;
+        };
+        match kind {
+            "gcode" => value
+                .as_str()
+                .unwrap_or_default()
+                .lines()
+                .for_each(|line| run.gcode(line)),
+            "delay" => run.wait(value.as_f64().unwrap_or(0.0) as f32),
+            "slice" => {
+                if let Some(path) = value.as_str().filter(|p| !p.starts_with('<')) {
+                    run.show(path);
+                }
+            }
+            _ => {}
+        }
+    }
+    if run.shown {
+        run.layers.push(run.next);
+    }
+    run.layers
+}
+
+/// Where a JXS action list has got to.
+#[derive(Default)]
+struct JxsRun {
+    layers: Vec<ScriptLayer>,
+    /// The layer being reached, then cured.
+    next: ScriptLayer,
+    /// Waits at a height before the picture shows, sorted into after the
+    /// lift or before the cure once the layer's height is known.
+    rests: Vec<(f32, f32)>,
+    /// The next layer's picture is up.
+    shown: bool,
+    light: bool,
+    relative: bool,
+    /// Kept in double precision: thousands of relative moves add up to it.
+    z: f64,
+    /// mm/min.
+    feed: f32,
+    /// The time the last move takes, which the delay after it covers.
+    moving_ms: f32,
+}
+
+impl JxsRun {
+    fn gcode(&mut self, line: &str) {
+        let code = line.split(';').next().unwrap_or("").trim();
+        let Some(command) = code.split_whitespace().next() else {
+            return;
+        };
+        let arg = |letter: char| {
+            code.split_whitespace()
+                .skip(1)
+                .find_map(|w| {
+                    w.strip_prefix(letter)
+                        .or_else(|| w.strip_prefix(letter.to_ascii_lowercase()))
+                })
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+        };
+        match command.to_ascii_uppercase().as_str() {
+            "G90" => self.relative = false,
+            "G91" => self.relative = true,
+            "G28" => self.z = 0.0,
+            "G0" | "G1" => {
+                if let Some(f) = arg('F') {
+                    self.feed = f as f32;
+                }
+                if let Some(v) = arg('Z') {
+                    if self.shown {
+                        self.layers.push(std::mem::take(&mut self.next));
+                        self.shown = false;
+                    }
+                    let to = if self.relative { self.z + v } else { v };
+                    self.next.moves.push((to as f32, self.feed));
+                    self.moving_ms = if self.feed > 0.0 {
+                        (to - self.z).abs() as f32 / self.feed * 60_000.0
+                    } else {
+                        f32::INFINITY
+                    };
+                    self.z = to;
+                }
+            }
+            "M106" => self.light = arg('S').is_some_and(|s| s > 0.0),
+            "G4" => self.wait(arg('P').unwrap_or_else(|| arg('S').unwrap_or(0.0) * 1000.0) as f32),
+            _ => {}
+        }
+    }
+
+    fn wait(&mut self, ms: f32) {
+        if !ms.is_finite() || ms <= 0.0 {
+            return;
+        }
+        if self.light {
+            self.next.exposure_ms += ms;
+            return;
+        }
+        let rest = ms - ms.min(self.moving_ms);
+        self.moving_ms = 0.0;
+        // The move time rounded up to whole milliseconds is not a rest.
+        if rest > 1.0 && !self.shown {
+            self.rests.push((self.z as f32, rest));
+        }
+    }
+
+    fn show(&mut self, path: &str) {
+        if self.shown {
+            // A second picture at the same height is a layer of its own.
+            self.layers.push(std::mem::take(&mut self.next));
+        }
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        self.next.image = Some(name.to_string());
+        // Heights are whole microns in the files.
+        let z = ((self.z * 1000.0).round() / 1000.0) as f32;
+        self.next.z = z;
+        for (at, ms) in self.rests.drain(..) {
+            if at > z + 1e-3 {
+                self.next.after_lift_ms += ms;
+            } else {
+                self.next.before_cure_ms += ms;
+            }
+        }
+        self.shown = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A JXS action list for `count` layers `layer_um` thick, each lifted
+    /// `lift_um` from the layer before, as relative moves.
+    fn actions(count: usize, layer_um: i64, lift_um: i64) -> Vec<Value> {
+        let mm = |um: i64| format!("{:.3}", um as f64 / 1000.0);
+        let mut out = vec![json!(["gcode", "G21"]), json!(["gcode", "G91"])];
+        for i in 0..count {
+            out.push(json!(["gcode", format!("G0 Z{} F120", mm(lift_um))]));
+            out.push(json!(["delay", 3000]));
+            out.push(json!(["delay", 500]));
+            out.push(json!([
+                "gcode",
+                format!("G0 Z{} F180", mm(layer_um - lift_um))
+            ]));
+            // 5.95 mm at 3 mm/s, in whole milliseconds rounded up.
+            out.push(json!(["delay", 1984]));
+            out.push(json!(["delay", 1500]));
+            out.push(json!(["layerno", i + 1]));
+            out.push(json!(["slice", format!("{{PWD}}/{i:05}.png")]));
+            out.push(json!(["gcode", "M106 S255"]));
+            out.push(json!(["delay", 2500]));
+            out.push(json!(["gcode", "M106 S0"]));
+            out.push(json!(["slice", "<BLANK>"]));
+        }
+        out
+    }
+
+    #[test]
+    fn a_tall_jxs_keeps_even_layers_and_its_waits() {
+        let layers = jxs_layers(&actions(3000, 50, 6000), false);
+        assert_eq!(layers.len(), 3000);
+        let mut below = 0.0f32;
+        for (i, layer) in layers.iter().enumerate() {
+            let top = (i + 1) as f32 * 0.05;
+            assert!((layer.z - top).abs() < 1e-4, "layer {i} at {}", layer.z);
+            assert!(
+                (layer.z - below - 0.05).abs() < 1e-4,
+                "layer {i} is {} thick",
+                layer.z - below
+            );
+            below = layer.z;
+            assert_eq!(layer.image.as_deref(), Some(format!("{i:05}.png").as_str()));
+            assert_eq!(layer.exposure_ms, 2500.0);
+            // The delays after the moves cover them; the rests are extra.
+            assert_eq!(layer.after_lift_ms, 500.0, "layer {i}");
+            assert_eq!(layer.before_cure_ms, 1500.0, "layer {i}");
+        }
+        // Every layer lifts the same 6 mm from the one before.
+        let first = script_move(0.0, layers[0].z, 0.0, &layers[0].moves);
+        assert_eq!(first.lift_mm, 6.0);
+        for pair in layers.windows(2) {
+            let (below, layer) = (&pair[0], &pair[1]);
+            let m = script_move(below.z, layer.z, below.z, &layer.moves);
+            assert_eq!(m, first, "layer at {}", layer.z);
+        }
+    }
 }

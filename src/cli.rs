@@ -51,6 +51,16 @@ amber slice <model.stl|obj|3mf|ply|plate.amber>... [options]
   --format NAME            the container, by suffix (ctb, goo, sl1, ...) or
                            ctb-encrypted, klipper-zip
   --layer MM               layer height
+  --variable-layers        thin layers where the surface is shallow and
+                           thick ones on upright walls; the bottom and
+                           transition layers keep --layer, and each layer's
+                           exposure follows its thickness
+  --min-layer MM           the thinnest variable layer (default 0.02)
+  --max-layer MM           the thickest variable layer (default 0.1)
+  --layer-detail N         0 for speed to 1 for detail (default 0.5)
+  --cure-depth MM          how far a layer's extra thickness asks for more
+                           light: e^(extra / depth) (default: fitted to the
+                           resin's table, else 0.15)
   --exposure S             normal exposure
   --bottom-exposure S      bottom exposure
   --bottom-layers N        how many bottom layers
@@ -167,7 +177,7 @@ amber convert <print file> [options]       save a print file again: in another
   --light-off S, --lift MM, --lift-speed MM/S, --retract-speed MM/S,
   --two-stage, --peel MM, --peel-speed MM/S, --approach MM,
   --approach-speed MM/S, --dynamic-lift, --small-lift MM,
-  --small-lift-speed MM/S, --send PRINTER, --print
+  --small-lift-speed MM/S, --cure-depth MM, --send PRINTER, --print
                            as for `amber slice`. Layers the file gives times
                            or lifts of their own keep them unless times or
                            lifts are changed here";
@@ -203,6 +213,11 @@ struct Options {
     dynamic_lift: bool,
     small_lift: Option<f32>,
     small_lift_speed: Option<f32>,
+    variable_layers: bool,
+    min_layer: Option<f32>,
+    max_layer: Option<f32>,
+    layer_detail: Option<f32>,
+    cure_depth: Option<f32>,
     light_off: Option<f32>,
     anti_alias: Option<u8>,
     supports: Option<usize>,
@@ -312,6 +327,17 @@ impl Options {
                 "--small-lift" => o.small_lift = Some(number(arg, value()?)?),
                 "--small-lift-speed" => o.small_lift_speed = Some(number(arg, value()?)?),
                 "--light-off" => o.light_off = Some(number(arg, value()?)?),
+                "--variable-layers" => o.variable_layers = true,
+                "--min-layer" => o.min_layer = Some(number(arg, value()?)?),
+                "--max-layer" => o.max_layer = Some(number(arg, value()?)?),
+                "--layer-detail" => {
+                    let detail: f32 = number(arg, value()?)?;
+                    if !(0.0..=1.0).contains(&detail) {
+                        bail!("--layer-detail expects 0 to 1, got {detail}");
+                    }
+                    o.layer_detail = Some(detail);
+                }
+                "--cure-depth" => o.cure_depth = Some(number(arg, value()?)?),
                 "--anti-alias" | "--aa" => {
                     let aa: u8 = number(arg, value()?)?;
                     if ![1, 2, 4, 8].contains(&aa) {
@@ -580,6 +606,22 @@ pub fn run(args: &[String]) -> Result<()> {
         None => formats::format_for_path(&output, machine.default_format()),
     };
     let output = with_suffix(output, machine.format_extension(format));
+    if settings.variable_layers && !format.keeps_layer_heights() {
+        let own = machine.default_format();
+        if own.keeps_layer_heights() {
+            bail!(
+                "{} keeps one layer height for the whole print, so it cannot hold variable layers. Save as .{} for {}, or leave out --variable-layers.",
+                format.label(),
+                machine.format_extension(own),
+                machine.name
+            );
+        }
+        bail!(
+            "{} reads {} files, which keep one layer height for the whole print, so it cannot print variable layers. Leave out --variable-layers.",
+            machine.name,
+            own.label()
+        );
+    }
     let solids = doc.solids();
     let drains = doc.drain_inputs();
     let sliced = slice(Request {
@@ -611,6 +653,16 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     for warning in &sliced.warnings {
         println!("{warning}");
+    }
+    if sliced.heights_vary() {
+        let (thin, thick) = sliced.thickness_range();
+        let top = sliced.layers.last().map_or(0.0, |l| l.z_top_mm);
+        let even = (top / settings.layer_mm).ceil() as usize;
+        println!(
+            "Variable layers from {thin:.3} to {thick:.3} mm: {} layers, where {:.3} mm layers would take {even}.",
+            sliced.layers.len(),
+            settings.layer_mm
+        );
     }
     println!(
         "wrote {}  {} layers  {:.2} ml  {} min  {} models  {} supports",
@@ -685,6 +737,14 @@ fn apply_options(o: &Options, s: &mut PrintSettings) {
     }
     set(o.small_lift, &mut s.small_lift_mm);
     set(o.small_lift_speed, &mut s.small_lift_speed);
+    let shaped = [o.min_layer, o.max_layer, o.layer_detail];
+    if o.variable_layers || shaped.iter().any(Option::is_some) {
+        s.variable_layers = true;
+    }
+    set(o.min_layer, &mut s.min_layer_mm);
+    set(o.max_layer, &mut s.max_layer_mm);
+    set(o.layer_detail, &mut s.layer_detail);
+    set(o.cure_depth, &mut s.cure_depth_mm);
     set(o.light_off, &mut s.light_off_s);
     if let Some(n) = o.bottom_layers {
         s.bottom_layers = n;
@@ -764,7 +824,7 @@ fn describe_print(path: &str, file: &crate::open::PrintFile, every_layer: bool) 
     let own_times = slice
         .layers
         .iter()
-        .filter(|l| (l.exposure_s - s.layer_exposure(l.index)).abs() > 1e-3)
+        .filter(|l| (l.exposure_s - s.exposure_at(l.index, l.thickness_mm)).abs() > 1e-3)
         .count();
     let own_trips = slice
         .layers
@@ -792,10 +852,18 @@ fn describe_print(path: &str, file: &crate::open::PrintFile, every_layer: bool) 
             px * 1000.0,
             py * 1000.0
         ),
-        format!(
-            "  layers      {count} of {:.3} mm, {top:.2} mm high",
-            s.layer_mm
-        ),
+        if slice.heights_vary() {
+            let (thin, thick) = slice.thickness_range();
+            format!(
+                "  layers      {count} of {thin:.3} to {thick:.3} mm (variable; {:.3} mm at the bottom), {top:.2} mm high",
+                s.layer_mm
+            )
+        } else {
+            format!(
+                "  layers      {count} of {:.3} mm, {top:.2} mm high",
+                s.layer_mm
+            )
+        },
         format!(
             "  exposure    {:.2} s; bottom {:.1} s for {} layers{}",
             s.exposure_s,
@@ -853,12 +921,24 @@ fn describe_print(path: &str, file: &crate::open::PrintFile, every_layer: bool) 
         }
     }
     if every_layer {
-        if !emit("  layer    top mm  exposure s  area mm²  lift") {
+        // A thickness column when the layers are not all one.
+        let varies = slice.heights_vary();
+        let header = if varies {
+            "  layer    top mm  thick mm  exposure s  area mm²  lift"
+        } else {
+            "  layer    top mm  exposure s  area mm²  lift"
+        };
+        if !emit(header) {
             return false;
         }
         for layer in &slice.layers {
+            let thick = if varies {
+                format!("  {:>8.3}", layer.thickness_mm)
+            } else {
+                String::new()
+            };
             let line = format!(
-                "  {:>5}  {:>8.3}  {:>10.2}  {:>8.1}  {}",
+                "  {:>5}  {:>8.3}{thick}  {:>10.2}  {:>8.1}  {}",
                 layer.index + 1,
                 layer.z_top_mm,
                 layer.exposure_s,
@@ -881,6 +961,10 @@ pub fn convert(args: &[String]) -> Result<()> {
     let opts = Options::parse(args)?;
     let slicing_only = [
         (opts.layer.is_some(), "--layer"),
+        (opts.variable_layers, "--variable-layers"),
+        (opts.min_layer.is_some(), "--min-layer"),
+        (opts.max_layer.is_some(), "--max-layer"),
+        (opts.layer_detail.is_some(), "--layer-detail"),
         (opts.infill.is_some(), "--infill"),
         (opts.anti_alias.is_some(), "--anti-alias"),
         (opts.supports.is_some(), "--supports"),

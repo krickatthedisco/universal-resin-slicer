@@ -31,6 +31,9 @@ pub fn write_print(
     settings: &PrintSettings,
     format: PrintFormat,
 ) -> std::io::Result<()> {
+    if let Some(why) = cannot_hold(slice, format) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, why));
+    }
     match format {
         PrintFormat::Photon => write_photon(
             path,
@@ -68,6 +71,19 @@ pub fn write_print(
         PrintFormat::Qdt => qdt::write_qdt(path, slice, settings),
         PrintFormat::Zcode => zcode::write_zcode(path, slice, machine, settings),
     }
+}
+
+/// Why `format` cannot hold `slice`, if it cannot: a file with one layer
+/// height for the whole print cannot hold variable layers.
+pub fn cannot_hold(slice: &Slice, format: PrintFormat) -> Option<String> {
+    if slice.heights_vary() && !format.keeps_layer_heights() {
+        let (thin, thick) = slice.thickness_range();
+        return Some(format!(
+            "{} keeps one layer height for the whole print, and these layers run from {thin:.3} to {thick:.3} mm. Turn off variable layer height and slice again, or save in a format that keeps each layer's height.",
+            format.label()
+        ));
+    }
+    None
 }
 
 /// Write the print in a hidden folder beside `path`, then move it into

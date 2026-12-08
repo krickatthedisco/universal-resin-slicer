@@ -558,6 +558,7 @@ mod tests {
             hollow: None,
             negative: false,
             watertight: true,
+            support: false,
         }
     }
 

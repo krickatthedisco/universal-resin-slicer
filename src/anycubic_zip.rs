@@ -139,7 +139,7 @@ fn encode_into<W: Write + Seek>(
             machine,
             &s,
             ext,
-            slice.moves_vary(&s, SUPPORT) || slice.exposures_vary(&s),
+            slice.moves_vary(&s, SUPPORT) || slice.exposures_vary(&s) || slice.heights_vary(),
         ))?,
     )?;
     archive::write_text(

@@ -590,3 +590,162 @@ fn files_amber_only_writes_say_so() {
         assert!(PrintFormat::ALL.contains(&format));
     }
 }
+
+/// The sample print with layers 0.05, 0.02 and 0.10 mm thick, each timed
+/// for its thickness.
+fn variable_slice(s: &PrintSettings) -> Slice {
+    let (mut slice, _) = slice_for(s);
+    let mut below = 0.0;
+    for (layer, top) in slice.layers.iter_mut().zip([0.05f32, 0.07, 0.17]) {
+        layer.z_top_mm = top;
+        layer.thickness_mm = top - below;
+        below = top;
+    }
+    slice.apply_exposures(s);
+    slice
+}
+
+#[test]
+fn variable_layers_read_back_from_every_file_that_keeps_them() {
+    use crate::gcode_zip::{Flavor, encode_gcode_zip};
+    let s = settings(false);
+    let slice = variable_slice(&s);
+    assert!(slice.heights_vary());
+    // The thin layer gets less light than the normal time, the thick one more.
+    assert!(slice.layers[1].exposure_s < s.exposure_s);
+    assert!(slice.layers[2].exposure_s > s.exposure_s);
+    let ctb = machine_like("CTB");
+    let mut photon = ctb;
+    photon.native_photon = true;
+    let mut files: Vec<(Vec<u8>, &str)> = (2..=5)
+        .map(|v| {
+            (
+                encode_ctb(&slice, ctb, &s, CtbKind::Classic(v)).unwrap(),
+                "ctb",
+            )
+        })
+        .collect();
+    let encrypted = machine_like("ENCRYPTED");
+    files.push((
+        encode_ctb(&slice, encrypted, &s, CtbKind::Encrypted(5)).unwrap(),
+        "ctb",
+    ));
+    files.push((
+        crate::goo::encode_goo(&slice, machine_like("GOO"), &s).unwrap(),
+        "goo",
+    ));
+    for (version, ext) in [(1, "pwmx"), (515, "pwma"), (516, "pm3m"), (518, "pm5s")] {
+        let bytes = crate::photon::encode_photon(&slice, photon, &s, version, ext).unwrap();
+        files.push((bytes, ext));
+    }
+    let pm7 = machine_like("PM7");
+    files.push((
+        crate::anycubic_zip::encode_anycubic_zip(&slice, pm7, &s, "pm7").unwrap(),
+        "pm7",
+    ));
+    let v4 = machine_like("CXDLPV4");
+    files.push((
+        crate::cxdlp::encode_cxdlp_v4(&slice, v4, &s).unwrap(),
+        "cxdlpv4",
+    ));
+    for (flavor, name) in [(Flavor::Chitubox, "ZIP"), (Flavor::Klipper, "KLIPPER")] {
+        let bytes = encode_gcode_zip(&slice, machine_like(name), &s, flavor, "job").unwrap();
+        files.push((bytes, "zip"));
+    }
+    for (bytes, ext) in &files {
+        let read = open_bytes(bytes, ext).unwrap_or_else(|e| panic!(".{ext}: {e:#}"));
+        same_print(&read, &slice, &s);
+        assert!(read.slice.heights_vary(), ".{ext}");
+        for (got, want) in read.slice.layers.iter().zip(&slice.layers) {
+            assert!(
+                close(got.thickness_mm, want.thickness_mm),
+                ".{ext}: layer {} is {} thick, not {}",
+                want.index,
+                got.thickness_mm,
+                want.thickness_mm
+            );
+        }
+    }
+}
+
+#[test]
+fn files_with_one_layer_height_refuse_variable_layers() {
+    let s = settings(false);
+    let slice = variable_slice(&s);
+    let dir = std::env::temp_dir().join(format!("amber-variable-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let m = machine_like("CTB");
+    for format in PrintFormat::ALL {
+        if format.keeps_layer_heights() {
+            continue;
+        }
+        let path = dir.join(format!("print.{}", m.format_extension(format)));
+        let Err(err) = crate::formats::write_print(&path, &slice, m, &s, format) else {
+            panic!("{} took variable layers", format.label());
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("one layer height"), "{err}");
+        assert!(!path.exists());
+    }
+    // Even layers still go anywhere.
+    let (even, _) = slice_for(&s);
+    let path = dir.join("print.sl1");
+    crate::formats::write_print(&path, &even, machine_like("SL1"), &s, PrintFormat::Sl1).unwrap();
+    assert!(path.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The sample print on the UniFormation GKone's 4920 × 2880 screen, the
+/// only one JXS files drive, with its layer tops at `tops`.
+fn gkone_print(s: &PrintSettings, tops: [f32; 3]) -> (Slice, Machine) {
+    let m = Machine::from_profile(catalog::find("uniformation-gkone").unwrap());
+    let (mut slice, images) = sample_slice();
+    let (w, h) = (m.res_x as usize, m.res_y as usize);
+    let small = slice.width as usize;
+    let mut below = 0.0;
+    for ((layer, img), top) in slice.layers.iter_mut().zip(&images).zip(tops) {
+        let mut big = vec![0u8; w * h];
+        for (y, row) in img.chunks_exact(small).enumerate() {
+            big[(1000 + y) * w + 2000..][..small].copy_from_slice(row);
+        }
+        layer.rle = crate::ctb::tests::pw0(&big);
+        layer.z_top_mm = top;
+        layer.thickness_mm = top - below;
+        below = top;
+    }
+    (slice.width, slice.height) = (m.res_x, m.res_y);
+    slice.apply_moves(s);
+    slice.apply_exposures(s);
+    (slice, m)
+}
+
+#[test]
+fn jxs_reads_back_with_its_moves_and_waits() {
+    for two_stage in [false, true] {
+        let mut s = settings(two_stage);
+        s.rest_after_lift_s = 0.5;
+        let (slice, m) = gkone_print(&s, [0.05, 0.10, 0.15]);
+        let bytes = crate::jxs::encode_jxs(&slice, m, &s, "job").unwrap();
+        let read = open_bytes(&bytes, "jxs").unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(read.format, PrintFormat::Jxs);
+        assert_eq!(read.kind, "JXS");
+        same_print(&read, &slice, &s);
+        same_moves(&read.settings, &s);
+        let r = &read.settings;
+        assert!(close(r.light_off_s, s.light_off_s + s.rest_before_s));
+        assert!(close(r.rest_after_lift_s, 0.5), "{}", r.rest_after_lift_s);
+        assert!(!read.slice.heights_vary());
+        assert_eq!(machine_for(&read).id, "uniformation-gkone");
+    }
+    // Layers of several heights come back with them, and their times.
+    let s = settings(false);
+    let (slice, m) = gkone_print(&s, [0.05, 0.07, 0.17]);
+    assert!(slice.heights_vary());
+    let bytes = crate::jxs::encode_jxs(&slice, m, &s, "job").unwrap();
+    let read = open_bytes(&bytes, "jxs").unwrap();
+    same_print(&read, &slice, &s);
+    assert!(read.settings.variable_layers);
+    for (got, want) in read.slice.layers.iter().zip(&slice.layers) {
+        assert!(close(got.thickness_mm, want.thickness_mm));
+    }
+}

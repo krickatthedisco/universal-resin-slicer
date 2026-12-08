@@ -143,7 +143,9 @@ type Opening = (
 
 struct Job {
     progress: Arc<AtomicU32>,
-    total: u32,
+    /// Layers to slice: the even count at first, the planned one once the
+    /// slicing thread has laid out variable layers.
+    total: Arc<AtomicU32>,
     cancel: Arc<AtomicBool>,
     done: Arc<Mutex<Option<Result<Slice, String>>>>,
     generation: u64,
@@ -1101,7 +1103,7 @@ impl AmberApp {
         let finished = job.done.lock().ok().and_then(|mut guard| guard.take());
         let Some(result) = finished else {
             let done = job.progress.load(Ordering::Relaxed);
-            let total = job.total.max(1);
+            let total = job.total.load(Ordering::Relaxed).max(1);
             let eta = slice_eta(job.started, done, total);
             self.status = format!("Slicing layer {done} of {total}…{eta}");
             return;
@@ -1198,11 +1200,18 @@ impl AmberApp {
             .iter()
             .flat_map(|s| s.vertices.iter().map(|v| v[2]))
             .fold(0.0f32, f32::max);
-        let total = ((max_z / settings.layer_mm.max(0.01)).ceil() as u32).max(1);
+        let total = Arc::new(AtomicU32::new(
+            ((max_z / settings.layer_mm.max(0.01)).ceil() as u32).max(1),
+        ));
         let progress_thread = Arc::clone(&progress);
         let cancel_thread = Arc::clone(&cancel);
         let done_thread = Arc::clone(&done);
+        let total_thread = Arc::clone(&total);
         std::thread::spawn(move || {
+            if settings.variable_layers {
+                let planned = slice::heights::plan(&solids, &settings.sanitized(), max_z);
+                total_thread.store(planned.len().max(1) as u32, Ordering::Relaxed);
+            }
             let result = slice::slice(slice::Request {
                 solids: &solids,
                 drains: &drains,
@@ -3125,7 +3134,8 @@ impl AmberApp {
             }
         });
         if let Some(job) = &self.job {
-            let frac = job.progress.load(Ordering::Relaxed) as f32 / job.total.max(1) as f32;
+            let frac = job.progress.load(Ordering::Relaxed) as f32
+                / job.total.load(Ordering::Relaxed).max(1) as f32;
             ui.add(egui::ProgressBar::new(frac).show_percentage());
         }
         if self.slice.is_some() && self.slice_gen == self.doc.changed {
@@ -3142,6 +3152,8 @@ impl AmberApp {
                 0.2,
                 "mm",
             );
+            let format = self.chosen_format();
+            changed |= variable_layers_ui(ui, &mut self.settings, self.machine, format);
             changed |= drag_f32(
                 ui,
                 "Exposure",
@@ -3178,7 +3190,25 @@ impl AmberApp {
             .filter_map(Document::display_bounds)
             .map(|(_, max)| max.z)
             .fold(0.0f32, f32::max);
-        if tall > 0.0 {
+        let current = self
+            .slice
+            .as_ref()
+            .filter(|_| self.slice_gen == self.doc.changed);
+        if let Some(slice) = current.filter(|s| tall > 0.0 && s.heights_vary()) {
+            let (thin, thick) = slice.thickness_range();
+            let even = (tall / self.settings.layer_mm.max(0.01)).ceil() as u32;
+            lines.push(format!(
+                "{} layers of {thin:.3} to {thick:.3} mm, {tall:.0} mm tall, on {}. Even {:.3} mm layers would take {even}.",
+                slice.layers.len(),
+                self.machine.name,
+                self.settings.layer_mm
+            ));
+        } else if tall > 0.0 && self.settings.variable_layers {
+            lines.push(format!(
+                "{tall:.0} mm tall on {}, in layers of {:.3} to {:.3} mm. Slice to see how many.",
+                self.machine.name, self.settings.min_layer_mm, self.settings.max_layer_mm
+            ));
+        } else if tall > 0.0 {
             let layers = ((tall / self.settings.layer_mm.max(0.01)).ceil() as u32).max(1);
             lines.push(format!(
                 "About {layers} layers, {tall:.0} mm tall, on {}.",
@@ -6245,6 +6275,7 @@ impl AmberApp {
         let s = &mut self.settings;
         let mut changed = false;
         changed |= drag_f32(ui, "Layer height", &mut s.layer_mm, 0.005, 0.01, 0.2, "mm");
+        changed |= variable_layers_ui(ui, s, self.machine, format);
         changed |= drag_f32(ui, "Exposure", &mut s.exposure_s, 0.05, 0.5, 20.0, "s");
         changed |= drag_f32(
             ui,
@@ -6478,7 +6509,8 @@ impl AmberApp {
             }
         });
         if let Some(job) = &self.job {
-            let frac = job.progress.load(Ordering::Relaxed) as f32 / job.total.max(1) as f32;
+            let frac = job.progress.load(Ordering::Relaxed) as f32
+                / job.total.load(Ordering::Relaxed).max(1) as f32;
             ui.add(egui::ProgressBar::new(frac).show_percentage());
         }
         if self.slice.is_some() && self.slice_gen == self.doc.changed {
@@ -8081,14 +8113,22 @@ impl AmberApp {
                 "Red marks on the plate (Prepare) are these islands. Support, then click a mark.",
             );
         }
+        let varies = slice.heights_vary();
         let (caption, seals) = {
             let layer = &slice.layers[self.preview_index];
+            let height = if varies {
+                format!(
+                    "z {:.3} mm, {:.3} thick",
+                    layer.z_top_mm, layer.thickness_mm
+                )
+            } else {
+                format!("z {:.2} mm", layer.z_top_mm)
+            };
             (
                 format!(
-                    "Layer {} / {}    z {:.2} mm    {:.2} s    {} px    {} islands",
+                    "Layer {} / {}    {height}    {:.2} s    {} px    {} islands",
                     layer.index + 1,
                     count,
-                    layer.z_top_mm,
                     layer.exposure_s,
                     layer.nonzero,
                     layer.islands.len()
@@ -8137,13 +8177,14 @@ impl AmberApp {
         let slider_h = (ui.available_height() - footer).max(64.0);
         ui.spacing_mut().slider_width = slider_h;
         let mut layer = self.preview_index;
-        ui.add(
+        let slider = ui.add(
             egui::Slider::new(&mut layer, 0..=count - 1)
                 .update_while_editing(false)
                 .vertical()
                 .show_value(false),
         );
         self.preview_index = layer;
+        self.thickness_strip(ui, slider.rect, count);
         if ui
             .add(arrow_button(false, egui::vec2(64.0, 28.0)))
             .on_hover_text("Down one layer")
@@ -8162,6 +8203,47 @@ impl AmberApp {
             self.preview_index = (n - 1).min(count - 1);
         }
         ui.label(format!("/ {count}"));
+    }
+
+    /// Beside the layer slider, each layer's thickness as a bar that
+    /// reaches further right the thicker it is, when they are not all one.
+    fn thickness_strip(&self, ui: &mut egui::Ui, rail: egui::Rect, count: usize) {
+        let Some(slice) = &self.slice else {
+            return;
+        };
+        if count < 2 || slice.layers.len() != count || !slice.heights_vary() {
+            return;
+        }
+        let (thin, thick) = slice.thickness_range();
+        let span = (thick - thin).max(1e-6);
+        let left = rail.right() + 6.0;
+        let width = 16.0;
+        let rows = rail.height().max(1.0) as usize;
+        let painter = ui.painter();
+        let color = ui
+            .visuals()
+            .widgets
+            .inactive
+            .fg_stroke
+            .color
+            .gamma_multiply(0.7);
+        for row in 0..rows {
+            let y = rail.bottom() - row as f32 - 0.5;
+            let i = ((row as f32 + 0.5) / rows as f32 * count as f32) as usize;
+            let t = (slice.layers[i.min(count - 1)].thickness_mm - thin) / span;
+            painter.line_segment(
+                [egui::pos2(left, y), egui::pos2(left + 2.0 + t * width, y)],
+                egui::Stroke::new(1.0, color),
+            );
+        }
+        let strip = egui::Rect::from_min_max(
+            egui::pos2(left, rail.top()),
+            egui::pos2(left + width + 2.0, rail.bottom()),
+        );
+        ui.interact(strip, egui::Id::unique("amber_thickness_strip"), egui::Sense::hover())
+            .on_hover_text(format!(
+                "Layer heights, bottom to top: {thin:.3} mm at the left edge, {thick:.3} mm at the right."
+            ));
     }
 
     fn preview_image(&mut self, ui: &mut egui::Ui) {
@@ -8487,6 +8569,99 @@ fn drag_f32(
         .changed()
     })
     .inner
+}
+
+/// Variable layer height: the switch, the range and detail, and the
+/// exposure the thickest layers get. True when a setting changed.
+fn variable_layers_ui(
+    ui: &mut egui::Ui,
+    s: &mut PrintSettings,
+    machine: Machine,
+    format: PrintFormat,
+) -> bool {
+    let mut changed = ui
+        .checkbox(&mut s.variable_layers, "Variable layer height")
+        .on_hover_text(
+            "Thin layers where the surface is shallow, where steps would show, and thick ones on upright walls, where they cannot. Domes and slopes come out smoother, walls print faster. The bottom and transition layers keep the layer height above, and each layer's exposure follows its thickness. Supports and rafts do not count.",
+        )
+        .changed();
+    if !s.variable_layers {
+        return changed;
+    }
+    ui.indent("variable_layers", |ui| {
+        changed |= drag_f32(ui, "Thinnest", &mut s.min_layer_mm, 0.001, 0.01, 0.2, "mm");
+        changed |= drag_f32(ui, "Thickest", &mut s.max_layer_mm, 0.001, 0.01, 0.2, "mm");
+        if s.max_layer_mm < s.min_layer_mm {
+            s.max_layer_mm = s.min_layer_mm;
+        }
+        ui.horizontal(|ui| {
+            ui.label("Detail");
+            changed |= ui
+                .add(
+                    egui::Slider::new(&mut s.layer_detail, 0.0..=1.0)
+                        .show_value(false)
+                        .update_while_editing(false),
+                )
+                .on_hover_text(format!(
+                    "In the middle, slopes keep the detail of the layer height and upright walls print in thicker layers. Left of it, slopes get coarser too and the print is quicker; right of it, slopes get thinner layers than the layer height. Now a slope may step out by {:.3} mm.",
+                    s.cusp_mm()
+                ))
+                .changed();
+            ui.label(match s.layer_detail {
+                d if d < 0.2 => "fastest",
+                d if d < 0.4 => "faster",
+                d if d < 0.6 => "balanced",
+                d if d < 0.8 => "finer",
+                _ => "finest",
+            });
+        });
+        let (thin, thick, base) = (s.min_layer_mm, s.max_layer_mm, s.layer_mm);
+        if thick > base + 1e-4 {
+            let mut at_thick = (s.exposure_s * s.thickness_factor(thick) * 100.0).round() / 100.0;
+            let lo = s.exposure_s * 1.01;
+            let hi = s.exposure_s * ((thick - base) / 0.03).min(8.0).exp();
+            if drag_f32(
+                ui,
+                &format!("Exposure at {thick:.3} mm"),
+                &mut at_thick,
+                0.05,
+                lo,
+                hi.max(lo),
+                "s",
+            ) {
+                let ratio = (at_thick / s.exposure_s).max(1.0001);
+                s.cure_depth_mm = ((thick - base) / ratio.ln()).clamp(0.03, 1.0);
+                changed = true;
+            }
+        }
+        ui.label(format!(
+            "Each layer's exposure follows its thickness: {:.2} s at {thin:.3} mm, {:.2} s at {base:.3} mm, {:.2} s at {thick:.3} mm.",
+            s.exposure_s * s.thickness_factor(thin),
+            s.exposure_s,
+            s.exposure_s * s.thickness_factor(thick),
+        ));
+        let own = machine.default_format();
+        if !own.keeps_layer_heights() {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!(
+                    "The {} reads .{} files, which keep one layer height for the whole print, so it cannot print variable layers. Turn this off for it.",
+                    machine.name,
+                    machine.format_extension(own)
+                ),
+            );
+        } else if !format.keeps_layer_heights() {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!(
+                    "A .{} file keeps one layer height for the whole print, so it cannot hold variable layers. Export as .{} instead, or turn this off.",
+                    machine.format_extension(format),
+                    machine.format_extension(own)
+                ),
+            );
+        }
+    });
+    changed
 }
 
 /// A whole-number setting: shown and edited without decimals.

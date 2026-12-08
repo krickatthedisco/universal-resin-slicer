@@ -1,5 +1,39 @@
 # Changelog
 
+## Unreleased
+
+### Variable layer height
+
+- Amber plans each layer's thickness from the model's surfaces: thin
+  layers where a shallow slope or dome would show steps, thick layers on
+  upright walls, and a layer top on every flat ledge so it prints at its
+  true height. Set the thinnest and thickest layer and a detail level. At
+  the middle setting no surface steps more than with even layers while
+  walls print faster; a #3DBenchy at 0.05 mm takes 833 layers instead of
+  960. Supports and rafts do not thin the layers, and bottom and
+  transition layers keep the base height.
+- Each layer's exposure follows its thickness along the resin's working
+  curve, E = E0 · exp((h − h0) / Dp). The cure depth Dp comes from the
+  resin's published times at several layer heights where there are any,
+  else 0.15 mm, and can be set by hand.
+- The layer bar in Preview shows each layer's thickness, and the caption
+  gives it. The slicing progress counts the planned layers.
+- Written into every file that keeps per-layer heights: CTB v2 to v5 and
+  encrypted CTB, CBDDLP, GOO, Photon Workshop, Anycubic zip, CXDLP v4,
+  Chitubox and Klipper zip, PHZ, FDG, CWS, JXS, ZCODEX and ZCODE. Printers
+  whose files hold one layer height say so before slicing, and an export
+  to such a file is refused instead of written wrong.
+- Print files with layers of several heights open with them, keep each
+  layer's time, and take their cure depth from those times.
+- Command line: `--variable-layers`, `--min-layer`, `--max-layer`,
+  `--layer-detail` and `--cure-depth`. `amber info` gives the thickness
+  range and each layer's thickness.
+
+### Print files
+
+- UniFormation JXS files (GKone) open: layers, heights, times, lifts and
+  waits. Until now Amber mistook them for Prusa SL1 files.
+
 ## 1.0.0
 
 Amber now slices for 167 printers from 21 makers and writes the file each

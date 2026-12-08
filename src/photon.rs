@@ -209,7 +209,8 @@ fn encode_into<W: Write + Seek>(
     // skips the stages still lifts clear and peels gently.
     let normal = support.global(s.layer_move(s.bottom_layers)).single();
     // Each layer's own lift counts only when the file says so.
-    let per_layer = slice.moves_vary(&s, support) || slice.exposures_vary(&s);
+    let per_layer =
+        slice.moves_vary(&s, support) || slice.exposures_vary(&s) || slice.heights_vary();
     let tables = match version {
         1 => 4,
         515 => 5,

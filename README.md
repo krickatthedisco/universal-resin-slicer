@@ -128,6 +128,12 @@ Help → How to print (F1) repeats the steps.
   overlapping supports and models merge cleanly and modeled holes stay
   open. Anti-aliasing 2×, 4× or 8×, image blur, XY offset, elephant-foot
   compensation, XY/Z shrink compensation, and healing of hairline gaps.
+- **Variable layer height:** thin layers where a shallow surface would
+  show steps, thick layers on upright walls, and a layer that ends exactly
+  on each flat ledge. Set the thinnest and thickest layer and how much
+  detail you want; at the middle setting no surface steps more than with
+  even layers, and walls print faster. Each layer's exposure follows its
+  thickness, and the layer bar in Preview shows how thick each one is.
 - Exposure for normal, bottom and transition layers; light-off and rest
   times; **two-stage lift** (slow peel, fast travel, slow approach) and
   **dynamic lift** (smaller layers lift less and faster), each written into
@@ -160,7 +166,7 @@ previews:
 | Peopoly OSF | `.osf` | Phenom Forge, Phenom XXL V2 | no |
 | FlashForge SVGX | `.svgx` | Hunter, Explorer MAX, Foto, Focus | no |
 | Anet | `.n4`, `.n7` | Anet N4, N7 | no |
-| UniFormation JXS | `.jxs` | UniFormation GKone | no |
+| UniFormation JXS | `.jxs` | UniFormation GKone | yes |
 | Zortrax ZCODEX | `.zcodex` | Zortrax Inkspire | no |
 | Emake3D QDT | `.qdt` | Emake3D Galaxy 1 | no |
 | Uniz ZCODE | `.zcode` | Uniz IBEE | no |
@@ -188,6 +194,7 @@ every option.
 ```text
 amber slice model.stl --printer elegoo-saturn-3-ultra --resin "elegoo abs-like grey" --supports medium
 amber slice part.stl --hollow 2 --infill lattice --two-stage -o part.ctb
+amber slice bust.stl --variable-layers --min-layer 0.02 --max-layer 0.1 --layer-detail 0.7
 amber slice plate.amber -o plate.3mf            # the plate and its supports as a mesh
 amber slice model.stl --send "Workshop Saturn" --print
 amber info print.ctb --layers                   # what is in a print file
@@ -213,9 +220,14 @@ amber remote scan
   tilting the vat, such as the Saturn 4 Ultra, may finish sooner.
 - Resin rows are manufacturer starting points, copied with their source.
   Run a RERF with your own bottle before a long print.
-- Variable layer height and lithophanes are not in this version.
-  [docs/parity.md](docs/parity.md) lists what Amber covers next to other
-  resin slicers, and what is still missing.
+- Variable layers need a file that keeps each layer's height and time.
+  Printers whose files hold one layer height for the whole print (SL1,
+  CXDLP v2 and v3, LGS, NanoDLP, OSF, SVGX, Anet, QDT) say so before
+  slicing. Firmware follows those per-layer values, but print a small test
+  first on a printer you have not used them with.
+- Lithophanes are not in this version. [docs/parity.md](docs/parity.md)
+  lists what Amber covers next to other resin slicers, and what is still
+  missing.
 
 ## Build
 

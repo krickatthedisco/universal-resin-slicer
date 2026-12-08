@@ -11,7 +11,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+pub mod heights;
 mod hollow;
+pub use heights::Slab;
 use hollow::Field;
 
 #[derive(Clone, Debug)]
@@ -28,6 +30,8 @@ pub struct Solid {
     /// overlapping bodies stay solid and only a loop wound the other way is
     /// a hole. Other meshes keep the forgiving even-odd fill.
     pub watertight: bool,
+    /// Supports and rafts: their slopes do not steer variable layer heights.
+    pub support: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -258,7 +262,6 @@ impl Bits {
 pub fn slice(req: Request<'_>) -> Result<Slice, String> {
     let settings = req.settings.sanitized();
     let machine = req.machine;
-    let h = settings.layer_mm;
     let scaled = shrink_solids(req.solids, &settings);
     let solids: &[Solid] = scaled.as_deref().unwrap_or(req.solids);
     if solids.is_empty() {
@@ -303,7 +306,8 @@ pub fn slice(req: Request<'_>) -> Result<Slice, String> {
         ));
     }
 
-    let layer_count = ((max_z / h).ceil() as u32).max(1);
+    let slabs = heights::plan(solids, &settings, max_z);
+    let layer_count = slabs.len() as u32;
     // Sort each mesh once. Every core then walks its own z range forward,
     // instead of re-sorting or clipping triangles that are already behind it.
     let templates: Vec<Sweep> = solids.iter().map(Sweep::build).collect();
@@ -333,7 +337,7 @@ pub fn slice(req: Request<'_>) -> Result<Slice, String> {
         drains,
         machine,
         settings: &settings,
-        h,
+        slabs: &slabs,
         cancel: &cancel,
         progress: &progress,
     };
@@ -349,14 +353,15 @@ pub fn slice(req: Request<'_>) -> Result<Slice, String> {
     // still open, and it is one decode per core.
     let mut carry_bits = Bits::new(machine.res_x as usize, machine.res_y as usize);
     let mut carry_enclosed: Vec<(i32, i32, u32)> = Vec::new();
-    let mut cavity_px_layers = 0.0f64;
+    // Enclosed pixels times their layer's thickness.
+    let mut cavity_px_mm = 0.0f64;
     let mut sealed_layers = 0u32;
     for product in &mut products {
         if let Some(layer) = product.layers.first_mut()
             && layer.boundary
         {
             let img = image_from_rle(&layer.rle, machine.res_x as i32, machine.res_y as i32)?;
-            let z = (layer.index as f32 + 0.5) * h;
+            let z = slabs[layer.index as usize].sample;
             if img.width > 0 {
                 let spans = lit_spans(&img);
                 layer.islands = find_islands(&img, &spans, &carry_bits, machine, z);
@@ -374,7 +379,7 @@ pub fn slice(req: Request<'_>) -> Result<Slice, String> {
         }
         carry_bits = std::mem::replace(&mut product.tail_bits, Bits::new(1, 1));
         carry_enclosed = std::mem::take(&mut product.tail_enclosed);
-        cavity_px_layers += product.cavity_px;
+        cavity_px_mm += product.cavity_px_mm;
         sealed_layers += product.sealed;
     }
     let mut last_solid = 0u32;
@@ -387,7 +392,7 @@ pub fn slice(req: Request<'_>) -> Result<Slice, String> {
             raw.push(Some(Layer {
                 index: layer.index,
                 z_top_mm: layer.z_top_mm,
-                thickness_mm: h,
+                thickness_mm: layer.thickness_mm,
                 exposure_s: layer.exposure_s,
                 motion: settings.layer_move(layer.index),
                 rle: layer.rle,
@@ -416,12 +421,12 @@ pub fn slice(req: Request<'_>) -> Result<Slice, String> {
     // Time the trips the printer's own file will hold.
     let support = machine.lift_support(machine.default_format());
     for layer in &layers {
-        cured_mm3 += layer.coverage * pixel_area * h as f64;
+        cured_mm3 += layer.coverage * pixel_area * layer.thickness_mm as f64;
         let trip = support.written(layer.motion, settings.layer_move(layer.index));
         seconds += layer.exposure_s + settings.wait_s() + trip.seconds();
     }
     let cured_ml = (cured_mm3 / 1000.0) as f32;
-    let cavity_ml = (cavity_px_layers * pixel_area * h as f64 / 1000.0) as f32;
+    let cavity_ml = (cavity_px_mm * pixel_area / 1000.0) as f32;
     if sealed_layers > 0 {
         let which = if sealed_layers == 1 {
             "1 layer seals".to_string()
@@ -467,6 +472,7 @@ pub fn apply_dynamic_lift(layers: &mut [Layer], settings: &PrintSettings) {
 struct LayerJob {
     index: u32,
     z_top_mm: f32,
+    thickness_mm: f32,
     exposure_s: f32,
     rle: Vec<u8>,
     nonzero: u32,
@@ -479,7 +485,8 @@ struct LayerJob {
 
 struct RangeProduct {
     layers: Vec<LayerJob>,
-    cavity_px: f64,
+    /// Enclosed pixels times their layer's thickness.
+    cavity_px_mm: f64,
     sealed: u32,
     tail_bits: Bits,
     tail_enclosed: Vec<(i32, i32, u32)>,
@@ -513,8 +520,8 @@ struct Band<'a> {
     drains: &'a [Drain],
     machine: Machine,
     settings: &'a PrintSettings,
-    /// Layer height, mm.
-    h: f32,
+    /// Where each layer sits.
+    slabs: &'a [Slab],
     cancel: &'a Option<Arc<AtomicBool>>,
     progress: &'a Option<Arc<AtomicU32>>,
 }
@@ -531,21 +538,22 @@ fn raster_range(
         drains,
         machine,
         settings,
-        h,
+        slabs,
         cancel,
         progress,
     } = *band;
     let mut layers = Vec::with_capacity((end - start) as usize);
     let mut prev_solid = Bits::new(machine.res_x as usize, machine.res_y as usize);
     let mut prev_enclosed: Vec<(i32, i32, u32)> = Vec::new();
-    let mut cavity_px = 0.0f64;
+    let mut cavity_px_mm = 0.0f64;
     let mut sealed = 0u32;
     let mut spare = Vec::new();
     for index in start..end {
         if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err("Slice cancelled.".into());
         }
-        let z = (index as f32 + 0.5) * h;
+        let slab = slabs[index as usize];
+        let z = slab.sample;
         let mut parts = Vec::new();
         let mut cursor = 0;
         while cursor < solids.len() {
@@ -592,7 +600,7 @@ fn raster_range(
         if settings.image_blur > 0 {
             box_blur(&mut image, settings.image_blur as i32);
         }
-        let exposure = settings.layer_exposure(index);
+        let exposure = settings.exposure_at(index, slab.thickness);
         let boundary = index == start && start > 0 && image.width > 0;
         let mut islands = Vec::new();
         let mut seals = 0u32;
@@ -610,7 +618,8 @@ fn raster_range(
                 }
             }
             prev_enclosed = enclosed_centroids(&image, &spans);
-            cavity_px += prev_enclosed.iter().map(|p| p.2 as f64).sum::<f64>();
+            cavity_px_mm +=
+                prev_enclosed.iter().map(|p| p.2 as f64).sum::<f64>() * slab.thickness as f64;
             paint_bits(&mut prev_solid, &image, &spans);
         } else if index > 0 {
             prev_enclosed.clear();
@@ -620,7 +629,8 @@ fn raster_range(
             encode_rle(&image, machine.res_x as i32, machine.res_y as i32);
         layers.push(LayerJob {
             index,
-            z_top_mm: (index as f32 + 1.0) * h,
+            z_top_mm: slab.top,
+            thickness_mm: slab.thickness,
             exposure_s: exposure,
             rle,
             nonzero,
@@ -636,7 +646,7 @@ fn raster_range(
     }
     Ok(RangeProduct {
         layers,
-        cavity_px,
+        cavity_px_mm,
         sealed,
         tail_bits: prev_solid,
         tail_enclosed: prev_enclosed,
@@ -1778,6 +1788,7 @@ fn shrink_solids(solids: &[Solid], settings: &PrintSettings) -> Option<Vec<Solid
                     hollow,
                     negative: solid.negative,
                     watertight: false,
+                    support: false,
                 }
             })
             .collect(),
@@ -2999,14 +3010,34 @@ impl Slice {
     /// True when a file with `support` must mark its layers as carrying
     /// their own exposure and trip.
     pub fn layers_vary(&self, s: &PrintSettings, support: LiftSupport) -> bool {
-        s.transition_layers > 0 || self.moves_vary(s, support) || self.exposures_vary(s)
+        s.transition_layers > 0
+            || self.moves_vary(s, support)
+            || self.exposures_vary(s)
+            || self.heights_vary()
+    }
+
+    /// True when the layers are not all one thickness, as with variable
+    /// layer height. Only a file that gives each layer its own height or
+    /// position can hold such a slice.
+    pub fn heights_vary(&self) -> bool {
+        self.layers
+            .windows(2)
+            .any(|w| (w[1].thickness_mm - w[0].thickness_mm).abs() > 1e-4)
+    }
+
+    /// The thinnest and thickest layer, in mm.
+    pub fn thickness_range(&self) -> (f32, f32) {
+        self.layers.iter().fold((f32::MAX, 0.0f32), |(lo, hi), l| {
+            (lo.min(l.thickness_mm), hi.max(l.thickness_mm))
+        })
     }
 
     /// Give every layer the exposure `s` sets for it: the bottom time, the
-    /// transition ramp, then the normal time.
+    /// transition ramp, then the normal time, scaled for a layer thicker or
+    /// thinner than the layer height.
     pub fn apply_exposures(&mut self, s: &PrintSettings) {
         for layer in &mut self.layers {
-            layer.exposure_s = s.layer_exposure(layer.index);
+            layer.exposure_s = s.exposure_at(layer.index, layer.thickness_mm);
         }
     }
 
@@ -3594,6 +3625,7 @@ mod tests {
             hollow: None,
             negative: false,
             watertight: true,
+            support: false,
         }
     }
 
@@ -3698,6 +3730,7 @@ mod tests {
             hollow: None,
             negative: false,
             watertight: false,
+            support: false,
         };
         let sweep = Sweep::build(&solid);
         let mut sweep = sweep;
@@ -3727,6 +3760,7 @@ mod tests {
             hollow: None,
             negative: false,
             watertight: false,
+            support: false,
         };
         let sweep = Sweep::build(&solid);
         let mut sweep = sweep;
@@ -3753,6 +3787,7 @@ mod tests {
             hollow: None,
             negative: false,
             watertight: false,
+            support: false,
         };
         let settings = PrintSettings {
             layer_mm: 0.5,
@@ -3794,6 +3829,7 @@ mod tests {
             hollow: None,
             negative: false,
             watertight: false,
+            support: false,
         };
         let settings = PrintSettings {
             layer_mm: 0.5,
@@ -3853,6 +3889,7 @@ mod tests {
             hollow: None,
             negative: false,
             watertight: false,
+            support: false,
         };
         let settings = PrintSettings {
             layer_mm: h,
@@ -3919,6 +3956,7 @@ mod tests {
             hollow: None,
             negative: false,
             watertight: false,
+            support: false,
         };
         let settings = PrintSettings {
             layer_mm: 0.05,
@@ -3953,6 +3991,7 @@ mod tests {
             hollow: None,
             negative: false,
             watertight: false,
+            support: false,
         };
         let hollowed = Solid {
             vertices: mesh.vertices,
@@ -3969,6 +4008,7 @@ mod tests {
             }),
             negative: false,
             watertight: false,
+            support: false,
         };
         let settings = PrintSettings {
             layer_mm: 1.0,
@@ -4008,6 +4048,90 @@ mod tests {
         m
     }
 
+    #[test]
+    fn variable_layers_slice_a_dome_on_a_block() {
+        // A 20 mm block under a half ball: upright walls, then a dome.
+        let mut mesh = box_mesh([20.0, 10.0, 0.0], [40.0, 30.0, 6.0]);
+        let ball = crate::shapes::uv_sphere([30.0, 20.0, 6.0], 8.0, 48, 64);
+        mesh.append(&ball);
+        let solid = Solid {
+            vertices: mesh.vertices,
+            indices: mesh.indices,
+            hollow: None,
+            negative: false,
+            watertight: true,
+            support: false,
+        };
+        let even = PrintSettings {
+            layer_mm: 0.05,
+            exposure_s: 2.0,
+            bottom_layers: 3,
+            anti_alias: 1,
+            ..Default::default()
+        };
+        let variable = PrintSettings {
+            variable_layers: true,
+            ..even.clone()
+        };
+        let run = |settings: &PrintSettings| {
+            slice(Request {
+                solids: std::slice::from_ref(&solid),
+                drains: &[],
+                machine: tenth_mm_machine(),
+                settings,
+                cancel: None,
+                progress: None,
+            })
+            .unwrap()
+        };
+        let (a, b) = (run(&even), run(&variable));
+        assert!(!a.heights_vary());
+        assert!(b.heights_vary());
+        assert!(
+            b.layers.len() < a.layers.len(),
+            "{} vs {}",
+            b.layers.len(),
+            a.layers.len()
+        );
+        let top = |s: &Slice| s.layers.last().unwrap().z_top_mm;
+        assert!(
+            (top(&a) - top(&b)).abs() < 0.03,
+            "{} vs {}",
+            top(&a),
+            top(&b)
+        );
+        // The same resin, within the stair steps of either.
+        let ratio = b.cured_ml / a.cured_ml;
+        assert!(
+            (0.97..1.03).contains(&ratio),
+            "{} vs {} ml",
+            b.cured_ml,
+            a.cured_ml
+        );
+        let mut below = 0.0;
+        for layer in &b.layers {
+            assert!((layer.z_top_mm - below - layer.thickness_mm).abs() < 1e-4);
+            below = layer.z_top_mm;
+            let want = variable.exposure_at(layer.index, layer.thickness_mm);
+            assert!((layer.exposure_s - want).abs() < 1e-5);
+        }
+        // Thick layers up the block's walls and the dome's steep sides, the
+        // layer height over its shallow top.
+        let at = |z: f32| {
+            b.layers
+                .iter()
+                .find(|l| l.z_top_mm >= z)
+                .unwrap()
+                .thickness_mm
+        };
+        assert!(at(4.0) > 0.09, "{}", at(4.0));
+        assert!(at(8.0) > 0.09, "{}", at(8.0));
+        assert!(at(13.9) <= 0.0501, "{}", at(13.9));
+        // A thick layer gets more light than a thin one.
+        let thick = b.layers.iter().find(|l| l.thickness_mm > 0.09).unwrap();
+        assert!(thick.exposure_s > 2.0);
+    }
+
     fn hollow_solid(mesh: crate::mesh::Mesh, wall: f32, bottom: f32, top: f32) -> Solid {
         let (min, max) = mesh.bounds().unwrap();
         Solid {
@@ -4025,6 +4149,7 @@ mod tests {
             }),
             negative: false,
             watertight: true,
+            support: false,
         }
     }
 
@@ -4225,6 +4350,7 @@ mod tests {
             }),
             negative: false,
             watertight: false,
+            support: false,
         };
         let open = PrintSettings {
             layer_mm: 0.2,
@@ -4287,6 +4413,7 @@ mod tests {
             hollow: None,
             negative: false,
             watertight: true,
+            support: false,
         }
     }
 
@@ -4344,6 +4471,7 @@ mod tests {
             hollow: None,
             negative: false,
             watertight: true,
+            support: false,
         };
         let settings = PrintSettings {
             layer_mm: 0.5,
@@ -4379,6 +4507,7 @@ mod tests {
             hollow: None,
             negative: false,
             watertight: false,
+            support: false,
         };
         let settings = PrintSettings {
             layer_mm: 1.0,
@@ -4425,6 +4554,7 @@ mod tests {
             hollow: None,
             negative: false,
             watertight: false,
+            support: false,
         };
         let settings = PrintSettings {
             layer_mm: 0.2,
@@ -4521,6 +4651,7 @@ mod tests {
             hollow: None,
             negative: false,
             watertight: false,
+            support: false,
         };
         let plain = PrintSettings {
             layer_mm: 0.5,

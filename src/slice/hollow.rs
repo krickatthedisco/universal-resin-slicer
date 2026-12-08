@@ -95,6 +95,7 @@ impl Field {
             hollow: None,
             negative: s.negative,
             watertight: s.watertight,
+            support: s.support,
         };
         let shifted: Vec<Solid> = std::iter::once(body).chain(negatives).map(shift).collect();
         let sweeps: Vec<Sweep> = shifted.iter().map(Sweep::build).collect();

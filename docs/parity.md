@@ -3,7 +3,7 @@
 This page lists what desktop resin slicers commonly offer, free and paid
 (Chitubox Basic and Pro, Lychee, VoxelDance Tango, PrusaSlicer, UVtools, and
 the makers' own slicers such as Photon Workshop and HALOT BOX), and where
-Amber 1.0 stands on each. It is a checklist of capabilities, not a review of
+Amber stands on each. It is a checklist of capabilities, not a review of
 those programs; their editions and features change often.
 
 **Have** means Amber does it today. **Partly** says what is missing.
@@ -11,7 +11,7 @@ those programs; their editions and features change often.
 
 ## Models and plate
 
-| Capability | Amber 1.0 |
+| Capability | Amber |
 | --- | --- |
 | Import STL, OBJ, 3MF | Have |
 | Import PLY | Have |
@@ -32,7 +32,7 @@ those programs; their editions and features change often.
 
 ## Supports
 
-| Capability | Amber 1.0 |
+| Capability | Amber |
 | --- | --- |
 | Automatic supports with presets (light to heavy) | Have |
 | Tree / branching supports that share trunks | Have |
@@ -48,7 +48,7 @@ those programs; their editions and features change often.
 
 ## Hollowing and drains
 
-| Capability | Amber 1.0 |
+| Capability | Amber |
 | --- | --- |
 | Hollow with wall thickness | Have (measured in 3D) |
 | Infill inside the hollow | Have (pillars, lattice) |
@@ -57,7 +57,7 @@ those programs; their editions and features change often.
 
 ## Slicing and settings
 
-| Capability | Amber 1.0 |
+| Capability | Amber |
 | --- | --- |
 | Anti-aliasing, image blur | Have |
 | XY offset, elephant-foot compensation, shrink compensation | Have |
@@ -67,25 +67,25 @@ those programs; their editions and features change often.
 | Rest and light-off times | Have |
 | Resin profiles from manufacturers | Have (390 resins, about 1,480 rows) |
 | Your own printers and saved settings | Have |
-| Variable layer height | Not yet |
+| Variable layer height | Have (each layer's exposure follows its thickness) |
 | Different exposure for parts of one layer | Not yet |
 | Exposure test generator | Partly: copies on the Anycubic RERF grid, links to known test models |
 
 ## Print files
 
-| Capability | Amber 1.0 |
+| Capability | Amber |
 | --- | --- |
 | Native file for every printer in the catalog | Have (23 kinds, 167 printers) |
 | Encrypted CTB | Have |
 | Previews in the file | Have (shaded 3D render) |
-| Open print files from other slicers | Partly: 11 of the 23 kinds |
+| Open print files from other slicers | Partly: 12 of the 23 kinds |
 | Convert between formats and printers | Have |
 | Re-time an existing file | Have |
 | Edit single layers pixel by pixel | Not yet |
 
 ## Printing
 
-| Capability | Amber 1.0 |
+| Capability | Amber |
 | --- | --- |
 | Send to the printer over the local network | Have (SDCP 1 and 3, early Chitu, PrusaLink, NanoDLP) |
 | Watch progress live, pause, resume, stop | Have (also Anycubic WiFi and HALOT) |
@@ -95,7 +95,7 @@ those programs; their editions and features change often.
 
 ## Other
 
-| Capability | Amber 1.0 |
+| Capability | Amber |
 | --- | --- |
 | Command line for slicing and conversion | Have |
 | Volume, weight, cost and time estimate | Have |
@@ -104,6 +104,6 @@ those programs; their editions and features change often.
 
 ## What is next
 
-The gaps above, roughly in order of how often they come up: variable layer
-height, a solid or grid raft, opening the remaining file kinds, a lithophane
-tool, an exposure test generator, and per-pixel layer editing.
+The gaps above, roughly in order of how often they come up: a solid or grid
+raft, opening the remaining file kinds, a lithophane tool, an exposure test
+generator, and per-pixel layer editing.

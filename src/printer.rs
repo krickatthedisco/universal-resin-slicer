@@ -114,6 +114,23 @@ impl PrintFormat {
             Self::Zcode => "Uniz ZCODE",
         }
     }
+
+    /// True when the file gives every layer its own height or position, so
+    /// it can carry variable layer heights. The rest keep one layer height
+    /// in the header and step by it.
+    pub fn keeps_layer_heights(self) -> bool {
+        !matches!(
+            self,
+            Self::Lgs
+                | Self::NanoDlp
+                | Self::Cxdlp
+                | Self::Sl1
+                | Self::Osf
+                | Self::Svgx
+                | Self::Anet
+                | Self::Qdt
+        )
+    }
 }
 
 /// One printer from the catalog, plus the orientation toggles for this job.
@@ -483,6 +500,43 @@ pub struct PrintSettings {
     pub small_lift_mm: f32,
     #[serde(default)]
     pub small_lift_speed: f32,
+    /// Thin layers where the model's surface is shallow and thick ones up
+    /// its upright walls, between `min_layer_mm` and `max_layer_mm`. The
+    /// bottom and transition layers keep `layer_mm`.
+    #[serde(default)]
+    pub variable_layers: bool,
+    #[serde(default = "default_min_layer_mm")]
+    pub min_layer_mm: f32,
+    #[serde(default = "default_max_layer_mm")]
+    pub max_layer_mm: f32,
+    /// How closely variable layers follow slopes: 0 favours speed, 1 detail.
+    #[serde(default = "default_layer_detail")]
+    pub layer_detail: f32,
+    /// How deep the light reaches into the resin before it fades to a
+    /// third: the slope of the resin's working curve. A layer `d` mm thicker
+    /// than `layer_mm` gets its exposure times e^(d / cure_depth_mm).
+    #[serde(default = "default_cure_depth_mm")]
+    pub cure_depth_mm: f32,
+}
+
+fn default_min_layer_mm() -> f32 {
+    0.02
+}
+
+fn default_max_layer_mm() -> f32 {
+    0.1
+}
+
+fn default_layer_detail() -> f32 {
+    0.5
+}
+
+/// The median of the resin tables that list one bottle at two heights:
+/// a 0.10 mm layer takes about 1.4 times the light of a 0.05 mm one.
+pub const DEFAULT_CURE_DEPTH_MM: f32 = 0.15;
+
+fn default_cure_depth_mm() -> f32 {
+    DEFAULT_CURE_DEPTH_MM
 }
 
 /// One layer's trip up off the film and back down to the next layer.
@@ -761,6 +815,11 @@ impl PrintSettings {
             dynamic_lift: false,
             small_lift_mm: (preset.lift_mm * 0.5).max(1.0),
             small_lift_speed: (preset.lift_speed * 2.0).min(FAST_MM_S),
+            variable_layers: false,
+            min_layer_mm: default_min_layer_mm(),
+            max_layer_mm: default_max_layer_mm(),
+            layer_detail: default_layer_detail(),
+            cure_depth_mm: DEFAULT_CURE_DEPTH_MM,
         }
     }
 
@@ -930,6 +989,54 @@ impl PrintSettings {
         self.exposure_s
     }
 
+    /// A layer's exposure at its own thickness. Bottom and transition
+    /// layers keep their times; a normal layer thicker or thinner than
+    /// `layer_mm` gets more or less light, so it cures through just as far
+    /// into the layer below.
+    pub fn exposure_at(&self, index: u32, thickness_mm: f32) -> f32 {
+        let base = self.layer_exposure(index);
+        if index < self.bottom_layers + self.transition_layers {
+            return base;
+        }
+        base * self.thickness_factor(thickness_mm)
+    }
+
+    /// How much longer than the normal exposure a layer `thickness_mm`
+    /// thick needs: e^((thickness - layer height) / cure depth), from the
+    /// working curve of a photopolymer (cure depth grows with the log of
+    /// the light).
+    pub fn thickness_factor(&self, thickness_mm: f32) -> f32 {
+        let d = thickness_mm - self.layer_mm;
+        if !d.is_finite() || d.abs() < 1e-5 {
+            return 1.0;
+        }
+        let depth = if self.cure_depth_mm.is_finite() {
+            self.cure_depth_mm.max(0.03)
+        } else {
+            DEFAULT_CURE_DEPTH_MM
+        };
+        (d / depth).clamp(-4.0, 4.0).exp()
+    }
+
+    /// The step variable layers may leave on a slope, in mm. Halfway it is
+    /// the layer height's own: no slope comes out coarser than with even
+    /// layers, and upright walls go faster. Toward no detail it grows to
+    /// the thickest layer, toward full detail it shrinks to the thinnest;
+    /// evenly on a log scale.
+    pub fn cusp_mm(&self) -> f32 {
+        let fine = self.min_layer_mm.max(0.01);
+        let coarse = self.max_layer_mm.max(fine);
+        let (fine, coarse) = (fine.ln(), coarse.ln());
+        let middle = self.layer_mm.max(0.01).ln().clamp(fine, coarse);
+        let t = self.layer_detail.clamp(0.0, 1.0);
+        let c = if t <= 0.5 {
+            coarse + (middle - coarse) * t * 2.0
+        } else {
+            middle + (fine - middle) * (t - 0.5) * 2.0
+        };
+        c.exp()
+    }
+
     /// The bottle's density, and its published times on this printer at the
     /// nearest layer height. Returns the row used; with none, the times stay
     /// as they are.
@@ -940,6 +1047,8 @@ impl PrintSettings {
     ) -> Option<&'static ResinProfile> {
         self.resin = resin.name.to_string();
         self.density_g_ml = resin.density_g_ml;
+        self.cure_depth_mm =
+            resins::cure_depth(resin.id, machine_id).unwrap_or(DEFAULT_CURE_DEPTH_MM);
         let profile = resins::profile_for(resin.id, machine_id, self.layer_mm)?;
         let two = self.two_stage();
         self.set_two_stage(false);
@@ -1002,8 +1111,16 @@ impl PrintSettings {
             bottom_approach_speed,
             small_lift_mm,
             small_lift_speed,
+            min_layer_mm,
+            max_layer_mm,
+            layer_detail,
+            cure_depth_mm,
         );
         s.layer_mm = s.layer_mm.clamp(0.01, 0.20);
+        s.min_layer_mm = s.min_layer_mm.clamp(0.01, 0.20);
+        s.max_layer_mm = s.max_layer_mm.clamp(s.min_layer_mm, 0.20);
+        s.layer_detail = s.layer_detail.clamp(0.0, 1.0);
+        s.cure_depth_mm = s.cure_depth_mm.clamp(0.03, 1.0);
         s.exposure_s = s.exposure_s.clamp(0.5, 30.0);
         s.bottom_exposure_s = s.bottom_exposure_s.clamp(1.0, 120.0);
         s.bottom_layers = s.bottom_layers.clamp(1, 30);
@@ -1195,6 +1312,90 @@ mod tests {
         assert_eq!(fixed.small_lift_mm, plain.small_lift_mm);
         assert_eq!(fixed.exposure_s, plain.exposure_s);
         assert_eq!(fixed.density_g_ml, plain.density_g_ml);
+    }
+
+    #[test]
+    fn thicker_layers_get_more_light() {
+        let s = PrintSettings {
+            layer_mm: 0.05,
+            exposure_s: 2.0,
+            bottom_exposure_s: 30.0,
+            bottom_layers: 3,
+            transition_layers: 2,
+            cure_depth_mm: 0.15,
+            ..Default::default()
+        };
+        assert_eq!(s.exposure_at(10, 0.05), 2.0);
+        assert!(close(s.exposure_at(10, 0.1), 2.0 * (0.05f32 / 0.15).exp()));
+        assert!(close(
+            s.exposure_at(10, 0.02),
+            2.0 * (-0.03f32 / 0.15).exp()
+        ));
+        // Bottom and transition layers keep their times at any thickness.
+        assert_eq!(s.exposure_at(0, 0.1), 30.0);
+        assert_eq!(s.exposure_at(4, 0.1), s.layer_exposure(4));
+        // Detail runs the step allowed on a slope from the thickest layer,
+        // through the layer height halfway, to the thinnest.
+        let at = |detail: f32| {
+            PrintSettings {
+                layer_detail: detail,
+                ..s.clone()
+            }
+            .cusp_mm()
+        };
+        assert!(close(at(0.0), s.max_layer_mm));
+        assert!(close(at(0.5), s.layer_mm));
+        assert!(close(at(1.0), s.min_layer_mm));
+        assert!(at(0.25) > at(0.5) && at(0.5) > at(0.75));
+    }
+
+    #[test]
+    fn sanitized_keeps_the_variable_range_in_order() {
+        let s = PrintSettings {
+            min_layer_mm: 0.08,
+            max_layer_mm: 0.03,
+            layer_detail: 7.0,
+            cure_depth_mm: f32::NAN,
+            ..Default::default()
+        }
+        .sanitized();
+        assert!(s.max_layer_mm >= s.min_layer_mm);
+        assert_eq!(s.layer_detail, 1.0);
+        assert_eq!(s.cure_depth_mm, DEFAULT_CURE_DEPTH_MM);
+    }
+
+    #[test]
+    fn settings_saved_before_variable_layers_still_load() {
+        let mut json = serde_json::to_value(PrintSettings::default()).unwrap();
+        let map = json.as_object_mut().unwrap();
+        for key in [
+            "variable_layers",
+            "min_layer_mm",
+            "max_layer_mm",
+            "layer_detail",
+            "cure_depth_mm",
+        ] {
+            assert!(map.remove(key).is_some(), "{key}");
+        }
+        let s: PrintSettings = serde_json::from_value(json).unwrap();
+        assert!(!s.variable_layers);
+        assert_eq!(s.min_layer_mm, 0.02);
+        assert_eq!(s.max_layer_mm, 0.1);
+        assert_eq!(s.layer_detail, 0.5);
+        assert_eq!(s.cure_depth_mm, DEFAULT_CURE_DEPTH_MM);
+    }
+
+    #[test]
+    fn only_files_with_one_height_turn_variable_layers_away() {
+        let single: Vec<PrintFormat> = PrintFormat::ALL
+            .into_iter()
+            .filter(|f| !f.keeps_layer_heights())
+            .collect();
+        assert_eq!(single.len(), 8);
+        assert!(single.contains(&PrintFormat::Sl1) && single.contains(&PrintFormat::Cxdlp));
+        assert!(
+            PrintFormat::Ctb.keeps_layer_heights() && PrintFormat::CxdlpV4.keeps_layer_heights()
+        );
     }
 
     #[test]
