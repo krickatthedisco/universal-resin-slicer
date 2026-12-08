@@ -457,21 +457,31 @@ pub enum Mapping {
     /// Along the outline seen from above, round Z: repeats keep their size
     /// along flat walls and round corners.
     Outline,
+    /// Planar along the aim: pressed straight through from any direction.
+    Aimed,
+    /// Cylindrical round the aim, an axis pointing any way.
+    WrapAimed,
+    /// Unrolled onto the surface in charts, like Blender's Unwrap: the
+    /// pattern follows curves without streaks.
+    Unwrap,
 }
 
 impl Mapping {
     /// In the order the menu shows them.
-    pub const ALL: [Mapping; 10] = [
+    pub const ALL: [Mapping; 13] = [
         Mapping::Box,
         Mapping::Cube,
+        Mapping::Unwrap,
         Mapping::WrapZ,
         Mapping::WrapX,
         Mapping::WrapY,
+        Mapping::WrapAimed,
         Mapping::Outline,
         Mapping::Sphere,
         Mapping::FlatZ,
         Mapping::FlatY,
         Mapping::FlatX,
+        Mapping::Aimed,
     ];
 
     pub fn label(self) -> &'static str {
@@ -486,6 +496,9 @@ impl Mapping {
             Mapping::FlatZ => "Planar from above (XY)",
             Mapping::FlatY => "Planar from the front (XZ)",
             Mapping::FlatX => "Planar from the side (YZ)",
+            Mapping::Aimed => "Planar from any direction",
+            Mapping::WrapAimed => "Cylindrical around any axis",
+            Mapping::Unwrap => "Follow the surface (unwrap)",
         }
     }
 
@@ -505,10 +518,19 @@ impl Mapping {
                 "Follows the outline seen from above, so repeats stay the same size along flat walls and round the corners. Suits boxes with rounded corners, trays and walls."
             }
             Mapping::Sphere => {
-                "Wrapped round the middle like a globe. Suits balls and domes; it bunches up at the top and bottom."
+                "Wrapped round the middle like a globe. Suits balls and domes; it bunches up at the poles, which can point any way."
             }
             Mapping::FlatZ | Mapping::FlatY | Mapping::FlatX => {
                 "Pressed straight through from one direction. Suits a flat face; walls running along that direction get streaks."
+            }
+            Mapping::Aimed => {
+                "Pressed straight through along the aim, which can point any way: set it with the sliders or from the view. Suits a sloping face or a decal on one side."
+            }
+            Mapping::WrapAimed => {
+                "Wrapped round an axis that can point any way, like a label on a tilted bottle. Suits handles, arms and grips that are not upright."
+            }
+            Mapping::Unwrap => {
+                "Unrolled onto the surface the way Blender's Unwrap does, so the pattern follows curves with its squares kept square. Where the surface turns too far it is cut into pieces, lined up so the pattern runs on across the seams; going all the way round, one seam is left to jump, round the back. Suits figures, organic shapes and curved panels."
             }
         }
     }
@@ -526,7 +548,12 @@ impl Mapping {
     pub fn blends(self) -> bool {
         !matches!(
             self,
-            Mapping::FlatZ | Mapping::FlatY | Mapping::FlatX | Mapping::Sphere
+            Mapping::FlatZ
+                | Mapping::FlatY
+                | Mapping::FlatX
+                | Mapping::Sphere
+                | Mapping::Aimed
+                | Mapping::Unwrap
         )
     }
 
@@ -534,8 +561,17 @@ impl Mapping {
     pub fn has_caps(self) -> bool {
         matches!(
             self,
-            Mapping::WrapX | Mapping::WrapY | Mapping::WrapZ | Mapping::Outline
+            Mapping::WrapX
+                | Mapping::WrapY
+                | Mapping::WrapZ
+                | Mapping::WrapAimed
+                | Mapping::Outline
         )
+    }
+
+    /// Points along the texture's aim, which the person can turn.
+    pub fn aimed(self) -> bool {
+        matches!(self, Mapping::Aimed | Mapping::WrapAimed | Mapping::Sphere)
     }
 }
 
@@ -553,6 +589,10 @@ fn default_blend() -> f32 {
 
 fn default_cap() -> f32 {
     45.0
+}
+
+fn default_tilt() -> f32 {
+    90.0
 }
 
 /// How a model's painted texture looks.
@@ -609,6 +649,13 @@ pub struct Texture {
     /// The same for faces pointing down, such as a base that sits flat.
     #[serde(default)]
     pub plain_bottom_deg: f32,
+    /// Where the aimed mappings point, in the model's own frame: turned
+    /// round Z from +X toward +Y...
+    #[serde(default)]
+    pub aim_turn_deg: f32,
+    /// ...and tilted up from level. Straight up, along +Z, by default.
+    #[serde(default = "default_tilt")]
+    pub aim_tilt_deg: f32,
 }
 
 impl Default for Texture {
@@ -631,6 +678,8 @@ impl Default for Texture {
             soften: 0.0,
             plain_top_deg: 0.0,
             plain_bottom_deg: 0.0,
+            aim_turn_deg: 0.0,
+            aim_tilt_deg: default_tilt(),
         }
     }
 }
@@ -663,8 +712,41 @@ impl Texture {
             soften: finite(self.soften, 0.0, 1.0, 0.0),
             plain_top_deg: finite(self.plain_top_deg, 0.0, 90.0, 0.0),
             plain_bottom_deg: finite(self.plain_bottom_deg, 0.0, 90.0, 0.0),
+            aim_turn_deg: finite(self.aim_turn_deg, -180.0, 180.0, 0.0),
+            aim_tilt_deg: finite(self.aim_tilt_deg, -90.0, 90.0, default_tilt()),
             ..self
         }
+    }
+
+    /// The direction the aimed mappings point, a unit vector in the model's
+    /// own frame.
+    pub fn aim(&self) -> Vec3 {
+        let (turn, tilt) = (
+            self.aim_turn_deg.to_radians(),
+            self.aim_tilt_deg.to_radians(),
+        );
+        // Square angles give the axes exactly, so straight down is the
+        // same as the fixed mappings.
+        let snap = |c: f32| if c.abs() < 1e-6 { 0.0 } else { c };
+        let v = Vec3::new(
+            snap(tilt.cos() * turn.cos()),
+            snap(tilt.cos() * turn.sin()),
+            snap(tilt.sin()),
+        );
+        v.try_normalize().unwrap_or(Vec3::Z)
+    }
+
+    /// Points the aim along `direction`, given in the model's own frame.
+    pub fn aim_along(&mut self, direction: Vec3) {
+        let Some(d) = direction.try_normalize() else {
+            return;
+        };
+        self.aim_tilt_deg = d.z.clamp(-1.0, 1.0).asin().to_degrees();
+        self.aim_turn_deg = if d.x.hypot(d.y) < 1e-6 {
+            0.0
+        } else {
+            d.y.atan2(d.x).to_degrees()
+        };
     }
 
     /// The height of one repeat.
@@ -707,6 +789,8 @@ impl Texture {
             t.soften,
             t.plain_top_deg,
             t.plain_bottom_deg,
+            t.aim_turn_deg,
+            t.aim_tilt_deg,
         ] {
             h.f32(v);
         }
@@ -1508,10 +1592,14 @@ struct Wrap {
     around: f32,
 }
 
-/// The middle and size of a spherical mapping.
+/// The middle and size of a spherical mapping, and its pole.
 #[derive(Clone, Copy, Debug)]
 struct Globe {
     center: Vec3,
+    /// The pole, and two directions round the equator.
+    pole: Vec3,
+    e1: Vec3,
+    e2: Vec3,
     radius: f32,
     /// Repeats round the equator: a whole number, so the ends meet.
     around: f32,
@@ -1617,7 +1705,8 @@ impl Sampler {
         }
         self.laid = match (self.t.mapping, self.t.mapping.axis()) {
             (_, Some(axis)) => Laid::Wrap(fit_wrap(axis, spots, self.size_u)),
-            (Mapping::Sphere, _) => Laid::Globe(fit_globe(spots, self.size_u)),
+            (Mapping::WrapAimed, _) => Laid::Wrap(fit_wrap(self.t.aim(), spots, self.size_u)),
+            (Mapping::Sphere, _) => Laid::Globe(fit_globe(spots, self.size_u, self.t.aim())),
             (Mapping::Outline, _) => fit_loop(corners, self.size_u).map_or(Laid::Plain, Laid::Loop),
             _ => Laid::Plain,
         };
@@ -1715,6 +1804,13 @@ impl Sampler {
         if self.t.invert { 1.0 - h } else { h }
     }
 
+    /// The height at a point of an unwrapped chart, in millimetres on the
+    /// flat.
+    fn at_flat(&self, uv: Vec2) -> f32 {
+        let h = self.tile(uv.x, uv.y);
+        if self.t.invert { 1.0 - h } else { h }
+    }
+
     /// A flat pattern or picture, laid by the mapping.
     fn laid_at(&self, q: Vec3, n: Vec3) -> f32 {
         match (&self.laid, self.t.mapping) {
@@ -1724,6 +1820,16 @@ impl Sampler {
             (_, Mapping::FlatZ) => self.tile(q.x, q.y),
             (_, Mapping::FlatY) => self.tile(q.x, q.z),
             (_, Mapping::FlatX) => self.tile(q.y, q.z),
+            (_, Mapping::Aimed) => {
+                // Seen along the aim, across and up as on a screen; the far
+                // side reads the right way round from its own side.
+                let aim = self.t.aim();
+                let up = if aim.z.abs() > 0.99 { Vec3::Y } else { Vec3::Z };
+                let v_dir = (up - aim * up.dot(aim)).normalize();
+                let u_dir = v_dir.cross(aim);
+                let s = if n.dot(aim) < 0.0 { -1.0 } else { 1.0 };
+                self.tile(q.dot(u_dir) * s, q.dot(v_dir))
+            }
             (_, Mapping::Cube) => self.planes(q, n, self.cube_weights(n)),
             _ => self.planes(q, n, n.abs().powf(self.power)),
         }
@@ -1800,8 +1906,8 @@ impl Sampler {
         if len < 1e-6 {
             return self.rep(0.0, 0.0);
         }
-        let v = (r.z / len).clamp(-1.0, 1.0).asin() * g.radius / self.size_v;
-        let u = r.y.atan2(r.x) / TAU * g.around + v * self.lean();
+        let v = (r.dot(g.pole) / len).clamp(-1.0, 1.0).asin() * g.radius / self.size_v;
+        let u = r.dot(g.e2).atan2(r.dot(g.e1)) / TAU * g.around + v * self.lean();
         self.rep(u, v)
     }
 
@@ -1825,7 +1931,7 @@ impl Sampler {
 
 /// Fits a sphere to the painted surface, so a dome painted only on top
 /// still finds its middle. Falls back on the middle of the paint.
-fn fit_globe(points: &[(Vec3, f32)], size: f32) -> Globe {
+fn fit_globe(points: &[(Vec3, f32)], size: f32, pole: Vec3) -> Globe {
     let total: f32 = points.iter().map(|(_, w)| w).sum::<f32>().max(1e-12);
     let mean = points.iter().fold(Vec3::ZERO, |acc, (p, w)| acc + *p * *w) / total;
     // Least squares for |d|² + a·d + b = 0, about the mean.
@@ -1862,8 +1968,12 @@ fn fit_globe(points: &[(Vec3, f32)], size: f32) -> Globe {
             / total;
         (mean, r.max(1e-3))
     });
+    let (e1, e2) = across(pole);
     Globe {
         center,
+        pole,
+        e1,
+        e2,
         radius,
         around: (TAU * radius / size).round().max(1.0),
     }
@@ -1948,10 +2058,16 @@ fn fit_loop(corners: &[Vec3], size: f32) -> Option<Loop> {
 
 /// Fits the wrap axis to the painted surface: a circle through the painted
 /// points seen down the axis, so a partly painted handle still finds its middle.
-fn fit_wrap(axis: Vec3, points: &[(Vec3, f32)], size: f32) -> Wrap {
+/// Two directions at right angles to `axis` and to each other, turning the
+/// right way round it. For +Z they are +X and +Y.
+fn across(axis: Vec3) -> (Vec3, Vec3) {
     let e1 = if axis.x.abs() > 0.9 { Vec3::Y } else { Vec3::X };
     let e1 = (e1 - axis * e1.dot(axis)).normalize();
-    let e2 = axis.cross(e1);
+    (e1, axis.cross(e1))
+}
+
+fn fit_wrap(axis: Vec3, points: &[(Vec3, f32)], size: f32) -> Wrap {
+    let (e1, e2) = across(axis);
     let total: f32 = points.iter().map(|(_, w)| w).sum::<f32>().max(1e-12);
     let mean = points.iter().fold(Vec3::ZERO, |acc, (p, w)| acc + *p * *w) / total;
     let flat: Vec<(f32, f32, f32)> = points
@@ -2099,6 +2215,19 @@ pub fn apply(mesh: &Mesh, paint: &Paint, texture: &Texture, scale: Vec3) -> Opti
             bary: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
         });
     }
+    // Unwrapped: each painted face's corners on the flat, worked out on
+    // the faces as they are, before any is split.
+    let flat_faces: Option<Vec<Option<[Vec2; 3]>>> =
+        (texture.mapping == Mapping::Unwrap && texture.pattern.uses_mapping()).then(|| {
+            let faces: Vec<[u32; 3]> = pieces.iter().map(|p| p.v).collect();
+            let on: Vec<bool> = pieces.iter().map(|p| textured[p.face as usize]).collect();
+            let flat = crate::unwrap::unwrap(&points, &faces, &on, Vec3::Z);
+            let mut by_face = vec![None; mesh.indices.len() / 3];
+            for (piece, uv) in pieces.iter().zip(flat) {
+                by_face[piece.face as usize] = uv;
+            }
+            by_face
+        });
     let mut target = (texture.size_mm / texture.pattern.detail()).max(0.04);
     // Keep the result to a few million triangles.
     let budget = 3.0e6;
@@ -2156,6 +2285,24 @@ pub fn apply(mesh: &Mesh, paint: &Paint, texture: &Texture, scale: Vec3) -> Opti
     }
     let mut sampler = Sampler::new(texture);
     sampler.fit(&spots, &corners);
+    // Unwrapped, each corner reads the pattern where it lies on the flat:
+    // where it sits on its face, carried over to that face's flat corners.
+    // A corner on a seam between charts takes the first chart's.
+    let flat_points: Option<Vec<Option<Vec2>>> = flat_faces.as_ref().map(|by_face| {
+        let mut at = vec![None; points.len()];
+        for piece in &pieces {
+            let Some(uv) = by_face[piece.face as usize] else {
+                continue;
+            };
+            for (k, &v) in piece.v.iter().enumerate() {
+                if at[v as usize].is_none() {
+                    let b = piece.bary[k];
+                    at[v as usize] = Some(uv[0] * b[0] + uv[1] * b[1] + uv[2] * b[2]);
+                }
+            }
+        }
+        at
+    });
     let sign = if texture.sunken { -1.0 } else { 1.0 };
     let moved: Vec<Vec3> = points
         .par_iter()
@@ -2167,7 +2314,10 @@ pub fn apply(mesh: &Mesh, paint: &Paint, texture: &Texture, scale: Vec3) -> Opti
             let Some(n) = normals[i].try_normalize() else {
                 return *q / scale;
             };
-            let h = sampler.at(*q, n);
+            let h = match flat_points.as_ref().and_then(|at| at[i]) {
+                Some(uv) => sampler.at_flat(uv),
+                None => sampler.at(*q, n),
+            };
             // Both ways, mid grey stays on the surface.
             let lift = if texture.both_ways { h - 0.5 } else { sign * h };
             (*q + n * (texture.depth_mm * lift)) / scale
@@ -2998,7 +3148,7 @@ mod tests {
                 pts.push((Vec3::new(50.0, 40.0, 5.0) + d * 12.0, 1.0));
             }
         }
-        let globe = fit_globe(&pts, 2.0);
+        let globe = fit_globe(&pts, 2.0, Vec3::Z);
         assert!(
             (globe.center - Vec3::new(50.0, 40.0, 5.0)).length() < 1e-2,
             "{:?}",
@@ -3010,7 +3160,7 @@ mod tests {
         let flat: Vec<(Vec3, f32)> = (0..30)
             .map(|i| (Vec3::new(i as f32, (i * 7 % 5) as f32, 0.0), 1.0))
             .collect();
-        assert!(fit_globe(&flat, 2.0).center.is_finite());
+        assert!(fit_globe(&flat, 2.0, Vec3::Z).center.is_finite());
     }
 
     #[test]
@@ -3187,6 +3337,151 @@ mod tests {
         assert_eq!(old.cap_deg, 45.0);
         assert_eq!(old.size_v(), 1.6);
         assert!(!old.both_ways && old.plain_bottom_deg == 0.0);
+    }
+
+    #[test]
+    fn aimed_mappings_read_like_the_fixed_ones_they_point_along() {
+        let can = cylinder(10.0, 20.0, 96);
+        let make = |mapping, turn: f32, tilt: f32| {
+            fitted(
+                Texture {
+                    pattern: Pattern::Squares,
+                    mapping,
+                    size_mm: 2.3,
+                    aim_turn_deg: turn,
+                    aim_tilt_deg: tilt,
+                    ..Texture::default()
+                },
+                &can,
+            )
+        };
+        let spots: Vec<Vec3> = (0..300)
+            .map(|i| {
+                let a = i as f32 * 0.37;
+                Vec3::new(10.0 * a.cos(), 10.0 * a.sin(), (i as f32 * 0.53) % 20.0)
+            })
+            .collect();
+        // Planar from straight above and from the front, a cylinder round
+        // Z and a globe with its pole up.
+        for (aimed, fixed, turn, tilt, n) in [
+            (Mapping::Aimed, Mapping::FlatZ, 0.0, 90.0, Some(Vec3::Z)),
+            (
+                Mapping::Aimed,
+                Mapping::FlatY,
+                -90.0,
+                0.0,
+                Some(Vec3::NEG_Y),
+            ),
+            (Mapping::WrapAimed, Mapping::WrapZ, 0.0, 90.0, None),
+            (Mapping::Sphere, Mapping::Sphere, 0.0, 90.0, None),
+        ] {
+            let (a, b) = (make(aimed, turn, tilt), make(fixed, 0.0, 90.0));
+            for q in &spots {
+                let n = n.unwrap_or(*q * Vec3::new(1.0, 1.0, 0.0) / 10.0);
+                let (ha, hb) = (a.at(*q, n), b.at(*q, n));
+                assert!(
+                    (ha - hb).abs() < 1e-5,
+                    "{aimed:?} at {q}: {ha} against {hb}"
+                );
+            }
+        }
+        // Turned round, the same pattern reads along the new axis: a
+        // cylinder round X on a can lying along X.
+        let lying = Mesh {
+            vertices: can.vertices.iter().map(|v| [v[2], v[0], v[1]]).collect(),
+            indices: can.indices.clone(),
+        };
+        let texture = |mapping| Texture {
+            pattern: Pattern::Ribs,
+            mapping,
+            size_mm: 2.0,
+            aim_turn_deg: 0.0,
+            aim_tilt_deg: 0.0,
+            ..Texture::default()
+        };
+        let (a, b) = (
+            fitted(texture(Mapping::WrapAimed), &lying),
+            fitted(texture(Mapping::WrapX), &lying),
+        );
+        for q in &spots {
+            let (q, n) = (Vec3::new(q.z, q.x, q.y), Vec3::new(0.0, q.x, q.y) / 10.0);
+            assert!((a.at(q, n) - b.at(q, n)).abs() < 1e-5, "at {q}");
+        }
+    }
+
+    #[test]
+    fn a_tilted_aim_turns_the_globe_and_the_plane_with_it() {
+        let mut t = Texture::default();
+        assert_eq!(t.aim(), Vec3::Z);
+        for d in [Vec3::X, Vec3::NEG_Y, Vec3::new(1.0, 1.0, 1.0), Vec3::NEG_Z] {
+            t.aim_along(d);
+            assert!(
+                (t.aim() - d.normalize()).length() < 1e-5,
+                "{d}: {}",
+                t.aim()
+            );
+        }
+        // Aimed from the side, the pattern on a wall facing that way is the
+        // one planar-from-above gives a floor facing up, turned to suit.
+        let flat = Texture {
+            pattern: Pattern::Squares,
+            mapping: Mapping::FlatZ,
+            size_mm: 3.1,
+            ..Texture::default()
+        };
+        let side = Texture {
+            mapping: Mapping::Aimed,
+            aim_turn_deg: 0.0,
+            aim_tilt_deg: 0.0,
+            ..flat
+        };
+        let cube = box_mesh([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+        let (floor, wall) = (fitted(flat, &cube), fitted(side, &cube));
+        for i in 0..200 {
+            let (u, v) = ((i as f32 * 0.61) % 10.0, (i as f32 * 0.29) % 10.0);
+            // Seen from +X, across is +Y and up is +Z.
+            let hw = wall.at(Vec3::new(10.0, u, v), Vec3::X);
+            let hf = floor.at(Vec3::new(u, v, 10.0), Vec3::Z);
+            assert!((hw - hf).abs() < 1e-5, "({u}, {v}): {hw} against {hf}");
+        }
+    }
+
+    #[test]
+    fn an_unwrapped_texture_keeps_its_repeat_round_a_bent_wall() {
+        // A half pipe: ribs laid on the unrolled wall go round it at the
+        // repeat asked for, as a wrap would, and the model stays closed.
+        let mesh = cylinder(10.0, 20.0, 96);
+        let mut paint = Paint::new(&mesh);
+        let side: Vec<u32> = (0..mesh.indices.len() as u32 / 3)
+            .filter(|f| f % 4 < 2 && f / 4 < 48)
+            .collect();
+        paint.fill(&mesh, &side, TEXTURE, TEXTURE);
+        let texture = Texture {
+            pattern: Pattern::Ribs,
+            depth_mm: 0.5,
+            size_mm: 2.0,
+            mapping: Mapping::Unwrap,
+            ..Texture::default()
+        };
+        let out = apply(&mesh, &paint, &texture, Vec3::ONE).unwrap().mesh;
+        assert!(out.health().closed());
+        let mut ring: Vec<(f32, f32)> = out
+            .vertices
+            .iter()
+            .filter(|v| (v[2] - 10.0).abs() < 1e-3)
+            .map(|v| (v[1].atan2(v[0]), v[0].hypot(v[1])))
+            .filter(|(a, _)| *a > 0.05 && *a < PI - 0.05)
+            .collect();
+        ring.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert!(ring.len() >= 60, "{}", ring.len());
+        let raised: Vec<bool> = ring.iter().map(|(_, r)| *r > 10.25).collect();
+        let crossings = raised.windows(2).filter(|w| w[0] != w[1]).count();
+        // Half way round 10 mm is 31.4 mm: about 15 ribs, two edges each,
+        // give or take one where the charts meet.
+        assert!((26..=34).contains(&crossings), "{crossings} crossings");
+        // Each rib is about as wide as the repeat says.
+        let lift: f32 = ring.iter().map(|(_, r)| r - 10.0).sum::<f32>() / ring.len() as f32;
+        assert!(lift > 0.1 && lift < 0.4, "{lift}");
     }
 
     #[test]

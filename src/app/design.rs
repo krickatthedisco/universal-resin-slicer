@@ -516,6 +516,27 @@ impl AmberApp {
 
     /// How a flat pattern or picture is laid on the model, and its
     /// stretch, shift and softness.
+    /// A direction on the plate, turned into the frame of the model being
+    /// textured, where its texture is laid.
+    fn in_model_frame(&self, direction: Vec3) -> Vec3 {
+        let Some(obj) = self
+            .doc
+            .edit_target()
+            .map(|id| self.doc.owner(id))
+            .and_then(|id| self.doc.object(id))
+        else {
+            return direction;
+        };
+        let r = obj.rotation_deg;
+        let turn = glam::Mat3::from_euler(
+            glam::EulerRot::XYZ,
+            r.x.to_radians(),
+            r.y.to_radians(),
+            r.z.to_radians(),
+        );
+        turn.transpose() * direction
+    }
+
     fn mapping_ui(&mut self, ui: &mut egui::Ui, texture: &mut Texture, settled: &mut bool) {
         let mut slider = |ui: &mut egui::Ui, slider: egui::Slider, tip: &str| {
             if ui.add(slider).on_hover_text(tip).dragged() {
@@ -554,6 +575,64 @@ impl AmberApp {
                     .max_decimals(2),
                 tip,
             );
+        }
+        if mapping.aimed() {
+            let (what, tip) = match mapping {
+                Mapping::Sphere => (
+                    "pole",
+                    "Which way the globe's pole points. The pattern gathers in at the poles, so point them where they show least.",
+                ),
+                Mapping::WrapAimed => (
+                    "axis",
+                    "The line the pattern wraps around, like the middle of a can.",
+                ),
+                _ => (
+                    "aim",
+                    "The side the pattern is projected from, like a slide projector. Surfaces facing it read the pattern the right way round.",
+                ),
+            };
+            slider(
+                ui,
+                egui::Slider::new(&mut texture.aim_turn_deg, -180.0..=180.0)
+                    .update_while_editing(false)
+                    .text(format!("{what} turned"))
+                    .suffix("°")
+                    .max_decimals(0),
+                &format!(
+                    "{tip}\n\nTurned round the plate: 0° points to +X, 90° to +Y, in the model's own frame."
+                ),
+            );
+            slider(
+                ui,
+                egui::Slider::new(&mut texture.aim_tilt_deg, -90.0..=90.0)
+                    .update_while_editing(false)
+                    .text(format!("{what} tilted"))
+                    .suffix("°")
+                    .max_decimals(0),
+                &format!(
+                    "{tip}\n\nTilted up from flat: 90° points straight up, −90° straight down."
+                ),
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Point it");
+                for (label, direction, about) in [
+                    ("Up", Vec3::Z, "Straight up from the plate."),
+                    ("Front", Vec3::NEG_Y, "Towards the front of the plate."),
+                    ("Right", Vec3::X, "Towards the right of the plate."),
+                ] {
+                    if ui.small_button(label).on_hover_text(about).clicked() {
+                        texture.aim_along(self.in_model_frame(direction));
+                    }
+                }
+                if ui
+                    .small_button("At me")
+                    .on_hover_text("Towards you, along the way you are looking at the model now.")
+                    .clicked()
+                {
+                    let towards = self.camera.eye() - self.camera.target;
+                    texture.aim_along(self.in_model_frame(towards));
+                }
+            });
         }
         if mapping.has_caps() {
             slider(

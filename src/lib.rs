@@ -47,6 +47,7 @@ pub mod svgx;
 pub mod text;
 pub mod texture;
 pub mod thumbs;
+pub mod unwrap;
 pub mod viewport;
 pub mod zcode;
 pub mod zcodex;

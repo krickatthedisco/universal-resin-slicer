@@ -2022,20 +2022,20 @@ impl AmberApp {
                     self.camera.yaw = 0.0;
                     ui.close();
                 }
-                if ui.button("Below the bed").clicked() {
-                    self.camera.pitch = -55.0;
-                    ui.close();
-                }
-                ui.checkbox(&mut self.show_overhangs, "Show overhangs");
                 if ui.button("Right").clicked() {
                     self.camera.pitch = 8.0;
                     self.camera.yaw = 90.0;
+                    ui.close();
+                }
+                if ui.button("Below the bed").clicked() {
+                    self.camera.pitch = -55.0;
                     ui.close();
                 }
                 if ui.button("Fit to selection").clicked() {
                     self.fit_view();
                     ui.close();
                 }
+                ui.checkbox(&mut self.show_overhangs, "Show overhangs");
                 ui.separator();
                 self.section_controls(ui);
                 ui.separator();
