@@ -1799,23 +1799,51 @@ fn offset_image(img: &mut Image, delta_mm: f32, machine: Machine) {
     if img.width == 0 || delta_mm.abs() < 0.001 {
         return;
     }
-    let px = (machine.pixel_mm() + machine.pixel_mm_y()) * 0.5;
-    let radius = delta_mm.abs() / px.max(1e-4);
-    let limit = (radius * 3.0).round().max(1.0) as u32;
+    let steps = Steps::of(machine);
+    let limit = ((delta_mm.abs() * 1000.0 * Steps::PER_UM).round() as u32).max(1);
     if delta_mm > 0.0 {
+        let finest = machine.pixel_mm().min(machine.pixel_mm_y()).max(1e-4);
         dilate_image(
             img,
-            radius.ceil() as i32 + 1,
+            (delta_mm / finest).ceil() as i32 + 1,
             limit,
+            steps,
             machine.res_x as i32,
             machine.res_y as i32,
         );
     } else {
-        erode_image(img, limit);
+        erode_image(img, limit, steps);
     }
 }
 
-fn dilate_image(img: &mut Image, pad: i32, limit: u32, plate_w: i32, plate_h: i32) {
+/// What a step to the next pixel costs in a distance transform, in
+/// hundredths of a micron: across, down, and corner to corner. Screens whose
+/// pixels are taller than wide (most 12K and 16K ones) cost more down than
+/// across, so an offset reaches the same distance in every direction. The
+/// corner step is a third longer than an even step on square pixels, the
+/// 3-4 chamfer, which keeps the round-off within about 6% of true distance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Steps {
+    across: u32,
+    down: u32,
+    corner: u32,
+}
+
+impl Steps {
+    const PER_UM: f32 = 100.0;
+
+    fn of(machine: Machine) -> Steps {
+        let (x, y) = (machine.pixel_um.max(0.01), machine.pixel_um_y.max(0.01));
+        let units = |um: f32| ((um * Self::PER_UM).round() as u32).max(1);
+        Steps {
+            across: units(x),
+            down: units(y),
+            corner: units(x.hypot(y) * (4.0 / 3.0) / std::f32::consts::SQRT_2),
+        }
+    }
+}
+
+fn dilate_image(img: &mut Image, pad: i32, limit: u32, steps: Steps, plate_w: i32, plate_h: i32) {
     let pad = pad.max(1);
     let x0 = (img.x0 - pad).clamp(0, plate_w);
     let y0 = (img.y0 - pad).clamp(0, plate_h);
@@ -1826,7 +1854,7 @@ fn dilate_image(img: &mut Image, pad: i32, limit: u32, plate_w: i32, plate_h: i3
     if w == 0 || h == 0 {
         return;
     }
-    const INF: u32 = 1_000_000;
+    const INF: u32 = u32::MAX / 2;
     let mut dist = vec![INF; w * h];
     let mut gray = vec![0u8; w * h];
     for y in 0..img.height {
@@ -1842,7 +1870,7 @@ fn dilate_image(img: &mut Image, pad: i32, limit: u32, plate_w: i32, plate_h: i3
             gray[i] = v;
         }
     }
-    chamfer(&mut dist, w, h);
+    chamfer(&mut dist, w, h, steps);
     let mut pixels = vec![0u8; w * h];
     for i in 0..w * h {
         if dist[i] == 0 {
@@ -1860,19 +1888,19 @@ fn dilate_image(img: &mut Image, pad: i32, limit: u32, plate_w: i32, plate_h: i3
     };
 }
 
-fn erode_image(img: &mut Image, limit: u32) {
+fn erode_image(img: &mut Image, limit: u32, steps: Steps) {
     let w = img.width as usize;
     let h = img.height as usize;
     if w == 0 || h == 0 {
         return;
     }
-    const INF: u32 = 1_000_000;
+    const INF: u32 = u32::MAX / 2;
     let pixels = &mut img.pixels[..w * h];
     let mut dist: Vec<u32> = pixels
         .iter()
         .map(|&p| if p > 0 { INF } else { 0 })
         .collect();
-    chamfer(&mut dist, w, h);
+    chamfer(&mut dist, w, h, steps);
     for (p, &d) in pixels.iter_mut().zip(&dist) {
         if d <= limit {
             *p = 0;
@@ -1880,11 +1908,16 @@ fn erode_image(img: &mut Image, limit: u32) {
     }
 }
 
-/// Chamfer distance. Orthogonal steps cost 3, diagonals cost 4.
-fn chamfer(dist: &mut [u32], w: usize, h: usize) {
+/// Chamfer distance, each step costing what [`Steps`] says.
+fn chamfer(dist: &mut [u32], w: usize, h: usize, steps: Steps) {
     if w == 0 || h == 0 {
         return;
     }
+    let Steps {
+        across,
+        down,
+        corner,
+    } = steps;
     for y in 0..h {
         for x in 0..w {
             let i = y * w + x;
@@ -1893,16 +1926,16 @@ fn chamfer(dist: &mut [u32], w: usize, h: usize) {
             }
             let mut d = dist[i];
             if x > 0 {
-                d = d.min(dist[i - 1].saturating_add(3));
+                d = d.min(dist[i - 1].saturating_add(across));
             }
             if y > 0 {
-                d = d.min(dist[i - w].saturating_add(3));
+                d = d.min(dist[i - w].saturating_add(down));
             }
             if x > 0 && y > 0 {
-                d = d.min(dist[i - w - 1].saturating_add(4));
+                d = d.min(dist[i - w - 1].saturating_add(corner));
             }
             if x + 1 < w && y > 0 {
-                d = d.min(dist[i - w + 1].saturating_add(4));
+                d = d.min(dist[i - w + 1].saturating_add(corner));
             }
             dist[i] = d;
         }
@@ -1915,16 +1948,16 @@ fn chamfer(dist: &mut [u32], w: usize, h: usize) {
             }
             let mut d = dist[i];
             if x + 1 < w {
-                d = d.min(dist[i + 1].saturating_add(3));
+                d = d.min(dist[i + 1].saturating_add(across));
             }
             if y + 1 < h {
-                d = d.min(dist[i + w].saturating_add(3));
+                d = d.min(dist[i + w].saturating_add(down));
             }
             if x + 1 < w && y + 1 < h {
-                d = d.min(dist[i + w + 1].saturating_add(4));
+                d = d.min(dist[i + w + 1].saturating_add(corner));
             }
             if x > 0 && y + 1 < h {
-                d = d.min(dist[i + w - 1].saturating_add(4));
+                d = d.min(dist[i + w - 1].saturating_add(corner));
             }
             dist[i] = d;
         }
@@ -3199,13 +3232,26 @@ pub fn preview_rgba(
     Ok((dw, dh, rgba))
 }
 
-/// How many screen pixels one printer pixel gets when the whole plate fits.
-pub fn preview_fit_zoom(src_w: u32, src_h: u32, out_w: u32, out_h: u32) -> f32 {
+/// How much taller than wide a printer pixel is. Most screens have square
+/// pixels; many 12K and 16K screens have pixels a quarter taller than they
+/// are wide. The preview draws them that shape, so a round hole shows round.
+pub fn pixel_aspect(machine: Machine) -> f32 {
+    let aspect = machine.pixel_um_y / machine.pixel_um;
+    if aspect.is_finite() && aspect > 0.0 {
+        aspect.clamp(0.05, 20.0)
+    } else {
+        1.0
+    }
+}
+
+/// How many screen pixels one printer pixel gets across when the whole
+/// plate fits. A printer pixel is `aspect` times as tall as it is wide.
+pub fn preview_fit_zoom(src_w: u32, src_h: u32, out_w: u32, out_h: u32, aspect: f32) -> f32 {
     if src_w == 0 || src_h == 0 || out_w == 0 || out_h == 0 {
         return 1.0;
     }
     (out_w as f32 / src_w as f32)
-        .min(out_h as f32 / src_h as f32)
+        .min(out_h as f32 / (src_h as f32 * aspect.max(1e-4)))
         .max(1e-4)
 }
 
@@ -3217,10 +3263,12 @@ pub fn clamp_preview_zoom(zoom: f32, fit: f32) -> f32 {
 }
 
 /// Source-pixel position under a point in the preview image.
-/// `tx` and `ty` are texture pixels, origin at the top left.
+/// `tx` and `ty` are texture pixels, origin at the top left; `zoom` is
+/// screen pixels across a printer pixel, `aspect` its height over width.
 pub fn source_at(
     center: [f32; 2],
     zoom: f32,
+    aspect: f32,
     out_w: u32,
     out_h: u32,
     tx: f32,
@@ -3229,7 +3277,7 @@ pub fn source_at(
     let zoom = zoom.max(1e-4);
     [
         center[0] + (tx - out_w as f32 * 0.5) / zoom,
-        center[1] + (ty - out_h as f32 * 0.5) / zoom,
+        center[1] + (ty - out_h as f32 * 0.5) / (zoom * aspect.max(1e-4)),
     ]
 }
 
@@ -3237,6 +3285,7 @@ pub fn source_at(
 pub fn center_keeping(
     src: [f32; 2],
     zoom: f32,
+    aspect: f32,
     out_w: u32,
     out_h: u32,
     tx: f32,
@@ -3245,7 +3294,7 @@ pub fn center_keeping(
     let zoom = zoom.max(1e-4);
     [
         src[0] - (tx - out_w as f32 * 0.5) / zoom,
-        src[1] - (ty - out_h as f32 * 0.5) / zoom,
+        src[1] - (ty - out_h as f32 * 0.5) / (zoom * aspect.max(1e-4)),
     ]
 }
 
@@ -3254,6 +3303,7 @@ pub fn center_keeping(
 pub fn clamp_preview_center(
     center: [f32; 2],
     zoom: f32,
+    aspect: f32,
     src_w: u32,
     src_h: u32,
     out_w: u32,
@@ -3261,7 +3311,7 @@ pub fn clamp_preview_center(
 ) -> [f32; 2] {
     let zoom = zoom.max(1e-4);
     let half_x = out_w as f32 * 0.5 / zoom;
-    let half_y = out_h as f32 * 0.5 / zoom;
+    let half_y = out_h as f32 * 0.5 / (zoom * aspect.max(1e-4));
     let cx = if half_x * 2.0 >= src_w as f32 {
         src_w as f32 * 0.5
     } else {
@@ -3277,8 +3327,9 @@ pub fn clamp_preview_center(
 
 /// Draw the visible window of a decoded layer.
 ///
-/// `zoom` is screen pixels per printer pixel, and `center` is the printer
-/// pixel in the middle of the window. Below 1:1 a texel covers several
+/// `zoom` is screen pixels across a printer pixel, `aspect` how much taller
+/// than wide a printer pixel is, and `center` is the printer pixel in the
+/// middle of the window. Below 1:1 a texel covers several
 /// printer pixels and keeps any exposed one, so a thin gap is not dropped
 /// the way a single point sample drops it. At 1:1 and closer, each texel is
 /// the printer pixel under it.
@@ -3291,6 +3342,7 @@ pub fn preview_window(
     out_h: u32,
     center: [f32; 2],
     zoom: f32,
+    aspect: f32,
     islands: &[Island],
     out: &mut Vec<u8>,
 ) {
@@ -3308,11 +3360,12 @@ pub fn preview_window(
         return;
     }
     let zoom = zoom.max(1e-4);
+    let zoom_y = zoom * aspect.max(1e-4);
     let sw = src_w as i32;
     let sh = src_h as i32;
     for y in 0..out_h {
-        let sy0 = center[1] + (y as f32 - out_h as f32 * 0.5) / zoom;
-        let sy1 = sy0 + 1.0 / zoom;
+        let sy0 = center[1] + (y as f32 - out_h as f32 * 0.5) / zoom_y;
+        let sy1 = sy0 + 1.0 / zoom_y;
         for x in 0..out_w {
             let sx0 = center[0] + (x as f32 - out_w as f32 * 0.5) / zoom;
             let sx1 = sx0 + 1.0 / zoom;
@@ -4894,7 +4947,7 @@ mod tests {
         let mut src = vec![0u8; 8 * 8];
         src[8 + 1] = 255;
         let mut out = Vec::new();
-        preview_window(&src, 8, 8, 2, 2, [4.0, 4.0], 0.25, &[], &mut out);
+        preview_window(&src, 8, 8, 2, 2, [4.0, 4.0], 0.25, 1.0, &[], &mut out);
         assert_eq!(
             &out[0..4],
             &[255, 255, 255, 255],
@@ -4908,7 +4961,7 @@ mod tests {
         let mut src = vec![0u8; 8 * 8];
         src[8 + 1] = 255;
         let mut out = Vec::new();
-        preview_window(&src, 8, 8, 8, 8, [4.0, 4.0], 1.0, &[], &mut out);
+        preview_window(&src, 8, 8, 8, 8, [4.0, 4.0], 1.0, 1.0, &[], &mut out);
         let at = |x: u32, y: u32| out[((y * 8 + x) * 4) as usize];
         assert_eq!(at(1, 1), 255);
         assert_eq!(at(2, 1), 0);
@@ -4921,13 +4974,158 @@ mod tests {
         let zoom = 0.5;
         let tx = 40.0;
         let ty = 70.0;
-        let src = source_at(center, zoom, 200, 100, tx, ty);
-        let next = center_keeping(src, 2.0, 200, 100, tx, ty);
-        let again = source_at(next, 2.0, 200, 100, tx, ty);
-        assert!((again[0] - src[0]).abs() < 1e-3);
-        assert!((again[1] - src[1]).abs() < 1e-3);
-        let parked = clamp_preview_center([-500.0, 4_000.0], 1.0, 200, 100, 40, 20);
+        for aspect in [1.0, 24.0 / 19.0, 10.5 / 31.5] {
+            let src = source_at(center, zoom, aspect, 200, 100, tx, ty);
+            let next = center_keeping(src, 2.0, aspect, 200, 100, tx, ty);
+            let again = source_at(next, 2.0, aspect, 200, 100, tx, ty);
+            assert!((again[0] - src[0]).abs() < 1e-3);
+            assert!((again[1] - src[1]).abs() < 1e-3);
+        }
+        let parked = clamp_preview_center([-500.0, 4_000.0], 1.0, 1.0, 200, 100, 40, 20);
         assert!(parked[0] >= 20.0 && parked[0] <= 180.0);
         assert!(parked[1] >= 10.0 && parked[1] <= 90.0);
+    }
+
+    /// Growing or shrinking a layer reaches the same distance across and
+    /// down, also on screens whose pixels are taller than wide.
+    #[test]
+    fn xy_offsets_reach_as_far_across_as_down() {
+        let mut machine = Machine::photon_m3_max();
+        (machine.res_x, machine.res_y) = (800, 700);
+        (machine.pixel_um, machine.pixel_um_y) = (19.0, 24.0);
+        (machine.size_x, machine.size_y) = (800.0 * 0.019, 700.0 * 0.024);
+        // A lit block with dark pixels round it, as the rasterizer draws.
+        let block = || {
+            let (w, h, margin) = (640, 540, 20);
+            let pixels = (0..w * h)
+                .map(|i| {
+                    let (x, y) = (i % w, i / w);
+                    let inside =
+                        (margin..w - margin).contains(&x) && (margin..h - margin).contains(&y);
+                    if inside { 255 } else { 0 }
+                })
+                .collect();
+            Image {
+                x0: 80,
+                y0: 80,
+                width: w,
+                height: h,
+                pixels,
+            }
+        };
+        // The lit box's size in millimetres, across and down.
+        let size = |img: &Image| {
+            let (mut x0, mut x1, mut y0, mut y1) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+            for y in 0..img.height {
+                for x in 0..img.width {
+                    if img.pixels[(y * img.width + x) as usize] > 127 {
+                        (x0, x1) = (x0.min(x), x1.max(x));
+                        (y0, y1) = (y0.min(y), y1.max(y));
+                    }
+                }
+            }
+            ((x1 - x0 + 1) as f32 * 0.019, (y1 - y0 + 1) as f32 * 0.024)
+        };
+        let (w, h) = size(&block());
+        for delta in [-0.3f32, -0.12, 0.12, 0.3] {
+            let mut img = block();
+            offset_image(&mut img, delta, machine);
+            let (nw, nh) = size(&img);
+            let (moved_x, moved_y) = ((nw - w) * 0.5, (nh - h) * 0.5);
+            // Within a pixel of the distance asked, both ways.
+            assert!(
+                (moved_x - delta).abs() <= 0.019 + 1e-4,
+                "{delta}: {moved_x} across"
+            );
+            assert!(
+                (moved_y - delta).abs() <= 0.024 + 1e-4,
+                "{delta}: {moved_y} down"
+            );
+        }
+        // Square pixels keep the 3-4 chamfer.
+        let square = Steps::of(Machine::photon_m3_max());
+        assert_eq!(square.across, square.down);
+        assert!((square.corner as f32 / square.across as f32 - 4.0 / 3.0).abs() < 1e-3);
+    }
+
+    /// A round column sliced for a 12K screen, whose pixels are 19 µm wide
+    /// and 24 µm tall, comes out round in the file and in the preview.
+    #[test]
+    fn round_stays_round_on_screens_with_tall_pixels() {
+        let mut machine = Machine::photon_m3_max();
+        (machine.res_x, machine.res_y) = (1200, 1000);
+        (machine.pixel_um, machine.pixel_um_y) = (19.0, 24.0);
+        (machine.size_x, machine.size_y) = (1200.0 * 0.019, 1000.0 * 0.024);
+        (machine.rotate_180, machine.mirror_x, machine.mirror_y) = (false, false, false);
+        let mut column = crate::solids::Shape::of(crate::solids::ShapeKind::Cylinder);
+        column.size = glam::Vec3::new(10.0, 10.0, 2.0);
+        let mut mesh = column.mesh();
+        mesh.translate([machine.size_x * 0.5, machine.size_y * 0.5, 0.0]);
+        let settings = PrintSettings {
+            layer_mm: 0.05,
+            anti_alias: 1,
+            ..PrintSettings::default()
+        };
+        let solid = Solid {
+            vertices: mesh.vertices,
+            indices: mesh.indices,
+            hollow: None,
+            negative: false,
+            watertight: true,
+            support: false,
+        };
+        let slice = slice(Request {
+            solids: &[solid],
+            drains: &[],
+            machine,
+            settings: &settings,
+            cancel: None,
+            progress: None,
+        })
+        .expect("slices");
+        let layer = &slice.layers[slice.layers.len() / 2];
+        let gray = decode_rle(&layer.rle, slice.width, slice.height).unwrap();
+        let (w, h) = (slice.width as usize, slice.height as usize);
+        let lit = |x: usize, y: usize| gray[y * w + x] > 127;
+        let span = |along_x: bool| {
+            let (n, other) = if along_x { (w, h) } else { (h, w) };
+            let mid = other / 2;
+            (0..n)
+                .filter(|&i| if along_x { lit(i, mid) } else { lit(mid, i) })
+                .count()
+        };
+        // In the file: 10 mm across both ways, so fewer pixels down.
+        let (across, down) = (span(true), span(false));
+        let mm = |px: usize, um: f32| px as f32 * um / 1000.0;
+        assert!((mm(across, 19.0) - 10.0).abs() < 0.1, "{across} px across");
+        assert!((mm(down, 24.0) - 10.0).abs() < 0.1, "{down} px down");
+        // On screen: as many screen pixels across as down.
+        let aspect = pixel_aspect(machine);
+        let (tw, th) = (300u32, 300u32);
+        let zoom = preview_fit_zoom(slice.width, slice.height, tw, th, aspect);
+        let mut out = Vec::new();
+        let centre = [w as f32 * 0.5, h as f32 * 0.5];
+        preview_window(
+            &gray,
+            slice.width,
+            slice.height,
+            tw,
+            th,
+            centre,
+            zoom,
+            aspect,
+            &[],
+            &mut out,
+        );
+        let shown = |x: u32, y: u32| out[((y * tw + x) * 4) as usize] > 127;
+        let wide = (0..tw).filter(|&x| shown(x, th / 2)).count() as f32;
+        let tall = (0..th).filter(|&y| shown(tw / 2, y)).count() as f32;
+        assert!(
+            (wide / tall - 1.0).abs() < 0.04,
+            "{wide} wide and {tall} tall on screen"
+        );
+        // The whole plate still fits the window.
+        assert!(w as f32 * zoom <= tw as f32 + 0.5);
+        assert!(h as f32 * zoom * aspect <= th as f32 + 0.5);
     }
 }

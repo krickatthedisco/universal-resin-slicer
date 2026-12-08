@@ -373,6 +373,7 @@ struct PreviewStamp {
     width: u32,
     height: u32,
     zoom: u32,
+    aspect: u32,
     cx: u32,
     cy: u32,
 }
@@ -8284,7 +8285,10 @@ impl AmberApp {
         let ppp = ui.ctx().pixels_per_point();
         let tw = ((avail.x * ppp).round() as u32).clamp(1, 4096);
         let th = ((image_h * ppp).round() as u32).clamp(1, 4096);
-        let fit = slice::preview_fit_zoom(src_w, src_h, tw, th);
+        // Many 12K and 16K screens have pixels taller than they are wide:
+        // draw them that shape, so the preview keeps round things round.
+        let aspect = slice::pixel_aspect(self.layer_machine());
+        let fit = slice::preview_fit_zoom(src_w, src_h, tw, th, aspect);
         let mut zoom = if self.preview_zoom > 0.0 {
             self.preview_zoom
         } else {
@@ -8333,19 +8337,19 @@ impl AmberApp {
             );
         });
         zoom = slice::clamp_preview_zoom(zoom, fit);
-        center = slice::clamp_preview_center(center, zoom, src_w, src_h, tw, th);
+        center = slice::clamp_preview_center(center, zoom, aspect, src_w, src_h, tw, th);
         let size = egui::vec2(avail.x.max(1.0), image_h);
         let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
         if response.double_clicked() {
             self.preview_zoom = 0.0;
             zoom = fit;
             center = [src_w as f32 * 0.5, src_h as f32 * 0.5];
-            center = slice::clamp_preview_center(center, zoom, src_w, src_h, tw, th);
+            center = slice::clamp_preview_center(center, zoom, aspect, src_w, src_h, tw, th);
         }
         if response.dragged() {
             let delta = response.drag_delta();
             center[0] -= delta.x * ppp / zoom;
-            center[1] -= delta.y * ppp / zoom;
+            center[1] -= delta.y * ppp / (zoom * aspect);
             self.preview_zoom = zoom;
         }
         if response.hovered() {
@@ -8359,9 +8363,9 @@ impl AmberApp {
             {
                 let tx = (pos.x - rect.left()) * ppp;
                 let ty = (pos.y - rect.top()) * ppp;
-                let src = slice::source_at(center, zoom, tw, th, tx, ty);
+                let src = slice::source_at(center, zoom, aspect, tw, th, tx, ty);
                 zoom = slice::clamp_preview_zoom(zoom * factor, fit);
-                center = slice::center_keeping(src, zoom, tw, th, tx, ty);
+                center = slice::center_keeping(src, zoom, aspect, tw, th, tx, ty);
                 self.preview_zoom = zoom;
             }
         }
@@ -8370,7 +8374,7 @@ impl AmberApp {
         } else {
             response.clone().on_hover_cursor(egui::CursorIcon::Grab);
         }
-        center = slice::clamp_preview_center(center, zoom, src_w, src_h, tw, th);
+        center = slice::clamp_preview_center(center, zoom, aspect, src_w, src_h, tw, th);
         if self.preview_zoom > 0.0 {
             if fit <= 1.0 && zoom <= fit * 1.02 {
                 self.preview_zoom = 0.0;
@@ -8385,6 +8389,7 @@ impl AmberApp {
             width: tw,
             height: th,
             zoom: zoom.to_bits(),
+            aspect: aspect.to_bits(),
             cx: center[0].to_bits(),
             cy: center[1].to_bits(),
         };
@@ -8394,6 +8399,7 @@ impl AmberApp {
                 || old.width != stamp.width
                 || old.height != stamp.height
                 || old.zoom != stamp.zoom
+                || old.aspect != stamp.aspect
                 || old.cx != stamp.cx
                 || old.cy != stamp.cy
         });
@@ -8406,6 +8412,7 @@ impl AmberApp {
                 th,
                 center,
                 zoom,
+                aspect,
                 &plate.islands,
                 &mut self.preview_pixels,
             );

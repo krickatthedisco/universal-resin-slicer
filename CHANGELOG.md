@@ -46,6 +46,17 @@
 - UniFormation JXS files (GKone) open: layers, heights, times, lifts and
   waits. Until now Amber mistook them for Prusa SL1 files.
 
+### Fixed
+
+- Printers whose screen pixels are not square (most 12K and 16K screens,
+  such as 19 × 24 µm or 14 × 19 µm) showed every layer in Preview stretched
+  sideways by the pixels' shape, so a #3DBenchy's round chimney looked
+  oval. The files were right; Preview now draws each pixel its true shape.
+- On those screens, XY compensation and elephant-foot compensation now
+  grow and shrink a layer by the same distance across and down. They took
+  the two pixel sizes' average, which reached about an eighth too short one
+  way and too far the other.
+
 ## 1.0.0
 
 Amber now slices for 167 printers from 21 makers and writes the file each
