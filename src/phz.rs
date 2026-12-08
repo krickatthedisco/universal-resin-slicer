@@ -144,7 +144,7 @@ fn encode_into<W: Write + Seek>(
             "nothing to export",
         ));
     }
-    let s = settings.sanitized();
+    let s = settings.sanitized().one_stage();
     let wait = s.wait_s();
     let mut out = Out { w, pos: 0 };
     let small_low = |v: u64| -> io::Result<u32> {

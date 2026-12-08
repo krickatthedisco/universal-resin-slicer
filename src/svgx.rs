@@ -432,7 +432,7 @@ fn encode_into<W: Write>(
             "nothing to export",
         ));
     }
-    let s = settings.sanitized();
+    let s = settings.sanitized().one_stage();
     let (width, height) = (slice.width, slice.height);
     let screen = Screen::new(machine, width, height);
 

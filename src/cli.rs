@@ -48,8 +48,19 @@ amber slice <model.stl|obj|3mf|plate.amber>... [options]
   --bottom-exposure S      bottom exposure
   --bottom-layers N        how many bottom layers
   --lift MM                lift distance
-  --lift-speed MM/S        lift speed
-  --retract-speed MM/S     retract speed
+  --lift-speed MM/S        lift speed (the fast part, with two stages)
+  --retract-speed MM/S     retract speed (the fast part, with two stages)
+  --two-stage              peel slowly off the film, move fast, and settle
+                           back slowly (TSMC); keeps the speeds given for
+                           the first and last 2 mm and doubles them between
+  --peel MM                the slow first part of the lift (two stages)
+  --peel-speed MM/S        its speed
+  --approach MM            the slow last part of the way down (two stages)
+  --approach-speed MM/S    its speed
+  --dynamic-lift           lift each layer by its area: smaller layers
+                           lift less and faster
+  --small-lift MM          the smallest layer's lift (dynamic lift)
+  --small-lift-speed MM/S  its speed
   --light-off S            wait before each exposure
   --anti-alias N           1, 2, 4 or 8
   --supports PRESET        none, light, medium, heavy or hairpin
@@ -143,6 +154,14 @@ struct Options {
     lift: Option<f32>,
     lift_speed: Option<f32>,
     retract_speed: Option<f32>,
+    two_stage: bool,
+    peel: Option<f32>,
+    peel_speed: Option<f32>,
+    approach: Option<f32>,
+    approach_speed: Option<f32>,
+    dynamic_lift: bool,
+    small_lift: Option<f32>,
+    small_lift_speed: Option<f32>,
     light_off: Option<f32>,
     anti_alias: Option<u8>,
     supports: Option<usize>,
@@ -225,6 +244,14 @@ impl Options {
                 "--lift" => o.lift = Some(number(arg, value()?)?),
                 "--lift-speed" => o.lift_speed = Some(number(arg, value()?)?),
                 "--retract-speed" => o.retract_speed = Some(number(arg, value()?)?),
+                "--two-stage" => o.two_stage = true,
+                "--peel" => o.peel = Some(number(arg, value()?)?),
+                "--peel-speed" => o.peel_speed = Some(number(arg, value()?)?),
+                "--approach" => o.approach = Some(number(arg, value()?)?),
+                "--approach-speed" => o.approach_speed = Some(number(arg, value()?)?),
+                "--dynamic-lift" => o.dynamic_lift = true,
+                "--small-lift" => o.small_lift = Some(number(arg, value()?)?),
+                "--small-lift-speed" => o.small_lift_speed = Some(number(arg, value()?)?),
                 "--light-off" => o.light_off = Some(number(arg, value()?)?),
                 "--anti-alias" | "--aa" => {
                     let aa: u8 = number(arg, value()?)?;
@@ -402,6 +429,45 @@ pub fn run(args: &[String]) -> Result<()> {
     set(opts.lift_speed, &mut settings.bottom_lift_speed);
     set(opts.retract_speed, &mut settings.retract_speed);
     set(opts.retract_speed, &mut settings.bottom_retract_speed);
+    let staged = [
+        opts.peel,
+        opts.peel_speed,
+        opts.approach,
+        opts.approach_speed,
+    ];
+    if opts.two_stage || staged.iter().any(Option::is_some) {
+        settings.set_two_stage(true);
+    }
+    for (value, normal, bottom) in [
+        (
+            opts.peel,
+            &mut settings.peel_mm,
+            &mut settings.bottom_peel_mm,
+        ),
+        (
+            opts.peel_speed,
+            &mut settings.peel_speed,
+            &mut settings.bottom_peel_speed,
+        ),
+        (
+            opts.approach,
+            &mut settings.approach_mm,
+            &mut settings.bottom_approach_mm,
+        ),
+        (
+            opts.approach_speed,
+            &mut settings.approach_speed,
+            &mut settings.bottom_approach_speed,
+        ),
+    ] {
+        set(value, normal);
+        set(value, bottom);
+    }
+    if opts.dynamic_lift || opts.small_lift.is_some() || opts.small_lift_speed.is_some() {
+        settings.dynamic_lift = true;
+    }
+    set(opts.small_lift, &mut settings.small_lift_mm);
+    set(opts.small_lift_speed, &mut settings.small_lift_speed);
     set(opts.light_off, &mut settings.light_off_s);
     if let Some(n) = opts.bottom_layers {
         settings.bottom_layers = n;

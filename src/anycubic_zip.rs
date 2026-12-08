@@ -15,7 +15,7 @@
 //! Layout as documented by UVtools.
 
 use crate::archive;
-use crate::printer::{Machine, PrintSettings, layer_motion};
+use crate::printer::{LiftSupport, Machine, PrintSettings};
 use crate::slice::{Slice, rle_bounds, rle_parts};
 use rayon::prelude::*;
 use serde::Serialize;
@@ -135,7 +135,7 @@ fn encode_into<W: Write + Seek>(
     archive::write_text(
         &mut zip,
         "anycubic_photon_resins.pwsp",
-        &json(&manifest(machine, &s, ext))?,
+        &json(&manifest(machine, &s, ext, slice.moves_vary(&s, SUPPORT)))?,
     )?;
     archive::write_text(
         &mut zip,
@@ -278,7 +278,9 @@ struct Stage {
     down_speed: f32,
 }
 
-/// Two-stage motion: the first stage carries the lift, the second is off.
+/// Two-stage motion: the first stage is the slow part next to the film. A
+/// one-stage lift has the whole height in the first and nothing in the
+/// second.
 #[derive(Serialize, Clone)]
 struct Stages {
     bott_0: Stage,
@@ -374,12 +376,28 @@ struct ExposureTimeParas {
     machine_exposure_ton: f32,
 }
 
-fn resin(s: &PrintSettings) -> Resin {
-    let stage = |height: f32, up: f32, down: f32| Stage {
-        height: mm(height),
-        up_speed: mm(up),
-        down_speed: mm(down),
+/// What these files keep of the lift: global stages, and each layer's own
+/// height and speed while the lift is one stage.
+const SUPPORT: LiftSupport = LiftSupport {
+    two_stage: true,
+    per_layer: true,
+    per_layer_two_stage: false,
+};
+
+fn resin(s: &PrintSettings, per_layer: bool) -> Resin {
+    let stages = |index: u32| {
+        crate::photon::anycubic_stages(s.layer_move(index)).map(|(height, up, down)| Stage {
+            height: mm(height),
+            up_speed: mm(up),
+            down_speed: mm(down),
+        })
     };
+    let [bott_0, bott_1] = stages(0);
+    let [normal_0, normal_1] = stages(s.bottom_layers);
+    let two_stage = bott_1.height > 0.0 || normal_1.height > 0.0;
+    // The plain lift fields hold the whole height at the slower speed, for
+    // a reader that skips the stages.
+    let normal = s.layer_move(s.bottom_layers).single();
     let wait = s.light_off_s + s.rest_before_s;
     Resin {
         version: "2",
@@ -421,18 +439,14 @@ fn resin(s: &PrintSettings) -> Resin {
         },
         slice_extpara: SliceExtPara {
             version: "3",
-            multi_state_used: 0,
+            multi_state_used: u8::from(two_stage),
             transition_layercount: s.transition_layers.min(u16::MAX as u32) as u16,
             transition_type: 0,
             multi_state_paras: Stages {
-                bott_0: stage(
-                    s.bottom_lift_mm,
-                    s.bottom_lift_speed,
-                    s.bottom_retract_speed,
-                ),
-                bott_1: stage(0.0, s.bottom_lift_speed, s.bottom_retract_speed),
-                normal_0: stage(s.lift_mm, s.lift_speed, s.retract_speed),
-                normal_1: stage(0.0, s.lift_speed, s.retract_speed),
+                bott_0,
+                bott_1,
+                normal_0,
+                normal_1,
             },
             exposure_compensate: 0.0,
             intelli_mode: 0,
@@ -458,20 +472,20 @@ fn resin(s: &PrintSettings) -> Resin {
             wait_before_lift: 0.0,
             gray_level: 0,
             off_time: mm(wait),
-            use_indivi_layerpara: 0.0,
+            use_indivi_layerpara: if per_layer { 1.0 } else { 0.0 },
             use_random_erode: 0,
             zthick: mm(s.layer_mm),
-            zup_height: mm(s.lift_mm),
-            zup_speed: mm(s.lift_speed),
-            zdown_speed: mm(s.retract_speed),
+            zup_height: mm(normal.lift_mm),
+            zup_speed: mm(normal.lift_speed),
+            zdown_speed: mm(normal.retract_speed),
             bott_wait_after_lift: mm(s.rest_after_lift_s),
             wait_after_lift: mm(s.rest_after_lift_s),
         },
     }
 }
 
-fn manifest(machine: Machine, s: &PrintSettings, ext: &str) -> Manifest {
-    let user = resin(s);
+fn manifest(machine: Machine, s: &PrintSettings, ext: &str, per_layer: bool) -> Manifest {
+    let user = resin(s, per_layer);
     Manifest {
         version: "3",
         machine_type: MachineType {
@@ -579,14 +593,14 @@ fn layers(slice: &Slice, s: &PrintSettings) -> Layers {
         .layers
         .iter()
         .map(|layer| {
-            let (exposure, lift, up, _) = layer_motion(s, layer.index);
+            let m = slice.written_move(layer, s, SUPPORT).single();
             LayerEntry {
-                exposure_time: mm(exposure),
+                exposure_time: mm(layer.exposure_s),
                 layer_index: layer.index,
                 layer_minheight: mm(layer.z_top_mm - layer.thickness_mm),
                 layer_thickness: mm(layer.thickness_mm),
-                zup_height: mm(lift),
-                zup_speed: mm(up),
+                zup_height: mm(m.lift_mm),
+                zup_speed: mm(m.lift_speed),
             }
         })
         .collect::<Vec<_>>();
@@ -909,6 +923,13 @@ mod tests {
             1
         );
 
+        // One stage: the whole lift in the first, nothing in the second.
+        let stages = &user["slice_extpara"]["multi_state_paras"];
+        assert_eq!(user["slice_extpara"]["multi_state_used"], 0);
+        assert!((stages["normal_0"]["height"].as_f64().unwrap() - s.lift_mm as f64).abs() < 1e-4);
+        assert_eq!(stages["normal_1"]["height"], 0.0);
+        assert_eq!(user["slicepara"]["use_indivi_layerpara"], 0.0);
+
         let volumes = entry(&mut zip, "calc_layer_volumes.data");
         assert_eq!(
             u32::from_le_bytes(volumes[..4].try_into().unwrap()),
@@ -926,5 +947,61 @@ mod tests {
             })
             .sum();
         assert!((total * RAW_VOLUME_TO_ML - slice.cured_ml).abs() < 0.01);
+    }
+
+    #[test]
+    fn two_stages_and_dynamic_lift_reach_the_settings() {
+        let (mut slice, _) = sample_slice();
+        let mut s = PrintSettings {
+            bottom_layers: 1,
+            lift_mm: 7.0,
+            lift_speed: 4.0,
+            peel_mm: 2.0,
+            peel_speed: 0.5,
+            retract_speed: 5.0,
+            approach_mm: 2.0,
+            approach_speed: 1.0,
+            ..PrintSettings::default()
+        };
+        slice.apply_moves(&s);
+        let read = |slice: &Slice, s: &PrintSettings| {
+            let bytes = encode_anycubic_zip(slice, machine(), s, "pwsz").unwrap();
+            let mut zip = zip::ZipArchive::new(io::Cursor::new(bytes)).unwrap();
+            let pwsp: serde_json::Value =
+                serde_json::from_slice(&entry(&mut zip, "anycubic_photon_resins.pwsp")).unwrap();
+            let layers: serde_json::Value =
+                serde_json::from_slice(&entry(&mut zip, "layers_controller.conf")).unwrap();
+            (pwsp["machine_extern"]["user_resins"][0].clone(), layers)
+        };
+        let (user, layers) = read(&slice, &s);
+        let ext = &user["slice_extpara"];
+        assert_eq!(ext["multi_state_used"], 1);
+        let stage = |name: &str| {
+            let st = &ext["multi_state_paras"][name];
+            [
+                st["height"].as_f64().unwrap(),
+                st["up_speed"].as_f64().unwrap(),
+                st["down_speed"].as_f64().unwrap(),
+            ]
+        };
+        assert_eq!(stage("normal_0"), [2.0, 0.5, 1.0]);
+        assert_eq!(stage("normal_1"), [5.0, 4.0, 5.0]);
+        assert_eq!(user["slicepara"]["zup_height"], 7.0);
+        assert_eq!(user["slicepara"]["zup_speed"], 0.5);
+        assert_eq!(user["slicepara"]["use_indivi_layerpara"], 0.0);
+        assert_eq!(layers["paras"][2]["zup_height"], 7.0);
+
+        s.set_two_stage(false);
+        s.dynamic_lift = true;
+        s.small_lift_mm = 3.0;
+        s.small_lift_speed = 2.0;
+        slice.layers[1].coverage = 10.0;
+        slice.layers[2].coverage = 40.0;
+        slice.apply_moves(&s);
+        let (user, layers) = read(&slice, &s);
+        assert_eq!(user["slice_extpara"]["multi_state_used"], 0);
+        assert_eq!(user["slicepara"]["use_indivi_layerpara"], 1.0);
+        assert_eq!(layers["paras"][2]["zup_height"], 7.0);
+        assert_eq!(layers["paras"][1]["zup_height"], 4.0);
     }
 }

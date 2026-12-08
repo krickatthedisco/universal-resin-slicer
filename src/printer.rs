@@ -360,6 +360,44 @@ impl Machine {
         )
     }
 
+    /// What a file of `format` for this printer keeps of the lift: two
+    /// stages, each layer's own, or one lift for the whole print.
+    pub fn lift_support(self, format: PrintFormat) -> LiftSupport {
+        match format {
+            // Version 3 stores each layer's lift; version 4 adds the second
+            // stages (Chitu's TSMC).
+            PrintFormat::Ctb => {
+                let v = self.ctb_kind(format).version();
+                LiftSupport {
+                    two_stage: v >= 4,
+                    per_layer: v >= 3,
+                    per_layer_two_stage: v >= 4,
+                }
+            }
+            PrintFormat::CtbEncrypted | PrintFormat::Goo | PrintFormat::CxdlpV4 => LiftSupport::ALL,
+            // The stages are global, and each layer's lift is one height and
+            // one speed: per layer only while the lift is one stage.
+            PrintFormat::Photon => LiftSupport {
+                two_stage: self.photon_file_version() >= 516,
+                per_layer: true,
+                per_layer_two_stage: false,
+            },
+            PrintFormat::AnycubicZip => LiftSupport {
+                two_stage: true,
+                per_layer: true,
+                per_layer_two_stage: false,
+            },
+            // Scripts move the plate themselves, one command per stage.
+            PrintFormat::ChituZip
+            | PrintFormat::KlipperZip
+            | PrintFormat::Cws
+            | PrintFormat::Jxs
+            | PrintFormat::Zcode
+            | PrintFormat::Zcodex => LiftSupport::ALL,
+            _ => LiftSupport::NONE,
+        }
+    }
+
     pub fn pixel_mm(self) -> f32 {
         self.pixel_um / 1000.0
     }
@@ -415,6 +453,234 @@ pub struct PrintSettings {
     /// Close a one-pixel crack. Modeled holes stay open.
     #[serde(default)]
     pub fill_voids: bool,
+    /// The first part of the lift, taken slowly at `peel_speed` to peel the
+    /// layer off the film; the rest goes at `lift_speed`. Zero lifts at one
+    /// speed. Chitu calls this two-stage motion (TSMC).
+    #[serde(default)]
+    pub peel_mm: f32,
+    #[serde(default)]
+    pub peel_speed: f32,
+    /// The last part of the way down, taken slowly at `approach_speed` so
+    /// the plate settles onto the resin; the rest goes at `retract_speed`.
+    /// Zero retracts at one speed.
+    #[serde(default)]
+    pub approach_mm: f32,
+    #[serde(default)]
+    pub approach_speed: f32,
+    #[serde(default)]
+    pub bottom_peel_mm: f32,
+    #[serde(default)]
+    pub bottom_peel_speed: f32,
+    #[serde(default)]
+    pub bottom_approach_mm: f32,
+    #[serde(default)]
+    pub bottom_approach_speed: f32,
+    /// Lift each normal layer by its area: the largest layer of the print
+    /// gets the full lift, a tiny one `small_lift_mm` at `small_lift_speed`.
+    #[serde(default)]
+    pub dynamic_lift: bool,
+    #[serde(default)]
+    pub small_lift_mm: f32,
+    #[serde(default)]
+    pub small_lift_speed: f32,
+}
+
+/// One layer's trip up off the film and back down to the next layer.
+///
+/// `lift_mm` is the whole height. With a slow peel the first `peel_mm` go
+/// at `peel_speed` and the rest at `lift_speed`; with a slow approach the
+/// last `approach_mm` of the way down go at `approach_speed`, after the rest
+/// at `retract_speed`. Zero for either leaves that way in one stage. Speeds
+/// are mm/s.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Move {
+    pub lift_mm: f32,
+    pub lift_speed: f32,
+    pub peel_mm: f32,
+    pub peel_speed: f32,
+    pub retract_speed: f32,
+    pub approach_mm: f32,
+    pub approach_speed: f32,
+}
+
+/// Which part of a trip a move is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Leg {
+    Peel,
+    Lift,
+    Retract,
+    Approach,
+}
+
+impl Move {
+    pub fn one_stage(lift_mm: f32, lift_speed: f32, retract_speed: f32) -> Self {
+        Self {
+            lift_mm,
+            lift_speed,
+            peel_mm: 0.0,
+            peel_speed: lift_speed,
+            retract_speed,
+            approach_mm: 0.0,
+            approach_speed: retract_speed,
+        }
+    }
+
+    /// The same trip with the speed of a slow part that is not there set
+    /// to the speed that takes its place, so equal trips compare equal.
+    pub fn canonical(mut self) -> Self {
+        if self.peel() <= 0.0 {
+            self.peel_mm = 0.0;
+            self.peel_speed = self.lift_speed;
+        }
+        if self.approach() <= 0.0 {
+            self.approach_mm = 0.0;
+            self.approach_speed = self.retract_speed;
+        }
+        self
+    }
+
+    /// The slow first part of the lift, at most the whole lift.
+    pub fn peel(&self) -> f32 {
+        self.peel_mm.clamp(0.0, self.lift_mm.max(0.0))
+    }
+
+    /// The slow last part of the way down, at most the whole way.
+    pub fn approach(&self) -> f32 {
+        self.approach_mm.clamp(0.0, self.lift_mm.max(0.0))
+    }
+
+    pub fn two_stage(&self) -> bool {
+        self.peel() > 0.0 || self.approach() > 0.0
+    }
+
+    /// The lift as two stages of (height, speed), in the order the printer
+    /// takes them. The second is zero high when the lift is one stage.
+    pub fn lift_stages(&self) -> [(f32, f32); 2] {
+        let peel = self.peel();
+        if peel > 0.0 {
+            [
+                (peel, self.peel_speed),
+                (self.lift_mm - peel, self.lift_speed),
+            ]
+        } else {
+            [(self.lift_mm, self.lift_speed), (0.0, self.lift_speed)]
+        }
+    }
+
+    /// The way down as two stages of (height, speed): the fast part, then
+    /// the slow approach. The second is zero high when it is one stage.
+    pub fn retract_stages(&self) -> [(f32, f32); 2] {
+        let slow = self.approach();
+        if slow > 0.0 {
+            [
+                (self.lift_mm - slow, self.retract_speed),
+                (slow, self.approach_speed),
+            ]
+        } else {
+            [
+                (self.lift_mm, self.retract_speed),
+                (0.0, self.retract_speed),
+            ]
+        }
+    }
+
+    /// Seconds up and back down.
+    pub fn seconds(&self) -> f32 {
+        let leg = |(mm, speed): (f32, f32)| {
+            if mm > 0.0 { mm / speed.max(0.05) } else { 0.0 }
+        };
+        self.lift_stages()
+            .into_iter()
+            .chain(self.retract_stages())
+            .map(leg)
+            .sum()
+    }
+
+    /// The same trip in one stage each way, for a file that holds one: the
+    /// whole height at the slower speed, so the peel is never faster than
+    /// asked.
+    pub fn single(&self) -> Self {
+        let up = if self.peel() > 0.0 {
+            self.lift_speed.min(self.peel_speed)
+        } else {
+            self.lift_speed
+        };
+        let down = if self.approach() > 0.0 {
+            self.retract_speed.min(self.approach_speed)
+        } else {
+            self.retract_speed
+        };
+        Self::one_stage(self.lift_mm, up, down)
+    }
+
+    /// Up from `from` to `top`, then down to `to`, split where the slow
+    /// parts begin and end: (height to move to, mm/s, which leg).
+    pub fn path(&self, from: f32, top: f32, to: f32) -> Vec<(f32, f32, Leg)> {
+        const EPS: f32 = 1e-4;
+        let mut legs = Vec::with_capacity(4);
+        let peel = self.peel();
+        if peel > 0.0 && from + peel < top - EPS {
+            legs.push((from + peel, self.peel_speed, Leg::Peel));
+            legs.push((top, self.lift_speed, Leg::Lift));
+        } else if peel > 0.0 {
+            legs.push((top, self.peel_speed, Leg::Peel));
+        } else {
+            legs.push((top, self.lift_speed, Leg::Lift));
+        }
+        let slow = self.approach();
+        if slow > 0.0 && top - slow > to + EPS {
+            legs.push((to + slow, self.retract_speed, Leg::Retract));
+            legs.push((to, self.approach_speed, Leg::Approach));
+        } else if slow > 0.0 {
+            legs.push((to, self.approach_speed, Leg::Approach));
+        } else {
+            legs.push((to, self.retract_speed, Leg::Retract));
+        }
+        legs
+    }
+}
+
+/// What a print file keeps of the lift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiftSupport {
+    /// A slow first part of the lift and a slow last part of the way down.
+    pub two_stage: bool,
+    /// Its own lift for each layer.
+    pub per_layer: bool,
+    /// Both at once. Anycubic's files keep the stages for the whole print,
+    /// so a two-stage print there lifts every layer alike.
+    pub per_layer_two_stage: bool,
+}
+
+impl LiftSupport {
+    pub const NONE: Self = Self {
+        two_stage: false,
+        per_layer: false,
+        per_layer_two_stage: false,
+    };
+    pub const ALL: Self = Self {
+        two_stage: true,
+        per_layer: true,
+        per_layer_two_stage: true,
+    };
+
+    /// The trip a layer gets in the file: `wanted` is its own, `global` the
+    /// bottom or normal one every layer of its kind shares.
+    pub fn written(self, wanted: Move, global: Move) -> Move {
+        let two = self.two_stage && (global.two_stage() || wanted.two_stage());
+        let own = self.per_layer && (!two || self.per_layer_two_stage);
+        let m = if own { wanted } else { global };
+        if self.two_stage { m } else { m.single() }
+    }
+
+    /// The global trip as the file keeps it.
+    pub fn global(self, global: Move) -> Move {
+        if self.two_stage {
+            global
+        } else {
+            global.single()
+        }
+    }
 }
 
 impl Default for PrintSettings {
@@ -450,11 +716,24 @@ impl PrintSettings {
             shrink_z_pct: 0.0,
             price_per_liter: 0.0,
             fill_voids: false,
+            peel_mm: 0.0,
+            peel_speed: preset.lift_speed,
+            approach_mm: 0.0,
+            approach_speed: preset.retract_speed,
+            bottom_peel_mm: 0.0,
+            bottom_peel_speed: preset.lift_speed,
+            bottom_approach_mm: 0.0,
+            bottom_approach_speed: preset.retract_speed,
+            dynamic_lift: false,
+            small_lift_mm: (preset.lift_mm * 0.5).max(1.0),
+            small_lift_speed: (preset.lift_speed * 2.0).min(FAST_MM_S),
         }
     }
 
     /// The printer's own lift and light-off, as its maker ships them.
     pub fn follow_printer(&mut self, profile: &PrinterProfile) {
+        let two = self.two_stage();
+        self.set_two_stage(false);
         self.light_off_s = profile.light_off_s;
         self.lift_mm = profile.lift_mm.max(1.0);
         self.lift_speed = profile.lift_speed;
@@ -462,6 +741,140 @@ impl PrintSettings {
         self.bottom_lift_mm = self.lift_mm;
         self.bottom_lift_speed = profile.lift_speed;
         self.bottom_retract_speed = profile.retract_speed;
+        self.set_two_stage(two);
+    }
+
+    /// True when any lift or retract is split into a slow and a fast part.
+    pub fn two_stage(&self) -> bool {
+        [
+            self.peel_mm,
+            self.approach_mm,
+            self.bottom_peel_mm,
+            self.bottom_approach_mm,
+        ]
+        .iter()
+        .any(|&mm| mm > 0.0)
+    }
+
+    /// Split each lift into a slow peel and a fast rest, and each retract
+    /// into a fast part and a slow approach, or put them back to one speed.
+    ///
+    /// Turning it on keeps the one-stage speed for the first and last
+    /// 2 mm, which is the speed the layer was known to peel at, and doubles
+    /// it in between, up to 6 mm/s. Turning it off goes back to the slower
+    /// speed for the whole way.
+    pub fn set_two_stage(&mut self, on: bool) {
+        if on == self.two_stage() {
+            return;
+        }
+        let normal = (
+            self.lift_mm,
+            &mut self.lift_speed,
+            &mut self.peel_mm,
+            &mut self.peel_speed,
+            &mut self.retract_speed,
+            &mut self.approach_mm,
+            &mut self.approach_speed,
+        );
+        let bottom = (
+            self.bottom_lift_mm,
+            &mut self.bottom_lift_speed,
+            &mut self.bottom_peel_mm,
+            &mut self.bottom_peel_speed,
+            &mut self.bottom_retract_speed,
+            &mut self.bottom_approach_mm,
+            &mut self.bottom_approach_speed,
+        );
+        for (lift, up, peel, peel_speed, down, approach, approach_speed) in [normal, bottom] {
+            if on {
+                let slow = SLOW_PART_MM.min(lift * 0.5);
+                *peel = slow;
+                *peel_speed = *up;
+                *up = (*up * 2.0).min(FAST_MM_S).max(*up);
+                *approach = slow;
+                *approach_speed = *down;
+                *down = (*down * 2.0).min(FAST_MM_S).max(*down);
+            } else {
+                if *peel > 0.0 {
+                    *up = up.min(*peel_speed);
+                }
+                if *approach > 0.0 {
+                    *down = down.min(*approach_speed);
+                }
+                *peel = 0.0;
+                *approach = 0.0;
+            }
+        }
+    }
+
+    /// These settings with every lift and retract in one stage, at the
+    /// slower speed: what a file that keeps one lift speed gets.
+    pub fn one_stage(&self) -> Self {
+        let mut s = self.clone();
+        s.set_two_stage(false);
+        s
+    }
+
+    /// A layer's bottom or normal trip, before dynamic lift.
+    pub fn layer_move(&self, index: u32) -> Move {
+        self.stored_move(index).canonical()
+    }
+
+    fn stored_move(&self, index: u32) -> Move {
+        if index < self.bottom_layers {
+            Move {
+                lift_mm: self.bottom_lift_mm,
+                lift_speed: self.bottom_lift_speed,
+                peel_mm: self.bottom_peel_mm,
+                peel_speed: self.bottom_peel_speed,
+                retract_speed: self.bottom_retract_speed,
+                approach_mm: self.bottom_approach_mm,
+                approach_speed: self.bottom_approach_speed,
+            }
+        } else {
+            Move {
+                lift_mm: self.lift_mm,
+                lift_speed: self.lift_speed,
+                peel_mm: self.peel_mm,
+                peel_speed: self.peel_speed,
+                retract_speed: self.retract_speed,
+                approach_mm: self.approach_mm,
+                approach_speed: self.approach_speed,
+            }
+        }
+    }
+
+    /// A layer's trip when its cured area is `share` of the largest normal
+    /// layer's. With dynamic lift a smaller layer lifts less and faster; the
+    /// slow peel's speed scales when there is one, else the lift's. Bottom
+    /// layers always get their full lift.
+    pub fn dynamic_move(&self, index: u32, share: f32) -> Move {
+        let mut m = self.layer_move(index);
+        if !self.dynamic_lift || index < self.bottom_layers || share >= 1.0 {
+            return m;
+        }
+        let t = share.clamp(0.0, 1.0);
+        let lerp = |small: f32, full: f32| small + (full - small) * t;
+        m.lift_mm = lerp(self.small_lift_mm.min(m.lift_mm), m.lift_mm);
+        if m.peel() > 0.0 {
+            m.peel_speed = lerp(self.small_lift_speed, m.peel_speed);
+        } else {
+            m.lift_speed = lerp(self.small_lift_speed, m.lift_speed);
+        }
+        m.canonical()
+    }
+
+    /// A layer's exposure: the bottom time, a ramp through the transition
+    /// layers, then the normal time.
+    pub fn layer_exposure(&self, index: u32) -> f32 {
+        if index < self.bottom_layers {
+            return self.bottom_exposure_s;
+        }
+        if self.transition_layers > 0 && index < self.bottom_layers + self.transition_layers {
+            let t = (index - self.bottom_layers + 1) as f32 / (self.transition_layers as f32 + 1.0);
+            return self.bottom_exposure_s + (self.exposure_s - self.bottom_exposure_s) * t;
+        }
+        self.exposure_s
     }
 
     /// The bottle's density, and its published times on this printer at the
@@ -475,6 +888,8 @@ impl PrintSettings {
         self.resin = resin.name.to_string();
         self.density_g_ml = resin.density_g_ml;
         let profile = resins::profile_for(resin.id, machine_id, self.layer_mm)?;
+        let two = self.two_stage();
+        self.set_two_stage(false);
         self.layer_mm = profile.layer_mm;
         self.exposure_s = profile.exposure_s;
         self.bottom_exposure_s = profile.bottom_exposure_s;
@@ -486,6 +901,7 @@ impl PrintSettings {
         self.bottom_lift_mm = profile.lift_mm;
         self.bottom_lift_speed = profile.lift_speed;
         self.bottom_retract_speed = profile.retract_speed;
+        self.set_two_stage(two);
         Some(profile)
     }
 
@@ -518,9 +934,28 @@ impl PrintSettings {
         s.shrink_xy_pct = s.shrink_xy_pct.clamp(-2.0, 8.0);
         s.shrink_z_pct = s.shrink_z_pct.clamp(-2.0, 8.0);
         s.price_per_liter = s.price_per_liter.clamp(0.0, 500.0);
+        s.peel_mm = s.peel_mm.clamp(0.0, s.lift_mm);
+        s.approach_mm = s.approach_mm.clamp(0.0, s.lift_mm);
+        s.bottom_peel_mm = s.bottom_peel_mm.clamp(0.0, s.bottom_lift_mm);
+        s.bottom_approach_mm = s.bottom_approach_mm.clamp(0.0, s.bottom_lift_mm);
+        for speed in [
+            &mut s.peel_speed,
+            &mut s.approach_speed,
+            &mut s.bottom_peel_speed,
+            &mut s.bottom_approach_speed,
+            &mut s.small_lift_speed,
+        ] {
+            *speed = speed.clamp(0.2, 10.0);
+        }
+        s.small_lift_mm = s.small_lift_mm.clamp(0.5, s.lift_mm);
         s
     }
 }
+
+/// How much of a two-stage lift or retract goes slowly, at most.
+pub const SLOW_PART_MM: f32 = 2.0;
+/// The fastest speed two-stage motion picks on its own for the fast part.
+pub const FAST_MM_S: f32 = 6.0;
 
 #[derive(Clone, Copy)]
 pub struct ResinPreset {
@@ -637,25 +1072,195 @@ impl PrintSettings {
     }
 }
 
-pub fn layer_motion(settings: &PrintSettings, index: u32) -> (f32, f32, f32, f32) {
-    let s = settings;
-    if index < s.bottom_layers {
-        return (
-            s.bottom_exposure_s,
-            s.bottom_lift_mm,
-            s.bottom_lift_speed,
-            s.bottom_retract_speed,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-4
+    }
+
+    #[test]
+    fn one_stage_trips_time_and_split_like_before() {
+        let m = Move::one_stage(6.0, 2.0, 3.0);
+        assert!(!m.two_stage());
+        assert!(close(m.seconds(), 6.0 / 2.0 + 6.0 / 3.0));
+        assert_eq!(m.lift_stages(), [(6.0, 2.0), (0.0, 2.0)]);
+        assert_eq!(m.retract_stages(), [(6.0, 3.0), (0.0, 3.0)]);
+        assert_eq!(m.single(), m);
+        assert_eq!(
+            m.path(1.0, 7.05, 1.05),
+            vec![(7.05, 2.0, Leg::Lift), (1.05, 3.0, Leg::Retract)]
         );
     }
-    let exposure = if s.transition_layers > 0 && index < s.bottom_layers + s.transition_layers {
-        let t = (index - s.bottom_layers + 1) as f32 / (s.transition_layers as f32 + 1.0);
-        s.bottom_exposure_s + (s.exposure_s - s.bottom_exposure_s) * t
-    } else {
-        s.exposure_s
-    };
-    (exposure, s.lift_mm, s.lift_speed, s.retract_speed)
-}
 
-pub fn move_seconds(lift_mm: f32, lift_speed: f32, retract_speed: f32, light_off: f32) -> f32 {
-    light_off + lift_mm / lift_speed.max(0.05) + lift_mm / retract_speed.max(0.05)
+    #[test]
+    fn two_stage_trips_peel_and_settle_slowly() {
+        let m = Move {
+            lift_mm: 7.0,
+            lift_speed: 5.0,
+            peel_mm: 2.0,
+            peel_speed: 1.0,
+            retract_speed: 6.0,
+            approach_mm: 3.0,
+            approach_speed: 1.5,
+        };
+        assert!(m.two_stage());
+        assert_eq!(m.lift_stages(), [(2.0, 1.0), (5.0, 5.0)]);
+        assert_eq!(m.retract_stages(), [(4.0, 6.0), (3.0, 1.5)]);
+        assert!(close(m.seconds(), 2.0 + 1.0 + 4.0 / 6.0 + 2.0));
+        // One stage for a file that keeps one: the whole height, never
+        // faster than the slow parts.
+        assert_eq!(m.single(), Move::one_stage(7.0, 1.0, 1.5));
+        assert!(m.single().seconds() > m.seconds());
+        let path = m.path(10.0, 17.05, 10.05);
+        assert_eq!(path.len(), 4);
+        assert_eq!(path[0], (12.0, 1.0, Leg::Peel));
+        assert_eq!(path[1], (17.05, 5.0, Leg::Lift));
+        assert!(close(path[2].0, 13.05) && path[2].2 == Leg::Retract);
+        assert_eq!(path[3], (10.05, 1.5, Leg::Approach));
+    }
+
+    #[test]
+    fn slow_parts_never_reach_past_the_whole_lift() {
+        let m = Move {
+            lift_mm: 1.5,
+            lift_speed: 4.0,
+            peel_mm: 3.0,
+            peel_speed: 1.0,
+            retract_speed: 4.0,
+            approach_mm: 5.0,
+            approach_speed: 1.0,
+        };
+        assert_eq!(m.peel(), 1.5);
+        assert_eq!(m.lift_stages(), [(1.5, 1.0), (0.0, 4.0)]);
+        assert_eq!(m.retract_stages(), [(0.0, 4.0), (1.5, 1.0)]);
+        // The peel is measured from the film; the layer's own height above
+        // it goes at the lift speed.
+        assert_eq!(
+            m.path(0.0, 1.55, 0.05),
+            vec![
+                (1.5, 1.0, Leg::Peel),
+                (1.55, 4.0, Leg::Lift),
+                (0.05, 1.0, Leg::Approach)
+            ]
+        );
+    }
+
+    #[test]
+    fn two_stage_keeps_the_known_peel_speed_and_goes_back_cleanly() {
+        let mut s = PrintSettings::default();
+        let (lift, up, down) = (s.lift_mm, s.lift_speed, s.retract_speed);
+        let before = s.layer_move(s.bottom_layers).seconds();
+        s.set_two_stage(true);
+        assert!(s.two_stage());
+        let m = s.layer_move(s.bottom_layers);
+        assert_eq!(m.lift_mm, lift);
+        assert_eq!(m.peel(), SLOW_PART_MM);
+        assert_eq!(m.peel_speed, up);
+        assert_eq!(m.approach_speed, down);
+        assert!(m.lift_speed > up && m.lift_speed <= FAST_MM_S.max(up));
+        assert!(m.seconds() < before, "two stages should be quicker");
+        assert!(s.layer_move(0).two_stage(), "bottom layers split too");
+        s.set_two_stage(false);
+        assert!(!s.two_stage());
+        let back = s.layer_move(s.bottom_layers);
+        assert_eq!(back, Move::one_stage(lift, up, down));
+    }
+
+    #[test]
+    fn picking_a_resin_keeps_two_stage_on() {
+        let mut s = PrintSettings::default();
+        s.set_two_stage(true);
+        s.follow_printer(catalog::find("elegoo-saturn-4-ultra-16k").unwrap());
+        assert!(s.two_stage());
+        let m = s.layer_move(s.bottom_layers);
+        assert_eq!(m.peel_speed.min(m.lift_speed), m.peel_speed);
+    }
+
+    #[test]
+    fn dynamic_lift_follows_the_layer_area() {
+        let mut s = PrintSettings {
+            bottom_layers: 2,
+            lift_mm: 8.0,
+            lift_speed: 1.0,
+            small_lift_mm: 2.0,
+            small_lift_speed: 4.0,
+            ..PrintSettings::default()
+        };
+        // Off: every normal layer gets the full lift.
+        assert_eq!(s.dynamic_move(5, 0.1), s.layer_move(5));
+        s.dynamic_lift = true;
+        assert_eq!(s.dynamic_move(5, 1.0), s.layer_move(5));
+        let small = s.dynamic_move(5, 0.0);
+        assert_eq!((small.lift_mm, small.lift_speed), (2.0, 4.0));
+        let half = s.dynamic_move(5, 0.5);
+        assert!(close(half.lift_mm, 5.0) && close(half.lift_speed, 2.5));
+        // Bottom layers keep their lift.
+        assert_eq!(s.dynamic_move(1, 0.0), s.layer_move(1));
+        // With a slow peel, the peel's speed is what scales.
+        s.set_two_stage(true);
+        let small = s.dynamic_move(5, 0.0);
+        assert_eq!(small.peel_speed, 4.0);
+        assert_eq!(small.lift_speed, s.lift_speed);
+    }
+
+    #[test]
+    fn files_keep_what_they_can_of_the_lift() {
+        let global = Move::one_stage(6.0, 2.0, 3.0);
+        let two = Move {
+            peel_mm: 2.0,
+            peel_speed: 1.0,
+            ..Move::one_stage(6.0, 4.0, 4.0)
+        };
+        let own = Move::one_stage(3.0, 3.0, 3.0);
+        assert_eq!(LiftSupport::ALL.written(own, global), own);
+        assert_eq!(LiftSupport::NONE.written(own, global), global);
+        assert_eq!(LiftSupport::NONE.written(two, two), two.single());
+        // Anycubic: own lifts only while the lift is one stage.
+        let anycubic = LiftSupport {
+            two_stage: true,
+            per_layer: true,
+            per_layer_two_stage: false,
+        };
+        assert_eq!(anycubic.written(own, global), own);
+        assert_eq!(anycubic.written(own, two), two);
+    }
+
+    #[test]
+    fn formats_report_the_lift_they_keep() {
+        let saturn = Machine::from_profile(catalog::find("elegoo-saturn-4-ultra-16k").unwrap());
+        assert_eq!(saturn.lift_support(PrintFormat::Goo), LiftSupport::ALL);
+        assert_eq!(saturn.lift_support(PrintFormat::Sl1), LiftSupport::NONE);
+        assert!(!saturn.lift_support(PrintFormat::Cbddlp).two_stage);
+        assert!(saturn.lift_support(PrintFormat::ChituZip).two_stage);
+        let m3 = Machine::photon_m3_max();
+        let photon = m3.lift_support(PrintFormat::Photon);
+        assert!(photon.per_layer && !photon.per_layer_two_stage);
+    }
+
+    #[test]
+    fn old_settings_files_load_with_one_stage_lifts() {
+        let mut v = serde_json::to_value(PrintSettings::default()).unwrap();
+        for key in [
+            "peel_mm",
+            "peel_speed",
+            "approach_mm",
+            "approach_speed",
+            "bottom_peel_mm",
+            "bottom_peel_speed",
+            "bottom_approach_mm",
+            "bottom_approach_speed",
+            "dynamic_lift",
+            "small_lift_mm",
+            "small_lift_speed",
+        ] {
+            v.as_object_mut().unwrap().remove(key);
+        }
+        let s: PrintSettings = serde_json::from_value(v).unwrap();
+        let s = s.sanitized();
+        assert!(!s.two_stage() && !s.dynamic_lift);
+        let m = s.layer_move(s.bottom_layers);
+        assert_eq!(m.single(), m);
+    }
 }

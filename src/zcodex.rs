@@ -11,7 +11,7 @@
 //! Layout as documented by UVtools.
 
 use crate::archive::{self, PngKind, num, one_line};
-use crate::printer::{Machine, PrintSettings, layer_motion};
+use crate::printer::{LiftSupport, Machine, PrintSettings};
 use crate::slice::Slice;
 use serde_json::json;
 use std::fmt::Write as _;
@@ -136,8 +136,8 @@ fn encode_into<W: Write + Seek>(
         "SupportAdditionalExposureEnabled": 0,
         "SupportAdditionalExposureTime": 0,
         "ZLiftDistance": dec(s.lift_mm, 3),
-        "ZLiftRetractRate": dec(s.retract_speed * 60.0, 2),
-        "ZLiftFeedRate": dec(s.lift_speed * 60.0, 2),
+        "ZLiftRetractRate": dec(s.one_stage().retract_speed * 60.0, 2),
+        "ZLiftFeedRate": dec(s.one_stage().lift_speed * 60.0, 2),
         "AntiAliasing": s.anti_alias,
         "XCorrection": 0.0,
         "YCorrection": 0.0,
@@ -189,25 +189,26 @@ pub fn gcode(slice: &Slice, machine: Machine, s: &PrintSettings) -> String {
     let mut g = String::with_capacity(slice.layers.len() * 96 + 64);
     let mut z = 0i64;
     for (i, layer) in slice.layers.iter().enumerate() {
-        let (_, lift_mm, up, down) = layer_motion(s, layer.index);
+        let trip = slice.written_move(layer, s, LiftSupport::ALL);
+        let up = trip.lift_speed;
         let target = um(layer.z_top_mm);
         let step = target - z;
-        let lift = um(lift_mm);
+        let lift = um(trip.lift_mm);
         let _ = writeln!(g, "<Slice> {i}");
         if step != 0 {
             if lift > step {
-                let _ = writeln!(
-                    g,
-                    "G1 Z{} F{}",
-                    z_num(lift as f32 / 1000.0),
-                    z_num(up * 60.0)
-                );
-                let _ = writeln!(
-                    g,
-                    "G1 Z{} F{}",
-                    z_num((step - lift) as f32 / 1000.0),
-                    z_num(down * 60.0)
-                );
+                let mm = |v: i64| v as f32 / 1000.0;
+                let mut at = z;
+                for (to, speed, _) in trip.path(mm(z), mm(z + lift), mm(target)) {
+                    let to = um(to);
+                    let _ = writeln!(
+                        g,
+                        "G1 Z{} F{}",
+                        z_num((to - at) as f32 / 1000.0),
+                        z_num(speed * 60.0)
+                    );
+                    at = to;
+                }
             } else {
                 let _ = writeln!(
                     g,
@@ -226,7 +227,7 @@ pub fn gcode(slice: &Slice, machine: Machine, s: &PrintSettings) -> String {
             g,
             "G1 Z{} F{}",
             z_num(um(park) as f32 / 1000.0),
-            z_num(s.lift_speed * 60.0)
+            z_num(s.one_stage().lift_speed * 60.0)
         );
     }
     g.push_str("M18\n");
@@ -322,6 +323,27 @@ mod tests {
             lift_mm: 5.0,
             ..Default::default()
         };
+        let mut two = s.clone();
+        two.set_two_stage(true);
+        slice.apply_moves(&two);
+        let staged = gcode(&slice, inkspire(), &two);
+        let mut z = 0.0f64;
+        let mut layer = None;
+        let mut moves = 0;
+        for line in staged.lines() {
+            if let Some(i) = line.strip_prefix("<Slice> ") {
+                layer = Some(i.parse::<usize>().unwrap());
+            } else if let Some(rest) = line.strip_prefix("G1 Z") {
+                z += rest.split_once(" F").unwrap().0.parse::<f64>().unwrap();
+                moves += 1;
+            } else if line == "M106 S255" {
+                let i = layer.unwrap();
+                let want = (slice.layers[i].z_top_mm as f64 * 1000.0).round() / 1000.0;
+                assert!((z - want).abs() < 1e-6, "layer {i}: {z} vs {want}");
+            }
+        }
+        assert_eq!(moves, 40 * 4 + 1, "four legs a layer, then the park");
+        slice.apply_moves(&s);
         let script = gcode(&slice, inkspire(), &s);
         let mut z = 0.0f64;
         let mut layer = None;

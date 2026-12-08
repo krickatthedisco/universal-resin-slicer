@@ -104,7 +104,7 @@ fn printer_model(machine: Machine) -> &'static str {
 }
 
 fn config_ini(slice: &Slice, machine: Machine, settings: &PrintSettings, job: &str) -> String {
-    let s = settings.sanitized();
+    let s = settings.sanitized().one_stage();
     let screen = machine.res_x as f64 * machine.res_y as f64;
     let slow = slice
         .layers
@@ -142,7 +142,7 @@ fn config_ini(slice: &Slice, machine: Machine, settings: &PrintSettings, job: &s
 }
 
 fn prusaslicer_ini(machine: Machine, settings: &PrintSettings) -> String {
-    let s = settings.sanitized();
+    let s = settings.sanitized().one_stage();
     let portrait = machine.res_y > machine.res_x;
     let lines = [
         ("printer_technology", "SLA".to_string()),

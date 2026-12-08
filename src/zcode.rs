@@ -14,7 +14,7 @@
 //! Layout as documented by UVtools.
 
 use crate::archive::{self, PngKind, num, xml_escape};
-use crate::printer::{Machine, PrintSettings, layer_motion};
+use crate::printer::{Leg, LiftSupport, Machine, PrintSettings};
 use crate::slice::Slice;
 use rayon::prelude::*;
 use std::fmt::Write as _;
@@ -116,17 +116,25 @@ pub fn gcode(slice: &Slice, machine: Machine, s: &PrintSettings) -> String {
     let mut z = 0.0f32;
     let mut last_lift = s.lift_mm;
     for (i, layer) in slice.layers.iter().enumerate() {
-        let (exposure_s, lift_mm, up, down) = layer_motion(s, layer.index);
+        let exposure_s = layer.exposure_s;
+        let trip = slice.written_move(layer, s, LiftSupport::ALL);
+        let lift_mm = trip.lift_mm;
         let at = layer.z_top_mm;
         let _ = writeln!(g, "M6054 \"{}.png\";", i + 1);
         if lift_mm > 0.0 {
-            let _ = writeln!(g, "G0 Z{} F{};", num(at + lift_mm, 3), cm_min(up));
-            if after_lift > 0 {
-                let _ = writeln!(g, "G4 P{after_lift};");
+            let legs = trip.path(z, at + lift_mm, at);
+            for (k, &(to, speed, leg)) in legs.iter().enumerate() {
+                let _ = writeln!(g, "G0 Z{} F{};", num(to, 3), cm_min(speed));
+                let top = matches!(leg, Leg::Peel | Leg::Lift)
+                    && legs
+                        .get(k + 1)
+                        .is_some_and(|next| matches!(next.2, Leg::Retract | Leg::Approach));
+                if top && after_lift > 0 {
+                    let _ = writeln!(g, "G4 P{after_lift};");
+                }
             }
-            let _ = writeln!(g, "G0 Z{} F{};", num(at, 3), cm_min(down));
         } else if at != z {
-            let _ = writeln!(g, "G0 Z{} F{};", num(at, 3), cm_min(up));
+            let _ = writeln!(g, "G0 Z{} F{};", num(at, 3), cm_min(trip.lift_speed));
         }
         let _ = writeln!(g, "G4 P{before_cure};");
         let _ = writeln!(g, "M106 S{LED_POWER};");
@@ -139,7 +147,12 @@ pub fn gcode(slice: &Slice, machine: Machine, s: &PrintSettings) -> String {
     g.push_str("M106 S0;\n");
     let clear = (z + last_lift.max(4.0)).min(machine.size_z);
     if clear > z {
-        let _ = writeln!(g, "G0 Z{} F{};", num(clear, 3), cm_min(s.lift_speed));
+        let _ = writeln!(
+            g,
+            "G0 Z{} F{};",
+            num(clear, 3),
+            cm_min(s.one_stage().lift_speed)
+        );
     }
     if machine.size_z > clear {
         let _ = writeln!(
@@ -361,9 +374,9 @@ fn task_xml(slice: &Slice, machine: Machine, s: &PrintSettings, name: &str) -> S
         ms(s.bottom_exposure_s),
         ms(s.exposure_s),
         num(s.bottom_lift_mm, 2),
-        num(s.bottom_lift_speed * 60.0, 2),
+        num(s.one_stage().bottom_lift_speed * 60.0, 2),
         num(s.lift_mm, 2),
-        num(s.lift_speed * 60.0, 2),
+        num(s.one_stage().lift_speed * 60.0, 2),
         num(s.layer_mm, 4),
         s.anti_alias.clamp(1, 16),
     );
@@ -505,7 +518,7 @@ mod tests {
 
     #[test]
     fn script_runs_each_layer_at_its_height() {
-        let (slice, _) = sample_slice();
+        let (mut slice, _) = sample_slice();
         let s = PrintSettings {
             bottom_layers: 1,
             exposure_s: 2.5,
@@ -522,6 +535,7 @@ mod tests {
             ..Default::default()
         }
         .sanitized();
+        slice.apply_moves(&s);
         let g = gcode(&slice, ibee(), &s);
         let lines: Vec<&str> = g.lines().collect();
         assert_eq!(lines[..5], ["G21;", "G90;", "M106 S0;", "M17;", "G28 Z0;"]);

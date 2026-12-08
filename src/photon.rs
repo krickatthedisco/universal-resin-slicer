@@ -10,7 +10,7 @@
 //!
 //! Table layout as written by Photon Workshop and documented by UVtools.
 
-use crate::printer::{Machine, PrintSettings, layer_motion};
+use crate::printer::{LiftSupport, Machine, Move, PrintSettings};
 use crate::slice::{Slice, rle_runs};
 use crate::thumbs;
 use rayon::prelude::*;
@@ -138,6 +138,38 @@ fn pos32<W: Seek>(w: &mut W) -> io::Result<u32> {
     })
 }
 
+/// A trip in Anycubic's two stages: (height, up speed, down speed) each,
+/// mm/s. Going down retraces them in reverse, so the slow last part of the
+/// way down is as long as the first stage. With both a slow peel and a slow
+/// approach the first stage is the peel.
+pub(crate) fn anycubic_stages(m: Move) -> [(f32, f32, f32); 2] {
+    let (peel, approach) = (m.peel(), m.approach());
+    let first = if peel > 0.0 { peel } else { approach };
+    let first_up = if peel > 0.0 {
+        m.peel_speed
+    } else {
+        m.lift_speed
+    };
+    let first_down = if approach > 0.0 {
+        m.approach_speed
+    } else {
+        m.retract_speed
+    };
+    if first > 0.0 && first < m.lift_mm {
+        [
+            (first, first_up, first_down),
+            (m.lift_mm - first, m.lift_speed, m.retract_speed),
+        ]
+    } else {
+        // One stage: the whole height, at the slow speeds when the slow part
+        // is all of it.
+        [
+            (m.lift_mm, first_up, first_down),
+            (0.0, m.lift_speed, m.retract_speed),
+        ]
+    }
+}
+
 struct Rec {
     addr: u32,
     len: u32,
@@ -167,6 +199,17 @@ fn encode_into<W: Write + Seek>(
     let planes = ext.eq_ignore_ascii_case("pws");
     let s = settings.sanitized();
     let n = slice.layers.len();
+    let support = LiftSupport {
+        two_stage: version >= 516,
+        per_layer: true,
+        per_layer_two_stage: false,
+    };
+    // The header and each layer hold one height and one speed: the whole
+    // lift, at the slower speed when there are two stages, so a reader that
+    // skips the stages still lifts clear and peels gently.
+    let normal = support.global(s.layer_move(s.bottom_layers)).single();
+    // Each layer's own lift counts only when the file says so.
+    let per_layer = slice.moves_vary(&s, support);
     let tables = match version {
         1 => 4,
         515 => 5,
@@ -200,9 +243,9 @@ fn encode_into<W: Write + Seek>(
         .f32(s.wait_s())
         .f32(s.bottom_exposure_s)
         .f32(s.bottom_layers as f32)
-        .f32(s.lift_mm)
-        .f32(s.lift_speed)
-        .f32(s.retract_speed)
+        .f32(normal.lift_mm)
+        .f32(normal.lift_speed)
+        .f32(normal.retract_speed)
         .f32(slice.cured_ml)
         .u32(aa as u32)
         .u32(machine.res_x)
@@ -210,7 +253,7 @@ fn encode_into<W: Write + Seek>(
         .f32(slice.weight_g)
         .f32(slice.cured_ml * s.price_per_liter / 1000.0)
         .bytes(&[b'$', 0, 0, 0])
-        .u32(0)
+        .u32(u32::from(per_layer))
         .u32(slice.seconds)
         .u32(s.transition_layers)
         .u32(0);
@@ -260,30 +303,15 @@ fn encode_into<W: Write + Seek>(
     }
     if version >= 516 {
         extra_at = pos32(w)?;
-        let (bottom_lift, bottom_up, bottom_down) = (
-            s.bottom_lift_mm,
-            s.bottom_lift_speed,
-            s.bottom_retract_speed,
-        );
-        let (lift, up, down) = (s.lift_mm, s.lift_speed, s.retract_speed);
         let mut e = Le::new();
         // Photon Workshop writes 24 here although the block is longer.
-        e.text("EXTRA", NAME)
-            .u32(24)
-            .u32(2)
-            .f32(bottom_lift)
-            .f32(bottom_up)
-            .f32(bottom_down)
-            .f32(0.0)
-            .f32(bottom_up)
-            .f32(bottom_down)
-            .u32(2)
-            .f32(lift)
-            .f32(up)
-            .f32(down)
-            .f32(0.0)
-            .f32(up)
-            .f32(down);
+        e.text("EXTRA", NAME).u32(24);
+        for global in [s.layer_move(0), s.layer_move(s.bottom_layers)] {
+            e.u32(2);
+            for (height, up, down) in anycubic_stages(global) {
+                e.f32(height).f32(up).f32(down);
+            }
+        }
         w.write_all(&e.0)?;
 
         machine_at = pos32(w)?;
@@ -374,13 +402,13 @@ fn encode_into<W: Write + Seek>(
             let addr = pos32(w)?;
             let data: &[u8] = blob.as_deref().unwrap_or(&layer.rle);
             w.write_all(data)?;
-            let (exposure, lift, speed, _) = layer_motion(&s, layer.index);
+            let m = slice.written_move(layer, &s, support).single();
             recs.push(Rec {
                 addr,
                 len: data.len() as u32,
-                lift,
-                speed,
-                exposure,
+                lift: m.lift_mm,
+                speed: m.lift_speed,
+                exposure: layer.exposure_s,
                 thickness: layer.thickness_mm,
                 nonzero: layer.nonzero,
             });
@@ -657,6 +685,72 @@ mod tests {
             assert_eq!(v, version);
             assert_eq!(layers, images, "v{version}");
         }
+    }
+
+    #[test]
+    fn stages_go_in_extra_and_one_lift_in_each_layer() {
+        let (mut slice, _) = sample_slice();
+        let mut s = PrintSettings {
+            bottom_layers: 1,
+            lift_mm: 7.0,
+            lift_speed: 4.0,
+            peel_mm: 2.0,
+            peel_speed: 0.5,
+            retract_speed: 5.0,
+            approach_mm: 3.0,
+            approach_speed: 1.0,
+            bottom_lift_mm: 8.0,
+            bottom_lift_speed: 2.0,
+            bottom_peel_mm: 1.5,
+            bottom_peel_speed: 0.25,
+            bottom_retract_speed: 2.0,
+            ..PrintSettings::default()
+        };
+        slice.apply_moves(&s);
+        let b = encode_photon(&slice, machine(), &s, 516, "pwmb").unwrap();
+        let extra = rd32(&b, 40) as usize;
+        let f = |k: usize| rdf(&b, extra + 20 + 4 * k);
+        assert_eq!(rd32(&b, extra + 16), 2, "two bottom stages");
+        // Bottom: the peel, then the rest; down retraces them.
+        assert_eq!(
+            (0..6).map(f).collect::<Vec<_>>(),
+            [1.5, 0.25, 2.0, 6.5, 2.0, 2.0]
+        );
+        assert_eq!(rd32(&b, extra + 44), 2);
+        assert_eq!(
+            (7..13).map(f).collect::<Vec<_>>(),
+            [2.0, 0.5, 1.0, 5.0, 4.0, 5.0]
+        );
+        // The header and layers keep one lift: all of it, at the slow speed.
+        let header = rd32(&b, 20) as usize + 16;
+        assert_eq!(
+            (
+                rdf(&b, header + 24),
+                rdf(&b, header + 28),
+                rdf(&b, header + 32)
+            ),
+            (7.0, 0.5, 1.0)
+        );
+        assert_eq!(rd32(&b, header + 64), 0, "layers follow the header");
+        let layerdef = rd32(&b, 36) as usize;
+        let lift = |b: &[u8], i: usize| {
+            let at = layerdef + 20 + i * 32;
+            (rdf(b, at + 8), rdf(b, at + 12))
+        };
+        assert_eq!(lift(&b, 0), (8.0, 0.25));
+        assert_eq!(lift(&b, 2), (7.0, 0.5));
+        // One stage with dynamic lift: each layer its own, and marked so.
+        s.set_two_stage(false);
+        s.dynamic_lift = true;
+        s.small_lift_mm = 3.0;
+        s.small_lift_speed = 2.0;
+        slice.layers[1].coverage = 10.0;
+        slice.layers[2].coverage = 40.0;
+        slice.apply_moves(&s);
+        let b = encode_photon(&slice, machine(), &s, 516, "pwmb").unwrap();
+        assert_eq!(rd32(&b, header + 64), 1);
+        assert_eq!(lift(&b, 2), (7.0, 0.5));
+        assert_eq!(lift(&b, 1), (4.0, 1.625));
     }
 
     #[test]

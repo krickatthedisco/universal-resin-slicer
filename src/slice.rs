@@ -5,7 +5,7 @@
 //! the printer's layer count. Blank layers under a floating part are kept:
 //! the Photon exposes layer 0 on the plate and then steps by the layer height.
 
-use crate::printer::{Machine, PrintSettings, layer_motion, move_seconds};
+use crate::printer::{LiftSupport, Machine, Move, PrintSettings};
 use rayon::prelude::*;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -72,8 +72,10 @@ pub struct Layer {
     pub z_top_mm: f32,
     pub thickness_mm: f32,
     pub exposure_s: f32,
-    pub lift_mm: f32,
-    pub lift_speed: f32,
+    /// The trip up and back down after this layer cures. With dynamic lift
+    /// it follows the layer's area; a file that cannot hold it writes the
+    /// bottom or normal trip instead.
+    pub motion: Move,
     pub rle: Vec<u8>,
     pub nonzero: u32,
     pub coverage: f64,
@@ -353,8 +355,7 @@ pub fn slice(req: Request<'_>) -> Result<Slice, String> {
                 z_top_mm: layer.z_top_mm,
                 thickness_mm: h,
                 exposure_s: layer.exposure_s,
-                lift_mm: layer.lift_mm,
-                lift_speed: layer.lift_speed,
+                motion: settings.layer_move(layer.index),
                 rle: layer.rle,
                 nonzero: layer.nonzero,
                 coverage: layer.coverage,
@@ -372,13 +373,18 @@ pub fn slice(req: Request<'_>) -> Result<Slice, String> {
         return Err("The slice produced no exposed pixels. The mesh may be below the bed or inside out. Try Flip normals.".into());
     }
 
+    if settings.dynamic_lift {
+        apply_dynamic_lift(&mut layers, &settings);
+    }
     let pixel_area = (machine.pixel_mm() as f64) * (machine.pixel_mm_y() as f64);
     let mut cured_mm3 = 0.0f64;
     let mut seconds = 0.0f32;
+    // Time the trips the printer's own file will hold.
+    let support = machine.lift_support(machine.default_format());
     for layer in &layers {
         cured_mm3 += layer.coverage * pixel_area * h as f64;
-        let (_, lift, lift_speed, retract) = layer_motion(&settings, layer.index);
-        seconds += layer.exposure_s + move_seconds(lift, lift_speed, retract, settings.wait_s());
+        let trip = support.written(layer.motion, settings.layer_move(layer.index));
+        seconds += layer.exposure_s + settings.wait_s() + trip.seconds();
     }
     let cured_ml = (cured_mm3 / 1000.0) as f32;
     let cavity_ml = (cavity_px_layers * pixel_area * h as f64 / 1000.0) as f32;
@@ -401,12 +407,28 @@ pub fn slice(req: Request<'_>) -> Result<Slice, String> {
     })
 }
 
+/// Give each normal layer a trip that follows its cured area: the largest
+/// normal layer keeps the full lift, smaller ones lift less and faster.
+pub fn apply_dynamic_lift(layers: &mut [Layer], settings: &PrintSettings) {
+    let largest = layers
+        .iter()
+        .filter(|l| l.index >= settings.bottom_layers)
+        .map(|l| l.coverage)
+        .fold(0.0f64, f64::max);
+    for layer in layers.iter_mut() {
+        let share = if largest > 0.0 {
+            (layer.coverage / largest) as f32
+        } else {
+            1.0
+        };
+        layer.motion = settings.dynamic_move(layer.index, share);
+    }
+}
+
 struct LayerJob {
     index: u32,
     z_top_mm: f32,
     exposure_s: f32,
-    lift_mm: f32,
-    lift_speed: f32,
     rle: Vec<u8>,
     nonzero: u32,
     coverage: f64,
@@ -513,7 +535,7 @@ fn raster_range(
         if settings.image_blur > 0 {
             box_blur(&mut image, settings.image_blur as i32);
         }
-        let (exposure, lift, lift_speed, _) = layer_motion(settings, index);
+        let exposure = settings.layer_exposure(index);
         let boundary = index == start && start > 0 && image.width > 0;
         let mut islands = Vec::new();
         let mut seals = 0u32;
@@ -543,8 +565,6 @@ fn raster_range(
             index,
             z_top_mm: (index as f32 + 1.0) * h,
             exposure_s: exposure,
-            lift_mm: lift,
-            lift_speed,
             rle,
             nonzero,
             coverage,
@@ -2913,6 +2933,32 @@ impl Slice {
                 ]
             })
     }
+
+    /// True when some layer's trip, as a file with `support` keeps it, is
+    /// not its bottom or normal one, so the file has to mark its layers as
+    /// carrying their own.
+    pub fn moves_vary(&self, s: &PrintSettings, support: LiftSupport) -> bool {
+        self.layers.iter().any(|layer| {
+            let global = s.layer_move(layer.index);
+            support.written(layer.motion, global) != support.global(global)
+        })
+    }
+
+    /// Give every layer the trip `s` sets for it, as a fresh slice would,
+    /// dynamic lift included.
+    pub fn apply_moves(&mut self, s: &PrintSettings) {
+        for layer in &mut self.layers {
+            layer.motion = s.layer_move(layer.index);
+        }
+        if s.dynamic_lift {
+            apply_dynamic_lift(&mut self.layers, s);
+        }
+    }
+
+    /// The trip a layer gets in a file with `support`.
+    pub fn written_move(&self, layer: &Layer, s: &PrintSettings, support: LiftSupport) -> Move {
+        support.written(layer.motion, s.layer_move(layer.index))
+    }
 }
 
 /// Walk a layer's runs as `(gray, length)` without building the bitmap.
@@ -3285,7 +3331,7 @@ pub fn layer_on_plate(
 mod tests {
     use super::*;
     use crate::mesh::box_mesh;
-    use crate::printer::PrintSettings;
+    use crate::printer::{PrintFormat, PrintSettings};
 
     fn machine_no_flip() -> Machine {
         let mut m = Machine::photon_m3_max();
@@ -3469,6 +3515,109 @@ mod tests {
             !point_near_drain([1.5, 0.0, 4.0], &drain),
             "the inner end is the narrow diameter"
         );
+    }
+
+    /// A wide block under a thin post.
+    fn block_and_post() -> Solid {
+        let mut mesh = box_mesh([10.0, 10.0, 0.0], [40.0, 40.0, 1.0]);
+        mesh.append(&box_mesh([24.0, 24.0, 1.0], [26.0, 26.0, 2.0]));
+        Solid {
+            vertices: mesh.vertices,
+            indices: mesh.indices,
+            hollow: None,
+            negative: false,
+            watertight: true,
+        }
+    }
+
+    fn slice_with(settings: &PrintSettings) -> Slice {
+        slice(Request {
+            solids: &[block_and_post()],
+            drains: &[],
+            machine: machine_no_flip(),
+            settings,
+            cancel: None,
+            progress: None,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn dynamic_lift_shortens_the_trip_over_a_small_layer() {
+        let plain = PrintSettings {
+            layer_mm: 0.1,
+            bottom_layers: 2,
+            lift_mm: 8.0,
+            lift_speed: 1.0,
+            retract_speed: 3.0,
+            ..PrintSettings::default()
+        };
+        let still = slice_with(&plain);
+        assert!(
+            still
+                .layers
+                .iter()
+                .all(|l| l.motion == plain.layer_move(l.index))
+        );
+        let dynamic = PrintSettings {
+            dynamic_lift: true,
+            small_lift_mm: 2.0,
+            small_lift_speed: 4.0,
+            ..plain.clone()
+        };
+        let moved = slice_with(&dynamic);
+        let block = &moved.layers[5];
+        let post = &moved.layers[15];
+        assert_eq!(
+            block.motion,
+            dynamic.layer_move(5),
+            "the largest layer lifts in full"
+        );
+        assert_eq!(
+            moved.layers[0].motion,
+            dynamic.layer_move(0),
+            "bottom layers too"
+        );
+        // The post is under 1 % of the block: nearly the small lift.
+        assert!(
+            post.motion.lift_mm < 2.1 && post.motion.lift_speed > 3.9,
+            "{:?}",
+            post.motion
+        );
+        // The time estimate counts the shorter trips.
+        assert!(
+            moved.seconds + 20 < still.seconds,
+            "{} vs {}",
+            moved.seconds,
+            still.seconds
+        );
+    }
+
+    #[test]
+    fn two_stage_time_counts_both_stages() {
+        let one = PrintSettings {
+            layer_mm: 0.1,
+            bottom_layers: 2,
+            ..PrintSettings::default()
+        };
+        let mut two = one.clone();
+        two.set_two_stage(true);
+        let a = slice_with(&one);
+        let b = slice_with(&two);
+        // The M3 Max file keeps two stages; the fast middle saves time.
+        assert!(
+            Machine::photon_m3_max()
+                .lift_support(PrintFormat::Photon)
+                .two_stage
+        );
+        assert!(b.seconds < a.seconds, "{} vs {}", b.seconds, a.seconds);
+        let trip = |s: &PrintSettings, i: u32| s.layer_move(i).seconds();
+        let want: f32 = b
+            .layers
+            .iter()
+            .map(|l| l.exposure_s + two.wait_s() + trip(&two, l.index))
+            .sum();
+        assert_eq!(b.seconds, want.round() as u32);
     }
 
     #[test]

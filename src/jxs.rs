@@ -11,7 +11,7 @@
 //! Layout as documented by UVtools.
 
 use crate::archive::{self, PngKind, num, one_line};
-use crate::printer::{Machine, PrintSettings, layer_motion};
+use crate::printer::{Leg, LiftSupport, Machine, PrintSettings};
 use crate::slice::Slice;
 use serde_json::{Value, json};
 use std::fmt::Write as _;
@@ -136,18 +136,29 @@ fn plan(slice: &Slice, machine: Machine, s: &PrintSettings) -> Plan {
     let mut z_um = 0i64;
     let mut footer = String::new();
     for (i, layer) in slice.layers.iter().enumerate() {
-        let (exposure_s, lift_mm, up, down) = layer_motion(s, layer.index);
+        let exposure_s = layer.exposure_s;
+        let trip = slice.written_move(layer, s, LiftSupport::ALL);
         let target = (layer.z_top_mm as f64 * 1000.0).round() as i64;
         let step = target - z_um;
-        let lift = (lift_mm as f64 * 1000.0).round() as i64;
+        let lift = (trip.lift_mm as f64 * 1000.0).round() as i64;
         if lift > step && lift > 0 {
-            push_move(&mut actions, lift, up);
-            if after_lift > 0 {
-                actions.push(json!(["delay", after_lift]));
+            let mm = |um: i64| um as f32 / 1000.0;
+            let legs = trip.path(mm(z_um), mm(z_um + lift), mm(target));
+            let mut at = z_um;
+            for (k, &(to, speed, leg)) in legs.iter().enumerate() {
+                let to = (to as f64 * 1000.0).round() as i64;
+                footer = push_move(&mut actions, to - at, speed);
+                at = to;
+                let top = matches!(leg, Leg::Peel | Leg::Lift)
+                    && legs
+                        .get(k + 1)
+                        .is_some_and(|next| matches!(next.2, Leg::Retract | Leg::Approach));
+                if top && after_lift > 0 {
+                    actions.push(json!(["delay", after_lift]));
+                }
             }
-            footer = push_move(&mut actions, step - lift, down);
         } else if step != 0 {
-            footer = push_move(&mut actions, step, up);
+            footer = push_move(&mut actions, step, trip.lift_speed);
         }
         if before_cure > 0 {
             actions.push(json!(["delay", before_cure]));
@@ -163,7 +174,7 @@ fn plan(slice: &Slice, machine: Machine, s: &PrintSettings) -> Plan {
     // Lift the part clear of the vat, up to the top of the axis.
     let top = (machine.size_z as f64 * 1000.0).round() as i64;
     if top > z_um {
-        footer = push_move(&mut actions, top - z_um, s.lift_speed);
+        footer = push_move(&mut actions, top - z_um, s.one_stage().lift_speed);
     }
     Plan { actions, footer }
 }
@@ -183,12 +194,25 @@ fn config(slice: &Slice, s: &PrintSettings, name: &str, plan: &Plan) -> String {
     line("layerHeight", num(s.layer_mm, 3));
     line("nJobName", one_line(name));
     line("NumBottomLayers", s.bottom_layers.to_string());
-    line("LiftDistance1", num(s.lift_mm, 2));
-    line("LiftFeedrate1", num(s.lift_speed * 60.0, 2));
-    line("LiftDistance2", "0".into());
-    line("LiftFeedrate2", num(s.retract_speed * 60.0, 2));
-    line("BottomLiftFeedrate", num(s.bottom_lift_speed * 60.0, 2));
-    line("RetractFeedrate", num(s.retract_speed * 60.0, 2));
+    let normal = s.layer_move(s.bottom_layers);
+    let [(lift1, up1), (lift2, up2)] = normal.lift_stages();
+    line("LiftDistance1", num(lift1, 2));
+    line("LiftFeedrate1", num(up1 * 60.0, 2));
+    if lift2 > 0.0 {
+        line("LiftDistance2", num(lift2, 2));
+        line("LiftFeedrate2", num(up2 * 60.0, 2));
+    } else {
+        line("LiftDistance2", "0".into());
+        line("LiftFeedrate2", num(s.retract_speed * 60.0, 2));
+    }
+    line(
+        "BottomLiftFeedrate",
+        num(s.one_stage().bottom_lift_speed * 60.0, 2),
+    );
+    line(
+        "RetractFeedrate",
+        num(s.one_stage().retract_speed * 60.0, 2),
+    );
     line("ZMoveTimeCompensation", before_cure.to_string());
     line("ZMoveTimeCompensationBottom", before_cure.to_string());
     line("OnLightCode", LIGHT_ON.into());
@@ -219,8 +243,7 @@ mod tests {
                 z_top_mm: 0.05 * (i + 1) as f32,
                 thickness_mm: 0.05,
                 exposure_s: 2.5,
-                lift_mm: 6.0,
-                lift_speed: 1.0,
+                motion: crate::printer::PrintSettings::default().layer_move(i as u32),
                 rle: pw0(img),
                 nonzero: 0,
                 coverage: 0.0,
@@ -361,7 +384,20 @@ mod tests {
         for (i, layer) in slice.layers.iter_mut().enumerate() {
             layer.z_top_mm = (i as f32 + 1.0) * 0.0333;
         }
+        let mut two = s.clone();
+        two.set_two_stage(true);
+        slice.apply_moves(&two);
+        walk_heights(&slice, &plan(&slice, gkone(), &two));
+        slice.apply_moves(&s);
         let plan = plan(&slice, gkone(), &s);
+        walk_heights(&slice, &plan);
+        // The first lift is the bottom lift.
+        assert_eq!(plan.actions[4], json!(["gcode", "G0 Z7.5 F120"]));
+    }
+
+    /// Follow the moves and check the light only comes on at each layer's
+    /// height, the plate ends at the top, and each move waits long enough.
+    fn walk_heights(slice: &Slice, plan: &Plan) {
         assert_eq!(&plan.actions[..4], &HEADER.map(|g| json!(["gcode", g]))[..]);
         let mut z_um = 0i64;
         let mut light = false;
@@ -402,8 +438,6 @@ mod tests {
         assert!(!light);
         // Parked at the top of the axis.
         assert_eq!(z_um, (gkone().size_z as f64 * 1000.0).round() as i64);
-        // The first lift is the bottom lift.
-        assert_eq!(plan.actions[4], json!(["gcode", "G0 Z7.5 F120"]));
     }
 
     #[test]

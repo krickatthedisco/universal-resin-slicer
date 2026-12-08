@@ -180,7 +180,7 @@ fn encode_into<W: Write>(
             "nothing to export",
         ));
     }
-    let s = settings.sanitized();
+    let s = settings.sanitized().one_stage();
     let round = |v: f64, places: i32| {
         let k = 10f64.powi(places);
         (v * k).round() / k

@@ -65,7 +65,7 @@ fn encode_into<W: Write>(w: &mut W, slice: &Slice, settings: &PrintSettings) -> 
             format!("a {width}×{height} screen does not fit a QDT file"),
         ));
     }
-    let s = settings.sanitized();
+    let s = settings.sanitized().one_stage();
     let micron = (s.layer_mm * 1000.0).round() as u32;
     write!(w, "JieHe,{micron},{height},{width},2,019,0,FA\r\n")?;
     let batch = (rayon::current_num_threads() * 4).max(8);
@@ -328,8 +328,7 @@ mod tests {
                 z_top_mm: 0.05 * (i + 1) as f32,
                 thickness_mm: 0.05,
                 exposure_s: 2.5,
-                lift_mm: 6.0,
-                lift_speed: 1.0,
+                motion: crate::printer::PrintSettings::default().layer_move(i as u32),
                 rle: pw0(img),
                 nonzero: 0,
                 coverage: 0.0,

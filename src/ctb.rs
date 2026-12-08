@@ -15,7 +15,7 @@
 //! on the format (Catibo, UVtools). The key, IV and notices are fixed parts of
 //! the format that every reading printer expects.
 
-use crate::printer::{Machine, PrintSettings, layer_motion};
+use crate::printer::{LiftSupport, Machine, Move, PrintSettings};
 use crate::slice::{Slice, rle_runs};
 use crate::thumbs;
 use aes::Aes256;
@@ -142,12 +142,34 @@ fn encode_into<W: Write + Seek>(
     }
 }
 
-/// Lift and retract for one layer, speeds in mm/min as the file stores them.
+/// A trip in the file's terms, speeds in mm/min as it stores them: the
+/// first and second lift stage, the fast retract speed, and the slow last
+/// part of the retract. One-stage trips have zero second heights.
 #[derive(Clone, Copy)]
-struct Motion {
-    lift_mm: f32,
+struct Stages {
+    lift: f32,
     lift_speed: f32,
+    lift2: f32,
+    lift2_speed: f32,
     retract_speed: f32,
+    retract2: f32,
+    retract2_speed: f32,
+}
+
+impl Stages {
+    fn of(m: Move) -> Self {
+        let [(lift, up), (lift2, up2)] = m.lift_stages();
+        let [(_, down), (retract2, down2)] = m.retract_stages();
+        Self {
+            lift,
+            lift_speed: up * 60.0,
+            lift2,
+            lift2_speed: up2 * 60.0,
+            retract_speed: down * 60.0,
+            retract2,
+            retract2_speed: down2 * 60.0,
+        }
+    }
 }
 
 /// Pauses as the file stores them. Version 4 and up keep rest times apart
@@ -165,8 +187,9 @@ struct Job<'a> {
     machine: Machine,
     s: PrintSettings,
     version: u32,
-    bottom: Motion,
-    normal: Motion,
+    support: LiftSupport,
+    bottom: Stages,
+    normal: Stages,
     waits: Waits,
     per_layer: bool,
     stamp: u32,
@@ -176,16 +199,14 @@ impl<'a> Job<'a> {
     fn new(slice: &'a Slice, machine: Machine, settings: &PrintSettings, kind: CtbKind) -> Self {
         let s = settings.sanitized();
         let version = kind.version();
-        let motion = |index: u32| {
-            let (_, lift_mm, lift_speed, retract_speed) = layer_motion(&s, index);
-            Motion {
-                lift_mm,
-                lift_speed: lift_speed * 60.0,
-                retract_speed: retract_speed * 60.0,
-            }
+        // Version 3 keeps each layer's lift; version 4 adds second stages.
+        let support = LiftSupport {
+            two_stage: version >= 4,
+            per_layer: version >= 3,
+            per_layer_two_stage: version >= 4,
         };
-        let bottom = motion(0);
-        let normal = motion(s.bottom_layers);
+        let bottom = Stages::of(support.global(s.layer_move(0)));
+        let normal = Stages::of(support.global(s.layer_move(s.bottom_layers)));
         let rests = version >= 4 && (s.rest_before_s > 0.0 || s.rest_after_lift_s > 0.0);
         let waits = if rests {
             Waits {
@@ -200,9 +221,10 @@ impl<'a> Job<'a> {
                 after_lift: 0.0,
             }
         };
-        // Exposure ramps only reach the printer when it reads each layer's
-        // own values; otherwise it uses the bottom/normal pair.
-        let per_layer = version >= 3 && s.transition_layers > 0;
+        // Exposure ramps and dynamic lift only reach the printer when it
+        // reads each layer's own values; otherwise it uses the bottom/normal
+        // pair.
+        let per_layer = version >= 3 && (s.transition_layers > 0 || slice.moves_vary(&s, support));
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| (d.as_secs() / 60) as u32)
@@ -211,6 +233,7 @@ impl<'a> Job<'a> {
             slice,
             machine,
             version,
+            support,
             bottom,
             normal,
             waits,
@@ -220,12 +243,10 @@ impl<'a> Job<'a> {
         }
     }
 
-    fn motion(&self, index: u32) -> Motion {
-        if index < self.s.bottom_layers {
-            self.bottom
-        } else {
-            self.normal
-        }
+    /// The trip a layer gets in the file.
+    fn stages(&self, layer: &crate::slice::Layer) -> Stages {
+        let global = self.s.layer_move(layer.index);
+        Stages::of(self.support.written(layer.motion, global))
     }
 
     fn total_height(&self) -> f32 {
@@ -355,9 +376,9 @@ fn write_classic<W: Write + Seek>(out: &mut Out<W>, job: &Job) -> io::Result<()>
     let params_at = out.here32()?;
     let mut params = Rec::new(PRINT_PARAMS);
     params
-        .f32(0, job.bottom.lift_mm)
+        .f32(0, job.bottom.lift)
         .f32(4, job.bottom.lift_speed)
-        .f32(8, job.normal.lift_mm)
+        .f32(8, job.normal.lift)
         .f32(12, job.normal.lift_speed)
         .f32(16, job.normal.retract_speed)
         .f32(20, job.slice.cured_ml)
@@ -378,10 +399,13 @@ fn write_classic<W: Write + Seek>(out: &mut Out<W>, job: &Job) -> io::Result<()>
     let v4_at = notice_at + notice.len() as u32;
     let resin_at = v4_at + PARAMS_V4 as u32;
     let mut info = Rec::new(SLICER_INFO);
-    let second = |speed: f32| if v >= 4 { speed } else { 0.0 };
-    info.f32(4, second(job.bottom.lift_speed))
-        .f32(12, second(job.normal.lift_speed))
-        .f32(20, second(job.normal.retract_speed))
+    let second = |value: f32| if v >= 4 { value } else { 0.0 };
+    info.f32(0, second(job.bottom.lift2))
+        .f32(4, second(job.bottom.lift2_speed))
+        .f32(8, second(job.normal.lift2))
+        .f32(12, second(job.normal.lift2_speed))
+        .f32(16, second(job.normal.retract2))
+        .f32(20, second(job.normal.retract2_speed))
         .f32(24, job.waits.after_lift)
         .u32(28, name_at)
         .u32(32, name.len() as u32)
@@ -410,11 +434,12 @@ fn write_classic<W: Write + Seek>(out: &mut Out<W>, job: &Job) -> io::Result<()>
         out.put(notice.as_bytes())?;
         let mut p4 = Rec::new(PARAMS_V4);
         p4.f32(0, job.bottom.retract_speed)
-            .f32(4, job.bottom.retract_speed)
+            .f32(4, job.bottom.retract2_speed)
             .f32(12, 4.0)
             .f32(20, 4.0)
             .f32(24, job.waits.before_cure)
             .f32(28, job.waits.after_lift)
+            .f32(36, job.bottom.retract2)
             .u32(48, 5)
             .u32(52, n as u32 - 1)
             .u32(72, notice_at)
@@ -445,17 +470,19 @@ fn write_classic<W: Write + Seek>(out: &mut Out<W>, job: &Job) -> io::Result<()>
             .u32(20, (data_at / PAGE) as u32)
             .u32(24, def_size as u32);
         if v >= 3 {
-            let m = job.motion(layer.index);
+            let m = job.stages(layer);
             let mut ex = Rec::new(LAYER_DEF_EX);
             ex.0[..LAYER_DEF].copy_from_slice(&def.0);
             ex.u32(36, (LAYER_DEF_EX + blob.len()) as u32)
-                .f32(40, m.lift_mm)
+                .f32(40, m.lift)
                 .f32(44, m.lift_speed)
                 .f32(56, m.retract_speed)
                 .f32(80, 255.0);
             if v >= 4 {
-                ex.f32(52, m.lift_speed)
-                    .f32(64, m.retract_speed)
+                ex.f32(48, m.lift2)
+                    .f32(52, m.lift2_speed)
+                    .f32(60, m.retract2)
+                    .f32(64, m.retract2_speed)
                     .f32(72, job.waits.after_lift)
                     .f32(76, job.waits.before_cure);
             }
@@ -557,9 +584,9 @@ fn write_cbddlp<W: Write + Seek>(out: &mut Out<W>, job: &Job) -> io::Result<()> 
         let at = out.here32()?;
         let mut params = Rec::new(PRINT_PARAMS);
         params
-            .f32(0, job.bottom.lift_mm)
+            .f32(0, job.bottom.lift)
             .f32(4, job.bottom.lift_speed)
-            .f32(8, job.normal.lift_mm)
+            .f32(8, job.normal.lift)
             .f32(12, job.normal.lift_speed)
             .f32(16, job.normal.retract_speed)
             .f32(20, job.slice.cured_ml)
@@ -675,7 +702,7 @@ fn write_encrypted<W: Write + Seek>(out: &mut Out<W>, job: &Job) -> io::Result<(
     let mut pointers = Vec::with_capacity(ENC_POINTER * n);
     job.for_each_layer(ENC_LAYER_KEY, |i, blob| {
         let layer = &job.slice.layers[i];
-        let m = job.motion(layer.index);
+        let m = job.stages(layer);
         let at = out.pos;
         let data_at = at + ENC_LAYER as u64;
         let mut pointer = Rec::new(ENC_POINTER);
@@ -692,11 +719,13 @@ fn write_encrypted<W: Write + Seek>(out: &mut Out<W>, job: &Job) -> io::Result<(
             .u32(16, (data_at % PAGE) as u32)
             .u32(20, (data_at / PAGE) as u32)
             .u32(24, blob.len() as u32)
-            .f32(40, m.lift_mm)
+            .f32(40, m.lift)
             .f32(44, m.lift_speed)
-            .f32(52, m.lift_speed)
+            .f32(48, m.lift2)
+            .f32(52, m.lift2_speed)
             .f32(56, m.retract_speed)
-            .f32(64, m.retract_speed)
+            .f32(60, m.retract2)
+            .f32(64, m.retract2_speed)
             .f32(72, job.waits.after_lift)
             .f32(76, job.waits.before_cure)
             .f32(80, 255.0);
@@ -737,9 +766,9 @@ fn write_encrypted<W: Write + Seek>(out: &mut Out<W>, job: &Job) -> io::Result<(
         .u32(72, small_at)
         .u32(76, job.slice.seconds)
         .u32(80, job.projector())
-        .f32(84, job.bottom.lift_mm)
+        .f32(84, job.bottom.lift)
         .f32(88, job.bottom.lift_speed)
-        .f32(92, job.normal.lift_mm)
+        .f32(92, job.normal.lift)
         .f32(96, job.normal.lift_speed)
         .f32(100, job.normal.retract_speed)
         .f32(104, job.slice.cured_ml)
@@ -750,9 +779,12 @@ fn write_encrypted<W: Write + Seek>(out: &mut Out<W>, job: &Job) -> io::Result<(
         .u16(124, 255)
         .u16(126, 255)
         .u32(128, ENC_LAYER_KEY)
-        .f32(136, job.bottom.lift_speed)
-        .f32(144, job.normal.lift_speed)
-        .f32(152, job.normal.retract_speed)
+        .f32(132, job.bottom.lift2)
+        .f32(136, job.bottom.lift2_speed)
+        .f32(140, job.normal.lift2)
+        .f32(144, job.normal.lift2_speed)
+        .f32(148, job.normal.retract2)
+        .f32(152, job.normal.retract2_speed)
         .f32(156, job.waits.after_lift)
         .u32(160, name_at)
         .u32(164, name.len() as u32)
@@ -764,11 +796,12 @@ fn write_encrypted<W: Write + Seek>(out: &mut Out<W>, job: &Job) -> io::Result<(
         .f32(184, job.waits.after_lift)
         .u32(188, s.transition_layers)
         .f32(192, job.bottom.retract_speed)
-        .f32(196, job.bottom.retract_speed)
+        .f32(196, job.bottom.retract2_speed)
         .f32(204, 4.0)
         .f32(212, 4.0)
         .f32(216, job.waits.before_cure)
         .f32(220, job.waits.after_lift)
+        .f32(228, job.bottom.retract2)
         .u32(240, 4)
         .u32(244, n as u32 - 1)
         .u32(264, notice_at)
@@ -1141,8 +1174,7 @@ pub(crate) mod tests {
                 z_top_mm: 0.05 * (i + 1) as f32,
                 thickness_mm: 0.05,
                 exposure_s: if i == 0 { 30.0 } else { 2.5 },
-                lift_mm: 6.0,
-                lift_speed: 1.0,
+                motion: crate::printer::PrintSettings::default().layer_move(i as u32),
                 rle: pw0(img),
                 nonzero: 0,
                 coverage: 0.0,
@@ -1443,6 +1475,128 @@ pub(crate) mod tests {
         let ex = data - LAYER_DEF_EX;
         assert_eq!(rdf(&v4, ex + 76), 2.5);
         assert_eq!(rdf(&v4, ex + 72), 0.5);
+    }
+
+    /// Settings with a slow peel and approach, and a slice whose layers
+    /// carry them.
+    fn two_stage() -> (Slice, PrintSettings) {
+        let (mut slice, _) = sample_slice();
+        let mut s = settings();
+        s.lift_mm = 7.0;
+        s.peel_mm = 2.0;
+        s.peel_speed = 0.5;
+        s.lift_speed = 4.0;
+        s.retract_speed = 5.0;
+        s.approach_mm = 3.0;
+        s.approach_speed = 1.0;
+        s.bottom_peel_mm = 1.5;
+        s.bottom_peel_speed = 0.25;
+        s.bottom_approach_mm = 2.5;
+        s.bottom_approach_speed = 0.75;
+        slice.apply_moves(&s);
+        (slice, s)
+    }
+
+    #[test]
+    fn two_stage_lifts_reach_version_four_and_up() {
+        let (slice, s) = two_stage();
+        let m = machine(64, 40);
+        let v4 = encode_ctb(&slice, m, &s, CtbKind::Classic(4)).unwrap();
+        let params = rd32(&v4, 0x54) as usize;
+        // First stage in the print parameters, speeds per minute.
+        assert_eq!(rdf(&v4, params), 1.5, "bottom peel");
+        assert_eq!(rdf(&v4, params + 4), 15.0);
+        assert_eq!(rdf(&v4, params + 8), 2.0, "peel");
+        assert_eq!(rdf(&v4, params + 12), 30.0);
+        assert_eq!(rdf(&v4, params + 16), 300.0, "fast retract");
+        // Second stage in the slicer block.
+        let info = rd32(&v4, 0x68) as usize;
+        assert_eq!(rdf(&v4, info), 5.5, "bottom lift 2");
+        assert_eq!(rdf(&v4, info + 4), 60.0);
+        assert_eq!(rdf(&v4, info + 8), 5.0, "lift 2");
+        assert_eq!(rdf(&v4, info + 12), 240.0);
+        assert_eq!(rdf(&v4, info + 16), 3.0, "slow retract");
+        assert_eq!(rdf(&v4, info + 20), 60.0);
+        let p4 = rd32(&v4, info + 64) as usize;
+        assert_eq!(rdf(&v4, p4), 120.0, "bottom fast retract");
+        assert_eq!(rdf(&v4, p4 + 4), 45.0, "bottom slow retract");
+        assert_eq!(rdf(&v4, p4 + 36), 2.5, "bottom slow retract height");
+        // Each layer carries its own stages.
+        let table = rd32(&v4, 0x40) as usize;
+        for (i, want) in [
+            (0usize, [1.5, 15.0, 5.5, 60.0, 120.0, 2.5, 45.0]),
+            (2, [2.0, 30.0, 5.0, 240.0, 300.0, 3.0, 60.0]),
+        ] {
+            let data = rd32(&v4, table + i * LAYER_DEF + 12) as usize;
+            let ex = data - LAYER_DEF_EX;
+            let got: Vec<f32> = [40, 44, 48, 52, 56, 60, 64]
+                .iter()
+                .map(|&o| rdf(&v4, ex + o))
+                .collect();
+            assert_eq!(got, want, "layer {i}");
+        }
+        // Version 3 keeps one stage: the whole lift at the slow speeds.
+        let v3 = encode_ctb(&slice, m, &s, CtbKind::Classic(3)).unwrap();
+        let params = rd32(&v3, 0x54) as usize;
+        assert_eq!(rdf(&v3, params + 8), 7.0);
+        assert_eq!(rdf(&v3, params + 12), 30.0);
+        assert_eq!(rdf(&v3, params + 16), 60.0);
+        let info = rd32(&v3, 0x68) as usize;
+        assert_eq!(rdf(&v3, info + 8), 0.0, "no second stage");
+        let data = rd32(&v3, table_at(&v3, 2) + 12) as usize;
+        assert_eq!(rdf(&v3, data - LAYER_DEF_EX + 40), 7.0);
+        assert_eq!(rdf(&v3, data - LAYER_DEF_EX + 48), 0.0);
+        // Encrypted files keep both stages too.
+        let enc = encode_ctb(&slice, m, &s, CtbKind::Encrypted(4)).unwrap();
+        let (_, set, _) = read_encrypted(&enc);
+        let got: Vec<f32> = [
+            84, 88, 92, 96, 100, 132, 136, 140, 144, 148, 152, 192, 196, 228,
+        ]
+        .iter()
+        .map(|&o| rdf(&set, o))
+        .collect();
+        assert_eq!(
+            got,
+            [
+                1.5, 15.0, 2.0, 30.0, 300.0, 5.5, 60.0, 5.0, 240.0, 3.0, 60.0, 120.0, 45.0, 2.5
+            ]
+        );
+    }
+
+    fn table_at(bytes: &[u8], i: usize) -> usize {
+        rd32(bytes, 0x40) as usize + i * LAYER_DEF
+    }
+
+    #[test]
+    fn dynamic_lift_gives_small_layers_a_short_quick_lift() {
+        let (mut slice, _) = sample_slice();
+        let mut s = settings();
+        s.dynamic_lift = true;
+        s.small_lift_mm = 2.0;
+        s.small_lift_speed = 4.0;
+        slice.layers[1].coverage = 100.0;
+        slice.layers[2].coverage = 400.0;
+        slice.apply_moves(&s);
+        let m = machine(64, 40);
+        let bytes = encode_ctb(&slice, m, &s, CtbKind::Classic(4)).unwrap();
+        let info = rd32(&bytes, 0x68) as usize;
+        assert_eq!(bytes[info + 39], 0x40, "layers carry their own values");
+        let lift = |i: usize| {
+            let data = rd32(&bytes, table_at(&bytes, i) + 12) as usize;
+            (
+                rdf(&bytes, data - LAYER_DEF_EX + 40),
+                rdf(&bytes, data - LAYER_DEF_EX + 44),
+            )
+        };
+        assert_eq!(lift(0), (7.0, 60.0), "bottom layers keep their lift");
+        assert_eq!(lift(2), (6.0, 90.0), "the largest layer gets the full lift");
+        // A quarter of the area: a quarter of the way from small to full.
+        assert_eq!(lift(1), (3.0, 3.375 * 60.0));
+        // Without it, no layer is marked.
+        s.dynamic_lift = false;
+        slice.apply_moves(&s);
+        let plain = encode_ctb(&slice, m, &s, CtbKind::Classic(4)).unwrap();
+        assert_eq!(plain[rd32(&plain, 0x68) as usize + 39], 0);
     }
 
     #[test]

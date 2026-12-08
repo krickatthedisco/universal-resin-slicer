@@ -207,7 +207,7 @@ fn encode_into<W: Write + Seek>(
             ),
         ));
     }
-    let s = settings.sanitized();
+    let s = settings.sanitized().one_stage();
     let aa = s.anti_alias.clamp(1, 16);
     let microns = (s.layer_mm as f64 * 1000.0 * 100.0).round() / 100.0;
     let now = std::time::SystemTime::now()

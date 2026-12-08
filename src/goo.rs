@@ -9,7 +9,7 @@
 //! Layout per Elegoo's published description of the format, as also
 //! implemented by UVtools.
 
-use crate::printer::{Machine, PrintSettings, layer_motion};
+use crate::printer::{LiftSupport, Machine, Move, PrintSettings};
 use crate::slice::{Slice, rle_runs};
 use crate::thumbs;
 use rayon::prelude::*;
@@ -84,8 +84,13 @@ impl Be {
 }
 
 /// Seconds the lift and retract take for one layer.
-fn motion_s(lift_mm: f32, lift_mm_s: f32, retract_mm_s: f32) -> f32 {
-    lift_mm / lift_mm_s.max(0.05) + lift_mm / retract_mm_s.max(0.05)
+/// A trip as GOO stores it: the first and second lift stage, then the
+/// first (fast) and second (slow) retract stage, each a distance and a
+/// speed in mm/min.
+fn stages(m: Move) -> [f32; 8] {
+    let [(l1, u1), (l2, u2)] = m.lift_stages();
+    let [(r1, d1), (r2, d2)] = m.retract_stages();
+    [l1, u1 * 60.0, l2, u2 * 60.0, r1, d1 * 60.0, r2, d2 * 60.0]
 }
 
 fn encode_into<W: Write>(
@@ -109,13 +114,27 @@ fn encode_into<W: Write>(
     };
     let s = settings.sanitized();
     let n = slice.layers.len();
-    let (_, bottom_lift, bottom_up, bottom_down) = layer_motion(&s, 0);
-    let (_, lift, up, down) = layer_motion(&s, s.bottom_layers);
+    let bottom = s.layer_move(0);
+    let normal = s.layer_move(s.bottom_layers);
+    let [
+        b_lift,
+        b_up,
+        b_lift2,
+        b_up2,
+        b_down_mm,
+        b_down,
+        b_retract2,
+        b_down2,
+    ] = stages(bottom);
+    let [lift, up, lift2, up2, down_mm, down, retract2, down2] = stages(normal);
+    // Each layer's own values are read in advanced mode, which exposure
+    // ramps and dynamic lift need.
+    let advanced = s.transition_layers > 0 || slice.moves_vary(&s, LiftSupport::ALL);
     // Pauses are absolute waits (wait-time mode). The light-off field gets
     // the equivalent "including motion" figure for readers that use it.
     let before_cure = s.light_off_s + s.rest_before_s;
     let after_lift = s.rest_after_lift_s;
-    let light_off = s.wait_s() + motion_s(lift, up, down);
+    let light_off = s.wait_s() + normal.seconds();
     let created = created_stamp();
 
     let mut h = Be(Vec::with_capacity(HEADER));
@@ -159,25 +178,25 @@ fn encode_into<W: Write>(
         .f32(before_cure)
         .f32(s.bottom_exposure_s)
         .u32(s.bottom_layers)
-        .f32(bottom_lift)
-        .f32(bottom_up * 60.0)
+        .f32(b_lift)
+        .f32(b_up)
         .f32(lift)
-        .f32(up * 60.0)
-        .f32(bottom_lift)
-        .f32(bottom_down * 60.0)
-        .f32(lift)
-        .f32(down * 60.0)
-        .f32(0.0)
-        .f32(bottom_up * 60.0)
-        .f32(0.0)
-        .f32(up * 60.0)
-        .f32(0.0)
-        .f32(bottom_down * 60.0)
-        .f32(0.0)
-        .f32(down * 60.0)
+        .f32(up)
+        .f32(b_down_mm)
+        .f32(b_down)
+        .f32(down_mm)
+        .f32(down)
+        .f32(b_lift2)
+        .f32(b_up2)
+        .f32(lift2)
+        .f32(up2)
+        .f32(b_retract2)
+        .f32(b_down2)
+        .f32(retract2)
+        .f32(down2)
         .u16(255)
         .u16(255)
-        .u8(u8::from(s.transition_layers > 0))
+        .u8(u8::from(advanced))
         .u32(slice.seconds)
         .f32(slice.cured_ml * 1000.0)
         .f32(slice.weight_g)
@@ -199,32 +218,20 @@ fn encode_into<W: Write>(
             .map(|layer| encode_layer(rle_runs(&layer.rle), pixels))
             .collect();
         for (layer, blob) in slice.layers[start..end].iter().zip(&blobs) {
-            let bottom = layer.index < s.bottom_layers;
-            let (lift_mm, up, down) = if bottom {
-                (bottom_lift, bottom_up, bottom_down)
-            } else {
-                (lift, up, down)
-            };
+            let m = slice.written_move(layer, &s, LiftSupport::ALL);
             let mut d = Be(Vec::with_capacity(LAYER_DEF));
             d.u16(0)
                 .f32(machine.size_z)
                 .f32(layer.z_top_mm)
                 .f32(layer.exposure_s)
-                .f32(s.wait_s() + motion_s(lift_mm, up, down))
+                .f32(s.wait_s() + m.seconds())
                 .f32(0.0)
                 .f32(after_lift)
-                .f32(before_cure)
-                .f32(lift_mm)
-                .f32(up * 60.0)
-                .f32(0.0)
-                .f32(up * 60.0)
-                .f32(lift_mm)
-                .f32(down * 60.0)
-                .f32(0.0)
-                .f32(down * 60.0)
-                .u16(255)
-                .bytes(&DELIMITER)
-                .u32(blob.len() as u32);
+                .f32(before_cure);
+            for v in stages(m) {
+                d.f32(v);
+            }
+            d.u16(255).bytes(&DELIMITER).u32(blob.len() as u32);
             w.write_all(&d.0)?;
             w.write_all(blob)?;
             w.write_all(&DELIMITER)?;
@@ -464,6 +471,67 @@ mod tests {
             at += 2;
         }
         assert_eq!(&b[at..], &[0, 0, 0, 0x07, 0, 0, 0, 0x44, 0x4C, 0x50, 0]);
+    }
+
+    #[test]
+    fn both_stages_go_in_the_header_and_every_layer() {
+        let (mut slice, _) = sample_slice();
+        let mut machine = crate::printer::Machine::photon_m3_max();
+        machine.res_x = 64;
+        machine.res_y = 40;
+        let mut s = PrintSettings {
+            bottom_layers: 1,
+            lift_mm: 7.0,
+            lift_speed: 4.0,
+            peel_mm: 2.0,
+            peel_speed: 0.5,
+            retract_speed: 5.0,
+            approach_mm: 3.0,
+            approach_speed: 1.0,
+            bottom_lift_mm: 8.0,
+            bottom_lift_speed: 2.0,
+            bottom_peel_mm: 1.5,
+            bottom_peel_speed: 0.25,
+            bottom_retract_speed: 2.0,
+            bottom_approach_mm: 2.5,
+            bottom_approach_speed: 0.75,
+            ..PrintSettings::default()
+        };
+        slice.apply_moves(&s);
+        let b = encode_goo(&slice, machine, &s).unwrap();
+        let p = 194 + 116 * 116 * 2 + 2 + 290 * 290 * 2 + 2;
+        let header: Vec<f32> = (0..16).map(|k| bef(&b, p + 67 + 4 * k)).collect();
+        assert_eq!(
+            header,
+            [
+                1.5, 15.0, 2.0, 30.0, // first lift: bottom, normal
+                5.5, 120.0, 4.0, 300.0, // first (fast) retract
+                6.5, 120.0, 5.0, 240.0, // second lift
+                2.5, 45.0, 3.0, 60.0, // second (slow) retract
+            ]
+        );
+        assert_eq!(b[p + 135], 0, "every layer follows the header");
+        let mut at = HEADER;
+        for layer in &slice.layers {
+            let stages: Vec<f32> = (0..8).map(|k| bef(&b, at + 30 + 4 * k)).collect();
+            let want = if layer.index == 0 {
+                [1.5, 15.0, 6.5, 120.0, 5.5, 120.0, 2.5, 45.0]
+            } else {
+                [2.0, 30.0, 5.0, 240.0, 4.0, 300.0, 3.0, 60.0]
+            };
+            assert_eq!(stages, want, "layer {}", layer.index);
+            // The light-off field counts the whole trip.
+            let trip = s.layer_move(layer.index).seconds();
+            assert!((bef(&b, at + 14) - (s.wait_s() + trip)).abs() < 1e-4);
+            at += LAYER_DEF + be32(&b, at + 66) as usize + 2;
+        }
+        // Dynamic lift needs the advanced flag.
+        s.dynamic_lift = true;
+        slice.layers[1].coverage = 10.0;
+        slice.layers[2].coverage = 40.0;
+        slice.apply_moves(&s);
+        let b = encode_goo(&slice, machine, &s).unwrap();
+        assert_eq!(b[p + 135], 1);
     }
 
     #[test]

@@ -13,7 +13,7 @@
 //! Layout as documented by UVtools.
 
 use crate::archive::{self, PngKind, num, xml_escape};
-use crate::printer::{Machine, PrintSettings, layer_motion};
+use crate::printer::{Leg, LiftSupport, Machine, PrintSettings};
 use crate::slice::Slice;
 use std::fmt::Write as _;
 use std::io::{self, BufWriter, Seek, Write};
@@ -154,8 +154,11 @@ fn slice_conf(slice: &Slice, machine: Machine, s: &PrintSettings) -> String {
         ("head_layers_expo_ms", ms(s.bottom_exposure_s)),
         ("wait_before_expo_ms", ms(wait)),
         ("lift_distance", num(s.lift_mm, 2)),
-        ("lift_up_speed", num(s.lift_speed * 60.0, 2)),
-        ("lift_down_speed", num(s.retract_speed * 60.0, 2)),
+        ("lift_up_speed", num(s.one_stage().lift_speed * 60.0, 2)),
+        (
+            "lift_down_speed",
+            num(s.one_stage().retract_speed * 60.0, 2),
+        ),
         ("lift_when_finished", "80".into()),
     ];
     let mut out = format!(
@@ -220,9 +223,15 @@ fn build_config(machine: Machine, s: &PrintSettings) -> String {
         ),
         ("UseMainLiftGCode", "False".into()),
         ("AntiAliasingValue", s.anti_alias.to_string()),
-        ("LiftFeedRate", num(s.lift_speed * 60.0, 2)),
-        ("BottomLiftFeedRate", num(s.bottom_lift_speed * 60.0, 2)),
-        ("LiftRetractRate", num(s.retract_speed * 60.0, 2)),
+        ("LiftFeedRate", num(s.one_stage().lift_speed * 60.0, 2)),
+        (
+            "BottomLiftFeedRate",
+            num(s.one_stage().bottom_lift_speed * 60.0, 2),
+        ),
+        (
+            "LiftRetractRate",
+            num(s.one_stage().retract_speed * 60.0, 2),
+        ),
         ("ExportOption", "ZIP".into()),
         ("RenderOutlines", "False".into()),
         ("OutlineWidth_Inset", "2".into()),
@@ -283,36 +292,51 @@ pub fn gcode(slice: &Slice, machine: Machine, s: &PrintSettings) -> String {
 
     let mut last_z = 0.0f32;
     let mut last_lift = (0.0f32, 1.0f32);
+    // Whole microns, so the relative moves add up to each layer's height
+    // exactly and never drift.
+    let um = |v: f32| (v as f64 * 1000.0).round() as i64;
     for (i, layer) in slice.layers.iter().enumerate() {
-        let (exposure, lift, up, down) = layer_motion(s, layer.index);
+        let exposure = layer.exposure_s;
+        let trip = slice.written_move(layer, s, LiftSupport::ALL);
+        let (lift, up) = (trip.lift_mm, trip.lift_speed);
         let z = layer.z_top_mm;
         let _ = writeln!(g, ";LAYER_START:{i}\n;PositionZ:{}mm", num(z, 3));
         let _ = writeln!(g, ";<Slice> {i}");
         if lift > 0.0 {
-            let _ = writeln!(
-                g,
-                "G1 Z{} F{};Z Lift (1)",
-                num(z - last_z + lift, 3),
-                num(up * 60.0, 2)
-            );
-            let _ = writeln!(g, ";<Delay> 0{}", move_ms(lift, up));
-            g.push_str("G4 P0;Sync movements\n");
-            if s.rest_after_lift_s > 0.0 {
-                let _ = writeln!(g, ";<Delay> {}", ms(s.rest_after_lift_s));
+            // Relative moves: each leg from where the last one stopped.
+            let legs = trip.path(last_z, z + lift, z);
+            let two_up = legs
+                .iter()
+                .filter(|l| matches!(l.2, Leg::Peel | Leg::Lift))
+                .count()
+                > 1;
+            let mut at = um(last_z);
+            for (k, &(to, speed, leg)) in legs.iter().enumerate() {
+                let note = match leg {
+                    Leg::Peel => "Z Lift (1)",
+                    Leg::Lift if two_up => "Z Lift (2)",
+                    Leg::Lift => "Z Lift (1)",
+                    Leg::Retract => "Retract (1)",
+                    Leg::Approach => "Retract (2)",
+                };
+                let step = (um(to) - at) as f32 / 1000.0;
+                let _ = writeln!(g, "G1 Z{} F{};{note}", num(step, 3), num(speed * 60.0, 2));
+                let _ = writeln!(g, ";<Delay> 0{}", move_ms(step.abs(), speed));
+                g.push_str("G4 P0;Sync movements\n");
+                at = um(to);
+                let top = matches!(leg, Leg::Peel | Leg::Lift)
+                    && legs
+                        .get(k + 1)
+                        .is_some_and(|next| matches!(next.2, Leg::Retract | Leg::Approach));
+                if top && s.rest_after_lift_s > 0.0 {
+                    let _ = writeln!(g, ";<Delay> {}", ms(s.rest_after_lift_s));
+                }
             }
-            let _ = writeln!(
-                g,
-                "G1 Z-{} F{};Retract (1)",
-                num(lift, 3),
-                num(down * 60.0, 2)
-            );
-            let _ = writeln!(g, ";<Delay> 0{}", move_ms(lift, down));
-            g.push_str("G4 P0;Sync movements\n");
         } else if z != last_z {
             let _ = writeln!(
                 g,
                 "G1 Z{} F{};Move Z",
-                num(z - last_z, 3),
+                num((um(z) - um(last_z)) as f32 / 1000.0, 3),
                 num(up * 60.0, 2)
             );
         }
@@ -322,7 +346,7 @@ pub fn gcode(slice: &Slice, machine: Machine, s: &PrintSettings) -> String {
         g.push_str("M106 S0;Turn LED OFF\n");
         g.push_str(";LAYER_END\n\n");
         last_z = z;
-        last_lift = (lift, up);
+        last_lift = (lift, trip.single().lift_speed);
     }
 
     // End: lift clear of the vat, then park at the top.
@@ -407,25 +431,40 @@ mod tests {
 
     #[test]
     fn relative_moves_add_up_to_each_layer() {
-        let (slice, _) = sample_slice();
+        let (mut slice, _) = sample_slice();
         let m = machine("nova3d-bene4", 64);
-        let script = gcode(&slice, m, &PrintSettings::default().sanitized());
-        let mut z = 0.0f32;
-        let mut layer = 0;
-        for line in script.lines() {
-            if let Some(rest) = line.strip_prefix("G1 Z") {
-                z += rest.split(' ').next().unwrap().parse::<f32>().unwrap();
+        let one = PrintSettings::default().sanitized();
+        let mut two = one.clone();
+        two.set_two_stage(true);
+        for s in [one, two] {
+            slice.apply_moves(&s);
+            let script = gcode(&slice, m, &s);
+            let mut z = 0.0f32;
+            let mut layer = 0;
+            for line in script.lines() {
+                if let Some(rest) = line.strip_prefix("G1 Z") {
+                    z += rest.split(' ').next().unwrap().parse::<f32>().unwrap();
+                }
+                if line == ";LAYER_END" {
+                    assert!(
+                        (z - slice.layers[layer].z_top_mm).abs() < 1e-4,
+                        "layer {layer} at {z}"
+                    );
+                    layer += 1;
+                }
             }
-            if line == ";LAYER_END" {
-                assert!(
-                    (z - slice.layers[layer].z_top_mm).abs() < 1e-4,
-                    "layer {layer} at {z}"
-                );
-                layer += 1;
-            }
+            assert_eq!(layer, 3);
+            assert!(z <= m.size_z + 1e-3);
+            // Two stages: a slow peel and a slow approach around each lift.
+            let peel = format!(
+                "G1 Z{} F{};Z Lift (1)",
+                num(s.bottom_peel_mm, 3),
+                num(s.bottom_peel_speed * 60.0, 2)
+            );
+            let approach = ";Retract (2)";
+            assert_eq!(script.contains(&peel), s.two_stage(), "{script}");
+            assert_eq!(script.contains(approach), s.two_stage());
         }
-        assert_eq!(layer, 3);
-        assert!(z <= m.size_z + 1e-3);
     }
 
     #[test]

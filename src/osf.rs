@@ -174,7 +174,7 @@ fn encode_into<W: Write>(
             "OSF stores the resolution in 16 bits",
         ));
     }
-    let s = settings.sanitized();
+    let s = settings.sanitized().one_stage();
     let previews: Vec<Vec<u8>> = PREVIEWS
         .iter()
         .map(|&(pw, ph)| {

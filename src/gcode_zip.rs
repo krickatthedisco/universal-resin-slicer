@@ -10,7 +10,7 @@
 //! describe is spelled out per layer, exactly as the printer will run it.
 
 use crate::archive::{self, PngKind, num, one_line};
-use crate::printer::{Machine, PrintSettings, layer_motion};
+use crate::printer::{Leg, LiftSupport, Machine, Move, PrintSettings};
 use crate::slice::{Slice, rle_bounds};
 use std::fmt::Write as _;
 use std::io::{self, BufWriter, Seek, Write};
@@ -91,32 +91,34 @@ fn encode_into<W: Write + Seek>(
     Ok(())
 }
 
-/// Per-layer timing in the units the script uses.
+/// Per-layer height, exposure and trip.
 struct Step {
     z: f32,
     exposure_s: f32,
-    lift_mm: f32,
-    /// mm/min
-    lift_speed: f32,
-    /// mm/min
-    retract_speed: f32,
+    trip: Move,
 }
 
 fn steps(slice: &Slice, s: &PrintSettings) -> Vec<Step> {
     slice
         .layers
         .iter()
-        .map(|layer| {
-            let (exposure_s, lift_mm, up, down) = layer_motion(s, layer.index);
-            Step {
-                z: layer.z_top_mm,
-                exposure_s,
-                lift_mm,
-                lift_speed: up * 60.0,
-                retract_speed: down * 60.0,
-            }
+        .map(|layer| Step {
+            z: layer.z_top_mm,
+            exposure_s: layer.exposure_s,
+            trip: slice.written_move(layer, s, LiftSupport::ALL),
         })
         .collect()
+}
+
+/// The comment Chitubox puts after each leg of a lift.
+fn leg_note(leg: Leg, two_stage_up: bool) -> &'static str {
+    match leg {
+        Leg::Peel => "Z Lift (1)",
+        Leg::Lift if two_stage_up => "Z Lift (2)",
+        Leg::Lift => "Z Lift (1)",
+        Leg::Retract => "Retract (1)",
+        Leg::Approach => "Retract (2)",
+    }
 }
 
 /// The whole script, header included.
@@ -223,25 +225,34 @@ pub fn gcode(
         } else {
             let _ = writeln!(g, "M6054 \"{}.png\";Show image", i + 1);
         }
-        if st.lift_mm > 0.0 {
-            let _ = writeln!(
-                g,
-                "{mv} Z{} F{};Z Lift (1)",
-                num(st.z + st.lift_mm, 3),
-                num(st.lift_speed, 2)
-            );
-            if let Some(sync) = sync {
-                g.push_str(sync);
-            }
-            if after_lift > 0.0 {
-                let _ = writeln!(g, "G4 P{};Wait after lift", ms(after_lift));
-            }
-            let _ = writeln!(g, "{mv} Z{z} F{};Retract (1)", num(st.retract_speed, 2));
-            if let Some(sync) = sync {
-                g.push_str(sync);
+        if st.trip.lift_mm > 0.0 {
+            let legs = st.trip.path(last_z, st.z + st.trip.lift_mm, st.z);
+            let two_up = legs
+                .iter()
+                .filter(|l| matches!(l.2, Leg::Peel | Leg::Lift))
+                .count()
+                > 1;
+            for (k, &(to, speed, leg)) in legs.iter().enumerate() {
+                let _ = writeln!(
+                    g,
+                    "{mv} Z{} F{};{}",
+                    num(to, 3),
+                    num(speed * 60.0, 2),
+                    leg_note(leg, two_up)
+                );
+                if let Some(sync) = sync {
+                    g.push_str(sync);
+                }
+                let top = matches!(leg, Leg::Peel | Leg::Lift)
+                    && legs
+                        .get(k + 1)
+                        .is_some_and(|next| matches!(next.2, Leg::Retract | Leg::Approach));
+                if top && after_lift > 0.0 {
+                    let _ = writeln!(g, "G4 P{};Wait after lift", ms(after_lift));
+                }
             }
         } else if st.z != last_z {
-            let _ = writeln!(g, "{mv} Z{z} F{};Move Z", num(st.lift_speed, 2));
+            let _ = writeln!(g, "{mv} Z{z} F{};Move Z", num(st.trip.lift_speed * 60.0, 2));
         }
         let _ = writeln!(g, "G4 P{};Wait before cure", ms(before_cure));
         match flavor {
@@ -273,14 +284,20 @@ pub fn gcode(
         Flavor::Chitubox => {
             g.push_str("M106 S0;Turn LED OFF\n");
             let last = steps.last().map(|st| st.z).unwrap_or(0.0);
-            let lift = steps.last().map(|st| st.lift_mm).unwrap_or(5.0).max(4.0);
+            let lift = steps
+                .last()
+                .map(|st| st.trip.lift_mm)
+                .unwrap_or(5.0)
+                .max(4.0);
+            // Peel the last layer at the slow speed.
+            let flat = s.one_stage();
             let up = (last + lift).min(machine.size_z);
             if up > last {
                 let _ = writeln!(
                     g,
                     "G1 Z{} F{};Z Lift (1)",
                     num(up, 3),
-                    num(s.lift_speed * 60.0, 2)
+                    num(flat.lift_speed * 60.0, 2)
                 );
             }
             if machine.size_z > up {
@@ -347,16 +364,28 @@ fn chitubox_header(
         ("normalExposureTime", num(s.exposure_s, 3)),
         ("bottomLayExposureTime", num(s.bottom_exposure_s, 3)),
         ("bottomLayerExposureTime", num(s.bottom_exposure_s, 3)),
-        ("normalDropSpeed", num(s.retract_speed * 60.0, 2)),
-        ("normalLayerLiftSpeed", num(s.lift_speed * 60.0, 2)),
+        (
+            "normalDropSpeed",
+            num(s.one_stage().retract_speed * 60.0, 2),
+        ),
+        (
+            "normalLayerLiftSpeed",
+            num(s.one_stage().lift_speed * 60.0, 2),
+        ),
         ("normalLayerLiftHeight", num(s.lift_mm, 3)),
-        ("zSlowUpDistance", "0".into()),
+        (
+            "zSlowUpDistance",
+            num(s.layer_move(s.bottom_layers).peel(), 3),
+        ),
         ("bottomLayCount", s.bottom_layers.to_string()),
         ("bottomLayerCount", s.bottom_layers.to_string()),
         ("mirror", mirror.to_string()),
         ("totalLayer", slice.layers.len().to_string()),
         ("bottomLayerLiftHeight", num(s.bottom_lift_mm, 3)),
-        ("bottomLayerLiftSpeed", num(s.bottom_lift_speed * 60.0, 2)),
+        (
+            "bottomLayerLiftSpeed",
+            num(s.one_stage().bottom_lift_speed * 60.0, 2),
+        ),
         ("bottomLightOffTime", num(wait, 3)),
         ("lightOffTime", num(wait, 3)),
         ("bottomPWMLight", "255".into()),
@@ -386,6 +415,24 @@ fn klipper_header(
         (0, 0)
     };
     let mm_min = |v: f32| num(v * 60.0, 2);
+    // Stages in the terms UVtools and Klipper's MSLA macros use: the first
+    // and second lift, the fast retract, and the slow last part of it.
+    let stages = |index: u32| {
+        let m = s.layer_move(index);
+        let [(l1, u1), (l2, u2)] = m.lift_stages();
+        let [(_, d1), (r2, d2)] = m.retract_stages();
+        (
+            num(l1, 3),
+            mm_min(u1),
+            num(l2, 3),
+            mm_min(u2),
+            mm_min(d1),
+            num(r2, 3),
+            mm_min(d2),
+        )
+    };
+    let (b_l1, b_u1, b_l2, b_u2, b_d1, b_r2, b_d2) = stages(0);
+    let (l1, u1, l2, u2, d1, r2, d2) = stages(s.bottom_layers);
     let lines: Vec<(&str, String)> = vec![
         ("FileName", one_line(stem)),
         ("MachineName", one_line(machine.name)),
@@ -411,20 +458,20 @@ fn klipper_header(
         ("ExposureTime", num(s.exposure_s, 3)),
         ("BottomWaitTimeAfterCure", "0".into()),
         ("WaitTimeAfterCure", "0".into()),
-        ("BottomLiftHeight", num(s.bottom_lift_mm, 3)),
-        ("BottomLiftSpeed", mm_min(s.bottom_lift_speed)),
-        ("BottomLiftHeight2", "0".into()),
-        ("BottomLiftSpeed2", mm_min(s.bottom_lift_speed)),
-        ("BottomRetractSpeed", mm_min(s.bottom_retract_speed)),
-        ("BottomRetractHeight2", "0".into()),
-        ("BottomRetractSpeed2", mm_min(s.bottom_retract_speed)),
-        ("LiftHeight", num(s.lift_mm, 3)),
-        ("LiftSpeed", mm_min(s.lift_speed)),
-        ("LiftHeight2", "0".into()),
-        ("LiftSpeed2", mm_min(s.lift_speed)),
-        ("RetractSpeed", mm_min(s.retract_speed)),
-        ("RetractHeight2", "0".into()),
-        ("RetractSpeed2", mm_min(s.retract_speed)),
+        ("BottomLiftHeight", b_l1),
+        ("BottomLiftSpeed", b_u1),
+        ("BottomLiftHeight2", b_l2),
+        ("BottomLiftSpeed2", b_u2),
+        ("BottomRetractSpeed", b_d1),
+        ("BottomRetractHeight2", b_r2),
+        ("BottomRetractSpeed2", b_d2),
+        ("LiftHeight", l1),
+        ("LiftSpeed", u1),
+        ("LiftHeight2", l2),
+        ("LiftSpeed2", u2),
+        ("RetractSpeed", d1),
+        ("RetractHeight2", r2),
+        ("RetractSpeed2", d2),
         ("BottomWaitTimeAfterLift", num(s.rest_after_lift_s, 3)),
         ("WaitTimeAfterLift", num(s.rest_after_lift_s, 3)),
         ("BottomLightPWM", "255".into()),
@@ -543,11 +590,66 @@ mod tests {
                 ms(s.light_off_s + s.rest_before_s)
             )
         );
+        // The layer's own exposure, as the slice set it.
         assert_eq!(
             layer0[7],
-            format!("G4 P{};Cure time/delay", ms(s.bottom_exposure_s))
+            format!("G4 P{};Cure time/delay", ms(slice.layers[0].exposure_s))
         );
         assert!(script.trim_end().ends_with(";<Completed>"));
+    }
+
+    #[test]
+    fn two_stage_lifts_are_two_moves_each_way() {
+        let (mut slice, _) = sample_slice();
+        let s = PrintSettings {
+            bottom_layers: 1,
+            lift_mm: 7.0,
+            lift_speed: 4.0,
+            peel_mm: 2.0,
+            peel_speed: 0.5,
+            retract_speed: 5.0,
+            approach_mm: 3.0,
+            approach_speed: 1.0,
+            rest_after_lift_s: 0.5,
+            ..PrintSettings::default()
+        }
+        .sanitized();
+        slice.apply_moves(&s);
+        for flavor in [Flavor::Chitubox, Flavor::Klipper] {
+            let script = gcode(&slice, machine(), &s, flavor, "x");
+            let layer2: Vec<&str> = script
+                .split(";LAYER_START:2\n")
+                .nth(1)
+                .unwrap()
+                .split(";LAYER_END")
+                .next()
+                .unwrap()
+                .lines()
+                .filter(|l| {
+                    l.starts_with("G0 Z") || l.starts_with("G1 Z") || l.starts_with("G4 P500")
+                })
+                .collect();
+            let (z, last) = (slice.layers[2].z_top_mm, slice.layers[1].z_top_mm);
+            let mv = if flavor == Flavor::Chitubox {
+                "G0"
+            } else {
+                "G1"
+            };
+            assert_eq!(
+                layer2,
+                [
+                    format!("{mv} Z{} F30;Z Lift (1)", num(last + 2.0, 3)),
+                    format!("{mv} Z{} F240;Z Lift (2)", num(z + 7.0, 3)),
+                    "G4 P500;Wait after lift".to_string(),
+                    format!("{mv} Z{} F300;Retract (1)", num(z + 3.0, 3)),
+                    format!("{mv} Z{} F60;Retract (2)", num(z, 3)),
+                ]
+            );
+        }
+        // The header names the stages for the macros that read it.
+        let script = gcode(&slice, machine(), &s, Flavor::Klipper, "x");
+        assert!(script.contains(";LiftHeight:2\n;LiftSpeed:30\n;LiftHeight2:5\n;LiftSpeed2:240\n"));
+        assert!(script.contains(";RetractSpeed:300\n;RetractHeight2:3\n;RetractSpeed2:60\n"));
     }
 
     #[test]

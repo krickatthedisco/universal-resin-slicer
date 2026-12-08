@@ -4422,10 +4422,7 @@ impl AmberApp {
         });
         ui.separator();
         ui.label("Or make a set number of copies, with a gap between them.");
-        let mut count = self.copy_count as f32;
-        if drag_f32(ui, "Copies", &mut count, 0.05, 1.0, 40.0, "") {
-            self.copy_count = count.round().clamp(1.0, 40.0) as u32;
-        }
+        drag_int(ui, "Copies", &mut self.copy_count, 0.05, 1, 40, "");
         drag_f32(ui, "Gap", &mut self.copy_gap, 0.1, 0.0, 30.0, "mm");
         if ui.button("Make copies").clicked() {
             let Selection::Object(id) = self.doc.selection else {
@@ -5736,6 +5733,9 @@ impl AmberApp {
             self.apply_resin(name);
         }
         self.saved_settings_ui(ui);
+        let format = self.chosen_format();
+        let support = self.machine.lift_support(format);
+        let ext = self.machine.format_extension(format);
         let s = &mut self.settings;
         let mut changed = false;
         changed |= drag_f32(ui, "Layer height", &mut s.layer_mm, 0.005, 0.01, 0.2, "mm");
@@ -5749,16 +5749,16 @@ impl AmberApp {
             80.0,
             "s",
         );
-        let mut bottoms = s.bottom_layers as f32;
-        if drag_f32(ui, "Bottom layers", &mut bottoms, 0.1, 1.0, 20.0, "") {
-            s.bottom_layers = bottoms.round() as u32;
-            changed = true;
-        }
-        let mut transition = s.transition_layers as f32;
-        if drag_f32(ui, "Transition layers", &mut transition, 0.1, 0.0, 20.0, "") {
-            s.transition_layers = transition.round() as u32;
-            changed = true;
-        }
+        changed |= drag_int(ui, "Bottom layers", &mut s.bottom_layers, 0.1, 1, 20, "");
+        changed |= drag_int(
+            ui,
+            "Transition layers",
+            &mut s.transition_layers,
+            0.1,
+            0,
+            20,
+            "",
+        );
         changed |= drag_f32(ui, "Light-off", &mut s.light_off_s, 0.05, 0.0, 20.0, "s");
         changed |= drag_f32(
             ui,
@@ -5780,34 +5780,124 @@ impl AmberApp {
         );
         ui.label("Rest is added to the light-off the Photon file can store, and counted once in the time estimate.");
         changed |= drag_f32(ui, "Lift distance", &mut s.lift_mm, 0.1, 2.0, 15.0, "mm");
-        changed |= drag_f32(ui, "Lift speed", &mut s.lift_speed, 0.05, 0.5, 8.0, "mm/s");
+        let two = s.two_stage();
         changed |= drag_f32(
             ui,
-            "Retract speed",
+            if two {
+                "Lift speed, fast part"
+            } else {
+                "Lift speed"
+            },
+            &mut s.lift_speed,
+            0.05,
+            0.5,
+            8.0,
+            "mm/s",
+        );
+        changed |= drag_f32(
+            ui,
+            if two {
+                "Retract speed, fast part"
+            } else {
+                "Retract speed"
+            },
             &mut s.retract_speed,
             0.05,
             0.5,
             8.0,
             "mm/s",
         );
-        let mut aa = s.anti_alias as f32;
-        if drag_f32(ui, "Anti-alias", &mut aa, 0.05, 1.0, 8.0, "×") {
-            s.anti_alias = match aa.round() as u8 {
-                1..=2 => 2,
-                3..=5 => 4,
-                6..=8 => 8,
-                _ => 1,
-            };
-            if aa.round() <= 1.0 {
-                s.anti_alias = 1;
+        let mut two_stage = two;
+        if ui
+            .checkbox(&mut two_stage, "Two-stage lift")
+            .on_hover_text(
+                "Peel each layer off the film slowly, move fast in between, and settle back down slowly. Chitu printers call this TSMC.",
+            )
+            .changed()
+        {
+            s.set_two_stage(two_stage);
+            changed = true;
+        }
+        if s.two_stage() {
+            ui.indent("two_stage", |ui| {
+                let lift = s.lift_mm;
+                changed |= drag_f32(ui, "Slow peel", &mut s.peel_mm, 0.1, 0.0, lift, "mm");
+                changed |= drag_f32(ui, "Peel speed", &mut s.peel_speed, 0.05, 0.2, 8.0, "mm/s");
+                changed |= drag_f32(ui, "Slow approach", &mut s.approach_mm, 0.1, 0.0, lift, "mm");
+                changed |= drag_f32(
+                    ui,
+                    "Approach speed",
+                    &mut s.approach_speed,
+                    0.05,
+                    0.2,
+                    8.0,
+                    "mm/s",
+                );
+                ui.label("The first part of the lift peels the layer off the film; the last part of the way down lets the resin flow out from under the plate. Bottom layers have their own under Bottom lift.");
+            });
+        }
+        if ui
+            .checkbox(&mut s.dynamic_lift, "Dynamic lift")
+            .on_hover_text("Lift each layer by how much area it cures.")
+            .changed()
+        {
+            if s.dynamic_lift && s.small_lift_mm <= 0.0 {
+                s.small_lift_mm = (s.lift_mm * 0.5).max(1.0);
+                s.small_lift_speed = (s.lift_speed * 2.0).min(crate::printer::FAST_MM_S);
             }
             changed = true;
         }
-        let mut blur = s.image_blur as f32;
-        if drag_f32(ui, "Image blur", &mut blur, 0.05, 0.0, 4.0, "px") {
-            s.image_blur = blur.round() as u8;
-            changed = true;
+        if s.dynamic_lift {
+            ui.indent("dynamic_lift", |ui| {
+                let lift = s.lift_mm;
+                changed |= drag_f32(ui, "Smallest layer lift", &mut s.small_lift_mm, 0.1, 0.5, lift, "mm");
+                changed |= drag_f32(
+                    ui,
+                    "Smallest layer speed",
+                    &mut s.small_lift_speed,
+                    0.05,
+                    0.2,
+                    10.0,
+                    "mm/s",
+                );
+                ui.label("The largest layer of the print gets the full lift; smaller ones lift less and faster, in proportion to their area. Bottom layers keep their lift.");
+            });
         }
+        if s.two_stage() && !support.two_stage {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!("A .{ext} file keeps one lift speed, so it gets the whole lift at the slower speed."),
+            );
+        }
+        if s.dynamic_lift && !support.per_layer {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!("A .{ext} file keeps one lift for every layer, so dynamic lift is left out of it."),
+            );
+        } else if s.dynamic_lift
+            && s.two_stage()
+            && support.two_stage
+            && !support.per_layer_two_stage
+        {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!("A .{ext} file keeps two-stage lifts for the whole print, so dynamic lift is left out of it while two-stage lift is on."),
+            );
+        }
+        ui.horizontal(|ui| {
+            ui.label("Anti-alias");
+            for (level, name) in [(1u8, "Off"), (2, "2×"), (4, "4×"), (8, "8×")] {
+                changed |= ui
+                    .selectable_value(&mut s.anti_alias, level, name)
+                    .on_hover_text(if level == 1 {
+                        "Every pixel fully on or off."
+                    } else {
+                        "Edge pixels get a gray level for a smoother surface."
+                    })
+                    .changed();
+            }
+        });
+        changed |= drag_int(ui, "Image blur", &mut s.image_blur, 0.05, 0, 4, "px");
         ui.label("Blur stays off unless you set it. It softens the anti-aliased edge and adds time to the slice.");
         changed |= ui
             .checkbox(&mut s.fill_voids, "Heal hairline gaps")
@@ -5833,6 +5923,13 @@ impl AmberApp {
             changed |= drag_f32(ui, "Bottom lift", &mut s.bottom_lift_mm, 0.1, 2.0, 15.0, "mm");
             changed |= drag_f32(ui, "Bottom lift speed", &mut s.bottom_lift_speed, 0.05, 0.5, 8.0, "mm/s");
             changed |= drag_f32(ui, "Bottom retract", &mut s.bottom_retract_speed, 0.05, 0.5, 8.0, "mm/s");
+            if s.two_stage() {
+                let lift = s.bottom_lift_mm;
+                changed |= drag_f32(ui, "Bottom slow peel", &mut s.bottom_peel_mm, 0.1, 0.0, lift, "mm");
+                changed |= drag_f32(ui, "Bottom peel speed", &mut s.bottom_peel_speed, 0.05, 0.2, 8.0, "mm/s");
+                changed |= drag_f32(ui, "Bottom slow approach", &mut s.bottom_approach_mm, 0.1, 0.0, lift, "mm");
+                changed |= drag_f32(ui, "Bottom approach speed", &mut s.bottom_approach_speed, 0.05, 0.2, 8.0, "mm/s");
+            }
             changed |= ui.checkbox(&mut self.machine.rotate_180, "Rotate exposure 180°").changed();
             changed |= ui.checkbox(&mut self.machine.mirror_x, "Mirror X").changed();
             changed |= ui.checkbox(&mut self.machine.mirror_y, "Mirror Y").changed();
@@ -7718,6 +7815,30 @@ fn drag_f32(
     speed: f32,
     min: f32,
     max: f32,
+    suffix: &str,
+) -> bool {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        ui.add(
+            egui::DragValue::new(value)
+                .update_while_editing(false)
+                .speed(speed)
+                .range(min..=max)
+                .suffix(suffix),
+        )
+        .changed()
+    })
+    .inner
+}
+
+/// A whole-number setting: shown and edited without decimals.
+fn drag_int<T: egui::emath::Numeric>(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut T,
+    speed: f32,
+    min: T,
+    max: T,
     suffix: &str,
 ) -> bool {
     ui.horizontal(|ui| {

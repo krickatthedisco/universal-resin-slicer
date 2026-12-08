@@ -166,7 +166,7 @@ fn encode_into<W: Write>(
             "nothing to export",
         ));
     }
-    let s = settings.sanitized();
+    let s = settings.sanitized().one_stage();
     let (model, machine_z) = model(ext);
     let rotate = model == 4500;
     let wait_ms = s.wait_s() * 1000.0;
@@ -273,6 +273,20 @@ mod tests {
 
     fn quantized(img: &[u8]) -> Vec<u8> {
         img.iter().map(|&g| (g & 0xF0) | (g >> 4)).collect()
+    }
+
+    #[test]
+    fn one_lift_speed_is_the_slow_one() {
+        let (slice, _) = sample_slice();
+        let m = Machine::from_profile(crate::catalog::find("longer-orange-30").unwrap());
+        let mut s = PrintSettings::default();
+        s.set_two_stage(true);
+        assert!(s.lift_speed > s.peel_speed);
+        let bytes = encode_lgs(&slice, m, &s, "lgs30").unwrap();
+        let rdf = |at: usize| f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        assert_eq!(rdf(80), s.lift_mm, "the whole lift");
+        assert_eq!(rdf(84), s.peel_speed * 60.0, "at the peel speed");
+        assert_eq!(rdf(92), s.bottom_peel_speed * 60.0);
     }
 
     #[test]

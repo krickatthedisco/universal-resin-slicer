@@ -17,7 +17,7 @@
 //! Layout as documented by UVtools.
 
 use crate::ctb::{preview_rle15, rle7_from_runs};
-use crate::printer::{Machine, PrintSettings, layer_motion};
+use crate::printer::{LiftSupport, Machine, PrintSettings};
 use crate::slice::{Slice, for_each_row, rle_bounds, rle_parts, rle_runs};
 use crate::thumbs;
 use rayon::prelude::*;
@@ -174,7 +174,7 @@ pub fn encode_cxdlp(
         )));
     }
     let version = version.clamp(2, 3);
-    let s = settings.sanitized();
+    let s = settings.sanitized().one_stage();
     let mut out = Vec::with_capacity(1 << 20);
 
     // Header.
@@ -443,17 +443,22 @@ pub fn encode_cxdlp_v4(
         out.extend_from_slice(&data);
     }
 
-    // Print parameters: speeds in mm/min.
+    // Print parameters: speeds in mm/min. Lifts are in two stages as CTB v4
+    // keeps them: the first here, the second in the slicer block.
     let params_at = out.len() as u32;
     out[addr_params..addr_params + 4].copy_from_slice(&params_at.to_le_bytes());
     let cost = slice.cured_ml * s.price_per_liter / 1000.0;
     let wait = s.light_off_s + s.rest_before_s;
+    let [(b_lift, b_up), (b_lift2, b_up2)] = s.layer_move(0).lift_stages();
+    let normal = s.layer_move(s.bottom_layers);
+    let [(lift, up), (lift2, up2)] = normal.lift_stages();
+    let [(_, down), (retract2, down2)] = normal.retract_stages();
     for v in [
-        s.bottom_lift_mm,
-        s.bottom_lift_speed * 60.0,
-        s.lift_mm,
-        s.lift_speed * 60.0,
-        s.retract_speed * 60.0,
+        b_lift,
+        b_up * 60.0,
+        lift,
+        up * 60.0,
+        down * 60.0,
         slice.cured_ml,
         slice.weight_g,
         cost,
@@ -469,21 +474,23 @@ pub fn encode_cxdlp_v4(
         le32(&mut out, 0);
     }
 
-    // Slicer block: second lift stage off, rests, exposure, transitions.
+    // Slicer block: second stages, rests, exposure, transitions.
     let slicer_at = out.len() as u32;
     out[addr_slicer..addr_slicer + 4].copy_from_slice(&slicer_at.to_le_bytes());
     for v in [
-        0.0,
-        s.bottom_lift_speed * 60.0,
-        0.0,
-        s.lift_speed * 60.0,
-        0.0,
-        s.retract_speed * 60.0,
+        b_lift2,
+        b_up2 * 60.0,
+        lift2,
+        up2 * 60.0,
+        retract2,
+        down2 * 60.0,
         s.rest_after_lift_s,
     ] {
         lef(&mut out, v);
     }
-    le32(&mut out, u32::from(s.transition_layers > 0));
+    // Each layer's own values count for exposure ramps and dynamic lift.
+    let per_layer = s.transition_layers > 0 || slice.moves_vary(&s, LiftSupport::ALL);
+    le32(&mut out, u32::from(per_layer));
     let minutes = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() / 60)
@@ -522,15 +529,18 @@ pub fn encode_cxdlp_v4(
         for (layer, image) in slice.layers[start..end].iter().zip(images) {
             let i = layer.index as usize;
             let at = out.len() as u32;
-            let (exposure, lift, up, down) = layer_motion(&s, layer.index);
+            let exposure = layer.exposure_s;
+            let m = slice.written_move(layer, &s, LiftSupport::ALL);
+            let [(lift, up), (lift2, up2)] = m.lift_stages();
+            let [(_, down), (retract2, down2)] = m.retract_stages();
             for v in [
                 lift,
                 up * 60.0,
-                0.0,
-                up * 60.0,
+                lift2,
+                up2 * 60.0,
                 down * 60.0,
-                0.0,
-                down * 60.0,
+                retract2,
+                down2 * 60.0,
                 0.0,
                 s.rest_after_lift_s,
                 wait,
@@ -721,6 +731,41 @@ mod tests {
             let data = &b[at + V4_LAYER_EX..at + size];
             assert_eq!(decode_rle7(data, 64 * 40), expect_gray(img));
         }
+    }
+
+    #[test]
+    fn v4_keeps_both_stages_like_ctb_v4() {
+        let (mut slice, _) = sample_slice();
+        let m = machine("creality-halot-mage-cl-103l");
+        let s = PrintSettings {
+            bottom_layers: 1,
+            lift_mm: 7.0,
+            lift_speed: 4.0,
+            peel_mm: 2.0,
+            peel_speed: 0.5,
+            retract_speed: 5.0,
+            approach_mm: 3.0,
+            approach_speed: 1.0,
+            bottom_lift_mm: 8.0,
+            bottom_lift_speed: 2.0,
+            bottom_peel_mm: 1.5,
+            bottom_peel_speed: 0.25,
+            ..PrintSettings::default()
+        };
+        slice.apply_moves(&s);
+        let b = encode_cxdlp_v4(&slice, m, &s).unwrap();
+        let h = 19 + be32(&b, 15) as usize;
+        let params = le32(&b, h + 52) as usize;
+        let first: Vec<f32> = (0..5).map(|k| lef(&b, params + 4 * k)).collect();
+        assert_eq!(first, [1.5, 15.0, 2.0, 30.0, 300.0]);
+        let slicer = le32(&b, h + 72) as usize;
+        let second: Vec<f32> = (0..6).map(|k| lef(&b, slicer + 4 * k)).collect();
+        assert_eq!(second, [6.5, 120.0, 5.0, 240.0, 3.0, 60.0]);
+        assert_eq!(le32(&b, slicer + 28), 0, "layers follow the globals");
+        let defs = le32(&b, h + 32) as usize;
+        let at = le32(&b, defs + 2 * V4_LAYER_DEF + 12) as usize;
+        let layer: Vec<f32> = (0..7).map(|k| lef(&b, at + 4 * k)).collect();
+        assert_eq!(layer, [2.0, 30.0, 5.0, 240.0, 300.0, 3.0, 60.0]);
     }
 
     #[test]
