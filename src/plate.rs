@@ -8,7 +8,7 @@ use crate::label::Label;
 use crate::mesh::Mesh;
 use crate::paint::Paint;
 use crate::printer::PrintSettings;
-use crate::scene::{DrainHole, ModelSupport, Object, VolumeKind, next_mesh_rev};
+use crate::scene::{DrainHole, InfillPattern, ModelSupport, Object, VolumeKind, next_mesh_rev};
 use crate::supports::Support;
 use crate::texture::Texture;
 use anyhow::{Context, Result, anyhow};
@@ -37,6 +37,14 @@ struct PlateJson {
     drains: Vec<DrainHole>,
 }
 
+fn default_infill_spacing() -> f32 {
+    crate::scene::DEFAULT_INFILL_SPACING_MM
+}
+
+fn default_infill_thickness() -> f32 {
+    crate::scene::DEFAULT_INFILL_THICKNESS_MM
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct ObjectJson {
     id: u64,
@@ -52,6 +60,12 @@ struct ObjectJson {
     wall_mm: f32,
     bottom_cap_mm: f32,
     top_cap_mm: f32,
+    #[serde(default)]
+    infill: InfillPattern,
+    #[serde(default = "default_infill_spacing")]
+    infill_spacing_mm: f32,
+    #[serde(default = "default_infill_thickness")]
+    infill_thickness_mm: f32,
     support: ModelSupport,
     mesh: String,
     /// Text settings, so the lettering can be edited after a reload.
@@ -118,6 +132,9 @@ pub fn write_plate(path: &Path, plate: &PlateData) -> Result<()> {
             wall_mm: obj.wall_mm,
             bottom_cap_mm: obj.bottom_cap_mm,
             top_cap_mm: obj.top_cap_mm,
+            infill: obj.infill,
+            infill_spacing_mm: obj.infill_spacing_mm,
+            infill_thickness_mm: obj.infill_thickness_mm,
             support: obj.support,
             mesh: name,
             label: obj.label.as_deref().cloned(),
@@ -207,6 +224,9 @@ pub fn read_plate(path: &Path) -> Result<PlateData> {
             wall_mm: saved.wall_mm,
             bottom_cap_mm: saved.bottom_cap_mm,
             top_cap_mm: saved.top_cap_mm,
+            infill: saved.infill,
+            infill_spacing_mm: saved.infill_spacing_mm,
+            infill_thickness_mm: saved.infill_thickness_mm,
             support: saved.support,
             mesh_rev: 1,
             bounds_min: [0.0; 3],

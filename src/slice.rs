@@ -37,9 +37,36 @@ pub struct Hollow {
     pub top_cap_mm: f32,
     pub infill_spacing_mm: f32,
     pub infill_thickness_mm: f32,
-    pub gyroid: bool,
+    pub pattern: InfillPattern,
     pub z_min: f32,
     pub z_max: f32,
+}
+
+/// Struts left standing inside a hollow. Rods, not walls: the cavity stays
+/// one open space, so it drains through one hole and keeps no pocket of
+/// resin or air to blow out or suck on the film.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum InfillPattern {
+    #[default]
+    None,
+    /// Upright columns on a square grid, from the bottom cap to the top
+    /// one, which they hold up.
+    Pillars,
+    /// The columns tied by level rods both ways at every grid step: a
+    /// cubic lattice, stiffer than columns alone.
+    Lattice,
+}
+
+impl InfillPattern {
+    pub const ALL: [InfillPattern; 3] = [Self::None, Self::Pillars, Self::Lattice];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "Empty",
+            Self::Pillars => "Pillars",
+            Self::Lattice => "Lattice",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -300,14 +327,21 @@ pub fn slice(req: Request<'_>) -> Result<Slice, String> {
     if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err("Slice cancelled.".into());
     }
+    let band = Band {
+        solids,
+        fields: &fields,
+        drains,
+        machine,
+        settings: &settings,
+        h,
+        cancel: &cancel,
+        progress: &progress,
+    };
     let mut products: Vec<RangeProduct> = ranges
         .into_par_iter()
         .map(|(start, end)| {
             let sweeps: Vec<Sweep> = templates.iter().map(Sweep::fork).collect();
-            raster_range(
-                solids, &fields, drains, sweeps, machine, &settings, start, end, h, &cancel,
-                &progress,
-            )
+            raster_range(&band, sweeps, start, end)
         })
         .collect::<Result<Vec<_>, String>>()?;
     // Islands and sealed pockets need the previous layer. Each range already
@@ -465,19 +499,37 @@ fn hollow_fields(solids: &[Solid], machine: Machine) -> Vec<Option<Field>> {
         .collect()
 }
 
-fn raster_range(
-    solids: &[Solid],
-    fields: &[Option<Field>],
-    drains: &[Drain],
-    mut sweeps: Vec<Sweep>,
+/// What every band of layers reads while it slices: the models, their
+/// hollowing fields, the drains, the printer and the settings.
+#[derive(Clone, Copy)]
+struct Band<'a> {
+    solids: &'a [Solid],
+    fields: &'a [Option<Field>],
+    drains: &'a [Drain],
     machine: Machine,
-    settings: &PrintSettings,
+    settings: &'a PrintSettings,
+    /// Layer height, mm.
+    h: f32,
+    cancel: &'a Option<Arc<AtomicBool>>,
+    progress: &'a Option<Arc<AtomicU32>>,
+}
+
+fn raster_range(
+    band: &Band,
+    mut sweeps: Vec<Sweep>,
     start: u32,
     end: u32,
-    h: f32,
-    cancel: &Option<Arc<AtomicBool>>,
-    progress: &Option<Arc<AtomicU32>>,
 ) -> Result<RangeProduct, String> {
+    let Band {
+        solids,
+        fields,
+        drains,
+        machine,
+        settings,
+        h,
+        cancel,
+        progress,
+    } = *band;
     let mut layers = Vec::with_capacity((end - start) as usize);
     let mut prev_solid = Bits::new(machine.res_x as usize, machine.res_y as usize);
     let mut prev_enclosed: Vec<(i32, i32, u32)> = Vec::new();
@@ -701,17 +753,13 @@ fn fill_components(segs: &[([f32; 2], [f32; 2])], machine: Machine, aa: u8) -> I
     }
     let mut groups: Vec<Vec<([f32; 2], [f32; 2])>> = Vec::new();
     let mut slot: HashMap<usize, usize> = HashMap::new();
-    for i in 0..n {
+    for (i, &seg) in segs.iter().enumerate() {
         let root = find_seg(&mut parent, i);
-        let index = if let Some(&index) = slot.get(&root) {
-            index
-        } else {
-            let index = groups.len();
-            slot.insert(root, index);
+        let index = *slot.entry(root).or_insert_with(|| {
             groups.push(Vec::new());
-            index
-        };
-        groups[index].push(segs[i]);
+            groups.len() - 1
+        });
+        groups[index].push(seg);
     }
     let parts: Vec<Image> = groups
         .iter()
@@ -1731,16 +1779,6 @@ fn shrink_solids(solids: &[Solid], settings: &PrintSettings) -> Option<Vec<Solid
     )
 }
 
-fn gyroid_wall(x: f32, y: f32, z: f32, spacing: f32, thickness: f32) -> bool {
-    let period = spacing.max(0.4);
-    let freq = std::f32::consts::TAU / period;
-    let g = (freq * x).sin() * (freq * y).cos()
-        + (freq * y).sin() * (freq * z).cos()
-        + (freq * z).sin() * (freq * x).cos();
-    let band = (thickness / period * 3.0).clamp(0.08, 1.2);
-    g.abs() < band
-}
-
 fn offset_image(img: &mut Image, delta_mm: f32, machine: Machine) {
     if img.width == 0 || delta_mm.abs() < 0.001 {
         return;
@@ -1813,16 +1851,15 @@ fn erode_image(img: &mut Image, limit: u32) {
         return;
     }
     const INF: u32 = 1_000_000;
-    let mut dist = vec![0u32; w * h];
-    for i in 0..w * h {
-        if img.pixels[i] > 0 {
-            dist[i] = INF;
-        }
-    }
+    let pixels = &mut img.pixels[..w * h];
+    let mut dist: Vec<u32> = pixels
+        .iter()
+        .map(|&p| if p > 0 { INF } else { 0 })
+        .collect();
     chamfer(&mut dist, w, h);
-    for i in 0..w * h {
-        if dist[i] <= limit {
-            img.pixels[i] = 0;
+    for (p, &d) in pixels.iter_mut().zip(&dist) {
+        if d <= limit {
+            *p = 0;
         }
     }
 }
@@ -3209,6 +3246,7 @@ pub fn clamp_preview_center(
 /// printer pixels and keeps any exposed one, so a thin gap is not dropped
 /// the way a single point sample drops it. At 1:1 and closer, each texel is
 /// the printer pixel under it.
+#[allow(clippy::too_many_arguments)]
 pub fn preview_window(
     src: &[u8],
     src_w: u32,
@@ -3711,9 +3749,11 @@ mod tests {
             negative: false,
             watertight: false,
         };
-        let mut settings = PrintSettings::default();
-        settings.layer_mm = 0.5;
-        settings.anti_alias = 1;
+        let settings = PrintSettings {
+            layer_mm: 0.5,
+            anti_alias: 1,
+            ..Default::default()
+        };
         let slice = slice(Request {
             solids: &[solid],
             drains: &[],
@@ -3750,9 +3790,11 @@ mod tests {
             negative: false,
             watertight: false,
         };
-        let mut settings = PrintSettings::default();
-        settings.layer_mm = 0.5;
-        settings.anti_alias = 1;
+        let settings = PrintSettings {
+            layer_mm: 0.5,
+            anti_alias: 1,
+            ..Default::default()
+        };
         let slice = slice(Request {
             solids: &[solid],
             drains: &[],
@@ -3807,9 +3849,11 @@ mod tests {
             negative: false,
             watertight: false,
         };
-        let mut settings = PrintSettings::default();
-        settings.layer_mm = h;
-        settings.anti_alias = 1;
+        let settings = PrintSettings {
+            layer_mm: h,
+            anti_alias: 1,
+            ..Default::default()
+        };
         let slice = slice(Request {
             solids: &[solid],
             drains: &[],
@@ -3871,9 +3915,11 @@ mod tests {
             negative: false,
             watertight: false,
         };
-        let mut settings = PrintSettings::default();
-        settings.layer_mm = 0.05;
-        settings.anti_alias = 1;
+        let settings = PrintSettings {
+            layer_mm: 0.05,
+            anti_alias: 1,
+            ..Default::default()
+        };
         let slice = slice(Request {
             solids: &[solid],
             drains: &[],
@@ -3912,16 +3958,18 @@ mod tests {
                 top_cap_mm: 0.0,
                 infill_spacing_mm: 0.0,
                 infill_thickness_mm: 0.4,
-                gyroid: false,
+                pattern: InfillPattern::None,
                 z_min: 0.0,
                 z_max: 10.0,
             }),
             negative: false,
             watertight: false,
         };
-        let mut settings = PrintSettings::default();
-        settings.layer_mm = 1.0;
-        settings.anti_alias = 1;
+        let settings = PrintSettings {
+            layer_mm: 1.0,
+            anti_alias: 1,
+            ..Default::default()
+        };
         let full = slice(Request {
             solids: &[solid],
             drains: &[],
@@ -3966,7 +4014,7 @@ mod tests {
                 top_cap_mm: top,
                 infill_spacing_mm: 0.0,
                 infill_thickness_mm: 0.0,
-                gyroid: false,
+                pattern: InfillPattern::None,
                 z_min: min[2],
                 z_max: max[2],
             }),
@@ -4166,17 +4214,19 @@ mod tests {
                 top_cap_mm: 2.0,
                 infill_spacing_mm: 0.0,
                 infill_thickness_mm: 0.4,
-                gyroid: false,
+                pattern: InfillPattern::None,
                 z_min: 0.0,
                 z_max: 10.0,
             }),
             negative: false,
             watertight: false,
         };
-        let mut open = PrintSettings::default();
-        open.layer_mm = 0.2;
-        open.anti_alias = 1;
-        open.fill_voids = false;
+        let open = PrintSettings {
+            layer_mm: 0.2,
+            anti_alias: 1,
+            fill_voids: false,
+            ..Default::default()
+        };
         let mut shut = open.clone();
         shut.fill_voids = true;
         let slice_of = |settings: &PrintSettings| {
@@ -4250,9 +4300,11 @@ mod tests {
         let mut mesh = box_mesh([0.0, 0.0, 0.0], [10.0, 10.0, 4.0]);
         mesh.append(&box_mesh([3.0, 3.0, 0.0], [7.0, 7.0, 8.0]));
         mesh.append(&box_mesh([5.0, 1.0, 1.0], [15.0, 4.0, 3.0]));
-        let mut settings = PrintSettings::default();
-        settings.layer_mm = 0.5;
-        settings.anti_alias = 1;
+        let settings = PrintSettings {
+            layer_mm: 0.5,
+            anti_alias: 1,
+            ..Default::default()
+        };
         let machine = machine_no_flip();
         let sliced = slice(Request {
             solids: &[generated(mesh)],
@@ -4288,9 +4340,11 @@ mod tests {
             negative: false,
             watertight: true,
         };
-        let mut settings = PrintSettings::default();
-        settings.layer_mm = 0.5;
-        settings.anti_alias = 1;
+        let settings = PrintSettings {
+            layer_mm: 0.5,
+            anti_alias: 1,
+            ..Default::default()
+        };
         let machine = machine_no_flip();
         let sliced = slice(Request {
             solids: &[solid],
@@ -4321,9 +4375,11 @@ mod tests {
             negative: false,
             watertight: false,
         };
-        let mut settings = PrintSettings::default();
-        settings.layer_mm = 1.0;
-        settings.anti_alias = 1;
+        let settings = PrintSettings {
+            layer_mm: 1.0,
+            anti_alias: 1,
+            ..Default::default()
+        };
         let slice = slice(Request {
             solids: &[solid],
             drains: &[],
@@ -4365,9 +4421,11 @@ mod tests {
             negative: false,
             watertight: false,
         };
-        let mut settings = PrintSettings::default();
-        settings.layer_mm = 0.2;
-        settings.anti_alias = 1;
+        let settings = PrintSettings {
+            layer_mm: 0.2,
+            anti_alias: 1,
+            ..Default::default()
+        };
         let slice = slice(Request {
             solids: &[solid],
             drains: &[],
@@ -4459,9 +4517,11 @@ mod tests {
             negative: false,
             watertight: false,
         };
-        let mut plain = PrintSettings::default();
-        plain.layer_mm = 0.5;
-        plain.anti_alias = 1;
+        let plain = PrintSettings {
+            layer_mm: 0.5,
+            anti_alias: 1,
+            ..Default::default()
+        };
         let mut rested = plain.clone();
         rested.rest_before_s = 1.0;
         rested.rest_after_lift_s = 0.5;

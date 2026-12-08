@@ -61,7 +61,13 @@ fn lines_file(b: Bytes, version: u32, printer: String, h: usize) -> Result<Parts
     let (layer, next) = utf16(b, next)?;
     at = next;
     let mut s = base_settings();
-    let parse = |t: &str| t.trim().parse::<f32>().unwrap_or(0.0);
+    let parse = |t: &str| {
+        t.trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0)
+    };
     s.layer_mm = parse(&layer);
     let field = |k: usize| b.u16be(at + 2 * k).map(|v| v as f32);
     s.exposure_s = field(0)? / 10.0;

@@ -1359,6 +1359,7 @@ impl Renderer {
         self.supports = next;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn paint(
         &mut self,
         gl: &glow::Context,
@@ -1813,6 +1814,7 @@ impl Renderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_solid(
         &self,
         gl: &glow::Context,

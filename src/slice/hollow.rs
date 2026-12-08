@@ -14,7 +14,7 @@
 //! inside face of the wall is smooth rather than stepped, and pixels that
 //! are not square are measured in millimetres like the rest.
 
-use super::{Hollow, Image, Solid, Sweep, blit_sub, from_px, raster_solid};
+use super::{Hollow, Image, InfillPattern, Solid, Sweep, blit_sub, from_px, raster_solid};
 use crate::printer::Machine;
 use rayon::prelude::*;
 
@@ -212,7 +212,7 @@ impl Field {
         let plane = self.plane_at(z);
         let (nx, ny) = (self.nx, self.ny);
         let wall = hollow.wall_mm;
-        let infill = Infill::new(hollow, machine);
+        let infill = Infill::new(hollow);
         // Cube coordinates of a pixel centre: affine in the pixel column.
         let gx0 = (from_px(0.5, 0.5, machine)[0] - self.origin[0]) / self.cell - 0.5;
         let gx1 = (from_px(1.5, 0.5, machine)[0] - self.origin[0]) / self.cell - 0.5;
@@ -272,11 +272,11 @@ impl Field {
                     }
                 };
                 if hollowed {
-                    *pixel = if infill.keeps(px, py, z, machine) {
-                        255
-                    } else {
-                        0
+                    let kept = infill.pattern != InfillPattern::None && {
+                        let [mx, my] = from_px(px as f32 + 0.5, py as f32 + 0.5, machine);
+                        infill.keeps(mx, my, z)
                     };
+                    *pixel = if kept { 255 } else { 0 };
                 }
             }
         }
@@ -297,42 +297,48 @@ fn bounds(vertices: &[[f32; 3]]) -> Option<([f32; 3], [f32; 3])> {
 
 /// The struts left standing in a hollow, when it has any.
 struct Infill {
-    /// Grid period in pixels; zero for none.
-    period: i32,
-    thick: i32,
-    gyroid: bool,
-    spacing_mm: f32,
-    thickness_mm: f32,
+    pattern: InfillPattern,
+    spacing: f32,
+    /// Half a rod's width.
+    half: f32,
 }
 
 impl Infill {
-    fn new(hollow: &Hollow, machine: Machine) -> Infill {
-        let period = if hollow.infill_spacing_mm > 0.2 {
-            (hollow.infill_spacing_mm / machine.pixel_mm())
-                .round()
-                .max(2.0) as i32
+    fn new(hollow: &Hollow) -> Infill {
+        let spacing = hollow.infill_spacing_mm;
+        // The upper bound never drops under the lower one, whatever the
+        // spacing: a rod is at least 0.2 mm and at most half the gap.
+        let asked = if hollow.infill_thickness_mm.is_finite() {
+            hollow.infill_thickness_mm
         } else {
-            0
+            crate::scene::DEFAULT_INFILL_THICKNESS_MM
         };
+        let thickness = asked.clamp(0.2, (spacing * 0.5).max(0.2));
         Infill {
-            period,
-            thick: (hollow.infill_thickness_mm / machine.pixel_mm())
-                .round()
-                .max(1.0) as i32,
-            gyroid: hollow.gyroid,
-            spacing_mm: hollow.infill_spacing_mm,
-            thickness_mm: hollow.infill_thickness_mm,
+            pattern: if spacing >= 1.0 {
+                hollow.pattern
+            } else {
+                InfillPattern::None
+            },
+            spacing,
+            half: thickness * 0.5,
         }
     }
 
-    fn keeps(&self, px: i32, py: i32, z: f32, machine: Machine) -> bool {
-        if self.period == 0 {
-            false
-        } else if self.gyroid {
-            let mm = from_px(px as f32 + 0.5, py as f32 + 0.5, machine);
-            super::gyroid_wall(mm[0], mm[1], z, self.spacing_mm, self.thickness_mm)
-        } else {
-            px.rem_euclid(self.period) < self.thick || py.rem_euclid(self.period) < self.thick
+    /// True for a point in millimetres inside a rod.
+    fn keeps(&self, x: f32, y: f32, z: f32) -> bool {
+        // Rods are centred on the grid lines, so they meet the wall square on.
+        let near = |v: f32| {
+            let r = v.rem_euclid(self.spacing);
+            r < self.half || r > self.spacing - self.half
+        };
+        match self.pattern {
+            InfillPattern::None => false,
+            InfillPattern::Pillars => near(x) && near(y),
+            InfillPattern::Lattice => {
+                let (nx, ny) = (near(x), near(y));
+                (nx && ny) || ((nx || ny) && near(z))
+            }
         }
     }
 }
@@ -417,5 +423,30 @@ mod tests {
         let mut all_inside = [FAR; 3];
         env.transform(&mut all_inside);
         assert_eq!(all_inside, [FAR; 3]);
+    }
+
+    #[test]
+    fn infill_takes_any_spacing_without_panicking() {
+        for spacing in [0.0, 0.1, 0.3, 0.39, 1.0, 8.0, f32::NAN] {
+            for thickness in [0.0, 0.2, 5.0, f32::NAN] {
+                let infill = Infill::new(&Hollow {
+                    wall_mm: 2.0,
+                    bottom_cap_mm: 2.0,
+                    top_cap_mm: 2.0,
+                    infill_spacing_mm: spacing,
+                    infill_thickness_mm: thickness,
+                    pattern: InfillPattern::Lattice,
+                    z_min: 0.0,
+                    z_max: 10.0,
+                });
+                if spacing >= 1.0 {
+                    assert_eq!(infill.pattern, InfillPattern::Lattice);
+                    assert!(infill.keeps(0.0, 0.0, 3.0), "a rod sits on the grid line");
+                } else {
+                    assert_eq!(infill.pattern, InfillPattern::None, "{spacing} mm");
+                    assert!(!infill.keeps(0.0, 0.0, 0.0));
+                }
+            }
+        }
     }
 }

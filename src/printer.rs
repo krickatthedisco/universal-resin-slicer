@@ -960,6 +960,49 @@ impl PrintSettings {
 
     pub fn sanitized(&self) -> Self {
         let mut s = self.clone();
+        // A value that is not a number takes the default first: a broken
+        // file or a typed "nan" would otherwise slip through every clamp
+        // below and end up as the bound of the next one.
+        let d = PrintSettings::default();
+        macro_rules! numbers {
+            ($($field:ident,)*) => {
+                $(
+                    if !s.$field.is_finite() {
+                        s.$field = d.$field;
+                    }
+                )*
+            };
+        }
+        numbers!(
+            layer_mm,
+            exposure_s,
+            bottom_exposure_s,
+            light_off_s,
+            rest_before_s,
+            rest_after_lift_s,
+            lift_mm,
+            lift_speed,
+            retract_speed,
+            bottom_lift_mm,
+            bottom_lift_speed,
+            bottom_retract_speed,
+            density_g_ml,
+            xy_offset_mm,
+            elephant_foot_mm,
+            shrink_xy_pct,
+            shrink_z_pct,
+            price_per_liter,
+            peel_mm,
+            peel_speed,
+            approach_mm,
+            approach_speed,
+            bottom_peel_mm,
+            bottom_peel_speed,
+            bottom_approach_mm,
+            bottom_approach_speed,
+            small_lift_mm,
+            small_lift_speed,
+        );
         s.layer_mm = s.layer_mm.clamp(0.01, 0.20);
         s.exposure_s = s.exposure_s.clamp(0.5, 30.0);
         s.bottom_exposure_s = s.bottom_exposure_s.clamp(1.0, 120.0);
@@ -1131,6 +1174,27 @@ mod tests {
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-4
+    }
+
+    #[test]
+    fn sanitized_puts_defaults_where_numbers_are_missing() {
+        let broken = PrintSettings {
+            lift_mm: f32::NAN,
+            bottom_lift_mm: f32::INFINITY,
+            peel_mm: f32::NAN,
+            small_lift_mm: f32::NAN,
+            exposure_s: f32::NEG_INFINITY,
+            density_g_ml: f32::NAN,
+            ..Default::default()
+        };
+        let fixed = broken.sanitized();
+        let plain = PrintSettings::default().sanitized();
+        assert_eq!(fixed.lift_mm, plain.lift_mm);
+        assert_eq!(fixed.bottom_lift_mm, plain.bottom_lift_mm);
+        assert_eq!(fixed.peel_mm, plain.peel_mm);
+        assert_eq!(fixed.small_lift_mm, plain.small_lift_mm);
+        assert_eq!(fixed.exposure_s, plain.exposure_s);
+        assert_eq!(fixed.density_g_ml, plain.density_g_ml);
     }
 
     #[test]

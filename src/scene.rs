@@ -6,6 +6,7 @@ mod modeling;
 use crate::label::{self, Label};
 use crate::mesh::{BooleanOp, Mesh, face_normal, load_mesh};
 use crate::paint::{self, Paint};
+pub use crate::slice::InfillPattern;
 use crate::slice::{Drain, Hollow, Solid};
 use crate::supports::{self, Support, SupportStyle, TipSize};
 use crate::texture::{self, Texture};
@@ -187,6 +188,10 @@ pub struct Object {
     pub wall_mm: f32,
     pub bottom_cap_mm: f32,
     pub top_cap_mm: f32,
+    /// Rods left inside the hollow, their grid step and width.
+    pub infill: InfillPattern,
+    pub infill_spacing_mm: f32,
+    pub infill_thickness_mm: f32,
     pub support: ModelSupport,
     /// Bumped when the mesh data itself changes, so the plate view can keep
     /// the vertex buffer and only resend it then.
@@ -235,6 +240,59 @@ impl Object {
         }
     }
 }
+
+/// One model of the plate, ready to bake into a mesh.
+pub struct PlateModel {
+    pub name: String,
+    pub parts: Vec<Mesh>,
+    pub cuts: Vec<Mesh>,
+    pub hollow: bool,
+}
+
+pub struct PlatePieces {
+    pub models: Vec<PlateModel>,
+    pub supports: Mesh,
+}
+
+/// Each model's parts joined and its engraving cut, then the supports.
+pub fn bake_plate(pieces: PlatePieces) -> (Vec<(String, Mesh)>, Vec<String>) {
+    let mut parts = Vec::new();
+    let mut notes = Vec::new();
+    for model in pieces.models {
+        let mut mesh = Mesh::empty();
+        for part in &model.parts {
+            mesh.append(part);
+        }
+        if mesh.triangle_count() == 0 {
+            continue;
+        }
+        if !model.cuts.is_empty() {
+            match crate::csg::combine(&model.parts, &model.cuts, None) {
+                Ok(baked) => mesh = baked,
+                Err(_) => notes.push(format!(
+                    "{}: the engraving could not be cut into the mesh, so it is left out.",
+                    model.name
+                )),
+            }
+        }
+        if model.hollow {
+            notes.push(format!(
+                "{}: hollowing happens as Amber slices, so the mesh is solid.",
+                model.name
+            ));
+        }
+        parts.push((model.name, mesh));
+    }
+    if pieces.supports.triangle_count() > 0 {
+        parts.push(("Supports".to_string(), pieces.supports));
+    }
+    (parts, notes)
+}
+
+/// Grid step of the rods left in a hollow, and their width: a step a
+/// little over a centimetre holds up a cap without much resin.
+pub const DEFAULT_INFILL_SPACING_MM: f32 = 8.0;
+pub const DEFAULT_INFILL_THICKNESS_MM: f32 = 1.2;
 
 fn default_hole_extend() -> f32 {
     0.8
@@ -289,7 +347,7 @@ enum Undo {
     },
     Drains(Vec<DrainHole>),
     Deleted {
-        object: Object,
+        object: Box<Object>,
         supports: Vec<Support>,
         drains: Vec<DrainHole>,
     },
@@ -582,6 +640,9 @@ impl Document {
             wall_mm: 2.0,
             bottom_cap_mm: 1.5,
             top_cap_mm: 1.5,
+            infill: InfillPattern::None,
+            infill_spacing_mm: DEFAULT_INFILL_SPACING_MM,
+            infill_thickness_mm: DEFAULT_INFILL_THICKNESS_MM,
             support,
             mesh_rev: next_mesh_rev(),
             bounds_min: [0.0; 3],
@@ -947,7 +1008,7 @@ impl Document {
             }
             Undo::Drains(_) => Some(Undo::Drains(self.drains.clone())),
             Undo::Added { id, drains } => {
-                let object = self.object(*id)?.clone();
+                let object = Box::new(self.object(*id)?.clone());
                 let supports = self
                     .supports
                     .iter()
@@ -1029,7 +1090,7 @@ impl Document {
                 self.selection = Selection::Object(object.id);
                 self.supports.extend(supports);
                 self.drains.extend(drains);
-                self.objects.push(object);
+                self.objects.push(*object);
             }
             Undo::Added { id, drains } => {
                 self.objects.retain(|o| o.id != id);
@@ -1422,7 +1483,7 @@ impl Document {
                         .collect();
                     self.supports.retain(|s| s.object_id != id);
                     self.push_undo(Undo::Deleted {
-                        object,
+                        object: Box::new(object),
                         supports,
                         drains: Vec::new(),
                     });
@@ -2224,6 +2285,48 @@ impl Document {
         AddTip::Added(id)
     }
 
+    /// Tips at many spots at once, as one step to undo. Spots on surfaces
+    /// that face up, or off any model, are skipped. Returns how many were
+    /// placed and how many skipped.
+    pub fn add_supports_at(&mut self, spots: &[(Vec3, u64)]) -> (usize, usize) {
+        let mut placed = Vec::new();
+        for &(point, object_id) in spots {
+            let Some((p, n)) = self.surface_at(object_id, point) else {
+                continue;
+            };
+            if n.z >= UP_FACING {
+                continue;
+            }
+            let Some(obj) = self.object(object_id) else {
+                continue;
+            };
+            let (lp, ln) = to_local(Self::matrix(obj), p, n);
+            placed.push((object_id, lp, ln));
+        }
+        let skipped = spots.len() - placed.len();
+        if placed.is_empty() {
+            return (0, skipped);
+        }
+        self.push_undo(Undo::Supports {
+            list: self.supports.clone(),
+            lifted: Vec::new(),
+        });
+        let count = placed.len();
+        for (object_id, lp, ln) in placed {
+            let id = self.alloc();
+            self.supports.push(Support::new_local(
+                id,
+                object_id,
+                lp,
+                ln,
+                self.tip_size,
+                true,
+            ));
+        }
+        self.touch();
+        (count, skipped)
+    }
+
     /// Plant supports under islands that belong to the selected model.
     /// Returns how many were added.
     pub fn add_island_supports(&mut self, islands: &[(f32, f32, f32)]) -> usize {
@@ -2751,7 +2854,7 @@ impl Document {
                 }
                 closed &= self.mesh_closed(member);
                 if hollow_from.is_none() && member.hollow {
-                    hollow_from = Some((member.wall_mm, member.bottom_cap_mm, member.top_cap_mm));
+                    hollow_from = Some(member);
                 }
                 positive.append(&self.printed_mesh(member));
             }
@@ -2759,13 +2862,13 @@ impl Document {
                 continue;
             }
             let (min, max) = positive.bounds().unwrap_or(([0.0; 3], [0.0; 3]));
-            let hollow = hollow_from.map(|(wall, bottom, top)| Hollow {
-                wall_mm: wall,
-                bottom_cap_mm: bottom,
-                top_cap_mm: top,
-                infill_spacing_mm: 0.0,
-                infill_thickness_mm: 0.0,
-                gyroid: false,
+            let hollow = hollow_from.map(|member| Hollow {
+                wall_mm: member.wall_mm,
+                bottom_cap_mm: member.bottom_cap_mm,
+                top_cap_mm: member.top_cap_mm,
+                infill_spacing_mm: member.infill_spacing_mm,
+                infill_thickness_mm: member.infill_thickness_mm,
+                pattern: member.infill,
                 z_min: min[2],
                 z_max: max[2],
             });
@@ -2810,6 +2913,48 @@ impl Document {
             });
         }
         solids
+    }
+
+    /// The plate as meshes to share: each model with its parts joined and
+    /// its engraving cut, then every support and raft as one more. The
+    /// notes say what a mesh cannot carry.
+    pub fn plate_parts(&self) -> (Vec<(String, Mesh)>, Vec<String>) {
+        bake_plate(self.plate_pieces())
+    }
+
+    /// What [`Document::plate_parts`] bakes, gathered quickly: each model's
+    /// parts and cuts where they sit, and the supports.
+    pub fn plate_pieces(&self) -> PlatePieces {
+        let mut models = Vec::new();
+        let mut seen = HashSet::new();
+        for obj in &self.objects {
+            let group = obj.assembly_id();
+            if !seen.insert(group) {
+                continue;
+            }
+            let members: Vec<&Object> = self
+                .objects
+                .iter()
+                .filter(|m| m.assembly_id() == group)
+                .collect();
+            let (cuts, solid): (Vec<&Object>, Vec<&Object>) =
+                members.iter().partition(|m| m.kind == VolumeKind::Negative);
+            if solid.is_empty() {
+                continue;
+            }
+            models.push(PlateModel {
+                name: solid[0].name.clone(),
+                parts: solid.iter().map(|m| self.printed_mesh(m)).collect(),
+                cuts: cuts.iter().map(|m| self.printed_mesh(m)).collect(),
+                hollow: solid.iter().any(|m| m.hollow),
+            });
+        }
+        let (rafts, forest) = self.baked_supports();
+        let mut supports = forest;
+        for raft in &rafts {
+            supports.append(raft);
+        }
+        PlatePieces { models, supports }
     }
 
     /// Separate shells become their own models. `as_parts` keeps them in one assembly.
@@ -2960,8 +3105,7 @@ impl Document {
         let fit = (slot.width / width)
             .min(slot.depth / depth)
             .min((plate_z - 0.4).max(0.2) / height)
-            .min(1.0)
-            .max(0.02);
+            .clamp(0.02, 1.0);
         self.push_undo(self.plate_snapshot());
         self.supports.retain(|support| support.object_id != id);
         let text = self.labels_on(id);
@@ -3202,6 +3346,9 @@ impl Document {
             wall_mm: 2.0,
             bottom_cap_mm: 1.5,
             top_cap_mm: 1.5,
+            infill: InfillPattern::None,
+            infill_spacing_mm: DEFAULT_INFILL_SPACING_MM,
+            infill_thickness_mm: DEFAULT_INFILL_THICKNESS_MM,
             support,
             mesh_rev: next_mesh_rev(),
             bounds_min: [0.0; 3],
@@ -3531,8 +3678,10 @@ mod tests {
             .iter()
             .map(|(_, r)| r.forest.failed.len())
             .sum();
-        let mut settings = crate::printer::PrintSettings::default();
-        settings.layer_mm = layer;
+        let settings = crate::printer::PrintSettings {
+            layer_mm: layer,
+            ..Default::default()
+        };
         let solids = doc.solids();
         let sliced = crate::slice::slice(crate::slice::Request {
             solids: &solids,
@@ -3961,9 +4110,11 @@ mod tests {
         doc.set_volume_kind(cutter, VolumeKind::Negative);
         let solids = doc.solids();
         assert!(solids.iter().any(|solid| solid.negative));
-        let mut settings = PrintSettings::default();
-        settings.layer_mm = 0.5;
-        settings.anti_alias = 1;
+        let settings = PrintSettings {
+            layer_mm: 0.5,
+            anti_alias: 1,
+            ..Default::default()
+        };
         let mut machine = Machine::photon_m3_max();
         machine.rotate_180 = false;
         machine.mirror_x = false;

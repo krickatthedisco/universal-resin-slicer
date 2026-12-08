@@ -299,6 +299,7 @@ fn parse_script(script: &str) -> (HashMap<String, String>, Vec<ScriptLayer>) {
                 .skip(1)
                 .find_map(|w| w.strip_prefix(letter))
                 .and_then(|v| v.trim_matches('"').parse::<f32>().ok())
+                .filter(|v| v.is_finite())
         };
         match command.to_ascii_uppercase().as_str() {
             "G0" | "G1" => {
@@ -352,7 +353,8 @@ fn script_move(from: f32, z: f32, moves: &[(f32, f32)]) -> Move {
     let mm_s = |feed: f32| feed / 60.0;
     let top = moves.iter().map(|m| m.0).fold(z, f32::max);
     let lift = top - z;
-    if lift <= 1e-4 {
+    // Not a number, as from "Z nan" in a broken script, counts as no lift.
+    if lift.is_nan() || lift <= 1e-4 {
         let speed = mm_s(moves.last().map_or(60.0, |m| m.1));
         return Move::one_stage(0.0, speed, speed);
     }

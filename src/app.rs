@@ -106,6 +106,17 @@ struct Export {
     worker: std::thread::JoinHandle<std::io::Result<()>>,
 }
 
+/// How the Support tool places tips by hand.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SupportDraw {
+    /// One tip where you click; drag a tip to slide it.
+    Single,
+    /// Tips along a line between two clicks, along an edge or a rim.
+    Line,
+    /// Tips over the undersides inside a box between two clicks.
+    Area,
+}
+
 /// A print file opened to look through, change and save again.
 struct OpenedPrint {
     path: PathBuf,
@@ -121,6 +132,9 @@ struct OpenedPrint {
     /// given back when the file is closed.
     before: (Machine, PrintSettings, Option<PrintFormat>, String),
 }
+
+/// A shape the Add menu offers, and how to make it.
+type Primitive = (&'static str, fn() -> crate::mesh::Mesh);
 
 type Opening = (
     PathBuf,
@@ -423,6 +437,13 @@ pub struct AmberApp {
     snap_mm: bool,
     /// Support tool: remove tips near the click instead of planting one.
     erase_supports: bool,
+    /// How a click places tips by hand: one, along a line, or over an area.
+    support_draw: SupportDraw,
+    /// The first click of a line or area, as a share of the view's width
+    /// and height.
+    support_anchor: Option<[f32; 2]>,
+    /// Room between tips placed along a line or over an area.
+    support_spacing_mm: f32,
     erase_mm: f32,
     /// True after this drag has already stored one undo snapshot.
     stroke_saved: bool,
@@ -511,6 +532,8 @@ pub struct AmberApp {
     opened: Option<OpenedPrint>,
     /// A print file being read.
     opening: Option<Opening>,
+    /// The plate being written as a mesh, and what to say when it is done.
+    mesh_export: Option<(PathBuf, std::thread::JoinHandle<Result<String, String>>)>,
 }
 
 impl AmberApp {
@@ -688,6 +711,9 @@ impl AmberApp {
             measure_drawn: 0,
             snap_mm: false,
             erase_supports: false,
+            support_draw: SupportDraw::Single,
+            support_anchor: None,
+            support_spacing_mm: 2.5,
             erase_mm: 3.0,
             stroke_saved: false,
             tip_field_for: None,
@@ -742,6 +768,7 @@ impl AmberApp {
             yours: yours::Yours::default(),
             opened: None,
             opening: None,
+            mesh_export: None,
         }
     }
 
@@ -785,6 +812,69 @@ impl AmberApp {
                 || slice.height != self.machine.res_y
         });
         (Arc::clone(slice), from)
+    }
+
+    /// Write the models and their supports as a mesh, in the background:
+    /// cutting engraving into a model can take a while.
+    fn export_plate_mesh(&mut self) {
+        if self.mesh_export.is_some() {
+            self.status = "Still writing the plate mesh.".into();
+            return;
+        }
+        if self.doc.objects.is_empty() {
+            self.status = "Put a model on the plate first.".into();
+            return;
+        }
+        let stem = self
+            .export_name
+            .rsplit_once('.')
+            .map_or(self.export_name.as_str(), |(stem, _)| stem)
+            .to_string();
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(format!("{stem}-supported.3mf"))
+            .add_filter("3MF, each model and the supports apart", &["3mf"])
+            .add_filter("STL, one mesh", &["stl"])
+            .add_filter("OBJ, one mesh", &["obj"])
+            .save_file()
+        else {
+            return;
+        };
+        let pieces = self.doc.plate_pieces();
+        let target = path.clone();
+        let worker = std::thread::spawn(move || {
+            let (parts, notes) = crate::scene::bake_plate(pieces);
+            crate::mesh::save_parts(&parts, &target).map_err(|err| err.to_string())?;
+            let triangles: usize = parts.iter().map(|(_, m)| m.triangle_count()).sum();
+            let mut line = format!(
+                "Wrote {} · {} parts · {triangles} triangles.",
+                target.display(),
+                parts.len()
+            );
+            for note in notes {
+                line = format!("{line} {note}");
+            }
+            Ok(line)
+        });
+        self.status = format!("Writing {}…", path.display());
+        self.mesh_export = Some((path, worker));
+    }
+
+    fn poll_mesh_export(&mut self, ctx: &egui::Context) {
+        let Some((_, worker)) = &self.mesh_export else {
+            return;
+        };
+        if !worker.is_finished() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(150));
+            return;
+        }
+        let Some((path, worker)) = self.mesh_export.take() else {
+            return;
+        };
+        self.status = match worker.join() {
+            Ok(Ok(line)) => line,
+            Ok(Err(err)) => format!("Could not write {}: {err}", path.display()),
+            Err(_) => "Writing the plate mesh stopped unexpectedly.".into(),
+        };
     }
 
     fn open_print_dialog(&mut self) {
@@ -1566,7 +1656,10 @@ impl AmberApp {
 
     fn open_dialog(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Meshes", &["stl", "obj", "3mf", "STL", "OBJ", "3MF"])
+            .add_filter(
+                "Meshes",
+                &["stl", "obj", "3mf", "ply", "STL", "OBJ", "3MF", "PLY"],
+            )
             .add_filter(
                 "SVG drawings to raise on a model",
                 &["svg", "svgz", "SVG", "SVGZ"],
@@ -1924,7 +2017,9 @@ impl AmberApp {
             self.focus_next_failed(id);
         }
         if pressed(egui::Key::Escape) {
-            if self.erase_supports {
+            if self.support_anchor.take().is_some() {
+                self.status = "Started over. Click to begin again.".into();
+            } else if self.erase_supports {
                 self.erase_supports = false;
             } else if let Selection::Support(sid) = self.doc.selection {
                 let owner = self
@@ -2005,11 +2100,17 @@ impl AmberApp {
 
 impl eframe::App for AmberApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        // An opened print file's printer and settings are the file's: keep
+        // the ones the window had before it.
+        let (machine, settings) = match &self.opened {
+            Some(opened) => (opened.before.0, opened.before.1.clone()),
+            None => (self.machine, self.settings.clone()),
+        };
         let saved = Persist {
-            settings: self.settings.clone(),
-            rotate_180: self.machine.rotate_180,
-            mirror_x: self.machine.mirror_x,
-            mirror_y: self.machine.mirror_y,
+            settings,
+            rotate_180: machine.rotate_180,
+            mirror_x: machine.mirror_x,
+            mirror_y: machine.mirror_y,
             preset: self.doc.preset,
             raft: self.doc.raft,
             raft_mm: self.doc.raft_mm,
@@ -2021,7 +2122,7 @@ impl eframe::App for AmberApp {
             support_lift_mm: self.doc.support_lift_mm,
             style: Some(self.doc.style),
             platform_only: self.doc.platform_only,
-            machine_id: self.machine.id.to_string(),
+            machine_id: machine.id.to_string(),
             only_profiled: self.only_profiled,
             workshop: self.workshop,
             recent: self.recent.clone(),
@@ -2068,6 +2169,7 @@ impl eframe::App for AmberApp {
         self.poll_job(&ctx);
         self.poll_export(&ctx);
         self.poll_opening(&ctx);
+        self.poll_mesh_export(&ctx);
         self.poll_printers(&ctx);
         self.poll_shape_job(&ctx);
         self.poll_mesh_check(&ctx);
@@ -2198,6 +2300,14 @@ impl AmberApp {
                     self.save_plate(true);
                     ui.close();
                 }
+                if ui
+                    .button("Export plate as 3MF or STL…")
+                    .on_hover_text("The models with their supports as a mesh, to share a pre-supported model or open it in another slicer. A 3MF keeps each model and the supports apart.")
+                    .clicked()
+                {
+                    self.export_plate_mesh();
+                    ui.close();
+                }
                 if !self.recent.is_empty() {
                     ui.separator();
                     ui.label("Recent");
@@ -2241,7 +2351,7 @@ impl AmberApp {
                     }
                 });
                 ui.menu_button("Add a primitive", |ui| {
-                    let shapes: [(&str, fn() -> crate::mesh::Mesh); 12] = [
+                    let shapes: [Primitive; 12] = [
                         ("Cube", || shapes::cube(20.0)),
                         ("Sphere", || shapes::sphere(10.0)),
                         ("Hemisphere", || shapes::hemisphere(10.0)),
@@ -2634,6 +2744,7 @@ impl AmberApp {
             });
             if response.on_hover_text(tip).clicked() {
                 self.tool = tool;
+                self.support_anchor = None;
                 if self.view == View::Preview {
                     self.view = view;
                 }
@@ -3861,10 +3972,13 @@ impl AmberApp {
 
     fn nudge_top_cut(&mut self, dy: f32) {
         let (_, max_z) = self.cut_limits();
-        let (min_z, _) = self.cut_limits();
         let gap = 0.15;
+        // The bottom cut can sit above a model that has since shrunk, so the
+        // floor never rises past the top: min and max, not clamp, which
+        // panics when its ends cross.
         self.plate_view.section_z = (self.plate_view.section_z + dy)
-            .clamp(self.plate_view.section_lo + gap, max_z.max(min_z));
+            .min(max_z)
+            .max((self.plate_view.section_lo + gap).min(max_z));
         self.plate_view.section = true;
         self.cuts_custom = true;
         self.touch_view();
@@ -4785,7 +4899,7 @@ impl AmberApp {
 
     fn hollow_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Hollow");
-        ui.label("The inside stays empty. The cut on the right shows the wall and that cavity. Resin infill is not offered: it traps resin and blows out the print.");
+        ui.label("The inside stays empty, or keeps a few rods. The cut on the right shows the wall and the cavity.");
         let Some(id) = self.doc.edit_target() else {
             ui.label("Select a model. Hollowing applies only to it.");
             return;
@@ -4813,6 +4927,28 @@ impl AmberApp {
             );
             changed |= drag_f32(ui, "Top cap", &mut obj.top_cap_mm, 0.05, 0.0, 20.0, "mm");
             ui.small("A cap cures that much of the bottom or top solid. At 0 a flat bottom or top is left open.");
+            ui.horizontal(|ui| {
+                ui.label("Inside");
+                for pattern in crate::scene::InfillPattern::ALL {
+                    changed |= ui
+                        .selectable_value(&mut obj.infill, pattern, pattern.label())
+                        .on_hover_text(match pattern {
+                            crate::scene::InfillPattern::None => "Nothing inside the wall.",
+                            crate::scene::InfillPattern::Pillars => {
+                                "Upright columns that hold up the top cap of a wide hollow."
+                            }
+                            crate::scene::InfillPattern::Lattice => {
+                                "Columns tied by level rods both ways: stiffer for big flat walls."
+                            }
+                        })
+                        .changed();
+                }
+            });
+            if obj.infill != crate::scene::InfillPattern::None {
+                changed |= drag_f32(ui, "Rod spacing", &mut obj.infill_spacing_mm, 0.1, 3.0, 30.0, "mm");
+                changed |= drag_f32(ui, "Rod width", &mut obj.infill_thickness_mm, 0.05, 0.4, 4.0, "mm");
+                ui.small("Rods, not walls: the hollow stays one open space, so it still drains through one hole and holds no pocket of resin.");
+            }
         });
         ui.label("Hole, in the tool list, clicks more drains through the shell. Put one near the lowest point of a cup.");
         if changed {
@@ -5475,12 +5611,21 @@ impl AmberApp {
 
         ui.separator();
         ui.strong("Edit by hand");
-        ui.horizontal(|ui| {
-            if ui
-                .selectable_label(!self.erase_supports, "Place and slide")
-                .clicked()
-            {
-                self.erase_supports = false;
+        ui.horizontal_wrapped(|ui| {
+            for (draw, name, hint) in [
+                (SupportDraw::Single, "Place and slide", "One tip where you click. Drag a tip to slide it."),
+                (SupportDraw::Line, "Line", "Tips along a line: click where it starts, then where it ends. For an edge, a rim or a ridge."),
+                (SupportDraw::Area, "Area", "Tips over every underside in a box: click one corner, then the other."),
+            ] {
+                if ui
+                    .selectable_label(!self.erase_supports && self.support_draw == draw, name)
+                    .on_hover_text(hint)
+                    .clicked()
+                {
+                    self.erase_supports = false;
+                    self.support_draw = draw;
+                    self.support_anchor = None;
+                }
             }
             if ui
                 .selectable_label(self.erase_supports, "Eraser")
@@ -5488,8 +5633,25 @@ impl AmberApp {
                 .clicked()
             {
                 self.erase_supports = true;
+                self.support_anchor = None;
             }
         });
+        if !self.erase_supports && self.support_draw != SupportDraw::Single {
+            let _ = drag_f32(
+                ui,
+                "Spacing",
+                &mut self.support_spacing_mm,
+                0.05,
+                0.8,
+                15.0,
+                "mm",
+            );
+            ui.label(if self.support_draw == SupportDraw::Line {
+                "Click where the line starts, then where it ends. Tips follow the surface under the line, this far apart. Esc starts over."
+            } else {
+                "Click one corner, then the other. Every underside in the box gets tips this far apart; walls and tops are left alone. Esc starts over."
+            });
+        }
         if self.erase_supports {
             let _ = drag_f32(ui, "Eraser size", &mut self.erase_mm, 0.05, 0.4, 20.0, "mm");
             ui.label("Click or drag across tips to remove them. The red ball shows the reach. Undo puts them back.");
@@ -6386,6 +6548,7 @@ impl AmberApp {
     fn dual_cut_slider(&mut self, ui: &mut egui::Ui, min_z: f32, max_z: f32, height: f32) -> bool {
         let (rect, response) =
             ui.allocate_exact_size(egui::vec2(36.0, height), egui::Sense::click_and_drag());
+        let max_z = max_z.max(min_z);
         let span = (max_z - min_z).max(0.2);
         let y_of = |v: f32| {
             let t = ((v - min_z) / span).clamp(0.0, 1.0);
@@ -6435,9 +6598,9 @@ impl AmberApp {
         let v = v_of(pos.y);
         let gap = 0.15;
         let (next_lo, next_hi) = if which == Some(1) {
-            (lo, v.clamp(lo + gap, max_z))
+            (lo, v.min(max_z).max((lo + gap).min(max_z)))
         } else if which == Some(0) {
-            (v.clamp(min_z, hi - gap), hi)
+            (v.max(min_z).min((hi - gap).max(min_z)), hi)
         } else {
             return false;
         };
@@ -6619,6 +6782,24 @@ impl AmberApp {
         ui.painter().add(callback);
         if matches!(self.tool, Tool::Paint | Tool::Texture) && !self.support_orbit {
             self.paint_cursor(ui, &response);
+        }
+        if self.tool == Tool::Support
+            && let Some(anchor) = self.support_anchor
+            && let Some(pointer) = response.hover_pos()
+        {
+            let start = rect.min + egui::vec2(anchor[0] * rect.width(), anchor[1] * rect.height());
+            let stroke = egui::Stroke::new(2.0, egui::Color32::from_rgb(255, 196, 96));
+            if self.support_draw == SupportDraw::Line {
+                ui.painter().line_segment([start, pointer], stroke);
+            } else {
+                ui.painter().rect_stroke(
+                    egui::Rect::from_two_pos(start, pointer),
+                    0.0,
+                    stroke,
+                    egui::StrokeKind::Middle,
+                );
+            }
+            ui.painter().circle_filled(start, 4.0, stroke.color);
         }
         if self.doc.objects.is_empty() {
             ui.painter().text(
@@ -6850,6 +7031,119 @@ impl AmberApp {
                 "Planted a tip on that island. The other red marks stay until a model moves or you slice again."
                     .into();
         }
+    }
+
+    /// A click of the Line or Area tool: the first sets the start, the
+    /// second places the tips.
+    fn draw_supports(&mut self, at: [f32; 2], aspect: f32) {
+        let Some(anchor) = self.support_anchor.take() else {
+            self.support_anchor = Some(at);
+            self.status = if self.support_draw == SupportDraw::Line {
+                "Now click where the line ends. Esc starts over.".into()
+            } else {
+                "Now click the opposite corner. Esc starts over.".into()
+            };
+            return;
+        };
+        let spacing = self.support_spacing_mm.max(0.5);
+        // Rays through the view a few pixels apart, each to the surface it
+        // shows; the frame is about a thousand pixels across.
+        let hit = |p: [f32; 2]| {
+            let (origin, dir) = self.camera.ray(p[0], p[1], aspect);
+            self.visible_hit(origin, dir)
+        };
+        let mut chosen: Vec<(Vec3, u64)> = Vec::new();
+        let mut skipped_walls = 0usize;
+        if self.support_draw == SupportDraw::Line {
+            let span =
+                ((at[0] - anchor[0]).hypot(at[1] - anchor[1]) * 400.0).clamp(2.0, 600.0) as usize;
+            let mut last: Option<Vec3> = None;
+            let mut run = 0.0f32;
+            for k in 0..=span {
+                let t = k as f32 / span as f32;
+                let p = [
+                    anchor[0] + (at[0] - anchor[0]) * t,
+                    anchor[1] + (at[1] - anchor[1]) * t,
+                ];
+                let Some((id, point, normal)) = hit(p) else {
+                    last = None;
+                    continue;
+                };
+                if normal.z >= crate::scene::UP_FACING {
+                    last = None;
+                    continue;
+                }
+                match last {
+                    Some(prev) => run += point.distance(prev),
+                    None => run = spacing,
+                }
+                last = Some(point);
+                if run >= spacing {
+                    chosen.push((point, id));
+                    run = 0.0;
+                }
+            }
+        } else {
+            let (x0, x1) = (anchor[0].min(at[0]), anchor[0].max(at[0]));
+            let (y0, y1) = (anchor[1].min(at[1]), anchor[1].max(at[1]));
+            let nx = (((x1 - x0) * 250.0) as usize).clamp(1, 160);
+            let ny = (((y1 - y0) * 250.0) as usize).clamp(1, 160);
+            for j in 0..=ny {
+                for i in 0..=nx {
+                    let p = [
+                        x0 + (x1 - x0) * i as f32 / nx as f32,
+                        y0 + (y1 - y0) * j as f32 / ny as f32,
+                    ];
+                    let Some((id, point, normal)) = hit(p) else {
+                        continue;
+                    };
+                    // Undersides only: an area of tips on a wall would scar it.
+                    if normal.z > -0.25 {
+                        skipped_walls += 1;
+                        continue;
+                    }
+                    if chosen.iter().all(|(q, _)| q.distance(point) >= spacing) {
+                        chosen.push((point, id));
+                    }
+                }
+            }
+        }
+        if chosen.is_empty() {
+            self.status = if self.support_draw == SupportDraw::Line {
+                "No underside under that line. Orbit under the model and try again.".into()
+            } else if skipped_walls > 0 {
+                "That box shows only walls and tops. Orbit under the model to see its undersides."
+                    .into()
+            } else {
+                "No model in that box.".into()
+            };
+            return;
+        }
+        let (placed, skipped) = self.doc.add_supports_at(&chosen);
+        self.invalidate_slice();
+        let failed: usize = {
+            let mut owners: Vec<u64> = chosen.iter().map(|c| c.1).collect();
+            owners.sort_unstable();
+            owners.dedup();
+            owners
+                .iter()
+                .map(|&id| self.doc.failed_tips_of(id).len())
+                .sum()
+        };
+        self.status = format!(
+            "Placed {placed} tips {:.1} mm apart{}{}. Undo takes them all back.",
+            spacing,
+            if skipped > 0 {
+                format!(", skipped {skipped} on surfaces facing up")
+            } else {
+                String::new()
+            },
+            if failed > 0 {
+                format!("; {failed} red tips on this model have no way down")
+            } else {
+                String::new()
+            }
+        );
     }
 
     fn report_tip(&mut self, result: crate::scene::AddTip) {
@@ -7683,6 +7977,8 @@ impl AmberApp {
             Tool::Support => {
                 if self.erase_supports {
                     self.erase_at(origin, dir, true);
+                } else if self.support_draw != SupportDraw::Single {
+                    self.draw_supports([rel_x, rel_y], aspect);
                 } else if let Some(id) = self.doc.support_near_ray(origin, dir, self.tip_pick_mm())
                 {
                     self.doc.selection = Selection::Support(id);

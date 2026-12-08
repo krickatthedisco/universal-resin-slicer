@@ -34,11 +34,14 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 const HELP: &str = "\
-amber slice <model.stl|obj|3mf|plate.amber>... [options]
+amber slice <model.stl|obj|3mf|ply|plate.amber>... [options]
 
   -o, --output FILE        where to write; the suffix picks the container
                            (default: the first model's name, in the file the
-                           printer reads)
+                           printer reads). A .3mf, .stl or .obj name writes
+                           the plate with its supports as a mesh to share
+                           instead: a 3MF keeps each model and the supports
+                           apart
   --printer ID             a printer from `amber printers`
                            (default: the plate's printer, else anycubic-photon-m3-max)
   --resin NAME             a resin from `amber resins`, by id or name; fills
@@ -71,6 +74,10 @@ amber slice <model.stl|obj|3mf|plate.amber>... [options]
   --anti-alias N           1, 2, 4 or 8
   --supports PRESET        none, light, medium, heavy or hairpin
   --hollow MM              hollow each model with this wall
+  --infill KIND            leave rods in the hollow: pillars, or lattice
+                           (pillars tied by level rods); the hollow stays
+                           one open space that drains
+  --infill-spacing MM      the rods' grid step (default 8)
   --orient                 turn each model the way the window's auto-orient does
   --copies N               print N of each model
   --keep-place             keep the models where they are instead of laying them out
@@ -200,6 +207,8 @@ struct Options {
     anti_alias: Option<u8>,
     supports: Option<usize>,
     hollow: Option<f32>,
+    infill: Option<crate::scene::InfillPattern>,
+    infill_spacing: Option<f32>,
     orient: bool,
     copies: u32,
     keep_place: bool,
@@ -208,9 +217,12 @@ struct Options {
 }
 
 fn number<T: FromStr>(flag: &str, value: &str) -> Result<T> {
-    value
-        .parse()
-        .ok()
+    // Rust reads "nan" and "inf" as numbers; no setting wants either.
+    let word = value.trim().to_ascii_lowercase();
+    let finite = !word.contains("nan") && !word.contains("inf");
+    finite
+        .then(|| value.parse().ok())
+        .flatten()
         .with_context(|| format!("{flag} expects a number, got {value}"))
 }
 
@@ -297,6 +309,22 @@ impl Options {
                 }
                 "--supports" => o.supports = support_preset(value()?)?,
                 "--hollow" => o.hollow = Some(number(arg, value()?)?),
+                "--infill" => {
+                    let word = value()?;
+                    o.infill = Some(
+                        crate::scene::InfillPattern::ALL
+                            .into_iter()
+                            .find(|p| {
+                                p.label().eq_ignore_ascii_case(word)
+                                    || (word.eq_ignore_ascii_case("none")
+                                        && *p == crate::scene::InfillPattern::None)
+                            })
+                            .with_context(|| {
+                                format!("--infill expects none, pillars or lattice, got {word}")
+                            })?,
+                    );
+                }
+                "--infill-spacing" => o.infill_spacing = Some(number(arg, value()?)?),
                 "--orient" => o.orient = true,
                 "--copies" => {
                     o.copies = number(arg, value()?)?;
@@ -459,6 +487,12 @@ pub fn run(args: &[String]) -> Result<()> {
         {
             obj.hollow = true;
             obj.wall_mm = wall;
+            if let Some(pattern) = opts.infill {
+                obj.infill = pattern;
+            }
+            if let Some(step) = opts.infill_spacing {
+                obj.infill_spacing_mm = step;
+            }
         }
     }
     let mut copies = Vec::new();
@@ -496,6 +530,33 @@ pub fn run(args: &[String]) -> Result<()> {
         );
     }
 
+    // A mesh name writes the supported plate to share instead of slicing.
+    if let Some(path) = &opts.output
+        && let Some(ext) = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .filter(|e| ["stl", "obj", "3mf"].contains(&e.as_str()))
+    {
+        if target.is_some() {
+            bail!("a printer prints a sliced file, not a .{ext}; leave out --send");
+        }
+        let (parts, notes) = doc.plate_parts();
+        crate::mesh::save_parts(&parts, path)
+            .with_context(|| format!("could not write {}", path.display()))?;
+        for note in notes {
+            println!("{note}");
+        }
+        let triangles: usize = parts.iter().map(|(_, m)| m.triangle_count()).sum();
+        println!(
+            "wrote {}  {} parts  {} triangles  {} supports",
+            path.display(),
+            parts.len(),
+            triangles,
+            doc.supports.len()
+        );
+        return Ok(());
+    }
     let format = opts.format.unwrap_or_else(|| machine.default_format());
     let output = opts.output.clone().unwrap_or_else(|| {
         let first = meshes.first().or(plates.first()).copied();
@@ -807,6 +868,7 @@ pub fn convert(args: &[String]) -> Result<()> {
     let opts = Options::parse(args)?;
     let slicing_only = [
         (opts.layer.is_some(), "--layer"),
+        (opts.infill.is_some(), "--infill"),
         (opts.anti_alias.is_some(), "--anti-alias"),
         (opts.supports.is_some(), "--supports"),
         (opts.hollow.is_some(), "--hollow"),
@@ -1044,6 +1106,7 @@ fn add_own_printer(args: &[String]) -> Result<()> {
                 height = Some(
                     v.parse::<f32>()
                         .ok()
+                        .filter(|mm| mm.is_finite())
                         .with_context(|| format!("--height expects millimetres, not {v}"))?,
                 );
             }
@@ -1628,6 +1691,15 @@ mod tests {
         assert!((out.volume_mm3() - 1000.0).abs() < 1e-2);
         check(&args(&[&fixed.to_string_lossy()])).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn flags_refuse_numbers_that_are_not() {
+        for word in ["nan", "NaN", "inf", "-inf", "infinity"] {
+            assert!(number::<f32>("--lift", word).is_err(), "{word}");
+        }
+        assert_eq!(number::<f32>("--lift", "6.5").unwrap(), 6.5);
+        assert_eq!(number::<u32>("--bottom-layers", "4").unwrap(), 4);
     }
 
     #[test]

@@ -1,5 +1,7 @@
 //! Triangle meshes, STL/OBJ import, and a few built-in calibration shapes.
 
+mod ply;
+
 use anyhow::{Result, anyhow, bail};
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -290,8 +292,7 @@ impl Mesh {
             while let Some(f) = queue.pop() {
                 let f = f as usize;
                 members.push(f as u32);
-                for side in 0..3 {
-                    let g = across[f][side];
+                for (side, &g) in across[f].iter().enumerate() {
                     if g == u32::MAX {
                         continue;
                     }
@@ -882,11 +883,10 @@ fn plane_point(a: [f32; 3], b: [f32; 3], z: f32) -> [f32; 3] {
 }
 
 /// Polygon kept on one side of the plane, plus the cut edge in boundary order.
-fn clip_side(
-    poly: &[[f32; 3]],
-    z: f32,
-    keep_below: bool,
-) -> (Vec<[f32; 3]>, Option<([f32; 3], [f32; 3])>) {
+/// A straight piece between two points.
+type Edge3 = ([f32; 3], [f32; 3]);
+
+fn clip_side(poly: &[[f32; 3]], z: f32, keep_below: bool) -> (Vec<[f32; 3]>, Option<Edge3>) {
     if poly.is_empty() {
         return (Vec::new(), None);
     }
@@ -1193,7 +1193,8 @@ pub fn load_meshes(path: &Path) -> Result<Vec<(String, Mesh)>> {
         "stl" => vec![("model".into(), load_stl(path)?)],
         "obj" => vec![("model".into(), load_obj(path)?)],
         "3mf" => load_3mf(path)?,
-        _ => bail!("Amber imports STL, OBJ, and 3MF. `{ext}` is not one of those."),
+        "ply" => vec![("model".into(), ply::parse_ply(&std::fs::read(path)?)?)],
+        _ => bail!("Amber imports STL, OBJ, 3MF and PLY. `{ext}` is not one of those."),
     };
     meshes.retain(|(_, mesh)| mesh.triangle_count() > 0);
     if meshes.is_empty() {
@@ -1249,10 +1250,16 @@ pub fn save_mesh(mesh: &Mesh, path: &Path) -> Result<()> {
         }
         out
     };
+    write_atomic(path, &bytes)
+}
+
+/// Write the file beside its name first and then rename it, so a
+/// half-written file never takes the name.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut staged = path.as_os_str().to_owned();
     staged.push(".amber-part");
     let staged = std::path::PathBuf::from(staged);
-    std::fs::write(&staged, &bytes)
+    std::fs::write(&staged, bytes)
         .and_then(|()| std::fs::rename(&staged, path))
         .map_err(|err| {
             let _ = std::fs::remove_file(&staged);
@@ -1388,6 +1395,89 @@ fn load_obj(path: &Path) -> Result<Mesh> {
     Ok(Mesh { vertices, indices })
 }
 
+/// Several named meshes in one file: a 3MF keeps each as its own object,
+/// an STL or OBJ holds them all as one mesh.
+pub fn save_parts(parts: &[(String, Mesh)], path: &Path) -> Result<()> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext != "3mf" {
+        let mut all = Mesh::empty();
+        for (_, mesh) in parts {
+            all.append(mesh);
+        }
+        return save_mesh(&all, path);
+    }
+    use std::fmt::Write as _;
+    let escape = |text: &str| {
+        text.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    };
+    let size: usize = parts
+        .iter()
+        .map(|(_, m)| m.vertices.len() * 60 + m.indices.len() * 16)
+        .sum();
+    let mut model = String::with_capacity(size + 1024);
+    model.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">\n<metadata name=\"Application\">Amber</metadata>\n<resources>\n");
+    for (i, (name, mesh)) in parts.iter().enumerate() {
+        let _ = writeln!(
+            model,
+            "<object id=\"{}\" name=\"{}\" type=\"model\"><mesh><vertices>",
+            i + 1,
+            escape(name)
+        );
+        for v in &mesh.vertices {
+            let _ = writeln!(
+                model,
+                "<vertex x=\"{}\" y=\"{}\" z=\"{}\"/>",
+                v[0], v[1], v[2]
+            );
+        }
+        model.push_str("</vertices><triangles>\n");
+        for t in mesh.indices.chunks_exact(3) {
+            let _ = writeln!(
+                model,
+                "<triangle v1=\"{}\" v2=\"{}\" v3=\"{}\"/>",
+                t[0], t[1], t[2]
+            );
+        }
+        model.push_str("</triangles></mesh></object>\n");
+    }
+    model.push_str("</resources>\n<build>\n");
+    for i in 0..parts.len() {
+        let _ = writeln!(model, "<item objectid=\"{}\"/>", i + 1);
+    }
+    model.push_str("</build>\n</model>\n");
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    let entries: [(&str, &[u8]); 3] = [
+        (
+            "[Content_Types].xml",
+            b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/></Types>\n",
+        ),
+        (
+            "_rels/.rels",
+            b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Target=\"/3D/3dmodel.model\" Id=\"rel0\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\"/></Relationships>\n",
+        ),
+        ("3D/3dmodel.model", model.as_bytes()),
+    ];
+    for (name, data) in entries {
+        zip.start_file(name, options)
+            .and_then(|()| std::io::Write::write_all(&mut zip, data).map_err(Into::into))
+            .map_err(|err| anyhow!("3MF {name}: {err}"))?;
+    }
+    let bytes = zip
+        .finish()
+        .map_err(|err| anyhow!("3MF: {err}"))?
+        .into_inner();
+    write_atomic(path, &bytes)
+}
+
 fn load_3mf(path: &Path) -> Result<Vec<(String, Mesh)>> {
     let file = File::open(path)?;
     let mut archive = zip::ZipArchive::new(file).map_err(|err| anyhow!("3MF zip: {err}"))?;
@@ -1468,7 +1558,50 @@ fn attr_str(tag: &str, key: &str) -> Option<String> {
     let needle = format!("{key}=\"");
     let rest = tag.split(&needle).nth(1)?;
     let value = rest.split('"').next()?;
-    Some(value.to_string())
+    Some(unescape_xml(value))
+}
+
+/// XML text with its entities turned back into characters.
+fn unescape_xml(text: &str) -> String {
+    if !text.contains('&') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let Some(end) = rest.find(';').filter(|&e| e <= 10) else {
+            out.push('&');
+            rest = &rest[1..];
+            continue;
+        };
+        let entity = &rest[1..end];
+        let ch = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ => entity
+                .strip_prefix("#x")
+                .and_then(|h| u32::from_str_radix(h, 16).ok())
+                .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()))
+                .and_then(char::from_u32),
+        };
+        match ch {
+            Some(c) => {
+                out.push(c);
+                rest = &rest[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn attr_f32(tag: &str, key: &str) -> Option<f32> {
@@ -1998,6 +2131,35 @@ fn add_quad(mesh: &mut Mesh, a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3])
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parts_save_as_3mf_objects_and_one_stl() {
+        let dir = std::env::temp_dir().join(format!("amber-parts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cube = calibration_cube(100.0, 100.0);
+        let mut moved = cube.clone();
+        for v in &mut moved.vertices {
+            v[0] += 30.0;
+        }
+        let parts = vec![
+            ("Cube & co <1>".to_string(), cube.clone()),
+            ("Supports".to_string(), moved),
+        ];
+        let three = dir.join("plate.3mf");
+        save_parts(&parts, &three).unwrap();
+        let back = load_meshes(&three).unwrap();
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0].0, "Cube & co <1>");
+        assert_eq!(back[1].0, "Supports");
+        assert_eq!(back[0].1.triangle_count(), cube.triangle_count());
+        let stl = dir.join("plate.stl");
+        save_parts(&parts, &stl).unwrap();
+        assert_eq!(
+            load_mesh(&stl).unwrap().triangle_count(),
+            2 * cube.triangle_count()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_face_with_no_area_is_mended_without_opening_the_surface() {

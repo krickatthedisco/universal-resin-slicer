@@ -236,8 +236,15 @@ pub fn weight_range(key: &str) -> Option<(f32, f32, f32)> {
         .axes()
         .iter()
         .find(|axis| axis.tag() == skrifa::Tag::new(b"wght"))?;
-    let (lo, hi) = (axis.min_value(), axis.max_value());
+    let (lo, hi) = axis_ends(&axis);
     Some((lo, REGULAR.clamp(lo, hi), hi))
+}
+
+/// An axis's lowest and highest value, in order even when a broken font
+/// lists them the other way round.
+fn axis_ends(axis: &skrifa::Axis) -> (f32, f32) {
+    let (a, b) = (axis.min_value(), axis.max_value());
+    (a.min(b), a.max(b))
 }
 
 /// Draws one glyph's outline into a lyon path, mapping font units to
@@ -385,7 +392,8 @@ pub fn layout(text: &str, style: &TextStyle) -> Result<Laid, TextError> {
         } else {
             REGULAR
         };
-        asked.clamp(axis.min_value(), axis.max_value())
+        let (lo, hi) = axis_ends(&axis);
+        asked.clamp(lo, hi)
     });
     let location: Location = match weight {
         Some(w) => font.axes().location([("wght", w)]),
