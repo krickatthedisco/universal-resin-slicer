@@ -28,6 +28,7 @@ pub mod lgs;
 pub mod mesh;
 pub mod nanodlp;
 pub mod osf;
+pub mod own;
 pub mod paint;
 pub mod photon;
 pub mod phz;
@@ -55,6 +56,8 @@ pub mod zcodex;
 
 pub fn start() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // The person's own printers join the catalog before anything looks one up.
+    own::startup();
     match args.first().map(String::as_str) {
         Some("slice") => return cli::run(&args[1..]),
         Some("printers") => return cli::list_printers(&args[1..]),

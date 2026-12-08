@@ -192,7 +192,7 @@ impl Machine {
             res_y: profile.res_y,
             pixel_um: profile.pixel_x_um,
             pixel_um_y: profile.pixel_y_um,
-            rotate_180: m3,
+            rotate_180: m3 || catalog::own_rotates(profile.id),
             mirror_x: if m3 { false } else { profile.mirror_x },
             mirror_y: if m3 { false } else { profile.mirror_y },
         };

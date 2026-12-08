@@ -10,7 +10,9 @@
 //! as millimetres per second. A Photon Workshop v516 file is written only when
 //! the profile says `FILEVERSION_516`. Every machine can also be saved as `.sl1`.
 
-#[derive(Clone, Copy, Debug)]
+use std::sync::RwLock;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PrinterProfile {
     pub id: &'static str,
     pub name: &'static str,
@@ -3715,6 +3717,17 @@ pub const PRINTERS: &[PrinterProfile] = &[
     },
 ];
 
+/// A printer the person added. Its profile was leaked when it was added,
+/// so it lives as long as Amber does, like the catalog's own.
+#[derive(Clone, Copy, Debug)]
+struct Own {
+    profile: &'static PrinterProfile,
+    rotate_180: bool,
+}
+
+/// The person's own printers, after the catalog's.
+static OWN: RwLock<Vec<Own>> = RwLock::new(Vec::new());
+
 pub fn find(id: &str) -> Option<&'static PrinterProfile> {
     // Ids older builds saved before a printer was renamed.
     let id = match id {
@@ -3722,7 +3735,63 @@ pub fn find(id: &str) -> Option<&'static PrinterProfile> {
         "uvtools-prusa-sl1s-speed" => "prusa-sl1s-speed",
         other => other,
     };
-    PRINTERS.iter().find(|p| p.id == id)
+    PRINTERS
+        .iter()
+        .find(|p| p.id == id)
+        .or_else(|| own_entry(id).map(|o| o.profile))
+}
+
+fn own_entry(id: &str) -> Option<Own> {
+    let own = OWN.read().unwrap_or_else(|e| e.into_inner());
+    own.iter().find(|o| o.profile.id == id).copied()
+}
+
+/// Every printer Amber knows: the person's own first, then the catalog's.
+pub fn all() -> Vec<&'static PrinterProfile> {
+    let mut list = own();
+    list.extend(PRINTERS.iter());
+    list
+}
+
+/// The printers the person added.
+pub fn own() -> Vec<&'static PrinterProfile> {
+    let own = OWN.read().unwrap_or_else(|e| e.into_inner());
+    own.iter().map(|o| o.profile).collect()
+}
+
+/// The person added this printer; it is not from the catalog.
+pub fn is_own(id: &str) -> bool {
+    own_entry(id).is_some()
+}
+
+/// One of the person's printers wants its image turned 180°.
+pub fn own_rotates(id: &str) -> bool {
+    own_entry(id).is_some_and(|o| o.rotate_180)
+}
+
+/// Makes these the person's printers, in place of the ones before. A
+/// profile that did not change keeps its place in memory; a new or
+/// changed one is leaked once, which is a few hundred bytes a save.
+pub fn set_own(list: &[(PrinterProfile, bool)]) {
+    let mut own = OWN.write().unwrap_or_else(|e| e.into_inner());
+    let before = std::mem::take(&mut *own);
+    for (profile, rotate_180) in list {
+        if PRINTERS.iter().any(|p| p.id == profile.id) {
+            continue;
+        }
+        let kept = before
+            .iter()
+            .find(|o| *o.profile == *profile)
+            .map(|o| o.profile);
+        let profile: &'static PrinterProfile = match kept {
+            Some(p) => p,
+            None => Box::leak(Box::new(*profile)),
+        };
+        own.push(Own {
+            profile,
+            rotate_180: *rotate_180,
+        });
+    }
 }
 
 #[cfg(test)]

@@ -5,6 +5,7 @@ mod design;
 mod fixing;
 mod modeling;
 mod printers;
+mod yours;
 
 use crate::catalog;
 use crate::formats;
@@ -483,6 +484,8 @@ pub struct AmberApp {
     printers: printers::Printers,
     /// Send the slice to this printer once slicing ends, and print it when true.
     send_after: Option<(String, bool)>,
+    /// Your own printers and saved settings.
+    yours: yours::Yours,
 }
 
 impl AmberApp {
@@ -594,7 +597,7 @@ impl AmberApp {
         let startup = format!(
             "{} · {} printers in the list · drop an STL, OBJ, or 3MF",
             machine.name,
-            catalog::PRINTERS.len()
+            catalog::all().len()
         );
         let renderer = cc
             .gl
@@ -711,6 +714,7 @@ impl AmberApp {
             shape_use: ShapeUse::Model,
             printers: printers::Printers::default(),
             send_after: None,
+            yours: yours::Yours::default(),
         }
     }
 
@@ -1881,6 +1885,7 @@ impl eframe::App for AmberApp {
         self.show_part_menu(&ctx);
         self.show_help(&ctx);
         self.show_printers(&ctx);
+        self.show_own_printer(&ctx);
     }
 }
 
@@ -2504,21 +2509,24 @@ impl AmberApp {
                 .id_salt("simple-printers")
                 .max_height(360.0)
                 .show(ui, |ui| {
-                    for printer in catalog::PRINTERS {
+                    for printer in catalog::all() {
                         if !filter.is_empty()
                             && !printer.name.to_ascii_lowercase().contains(&filter)
                             && !printer.vendor.to_ascii_lowercase().contains(&filter)
                         {
                             continue;
                         }
-                        if ui
-                            .selectable_label(printer.id == current, printer.name)
-                            .clicked()
-                        {
+                        let label = if catalog::is_own(printer.id) {
+                            format!("{} (yours)", printer.name)
+                        } else {
+                            printer.name.to_string()
+                        };
+                        if ui.selectable_label(printer.id == current, label).clicked() {
                             pick = Some(printer.id);
                         }
                     }
                 });
+            self.own_printer_buttons(ui);
             if let Some(id) = pick {
                 self.select_printer(id);
                 self.simple_page = 0;
@@ -2530,10 +2538,18 @@ impl AmberApp {
                 self.simple_page = 0;
             }
             ui.strong("Resin");
-            ui.checkbox(
-                &mut self.only_profiled,
-                "Only resins with settings for this printer",
-            );
+            // No maker publishes times for a printer of your own, so the
+            // filter would hide every bottle.
+            let yours = catalog::is_own(self.machine.id);
+            if yours {
+                ui.label("Pick your resin. Set its times from the bottle's sheet or a calibration print.");
+            } else {
+                ui.checkbox(
+                    &mut self.only_profiled,
+                    "Only resins with settings for this printer",
+                );
+            }
+            let only_profiled = self.only_profiled && !yours;
             ui.add(
                 egui::TextEdit::singleline(&mut self.resin_filter)
                     .hint_text("Search resins")
@@ -2553,7 +2569,7 @@ impl AmberApp {
                 .max_height(360.0)
                 .show(ui, |ui| {
                     for resin in resin_catalog() {
-                        if self.only_profiled && !with_profile.contains(resin.id) {
+                        if only_profiled && !with_profile.contains(resin.id) {
                             continue;
                         }
                         let blob = format!("{} {}", resin.vendor, resin.name);
@@ -2572,6 +2588,8 @@ impl AmberApp {
                 self.apply_resin(name);
                 self.simple_page = 0;
             }
+            ui.separator();
+            self.saved_settings_ui(ui);
             return;
         }
         ui.label(format!("Printer: {}", self.machine.name));
@@ -5494,6 +5512,18 @@ impl AmberApp {
     }
 
     fn apply_resin(&mut self, name: &str) {
+        // Settings you saved for this resin on this printer come first.
+        if let Some(saved) = self.yours.saved_for(name, self.machine.id) {
+            self.settings = saved.settings;
+            self.settings.resin = name.to_string();
+            self.profile_note = format!("Your settings, saved as {}.", saved.name);
+            self.status = format!(
+                "{name} on {}: your settings, {:.2} s normal, {:.0} s bottom.",
+                self.machine.name, self.settings.exposure_s, self.settings.bottom_exposure_s
+            );
+            self.invalidate_slice();
+            return;
+        }
         let Some(resin) = find_resin(name) else {
             self.settings.resin = name.to_string();
             self.profile_note.clear();
@@ -5567,14 +5597,22 @@ impl AmberApp {
             .id_salt("printers")
             .max_height(130.0)
             .show(ui, |ui| {
-                for printer in catalog::PRINTERS {
+                for printer in catalog::all() {
                     if !filter.is_empty()
                         && !printer.name.to_ascii_lowercase().contains(&filter)
                         && !printer.vendor.to_ascii_lowercase().contains(&filter)
                     {
                         continue;
                     }
-                    let label = format!("{}  {}×{}", printer.name, printer.res_x, printer.res_y);
+                    let mine = if catalog::is_own(printer.id) {
+                        " (yours)"
+                    } else {
+                        ""
+                    };
+                    let label = format!(
+                        "{}{mine}  {}×{}",
+                        printer.name, printer.res_x, printer.res_y
+                    );
                     if ui
                         .selectable_label(printer.id == machine_id, label)
                         .clicked()
@@ -5583,19 +5621,25 @@ impl AmberApp {
                     }
                 }
             });
+        self.own_printer_buttons(ui);
         ui.strong("Resin");
-        ui.checkbox(
-            &mut self.only_profiled,
-            "Only resins with settings for this printer",
-        )
-        .on_hover_text("Hides bottles that have no published time for the printer above. Uncheck it to browse the whole library.");
+        // No maker publishes times for a printer of your own, so the filter
+        // would hide every bottle.
+        let yours = catalog::is_own(machine_id);
+        if !yours {
+            ui.checkbox(
+                &mut self.only_profiled,
+                "Only resins with settings for this printer",
+            )
+            .on_hover_text("Hides bottles that have no published time for the printer above. Uncheck it to browse the whole library.");
+        }
         ui.add(
             egui::TextEdit::singleline(&mut self.resin_filter)
                 .hint_text("Search resins")
                 .desired_width(f32::INFINITY),
         );
         let resin_filter = self.resin_filter.to_ascii_lowercase();
-        let only_profiled = self.only_profiled;
+        let only_profiled = self.only_profiled && !yours;
         let mut with_profile = std::collections::HashSet::new();
         for profile in resins::all_profiles() {
             if profile.machine_id == machine_id {
@@ -5627,7 +5671,11 @@ impl AmberApp {
             .iter()
             .filter(|r| with_profile.contains(r.id))
             .count();
-        if only_profiled {
+        if yours {
+            ui.label(format!(
+                "{shown} resins. Set the times from the bottle's sheet or a calibration print, then save them below."
+            ));
+        } else if only_profiled {
             ui.label(format!("{shown} with a published profile on this printer"));
         } else {
             ui.label(format!(
@@ -5653,10 +5701,11 @@ impl AmberApp {
             .max_height(170.0)
             .show(ui, |ui| {
                 for resin in listed {
+                    // The font has no "●": the icon font's check stands in.
                     let mark = if with_profile.contains(resin.id) {
-                        "● "
+                        format!("{} ", egui_phosphor::regular::CHECK)
                     } else {
-                        ""
+                        String::new()
                     };
                     let label = format!("{mark}{} · {}", resin.vendor, resin.name);
                     if ui
@@ -5686,6 +5735,7 @@ impl AmberApp {
         if let Some(name) = pick_resin {
             self.apply_resin(name);
         }
+        self.saved_settings_ui(ui);
         let s = &mut self.settings;
         let mut changed = false;
         changed |= drag_f32(ui, "Layer height", &mut s.layer_mm, 0.005, 0.01, 0.2, "mm");
@@ -6809,7 +6859,7 @@ impl AmberApp {
                 ui.label(format!(
                     "Amber {}  ·  {} printers from {} makers, {} resins.",
                     crate::VERSION,
-                    catalog::PRINTERS.len(),
+                    catalog::all().len(),
                     makers.len(),
                     resins::all_resins().count()
                 ));

@@ -25,7 +25,7 @@ use crate::resins;
 use crate::scene::{Document, Selection};
 use crate::slice::{Request, slice};
 use crate::supports;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -39,6 +39,8 @@ amber slice <model.stl|obj|3mf|plate.amber>... [options]
                            (default: the plate's printer, else anycubic-photon-m3-max)
   --resin NAME             a resin from `amber resins`, by id or name; fills
                            the times from the printer's published table
+  --settings NAME          settings you saved in the window under NAME
+                           (Save these settings), resin and times included
   --format NAME            the container, by suffix (ctb, goo, sl1, ...) or
                            ctb-encrypted, klipper-zip
   --layer MM               layer height
@@ -62,7 +64,18 @@ amber slice <model.stl|obj|3mf|plate.amber>... [options]
                            --printer says otherwise
   --print                  and start printing it
 
-amber printers [words]                     list printer ids
+amber printers [words]                     list printer ids, yours first
+amber printers add NAME --like ID [options]
+                                           add a printer that is not in the
+                                           list; it writes the file printer ID
+                                           reads
+  --pixels WxH             its screen in pixels, as 9024x5120
+  --screen WxH             the lit area in millimetres, as 218.88x122.88
+  --height MM              how far the plate rises
+  --maker NAME             who made it
+  --rotate, --mirror-x, --mirror-y, --no-mirror
+                           how its image is turned (default: as ID's)
+amber printers remove ID                   forget a printer you added
 amber resins [words] [--printer ID]        list resins; with a printer, mark
                                            the ones with published times on it";
 
@@ -121,6 +134,7 @@ struct Options {
     output: Option<PathBuf>,
     printer: Option<String>,
     resin: Option<String>,
+    saved: Option<String>,
     format: Option<PrintFormat>,
     layer: Option<f32>,
     exposure: Option<f32>,
@@ -202,6 +216,7 @@ impl Options {
                 "-o" | "--output" => o.output = Some(PathBuf::from(value()?)),
                 "--printer" => o.printer = Some(value()?.to_string()),
                 "--resin" => o.resin = Some(value()?.to_string()),
+                "--settings" => o.saved = Some(value()?.to_string()),
                 "--format" => o.format = Some(format_named(value()?)?),
                 "--layer" => o.layer = Some(number(arg, value()?)?),
                 "--exposure" => o.exposure = Some(number(arg, value()?)?),
@@ -303,6 +318,41 @@ pub fn run(args: &[String]) -> Result<()> {
         settings.layer_mm = layer;
     }
     let mut note = None;
+    if let Some(word) = &opts.saved {
+        let list = crate::own::load_settings();
+        let hit = |s: &&crate::own::SavedSettings| s.name.eq_ignore_ascii_case(word.trim());
+        let saved = list
+            .iter()
+            .filter(hit)
+            .find(|s| s.machine_id == machine.id)
+            .or_else(|| list.iter().filter(hit).find(|s| s.machine_id.is_empty()))
+            .or_else(|| list.iter().find(hit))
+            .with_context(|| {
+                let names: Vec<&str> = list.iter().map(|s| s.name.as_str()).collect();
+                if names.is_empty() {
+                    format!("no saved settings called {word}: none are saved yet. Save some in the window first.")
+                } else {
+                    format!("no saved settings called {word}. Saved: {}", names.join(", "))
+                }
+            })?;
+        settings = saved.settings.clone();
+        note = Some(
+            if saved.machine_id.is_empty() || saved.machine_id == machine.id {
+                format!(
+                    "Your settings {}: {:.2} s, bottom {:.0} s.",
+                    saved.name, settings.exposure_s, settings.bottom_exposure_s
+                )
+            } else {
+                format!(
+                    "Your settings {} were saved for another printer ({}); check the times.",
+                    saved.name, saved.machine_id
+                )
+            },
+        );
+        if let Some(layer) = opts.layer {
+            settings.layer_mm = layer;
+        }
+    }
     if let Some(name) = &opts.resin {
         let resin = resins::find_name(name)
             .or_else(|| {
@@ -494,13 +544,24 @@ fn matches(words: &[String], text: &str) -> bool {
     words.iter().all(|w| text.contains(&w.to_ascii_lowercase()))
 }
 
-/// `amber printers [words]`
+/// `amber printers [words]`, `amber printers add NAME --like ID …`,
+/// `amber printers remove ID`.
 pub fn list_printers(args: &[String]) -> Result<()> {
+    match args.first().map(String::as_str) {
+        Some("add") => return add_own_printer(&args[1..]),
+        Some("remove") => return remove_own_printer(&args[1..]),
+        _ => {}
+    }
     let mut shown = 0;
-    for p in catalog::PRINTERS {
+    for p in catalog::all() {
         let machine = Machine::from_profile(p);
+        let mine = if catalog::is_own(p.id) {
+            "  (yours)"
+        } else {
+            ""
+        };
         let line = format!(
-            "{:<40} {} {}  {}×{}  {:.0}×{:.0}×{:.0} mm  .{}",
+            "{:<40} {} {}  {}×{}  {:.0}×{:.0}×{:.0} mm  .{}{mine}",
             p.id,
             p.vendor,
             p.name
@@ -524,6 +585,129 @@ pub fn list_printers(args: &[String]) -> Result<()> {
     if shown == 0 {
         bail!("no printer matches {}", args.join(" "));
     }
+    Ok(())
+}
+
+/// Reads "6480x3600" or "6480×3600" as two numbers.
+fn pair<T: std::str::FromStr>(text: &str, what: &str) -> Result<(T, T)> {
+    let (a, b) = text
+        .split_once(['x', 'X', '×'])
+        .with_context(|| format!("{what} is two numbers, as 6480x3600, not {text}"))?;
+    let read = |t: &str| {
+        t.trim()
+            .parse::<T>()
+            .ok()
+            .with_context(|| format!("{what} is two numbers, as 6480x3600, not {text}"))
+    };
+    Ok((read(a)?, read(b)?))
+}
+
+/// `amber printers add NAME --like ID [--pixels WxH] [--screen WxH] [--height MM]
+/// [--maker NAME] [--rotate] [--mirror-x] [--mirror-y]`
+fn add_own_printer(args: &[String]) -> Result<()> {
+    let mut name = None;
+    let mut like = None;
+    let mut pixels: Option<(u32, u32)> = None;
+    let mut screen: Option<(f32, f32)> = None;
+    let mut height = None;
+    let mut maker = None;
+    let mut flips = (None, None, None);
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let mut value = || -> Result<String> {
+            i += 1;
+            args.get(i)
+                .cloned()
+                .with_context(|| format!("{arg} needs a value"))
+        };
+        match arg {
+            "--like" => like = Some(value()?),
+            "--pixels" => pixels = Some(pair(&value()?, "--pixels")?),
+            "--screen" => screen = Some(pair(&value()?, "--screen")?),
+            "--height" => {
+                let v = value()?;
+                height = Some(
+                    v.parse::<f32>()
+                        .ok()
+                        .with_context(|| format!("--height expects millimetres, not {v}"))?,
+                );
+            }
+            "--maker" => maker = Some(value()?),
+            "--rotate" => flips.0 = Some(true),
+            "--mirror-x" => flips.1 = Some(true),
+            "--mirror-y" => flips.2 = Some(true),
+            "--no-mirror" => flips = (Some(false), Some(false), Some(false)),
+            other if other.starts_with('-') => bail!("unknown option {other}"),
+            other => {
+                if name.replace(other.to_string()).is_some() {
+                    bail!("give the name once, in quotes if it has spaces");
+                }
+            }
+        }
+        i += 1;
+    }
+    let name =
+        name.context("give the printer a name: amber printers add \"My printer\" --like ID")?;
+    let like = like.context(
+        "--like ID names a printer that reads the same file; `amber printers` lists the ids",
+    )?;
+    let template = catalog::find(&like)
+        .with_context(|| format!("unknown printer {like}. `amber printers` lists the ids."))?;
+    let mut list = crate::own::load_printers();
+    let mut printer = crate::own::OwnPrinter::like(template);
+    printer.name = name.trim().to_string();
+    printer.id = crate::own::id_for(&printer.name, |id| catalog::find(id).is_some());
+    if let Some(maker) = maker {
+        printer.vendor = maker;
+    }
+    if let Some((x, y)) = pixels {
+        printer.res_x = x;
+        printer.res_y = y;
+    }
+    if let Some((x, y)) = screen {
+        printer.size_x = x;
+        printer.size_y = y;
+    }
+    if let Some(h) = height {
+        printer.size_z = h;
+    }
+    if let (Some(r), Some(x), Some(y)) = flips {
+        (printer.rotate_180, printer.mirror_x, printer.mirror_y) = (r, x, y);
+    } else {
+        printer.rotate_180 |= flips.0.unwrap_or(false);
+        printer.mirror_x |= flips.1.unwrap_or(false);
+        printer.mirror_y |= flips.2.unwrap_or(false);
+    }
+    if let Some(problem) = printer.problem(&list) {
+        bail!("{problem}");
+    }
+    let (px, py) = printer.pixel_um();
+    list.push(printer.clone());
+    crate::own::save_printers(&list).map_err(|err| anyhow!(err))?;
+    println!(
+        "Added {} as {}: {}×{} pixels of {px:.1}×{py:.1} µm, {:.0} mm high, writing the file the {} reads.",
+        printer.name, printer.id, printer.res_x, printer.res_y, printer.size_z, template.name
+    );
+    Ok(())
+}
+
+/// `amber printers remove ID`
+fn remove_own_printer(args: &[String]) -> Result<()> {
+    let word = args
+        .first()
+        .context("name the printer to remove, by id or name")?;
+    let mut list = crate::own::load_printers();
+    let before = list.len();
+    list.retain(|p| p.id != *word && !p.name.eq_ignore_ascii_case(word));
+    if list.len() == before {
+        if catalog::PRINTERS.iter().any(|p| p.id == word) {
+            bail!("{word} is from Amber's list; only printers you added can be removed");
+        }
+        bail!("you have no printer called {word}");
+    }
+    crate::own::save_printers(&list).map_err(|err| anyhow!(err))?;
+    println!("Removed {word}.");
     Ok(())
 }
 
