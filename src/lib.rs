@@ -35,6 +35,7 @@ pub mod plate;
 pub mod printer;
 pub mod prusa_sla;
 pub mod qdt;
+pub mod remote;
 pub mod repair;
 pub mod resins;
 pub mod scene;
@@ -61,6 +62,7 @@ pub fn start() -> anyhow::Result<()> {
         Some("check") => return cli::check(&args[1..]),
         Some("repair") => return cli::repair(&args[1..]),
         Some("texture") => return cli::texture(&args[1..]),
+        Some("remote") => return cli::network::run(&args[1..]),
         Some("--version" | "-V") => {
             println!("Amber {VERSION}");
             return Ok(());

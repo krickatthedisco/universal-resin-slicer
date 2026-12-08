@@ -4,6 +4,7 @@ mod describing;
 mod design;
 mod fixing;
 mod modeling;
+mod printers;
 
 use crate::catalog;
 use crate::formats;
@@ -478,6 +479,10 @@ pub struct AmberApp {
     /// The shape the Shapes tool adds next, and what it does.
     shape: crate::solids::Shape,
     shape_use: ShapeUse,
+    /// Printers on the network, and the window that shows them.
+    printers: printers::Printers,
+    /// Send the slice to this printer once slicing ends, and print it when true.
+    send_after: Option<(String, bool)>,
 }
 
 impl AmberApp {
@@ -704,6 +709,8 @@ impl AmberApp {
             ),
             shape: crate::solids::Shape::default(),
             shape_use: ShapeUse::Model,
+            printers: printers::Printers::default(),
+            send_after: None,
         }
     }
 
@@ -786,11 +793,18 @@ impl AmberApp {
                 if export_after {
                     self.export_print(None);
                 }
+                if let Some((printer, start)) = self.send_after.take() {
+                    self.send_to_printer(&printer, start, true);
+                }
             }
             Ok(_) => {
+                self.send_after = None;
                 self.status = "The plate changed while slicing. Slice it again.".into();
             }
-            Err(err) => self.status = err,
+            Err(err) => {
+                self.send_after = None;
+                self.status = err;
+            }
         }
     }
 
@@ -1765,6 +1779,7 @@ impl eframe::App for AmberApp {
         apply_theme(&ctx, self.theme_mode, self.shown_scheme());
         self.poll_job(&ctx);
         self.poll_export(&ctx);
+        self.poll_printers(&ctx);
         self.poll_shape_job(&ctx);
         self.poll_mesh_check(&ctx);
         self.handle_keys(&ctx);
@@ -1865,6 +1880,7 @@ impl eframe::App for AmberApp {
         egui::CentralPanel::default().show(ui, |ui| self.center(ui));
         self.show_part_menu(&ctx);
         self.show_help(&ctx);
+        self.show_printers(&ctx);
     }
 }
 
@@ -2084,6 +2100,11 @@ impl AmberApp {
                     self.export_layer_png();
                     ui.close();
                 }
+                ui.separator();
+                if ui.button("Printers on the network…").clicked() {
+                    self.printers.open = true;
+                    ui.close();
+                }
             });
             ui.menu_button("Help", |ui| {
                 if ui.button("How to print").clicked() {
@@ -2137,6 +2158,7 @@ impl AmberApp {
                 {
                     self.export_print(None);
                 }
+                self.send_menu(ui);
                 if writing || slicing {
                     ui.spinner();
                 }
@@ -2145,6 +2167,8 @@ impl AmberApp {
                 if ui.add_enabled(!slicing, slice).clicked() {
                     self.start_slice(false);
                 }
+                ui.separator();
+                self.printers_button(ui);
             });
         });
     }
@@ -2367,6 +2391,11 @@ impl AmberApp {
         if !self.island_marks.is_empty() && self.model_stamp() == self.island_stamp {
             return "Next: the red marks are islands. Click one with Support, then slice again."
                 .into();
+        }
+        if let Some(name) = self.printers.can_take_files() {
+            return format!(
+                "Next: Send it to {name} from the top bar, or save the file for a USB stick."
+            );
         }
         "Next: save the file, copy it to a USB stick, and print it from the printer.".into()
     }
@@ -2703,8 +2732,12 @@ impl AmberApp {
             lines.push("The plate changed after the last slice. Slice it again.".into());
         } else if let Some(slice) = &self.slice {
             let minutes = slice.seconds / 60;
+            let then = match self.printers.can_take_files() {
+                Some(name) => format!("Send it to {name}, or save it for a USB stick."),
+                None => "Save it, then copy the file to a USB stick.".into(),
+            };
             lines.push(format!(
-                "Last slice is {minutes} min and {:.1} ml. Save it, then copy the file to a USB stick.",
+                "Last slice is {minutes} min and {:.1} ml. {then}",
                 slice.cured_ml
             ));
         }

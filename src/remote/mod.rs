@@ -1,0 +1,1229 @@
+//! Printers on the network: finding them, watching their prints, sending
+//! them files, and pausing, resuming or stopping them.
+//!
+//! Each make speaks its own protocol, all on the local network:
+//!
+//! - **SDCP 3** (Elegoo Saturn 4 Ultra, Mars 5 Ultra and other newer Chitu
+//!   boards): JSON over a WebSocket on port 3030; files go up over HTTP.
+//! - **SDCP 1** (Elegoo Saturn 3 Ultra and other Chitu WiFi boards of its
+//!   time): the printer connects back to a small MQTT server Amber runs,
+//!   and fetches the file from Amber over HTTP.
+//! - **Chitu over UDP** (the original Anycubic Photon and Photon S, Phrozen
+//!   Shuffle and other early Chitu WiFi boards): G-code lines on UDP port
+//!   3000.
+//! - **Anycubic WiFi** (Photon Mono X, Mono X 6K, Mono SE): text commands
+//!   on TCP port 6000. These print from their USB stick; files cannot be
+//!   sent to them.
+//! - **Creality HALOT**: JSON over a WebSocket on port 18188, signed with a
+//!   token made from the printer's password. Watching, pausing and
+//!   stopping only.
+//! - **PrusaLink** (Prusa SL1 and SL1S): HTTP with a digest login.
+//! - **NanoDLP**: HTTP.
+//!
+//! The first three answer a broadcast, so a scan finds them. The rest are
+//! added by address.
+
+mod anycubic;
+mod chitu;
+mod halot;
+mod http;
+mod mqtt;
+mod nanodlp;
+mod prusalink;
+mod sdcp;
+mod serve;
+
+use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Which way a printer is talked to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Kind {
+    Sdcp3,
+    Sdcp1,
+    ChituUdp,
+    Anycubic,
+    Halot,
+    PrusaLink,
+    NanoDlp,
+}
+
+/// What a protocol lets Amber do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Can {
+    pub send: bool,
+    pub start: bool,
+    pub pause: bool,
+    pub resume: bool,
+    pub stop: bool,
+    pub files: bool,
+    pub delete: bool,
+    pub camera: bool,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 7] = [
+        Kind::Sdcp3,
+        Kind::Sdcp1,
+        Kind::ChituUdp,
+        Kind::Anycubic,
+        Kind::Halot,
+        Kind::PrusaLink,
+        Kind::NanoDlp,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Sdcp3 => "Elegoo and Chitu, SDCP 3 (Saturn 4 Ultra, Mars 5 Ultra…)",
+            Kind::Sdcp1 => "Elegoo and Chitu, SDCP 1 (Saturn 3 Ultra…)",
+            Kind::ChituUdp => "Early Chitu WiFi (Anycubic Photon, Photon S, Phrozen Shuffle…)",
+            Kind::Anycubic => "Anycubic WiFi (Photon Mono X, Mono X 6K, Mono SE)",
+            Kind::Halot => "Creality HALOT",
+            Kind::PrusaLink => "PrusaLink (Prusa SL1, SL1S)",
+            Kind::NanoDlp => "NanoDLP",
+        }
+    }
+
+    pub fn short(self) -> &'static str {
+        match self {
+            Kind::Sdcp3 => "SDCP 3",
+            Kind::Sdcp1 => "SDCP 1",
+            Kind::ChituUdp => "Chitu UDP",
+            Kind::Anycubic => "Anycubic WiFi",
+            Kind::Halot => "HALOT",
+            Kind::PrusaLink => "PrusaLink",
+            Kind::NanoDlp => "NanoDLP",
+        }
+    }
+
+    /// The name the command line takes.
+    pub fn key(self) -> &'static str {
+        match self {
+            Kind::Sdcp3 => "sdcp3",
+            Kind::Sdcp1 => "sdcp1",
+            Kind::ChituUdp => "chitu",
+            Kind::Anycubic => "anycubic",
+            Kind::Halot => "halot",
+            Kind::PrusaLink => "prusalink",
+            Kind::NanoDlp => "nanodlp",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Kind> {
+        let key = key.to_ascii_lowercase();
+        Kind::ALL.into_iter().find(|k| k.key() == key)
+    }
+
+    pub fn can(self) -> Can {
+        let all = Can {
+            send: true,
+            start: true,
+            pause: true,
+            resume: true,
+            stop: true,
+            files: true,
+            delete: true,
+            camera: false,
+        };
+        match self {
+            Kind::Sdcp3 => Can {
+                camera: true,
+                ..all
+            },
+            Kind::Sdcp1 => Can {
+                files: false,
+                delete: false,
+                ..all
+            },
+            Kind::ChituUdp | Kind::PrusaLink | Kind::NanoDlp => all,
+            Kind::Anycubic => Can { send: false, ..all },
+            Kind::Halot => Can {
+                pause: true,
+                resume: true,
+                stop: true,
+                ..Can::default()
+            },
+        }
+    }
+
+    pub fn port(self) -> u16 {
+        match self {
+            Kind::Sdcp3 => 3030,
+            Kind::Sdcp1 | Kind::ChituUdp => 3000,
+            Kind::Anycubic => 6000,
+            Kind::Halot => 18188,
+            Kind::PrusaLink | Kind::NanoDlp => 80,
+        }
+    }
+
+    /// The printer asks for a password (or key, or token).
+    pub fn password(self) -> Option<&'static str> {
+        match self {
+            Kind::Halot => Some("The password set on the printer's screen for network control."),
+            Kind::PrusaLink => Some(
+                "On the printer: Settings, Network, Login credentials. Or an API key, with the user left empty.",
+            ),
+            Kind::NanoDlp => {
+                Some("An API token, if your NanoDLP asks for one. Leave empty if not.")
+            }
+            _ => None,
+        }
+    }
+
+    /// What the printer calls its secret.
+    pub fn password_label(self) -> &'static str {
+        match self {
+            Kind::NanoDlp => "Token",
+            _ => "Password",
+        }
+    }
+
+    /// The printer asks for a user name.
+    pub fn user(self) -> bool {
+        self == Kind::PrusaLink
+    }
+
+    /// Where the printer finds the file it is asked to print.
+    pub fn note(self) -> &'static str {
+        match self {
+            Kind::Anycubic => {
+                "Prints files already on its USB stick: Amber cannot send files to it over WiFi."
+            }
+            Kind::Halot => "Amber can watch, pause and stop it. Send files with a USB stick.",
+            Kind::Sdcp1 => {
+                "The printer connects back to Amber, so let Amber through your firewall when asked."
+            }
+            _ => "",
+        }
+    }
+}
+
+/// A printer on the network, as saved.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Printer {
+    pub name: String,
+    pub kind: Kind,
+    /// Its address, with a port when it is not the usual one:
+    /// `192.168.1.40` or `printer.local:8080`.
+    pub host: String,
+    #[serde(default)]
+    pub user: String,
+    #[serde(default)]
+    pub password: String,
+    /// The board's own id, where the protocol has one.
+    #[serde(default)]
+    pub id: String,
+    /// The catalog printer it is, to slice for.
+    #[serde(default)]
+    pub machine: String,
+}
+
+impl Printer {
+    pub fn new(name: &str, kind: Kind, host: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            kind,
+            host: host.trim().to_string(),
+            user: if kind == Kind::PrusaLink {
+                "maker".into()
+            } else {
+                String::new()
+            },
+            password: String::new(),
+            id: String::new(),
+            machine: String::new(),
+        }
+    }
+
+    /// Host name and port.
+    pub fn address(&self) -> (String, u16) {
+        split_host(&self.host, self.kind.port())
+    }
+
+    /// The first address the host name resolves to, on `port`.
+    pub fn socket(&self, port: u16) -> Result<SocketAddr, String> {
+        let (host, _) = self.address();
+        resolve(&host, port)
+    }
+}
+
+/// `host` and `host:port`, the bare forms of an IPv6 address included.
+pub fn split_host(host: &str, default: u16) -> (String, u16) {
+    let host = host.trim();
+    let host = host
+        .strip_prefix("http://")
+        .or_else(|| host.strip_prefix("ws://"))
+        .unwrap_or(host)
+        .trim_end_matches('/');
+    if let Some(rest) = host.strip_prefix('[')
+        && let Some((inner, tail)) = rest.split_once(']')
+    {
+        let port = tail.strip_prefix(':').and_then(|p| p.parse().ok());
+        return (inner.to_string(), port.unwrap_or(default));
+    }
+    match host.rsplit_once(':') {
+        Some((name, port)) if !name.contains(':') => match port.parse() {
+            Ok(port) => (name.to_string(), port),
+            Err(_) => (host.to_string(), default),
+        },
+        _ => (host.to_string(), default),
+    }
+}
+
+fn resolve(host: &str, port: u16) -> Result<SocketAddr, String> {
+    (host, port)
+        .to_socket_addrs()
+        .map_err(|err| format!("Cannot find {host}: {err}"))?
+        .next()
+        .ok_or_else(|| format!("Cannot find {host}."))
+}
+
+/// How a print is going, as far as the printer says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum State {
+    #[default]
+    Unknown,
+    Idle,
+    /// Doing something else: taking a file, testing, checking a file.
+    Busy,
+    Printing,
+    Pausing,
+    Paused,
+    Stopping,
+    Stopped,
+    Finished,
+    Error,
+}
+
+impl State {
+    pub fn label(self) -> &'static str {
+        match self {
+            State::Unknown => "Checking…",
+            State::Idle => "Ready",
+            State::Busy => "Busy",
+            State::Printing => "Printing",
+            State::Pausing => "Pausing",
+            State::Paused => "Paused",
+            State::Stopping => "Stopping",
+            State::Stopped => "Stopped",
+            State::Finished => "Finished",
+            State::Error => "Error",
+        }
+    }
+
+    /// A print is under way, paused or not.
+    pub fn active(self) -> bool {
+        matches!(
+            self,
+            State::Printing | State::Pausing | State::Paused | State::Stopping
+        )
+    }
+}
+
+/// What the printer last said.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Snapshot {
+    pub state: State,
+    /// What it is doing, in words, when the state alone does not say.
+    pub doing: Option<String>,
+    pub file: Option<String>,
+    /// The layer it is on and how many there are.
+    pub layer: Option<(u32, u32)>,
+    /// 0 to 1.
+    pub progress: Option<f32>,
+    pub elapsed: Option<Duration>,
+    pub remaining: Option<Duration>,
+    /// A file the printer is taking in: bytes so far and in all.
+    pub receiving: Option<(u64, u64)>,
+    /// Temperatures, firmware and the like, to show as they are.
+    pub details: Vec<(String, String)>,
+    /// What went wrong, when it did.
+    pub problem: Option<String>,
+}
+
+impl Snapshot {
+    /// Progress from the layers, where the printer gives no percentage.
+    pub fn fraction(&self) -> Option<f32> {
+        self.progress.or_else(|| {
+            self.layer
+                .filter(|(_, total)| *total > 0)
+                .map(|(at, total)| (at as f32 / total as f32).clamp(0.0, 1.0))
+        })
+    }
+}
+
+/// A file on the printer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteFile {
+    /// What to show.
+    pub name: String,
+    /// What the printer calls it in commands.
+    pub id: String,
+    pub size: Option<u64>,
+}
+
+/// Talks to one printer.
+pub trait Link: Send {
+    /// Asks the printer how it is doing.
+    fn poll(&mut self) -> Result<Snapshot, String>;
+    /// Sends a print file under `name`. `progress(done, total)` hears how
+    /// far it has gone, and stops the transfer by returning false.
+    fn send(
+        &mut self,
+        path: &Path,
+        name: &str,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<(), String> {
+        let _ = (path, name, progress);
+        Err("This printer cannot take files over the network.".into())
+    }
+    /// Starts printing a file on the printer, named as `send` or `files`
+    /// named it.
+    fn start(&mut self, file: &str) -> Result<(), String> {
+        let _ = file;
+        Err("This printer cannot be told to start a print over the network.".into())
+    }
+    fn pause(&mut self) -> Result<(), String>;
+    fn resume(&mut self) -> Result<(), String>;
+    fn stop(&mut self) -> Result<(), String>;
+    fn files(&mut self) -> Result<Vec<RemoteFile>, String> {
+        Err("This printer does not list its files over the network.".into())
+    }
+    fn delete(&mut self, file: &RemoteFile) -> Result<(), String> {
+        let _ = file;
+        Err("This printer cannot delete files over the network.".into())
+    }
+    /// Where to watch its camera.
+    fn camera(&mut self) -> Result<String, String> {
+        Err("This printer has no camera Amber can show.".into())
+    }
+    /// The name a sent file is started by, when the printer renames it.
+    fn sent_as(&self, name: &str) -> String {
+        name.to_string()
+    }
+}
+
+/// Opens a link to `printer`.
+pub fn open(printer: &Printer) -> Result<Box<dyn Link>, String> {
+    Ok(match printer.kind {
+        Kind::Sdcp3 => Box::new(sdcp::V3::open(printer)?),
+        Kind::Sdcp1 => Box::new(sdcp::V1::open(printer)?),
+        Kind::ChituUdp => Box::new(chitu::ChituUdp::open(printer)?),
+        Kind::Anycubic => Box::new(anycubic::Anycubic::open(printer)?),
+        Kind::Halot => Box::new(halot::Halot::open(printer)?),
+        Kind::PrusaLink => Box::new(prusalink::PrusaLink::open(printer)?),
+        Kind::NanoDlp => Box::new(nanodlp::NanoDlp::open(printer)?),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Saved printers
+
+/// Where the printers Amber knows are kept, for the window and the command
+/// line alike.
+pub fn saved_path() -> Option<PathBuf> {
+    eframe::storage_dir("Amber").map(|dir| dir.join("printers.json"))
+}
+
+/// The saved printers; none when there are none or the file is unreadable.
+pub fn load_saved() -> Vec<Printer> {
+    saved_path()
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Saves the printers, readable by this user alone where the system allows,
+/// as they hold passwords.
+pub fn save_printers(printers: &[Printer]) -> Result<(), String> {
+    let path = saved_path().ok_or("There is no folder to keep settings in.")?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|err| format!("Cannot make {}: {err}", dir.display()))?;
+    }
+    let text = serde_json::to_string_pretty(printers).map_err(|err| err.to_string())?;
+    let part = path.with_extension("json.part");
+    std::fs::write(&part, text).map_err(|err| format!("Cannot write {}: {err}", part.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&part, &path).map_err(|err| format!("Cannot write {}: {err}", path.display()))
+}
+
+/// A saved printer by name (or address), ignoring case.
+pub fn find_saved(printers: &[Printer], word: &str) -> Option<Printer> {
+    let word = word.trim();
+    printers
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(word))
+        .or_else(|| printers.iter().find(|p| p.host.eq_ignore_ascii_case(word)))
+        .cloned()
+}
+
+/// What a snapshot says, in a line: "Printing ring.goo", "Ready".
+pub fn headline(s: &Snapshot) -> String {
+    let mut words = s.state.label().to_string();
+    if let Some(doing) = &s.doing {
+        if s.state == State::Unknown {
+            words = doing.clone();
+        } else {
+            words = format!("{words}: {}", doing.to_lowercase());
+        }
+    }
+    match &s.file {
+        Some(file) if s.state.active() || matches!(s.state, State::Finished | State::Stopped) => {
+            format!("{words} {file}")
+        }
+        _ => words,
+    }
+}
+
+/// How far a print has got, in a line: "Layer 120 of 400 · 30 % · 2 h 40 min left".
+pub fn progress_words(s: &Snapshot) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some((done, all)) = s.receiving
+        && all > 0
+    {
+        parts.push(format!(
+            "taking in a file: {:.0} %",
+            done as f64 * 100.0 / all as f64
+        ));
+    }
+    if s.state.active() || s.state == State::Finished {
+        if let Some((at, all)) = s.layer {
+            parts.push(format!("layer {at} of {all}"));
+        }
+        if let Some(f) = s.fraction() {
+            parts.push(format!("{:.0} %", f * 100.0));
+        }
+        if let Some(gone) = s.elapsed {
+            parts.push(format!("{} gone", duration_words(gone)));
+        }
+        if let Some(left) = s.remaining {
+            parts.push(format!("{} left", duration_words(left)));
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let mut line = parts.join(" · ");
+    if let Some(first) = line.get(..1) {
+        let upper = first.to_uppercase();
+        line.replace_range(..1, &upper);
+    }
+    Some(line)
+}
+
+// ---------------------------------------------------------------------------
+// Finding printers
+
+/// A printer that answered.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Found {
+    pub name: String,
+    pub kind: Kind,
+    pub host: String,
+    pub id: String,
+    /// Model, firmware and the like.
+    pub about: String,
+}
+
+impl Found {
+    pub fn printer(&self) -> Printer {
+        Printer {
+            id: self.id.clone(),
+            ..Printer::new(&self.name, self.kind, &self.host)
+        }
+    }
+}
+
+/// Asks every printer on the local network to answer, and lists those that
+/// do within `wait`: SDCP boards and early Chitu boards answer a
+/// broadcast. `extra` are addresses to ask directly as well.
+pub fn scan(wait: Duration, extra: &[String]) -> Vec<Found> {
+    // Early Chitu boards answer to port 3001; take it when it is free.
+    let socket = UdpSocket::bind("0.0.0.0:3001").or_else(|_| UdpSocket::bind("0.0.0.0:0"));
+    let Ok(socket) = socket else {
+        return Vec::new();
+    };
+    let _ = socket.set_broadcast(true);
+    let mut targets: Vec<SocketAddr> = vec![SocketAddr::from(([255, 255, 255, 255], 3000))];
+    for host in extra {
+        let (name, port) = split_host(host, 3000);
+        if let Ok(addr) = resolve(&name, port) {
+            targets.push(addr);
+        }
+    }
+    for target in &targets {
+        let _ = socket.send_to(b"M99999", target);
+    }
+    let mut found: Vec<Found> = Vec::new();
+    let end = Instant::now() + wait;
+    let mut buf = [0u8; 4096];
+    while let Some(left) = end.checked_duration_since(Instant::now()) {
+        if left.is_zero() {
+            break;
+        }
+        let _ = socket.set_read_timeout(Some(left.max(Duration::from_millis(5))));
+        let Ok((n, from)) = socket.recv_from(&mut buf) else {
+            break;
+        };
+        if let Some(f) = sdcp::parse_answer(&buf[..n], from)
+            && !found.iter().any(|g| g.host == f.host && g.kind == f.kind)
+        {
+            found.push(f);
+        }
+    }
+    found.sort_by(|a, b| a.name.cmp(&b.name).then(a.host.cmp(&b.host)));
+    found
+}
+
+/// Works out what is at `host`, trying each protocol in turn.
+pub fn identify(host: &str, user: &str, password: &str) -> Result<Found, String> {
+    let (name, port) = split_host(host, 0);
+    let given = (port != 0).then_some(port);
+    // Boards that answer the SDCP or Chitu hello.
+    if (given.is_none() || given == Some(3000))
+        && let Some(f) = scan(Duration::from_millis(1200), std::slice::from_ref(&name))
+            .into_iter()
+            .find(|f| split_host(&f.host, 0).0 == name)
+    {
+        return Ok(f);
+    }
+    let mut tried = Vec::new();
+    let mut attempt = |kind: Kind| -> Option<Found> {
+        let mut printer = Printer::new(
+            &name,
+            kind,
+            &match given {
+                Some(p) => format!("{name}:{p}"),
+                None => name.clone(),
+            },
+        );
+        if !user.is_empty() {
+            printer.user = user.to_string();
+        }
+        printer.password = password.to_string();
+        match open(&printer).and_then(|mut link| link.poll().map(|s| (link, s))) {
+            Ok((_, snapshot)) => {
+                let about = snapshot
+                    .details
+                    .iter()
+                    .map(|(k, v)| format!("{k} {v}"))
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                Some(Found {
+                    name: name.clone(),
+                    kind,
+                    host: printer.host.clone(),
+                    id: String::new(),
+                    about,
+                })
+            }
+            Err(err) => {
+                tried.push(format!("{}: {err}", kind.short()));
+                None
+            }
+        }
+    };
+    for kind in [Kind::Anycubic, Kind::PrusaLink, Kind::NanoDlp, Kind::Halot] {
+        if given.is_some_and(|p| p != kind.port() && matches!(kind, Kind::Anycubic | Kind::Halot)) {
+            continue;
+        }
+        if let Some(f) = attempt(kind) {
+            return Ok(f);
+        }
+    }
+    Err(format!(
+        "Nothing Amber knows answered at {host}. {}",
+        tried.join(" ")
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Watching a printer
+
+/// Something the person asked a printer to do.
+#[derive(Clone, Debug)]
+pub enum Order {
+    /// Send a print file, then start it when `start`. The file is deleted
+    /// afterwards when `remove`.
+    Send {
+        path: PathBuf,
+        name: String,
+        start: bool,
+        remove: bool,
+    },
+    Start(String),
+    Pause,
+    Resume,
+    Stop,
+    Files,
+    Delete(RemoteFile),
+    Camera,
+}
+
+/// Something that happened, to tell the person.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// An order went through.
+    Done(String),
+    /// An order did not.
+    Failed(String),
+    /// A print finished.
+    Finished(String),
+    /// A print stopped with an error.
+    PrintFailed(String),
+}
+
+/// A file going up to the printer.
+#[derive(Clone, Debug)]
+pub struct Sending {
+    pub name: String,
+    pub done: u64,
+    pub total: u64,
+    pub started: Instant,
+}
+
+/// What Amber knows about a watched printer.
+#[derive(Clone, Debug, Default)]
+pub struct Seen {
+    pub snapshot: Snapshot,
+    pub online: bool,
+    /// Why it cannot be reached.
+    pub unreachable: Option<String>,
+    pub files: Option<Vec<RemoteFile>>,
+    pub sending: Option<Sending>,
+    pub camera: Option<String>,
+    /// What it is being asked to do now.
+    pub working: Option<String>,
+    pub events: Vec<Event>,
+    pub checked: Option<Instant>,
+}
+
+/// A printer watched on its own thread.
+pub struct Watch {
+    pub printer: Printer,
+    seen: Arc<Mutex<Seen>>,
+    orders: mpsc::Sender<Order>,
+    cancel: Arc<AtomicBool>,
+    quit: Arc<AtomicBool>,
+}
+
+impl Watch {
+    /// Starts watching. `wake` is called whenever there is news.
+    pub fn start(printer: Printer, wake: impl Fn() + Send + 'static) -> Watch {
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let (orders, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let quit = Arc::new(AtomicBool::new(false));
+        let worker = Worker {
+            printer: printer.clone(),
+            seen: Arc::clone(&seen),
+            cancel: Arc::clone(&cancel),
+            quit: Arc::clone(&quit),
+            wake: Box::new(wake),
+            link: None,
+            was: State::Unknown,
+            last_file: None,
+        };
+        std::thread::Builder::new()
+            .name(format!("printer {}", printer.name))
+            .spawn(move || worker.run(rx))
+            .ok();
+        Watch {
+            printer,
+            seen,
+            orders,
+            cancel,
+            quit,
+        }
+    }
+
+    pub fn order(&self, order: Order) {
+        if matches!(order, Order::Send { .. }) {
+            self.cancel.store(false, Ordering::Relaxed);
+        }
+        let _ = self.orders.send(order);
+    }
+
+    /// Stops a file on its way up.
+    pub fn cancel_send(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    pub fn seen(&self) -> Seen {
+        self.seen.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    /// Takes the news so far.
+    pub fn events(&self) -> Vec<Event> {
+        self.seen
+            .lock()
+            .map(|mut s| std::mem::take(&mut s.events))
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.quit.store(true, Ordering::Relaxed);
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+struct Worker {
+    printer: Printer,
+    seen: Arc<Mutex<Seen>>,
+    cancel: Arc<AtomicBool>,
+    quit: Arc<AtomicBool>,
+    wake: Box<dyn Fn() + Send>,
+    link: Option<Box<dyn Link>>,
+    was: State,
+    last_file: Option<String>,
+}
+
+impl Worker {
+    fn run(mut self, rx: mpsc::Receiver<Order>) {
+        let mut wait = Duration::ZERO;
+        let mut retry = Duration::from_secs(2);
+        loop {
+            if self.quit.load(Ordering::Relaxed) {
+                return;
+            }
+            match rx.recv_timeout(wait) {
+                Ok(order) => {
+                    self.carry_out(order);
+                    (self.wake)();
+                    wait = Duration::from_millis(300);
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+            match self.check() {
+                Ok(state) => {
+                    retry = Duration::from_secs(2);
+                    wait = if state.active() || state == State::Busy {
+                        Duration::from_secs(2)
+                    } else {
+                        Duration::from_secs(5)
+                    };
+                }
+                Err(err) => {
+                    self.link = None;
+                    if let Ok(mut seen) = self.seen.lock() {
+                        seen.online = false;
+                        seen.unreachable = Some(err);
+                        seen.checked = Some(Instant::now());
+                    }
+                    wait = retry;
+                    retry = (retry * 2).min(Duration::from_secs(30));
+                }
+            }
+            (self.wake)();
+        }
+    }
+
+    fn link(&mut self) -> Result<&mut Box<dyn Link>, String> {
+        if self.link.is_none() {
+            self.link = Some(open(&self.printer)?);
+        }
+        Ok(self.link.as_mut().expect("just opened"))
+    }
+
+    fn check(&mut self) -> Result<State, String> {
+        let snapshot = self.link()?.poll()?;
+        let state = snapshot.state;
+        let file = snapshot.file.clone().or_else(|| self.last_file.clone());
+        let mut news = None;
+        if self.was.active() {
+            let name = file.clone().unwrap_or_else(|| "The print".into());
+            if state == State::Finished
+                || (state == State::Idle
+                    && snapshot
+                        .layer
+                        .is_some_and(|(at, all)| all > 0 && at + 1 >= all))
+            {
+                news = Some(Event::Finished(format!(
+                    "{} finished {name}.",
+                    self.printer.name
+                )));
+            } else if state == State::Error {
+                news = Some(Event::PrintFailed(format!(
+                    "{} stopped {name}: {}",
+                    self.printer.name,
+                    snapshot
+                        .problem
+                        .as_deref()
+                        .unwrap_or("an error on the printer.")
+                )));
+            }
+        }
+        if snapshot.file.is_some() {
+            self.last_file = snapshot.file.clone();
+        }
+        self.was = state;
+        if let Ok(mut seen) = self.seen.lock() {
+            seen.snapshot = snapshot;
+            seen.online = true;
+            seen.unreachable = None;
+            seen.checked = Some(Instant::now());
+            if let Some(news) = news {
+                seen.events.push(news);
+            }
+        }
+        Ok(state)
+    }
+
+    fn working(&self, what: Option<String>) {
+        if let Ok(mut seen) = self.seen.lock() {
+            seen.working = what;
+        }
+        (self.wake)();
+    }
+
+    fn tell(&self, event: Event) {
+        if let Ok(mut seen) = self.seen.lock() {
+            seen.events.push(event);
+        }
+    }
+
+    fn carry_out(&mut self, order: Order) {
+        let name = self.printer.name.clone();
+        let outcome = match order {
+            Order::Send {
+                path,
+                name: file,
+                start,
+                remove,
+            } => {
+                let result = self.send(&path, &file, start);
+                if remove {
+                    let _ = std::fs::remove_file(&path);
+                }
+                result
+            }
+            Order::Start(file) => {
+                self.working(Some(format!("Starting {file}…")));
+                self.link()
+                    .and_then(|l| l.start(&file))
+                    .map(|()| format!("{name} is printing {file}."))
+            }
+            Order::Pause => {
+                self.working(Some("Pausing…".into()));
+                self.link()
+                    .and_then(|l| l.pause())
+                    .map(|()| format!("{name} is pausing."))
+            }
+            Order::Resume => {
+                self.working(Some("Resuming…".into()));
+                self.link()
+                    .and_then(|l| l.resume())
+                    .map(|()| format!("{name} is printing again."))
+            }
+            Order::Stop => {
+                self.working(Some("Stopping…".into()));
+                self.link()
+                    .and_then(|l| l.stop())
+                    .map(|()| format!("{name} is stopping the print."))
+            }
+            Order::Files => {
+                self.working(Some("Reading the file list…".into()));
+                match self.link().and_then(|l| l.files()) {
+                    Ok(files) => {
+                        let count = files.len();
+                        if let Ok(mut seen) = self.seen.lock() {
+                            seen.files = Some(files);
+                        }
+                        self.working(None);
+                        if count == 0 {
+                            self.tell(Event::Done(format!("{name} has no print files.")));
+                        }
+                        return;
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            Order::Delete(file) => {
+                self.working(Some(format!("Deleting {}…", file.name)));
+                let result = self.link().and_then(|l| l.delete(&file));
+                if result.is_ok()
+                    && let Ok(mut seen) = self.seen.lock()
+                    && let Some(files) = &mut seen.files
+                {
+                    files.retain(|f| f.id != file.id);
+                }
+                result.map(|()| format!("Deleted {} from {name}.", file.name))
+            }
+            Order::Camera => {
+                self.working(Some("Asking for the camera…".into()));
+                match self.link().and_then(|l| l.camera()) {
+                    Ok(url) => {
+                        if let Ok(mut seen) = self.seen.lock() {
+                            seen.camera = Some(url.clone());
+                        }
+                        Ok(format!("{name}'s camera is at {url}"))
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+        };
+        self.working(None);
+        match outcome {
+            Ok(message) => self.tell(Event::Done(message)),
+            Err(err) => {
+                // A link that failed may be stale; open a fresh one next time.
+                self.link = None;
+                self.tell(Event::Failed(format!("{name}: {err}")))
+            }
+        }
+    }
+
+    fn send(&mut self, path: &Path, file: &str, start: bool) -> Result<String, String> {
+        let total = std::fs::metadata(path)
+            .map_err(|err| format!("Cannot read {}: {err}", path.display()))?
+            .len();
+        let started = Instant::now();
+        let progress_of = |done: u64| Sending {
+            name: file.to_string(),
+            done,
+            total,
+            started,
+        };
+        if let Ok(mut seen) = self.seen.lock() {
+            seen.sending = Some(progress_of(0));
+        }
+        (self.wake)();
+        let seen = Arc::clone(&self.seen);
+        let cancel = Arc::clone(&self.cancel);
+        let quit = Arc::clone(&self.quit);
+        let last = AtomicU64::new(0);
+        let wake = &self.wake;
+        let mut progress = |done: u64, all: u64| -> bool {
+            if let Ok(mut s) = seen.lock() {
+                s.sending = Some(Sending {
+                    total: all.max(1),
+                    ..progress_of(done)
+                });
+            }
+            // News at most every 100 ms.
+            let now = started.elapsed().as_millis() as u64;
+            if now >= last.load(Ordering::Relaxed) + 100 {
+                last.store(now, Ordering::Relaxed);
+                wake();
+            }
+            !cancel.load(Ordering::Relaxed) && !quit.load(Ordering::Relaxed)
+        };
+        // The link is taken out while it sends, as `progress` holds on to
+        // the worker's wake-up.
+        let opened = match self.link.take() {
+            Some(link) => Ok(link),
+            None => open(&self.printer),
+        };
+        let result = match opened {
+            Ok(mut link) => {
+                let sent = link.send(path, file, &mut progress);
+                self.link = Some(link);
+                sent
+            }
+            Err(err) => Err(err),
+        };
+        if let Ok(mut s) = self.seen.lock() {
+            s.sending = None;
+        }
+        result?;
+        let sent = format!(
+            "Sent {file} to {} ({:.1} MB in {}).",
+            self.printer.name,
+            total as f64 / 1_048_576.0,
+            seconds_words(started.elapsed())
+        );
+        if !start {
+            return Ok(sent);
+        }
+        self.working(Some(format!("Starting {file}…")));
+        let link = self.link()?;
+        let as_named = link.sent_as(file);
+        link.start(&as_named)
+            .map(|()| format!("{sent} It is printing now."))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+
+/// MD5 of a file, as lowercase hex.
+pub(crate) fn md5_file(path: &Path) -> Result<String, String> {
+    use md5::{Digest, Md5};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)
+        .map_err(|err| format!("Cannot read {}: {err}", path.display()))?;
+    let mut hasher = Md5::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = file.read(&mut buf).map_err(|err| err.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex(&hasher.finalize()))
+}
+
+pub(crate) fn md5_hex(data: &[u8]) -> String {
+    use md5::{Digest, Md5};
+    hex(&Md5::digest(data))
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+/// Random bits for request ids and the like: not for secrets.
+pub(crate) fn random_u64() -> u64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let stack = &nanos as *const u64 as u64;
+    let mut z =
+        COUNTER.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed) ^ nanos ^ stack.rotate_left(32);
+    // SplitMix64.
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+pub(crate) fn random_hex(bytes: usize) -> String {
+    let mut out = String::with_capacity(bytes * 2);
+    while out.len() < bytes * 2 {
+        let _ = write!(out, "{:016x}", random_u64());
+    }
+    out.truncate(bytes * 2);
+    out
+}
+
+/// A random version 4 UUID.
+pub(crate) fn uuid4() -> String {
+    let h = random_hex(16);
+    let variant = ["8", "9", "a", "b"][(random_u64() % 4) as usize];
+    format!(
+        "{}-{}-4{}-{}{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[13..16],
+        variant,
+        &h[17..20],
+        &h[20..32]
+    )
+}
+
+pub(crate) fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Standard base64 with padding.
+pub(crate) fn base64(data: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for k in 0..4 {
+            if k <= chunk.len() {
+                out.push(ABC[(n >> (18 - 6 * k)) as usize & 63] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// `seconds` as "1 h 12 min", "4 min 10 s" or "12 s".
+pub fn duration_words(d: Duration) -> String {
+    let s = d.as_secs();
+    let (h, m, sec) = (s / 3600, (s / 60) % 60, s % 60);
+    if h > 0 {
+        format!("{h} h {m} min")
+    } else if m > 0 {
+        format!("{m} min {sec} s")
+    } else {
+        format!("{sec} s")
+    }
+}
+
+/// Why `target` could not be reached, in words a person can act on.
+pub(crate) fn unreachable(target: impl std::fmt::Display, err: &std::io::Error) -> String {
+    use std::io::ErrorKind as K;
+    let why = match err.kind() {
+        K::ConnectionRefused => {
+            "nothing answered there. Is it on, and is the address right?".into()
+        }
+        K::TimedOut | K::WouldBlock => "no answer. Is it on, and on this network?".into(),
+        K::HostUnreachable | K::NetworkUnreachable | K::AddrNotAvailable => {
+            "no way through to it. Is it on this network?".into()
+        }
+        K::ConnectionReset | K::ConnectionAborted => "it hung up.".into(),
+        _ => {
+            let text = err.to_string();
+            match text.find(" (os error") {
+                Some(at) => format!("{}.", &text[..at]),
+                None => text,
+            }
+        }
+    };
+    format!("Cannot reach {target}: {why}")
+}
+
+/// A short wait as "0.4 s" or "3.2 s", a longer one as `duration_words`.
+pub fn seconds_words(d: Duration) -> String {
+    if d < Duration::from_secs(10) {
+        format!("{:.1} s", d.as_secs_f32())
+    } else {
+        duration_words(d)
+    }
+}
+
+/// A file name the printer will take: no folders, no odd characters.
+pub fn file_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let clean: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if clean.trim_matches(['.', '_']).is_empty() {
+        "print".to_string()
+    } else {
+        clean
+    }
+}
+
+#[cfg(test)]
+mod tests;

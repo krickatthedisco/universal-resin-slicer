@@ -11,6 +11,11 @@
 //!
 //! `amber texture "hexagons with eagles in each one"` draws a texture from
 //! a description and saves it as a 16-bit heightmap.
+//!
+//! `amber remote …` finds printers on the network, watches them, and sends
+//! them files; `amber slice … --send PRINTER --print` slices and prints.
+
+pub mod network;
 
 use crate::catalog;
 use crate::formats::{self, format_from_extension};
@@ -50,6 +55,12 @@ amber slice <model.stl|obj|3mf|plate.amber>... [options]
   --orient                 turn each model the way the window's auto-orient does
   --copies N               print N of each model
   --keep-place             keep the models where they are instead of laying them out
+  --send PRINTER           then send the file to a printer on the network: a
+                           saved printer's name (see `amber remote`), or an
+                           address Amber can work out on its own; a saved
+                           printer's own machine is sliced for unless
+                           --printer says otherwise
+  --print                  and start printing it
 
 amber printers [words]                     list printer ids
 amber resins [words] [--printer ID]        list resins; with a printer, mark
@@ -98,7 +109,10 @@ amber texture <words>... [options]         draw a texture from a description,
   --size PX                picture side for --ai (default 512)";
 
 pub fn help() -> String {
-    format!("{HELP}\n\n{REPAIR_HELP}\n\n{TEXTURE_HELP}")
+    format!(
+        "{HELP}\n\n{REPAIR_HELP}\n\n{TEXTURE_HELP}\n\n{}",
+        network::HELP
+    )
 }
 
 #[derive(Default)]
@@ -122,6 +136,8 @@ struct Options {
     orient: bool,
     copies: u32,
     keep_place: bool,
+    send: Option<String>,
+    print: bool,
 }
 
 fn number<T: FromStr>(flag: &str, value: &str) -> Result<T> {
@@ -212,6 +228,8 @@ impl Options {
                     }
                 }
                 "--keep-place" => o.keep_place = true,
+                "--send" => o.send = Some(value()?.to_string()),
+                "--print" => o.print = true,
                 flag if flag.starts_with('-') && flag.len() > 1 => bail!("unknown option {flag}"),
                 path => o.inputs.push(PathBuf::from(path)),
             }
@@ -250,7 +268,22 @@ pub fn run(args: &[String]) -> Result<()> {
         settings = data.settings;
         doc.load_plate(data.objects, data.supports, data.drains);
     }
-    if let Some(id) = &opts.printer {
+    if opts.print && opts.send.is_none() {
+        bail!("--print goes with --send PRINTER");
+    }
+    // The printer to send to, found before the slicing so a wrong name
+    // fails at once; a saved one slices for its own machine.
+    let target = match &opts.send {
+        Some(word) => Some(network::reach(word, None, None, None)?),
+        None => None,
+    };
+    let chosen = opts.printer.clone().or_else(|| {
+        target
+            .as_ref()
+            .map(|p| p.machine.clone())
+            .filter(|m| !m.is_empty())
+    });
+    if let Some(id) = &chosen {
         printer_id = id.clone();
         flips = None;
     }
@@ -263,7 +296,7 @@ pub fn run(args: &[String]) -> Result<()> {
         machine.mirror_x = mirror_x;
         machine.mirror_y = mirror_y;
     }
-    if plates.is_empty() || opts.printer.is_some() {
+    if plates.is_empty() || chosen.is_some() {
         settings.follow_printer(profile);
     }
     if let Some(layer) = opts.layer {
@@ -438,6 +471,9 @@ pub fn run(args: &[String]) -> Result<()> {
         println!(
             "{islands} island regions start in mid-air. Pass --supports medium, or use Support islands in the window."
         );
+    }
+    if let Some(target) = &target {
+        network::send(target, &output, None, opts.print)?;
     }
     Ok(())
 }

@@ -36,6 +36,13 @@ lyon_tessellation = "1"
 harfrust = "0.15"
 # Reads SVG artwork for embossing: shapes, paths, transforms, styles, strokes.
 usvg = { version = "0.50", default-features = false, features = ["svgz"] }
+# Printers on the network: plain HTTP and WebSockets on the local network
+# (no TLS), MD5 for the file checks printers ask for, and DES for the token
+# Creality HALOT printers take.
+ureq = { version = "3.6", default-features = false }
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+md-5 = "0.11"
+des = "0.9"
 
 [dev-dependencies]
 # Packs a test SVGZ. Already in the build through usvg.

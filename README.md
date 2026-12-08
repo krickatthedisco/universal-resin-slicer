@@ -65,6 +65,7 @@ Amber is not affiliated with Anycubic or Elegoo. A resin row is copied from a ma
 - Volume, weight, and a time estimate. Export defaults to the file the selected printer reads. Photon Workshop v516, unencrypted CTB, Prusa SL1, and a PNG layer zip are all in the file-format menu. One layer can also be saved as PNG.
 - Large meshes stay on the CPU path that only clips triangles crossing the current layer, and each scanline only tests the edges that cross it. Layers are rasterized in parallel, several bands of height per core so a wide base does not stall the top. Islands and sealed pockets are finished in order afterwards, because those depend on the previous layer. The island scan keeps one visited mask for the whole height and restamps it, instead of allocating a new one every layer. The slice bar estimates the time left. The layer view splits the print time into light and lifting.
 - Settings persist between launches.
+- Printers on the network: find Elegoo and other Chitu WiFi boards (SDCP 1 and 3, and the early UDP boards), Anycubic WiFi, Creality HALOT, Prusa SL1/SL1S (PrusaLink) and NanoDLP printers; watch each print live from the top bar; send the slice and start it; pause, resume and stop; list, start and delete the files on the printer. `amber remote …` and `amber slice … --send PRINTER --print` do the same from the command line. See [docs/network.md](docs/network.md).
 
 The slicer keeps empty layers under a floating part. The printer stacks exposures from the bed, so dropping those layers would print the part on the plate.
 
