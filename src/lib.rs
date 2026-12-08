@@ -3,6 +3,7 @@
 
 pub const VERSION: &str = "0.2.8";
 
+pub mod ai;
 pub mod anet;
 pub mod anycubic_zip;
 pub mod app;
@@ -16,6 +17,7 @@ pub mod csg;
 pub mod ctb;
 pub mod cws;
 pub mod cxdlp;
+pub mod describe;
 pub mod emboss;
 pub mod formats;
 pub mod gcode_zip;
@@ -57,6 +59,7 @@ pub fn start() -> anyhow::Result<()> {
         Some("resins") => return cli::list_resins(&args[1..]),
         Some("check") => return cli::check(&args[1..]),
         Some("repair") => return cli::repair(&args[1..]),
+        Some("texture") => return cli::texture(&args[1..]),
         Some("--version" | "-V") => {
             println!("Amber {VERSION}");
             return Ok(());

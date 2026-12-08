@@ -1,5 +1,6 @@
 //! Prepare, design and preview window.
 
+mod describing;
 mod design;
 mod fixing;
 mod modeling;
@@ -472,6 +473,8 @@ pub struct AmberApp {
     texture_template: texture::Texture,
     /// Texture previews drawn so far, by pattern and dark theme.
     swatches: std::collections::HashMap<(texture::Pattern, bool), egui::TextureHandle>,
+    /// Describe a texture: the words, what came of them, the image model.
+    describe: describing::Describe,
     /// The shape the Shapes tool adds next, and what it does.
     shape: crate::solids::Shape,
     shape_use: ShapeUse,
@@ -693,6 +696,12 @@ impl AmberApp {
             texture_shelf: texture::Category::Grip,
             texture_template: texture::Texture::default(),
             swatches: std::collections::HashMap::new(),
+            describe: describing::Describe::with_setup(
+                cc.storage
+                    .and_then(|storage| storage.get_string("amber.ai"))
+                    .and_then(|raw| serde_json::from_str(&raw).ok())
+                    .unwrap_or_default(),
+            ),
             shape: crate::solids::Shape::default(),
             shape_use: ShapeUse::Model,
         }
@@ -1732,6 +1741,9 @@ impl eframe::App for AmberApp {
         };
         if let Ok(raw) = serde_json::to_string(&saved) {
             storage.set_string("amber.print", raw);
+        }
+        if let Ok(raw) = serde_json::to_string(&self.describe.setup) {
+            storage.set_string("amber.ai", raw);
         }
     }
 

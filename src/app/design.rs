@@ -182,6 +182,8 @@ impl AmberApp {
             .map_or(self.texture_template, |obj| obj.texture);
         let before = texture;
         let mut settled = true;
+        self.describe_ui(ui, &mut texture);
+        ui.separator();
         self.texture_gallery(ui, &mut texture);
         ui.separator();
         self.texture_settings(ui, &mut texture, &mut settled);

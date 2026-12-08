@@ -776,6 +776,64 @@ impl Heightmap {
         })
     }
 
+    /// Heights worked out by Amber, row by row from the top, any range:
+    /// they are stretched so the lowest is 0 and the highest 1. The name
+    /// is kept as given, cut to 40 characters.
+    pub fn from_heights(
+        name: &str,
+        width: u32,
+        height: u32,
+        heights: &[f32],
+    ) -> Result<Heightmap, String> {
+        if width < 2 || height < 2 || heights.len() != width as usize * height as usize {
+            return Err("A texture needs at least two by two heights.".into());
+        }
+        let (lo, hi) = heights
+            .iter()
+            .filter(|h| h.is_finite())
+            .fold((f32::MAX, f32::MIN), |(lo, hi), &h| (lo.min(h), hi.max(h)));
+        // Also catches no finite heights at all, where lo > hi.
+        if hi - lo <= 1e-4 || lo > hi {
+            return Err("That came out as one flat shade, so there is no texture in it.".into());
+        }
+        let data = heights
+            .iter()
+            .map(|&h| {
+                let t = if h.is_finite() {
+                    (h - lo) / (hi - lo)
+                } else {
+                    0.0
+                };
+                (t.clamp(0.0, 1.0) * 65535.0).round() as u16
+            })
+            .collect();
+        let mut name: String = name.chars().filter(|c| !c.is_control()).collect();
+        if name.chars().count() > 40 {
+            name = name
+                .chars()
+                .take(39)
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+                + "…";
+        }
+        if name.trim().is_empty() {
+            name = "Picture".into();
+        }
+        Ok(Heightmap {
+            name,
+            width,
+            height,
+            data,
+        })
+    }
+
+    /// The height of one pixel, 0 to 1, counting rows from the top.
+    pub fn at(&self, x: u32, y: u32) -> f32 {
+        let i = (y.min(self.height - 1) * self.width + x.min(self.width - 1)) as usize;
+        f32::from(self.data[i]) / 65535.0
+    }
+
     /// A 16-bit grey PNG with the name in it, as saved in the library and
     /// in plate files.
     pub fn to_png(&self) -> Vec<u8> {
@@ -2188,9 +2246,29 @@ fn split(piece: &Piece, mids: &HashMap<(u32, u32), u32>, out: &mut Vec<Piece>) {
 /// A shaded square picture of the texture, `px` pixels across and about two
 /// repeats wide, as RGBA. `dark` picks colours for a dark background.
 pub fn swatch(texture: &Texture, px: usize, dark: bool) -> Vec<u8> {
+    let px = px.max(4);
+    let (heights, step) = swatch_heights(texture, px);
+    let n = px + 2;
+    swatch_shade(&heights, n, px, step, dark)
+}
+
+/// The texture's heights as a picture `px` across, about two repeats wide:
+/// what `amber texture` saves for one of Amber's own textures.
+pub fn pattern_picture(texture: &Texture, px: usize) -> Result<Heightmap, String> {
+    let px = px.max(4);
+    let (heights, _) = swatch_heights(texture, px);
+    let n = px + 2;
+    let inner: Vec<f32> = (0..px)
+        .flat_map(|row| heights[(row + 1) * n + 1..(row + 1) * n + 1 + px].to_vec())
+        .collect();
+    Heightmap::from_heights(&texture.pattern.name(), px as u32, px as u32, &inner)
+}
+
+/// Heights for a swatch, with a pixel's border round it for the shading,
+/// and the size of a pixel in repeats.
+fn swatch_heights(texture: &Texture, px: usize) -> (Vec<f32>, f32) {
     let t = texture.sanitized();
     let sampler = Sampler::new(t);
-    let px = px.max(4);
     let span = match t.pattern {
         Pattern::Custom(_) => 1.0,
         Pattern::Fuzzy => 5.0,
@@ -2241,6 +2319,10 @@ pub fn swatch(texture: &Texture, px: usize, dark: bool) -> Vec<u8> {
                 *h = if t.sunken { 1.0 - raw } else { raw };
             }
         });
+    (heights, step)
+}
+
+fn swatch_shade(heights: &[f32], n: usize, px: usize, step: f32, dark: bool) -> Vec<u8> {
     // Relief about a fifth of a repeat tall, lit from the upper left.
     let relief = 0.2 / step;
     let light = Vec3::new(-0.5, 0.55, 0.67).normalize();

@@ -48,6 +48,10 @@ pub const BUNDLED: &[(&str, &[u8])] = &[
 
 pub const DEFAULT_FONT: &str = "Montserrat";
 
+/// The Phosphor icons as solid shapes (MIT licence), drawn like letters:
+/// birds, stars, anchors and the rest, for textures made from words.
+pub const SYMBOLS: &str = "Phosphor Fill";
+
 /// Where the text block sits on its anchor, left to right.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Align {
@@ -169,6 +173,9 @@ fn file_cache() -> &'static Mutex<HashMap<String, Arc<Vec<u8>>>> {
 fn load(key: &str) -> Result<(Data, u32), TextError> {
     if let Some((_, bytes)) = BUNDLED.iter().find(|(name, _)| *name == key) {
         return Ok((Data::Static(bytes), 0));
+    }
+    if key == SYMBOLS {
+        return Ok((Data::Static(egui_phosphor::Variant::Fill.font_bytes()), 0));
     }
     let (file, index) = split_key(key);
     if file.is_empty() {

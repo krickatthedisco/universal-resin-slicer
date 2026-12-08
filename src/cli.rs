@@ -8,6 +8,9 @@
 //!
 //! `amber check model.stl` reports what would stop a model printing right;
 //! `amber repair model.stl -o fixed.stl` mends it.
+//!
+//! `amber texture "hexagons with eagles in each one"` draws a texture from
+//! a description and saves it as a 16-bit heightmap.
 
 use crate::catalog;
 use crate::formats::{self, format_from_extension};
@@ -77,8 +80,25 @@ amber repair <model> [options]             fix what the check finds and save it
   --tiny PERCENT (remove loose parts smaller than this share of the
   biggest, default 1).";
 
+const TEXTURE_HELP: &str = "\
+amber texture <words>... [options]         draw a texture from a description,
+                                           such as \"diamond plate with TK on
+                                           every other diamond\", and save it
+                                           as a 16-bit heightmap PNG: light
+                                           stands up, dark sinks in
+  -o, --output FILE        where to write (default: the words, shortened)
+  --ai                     draw it with the image model on this computer
+                           (stable-diffusion.cpp) instead of Amber's own
+                           pattern maker; for anything Amber cannot draw
+  --program FILE           sd-cli to run (default: found in Amber's ai
+                           folder, beside Amber or on the search path)
+  --model FILE             the model (default: the quickest in the ai folder)
+  --steps N                steps to take (default: what the model needs)
+  --seed N                 the same seed draws the same picture again
+  --size PX                picture side for --ai (default 512)";
+
 pub fn help() -> String {
-    format!("{HELP}\n\n{REPAIR_HELP}")
+    format!("{HELP}\n\n{REPAIR_HELP}\n\n{TEXTURE_HELP}")
 }
 
 #[derive(Default)]
@@ -755,6 +775,161 @@ pub fn repair(args: &[String]) -> Result<()> {
     if !report.sound() {
         print_report("Still left:", &report);
     }
+    Ok(())
+}
+
+/// A file name from a description: its first few words, plainly.
+fn file_name_for(words: &str) -> String {
+    let mut out = String::new();
+    for word in words
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+    {
+        if out.len() + word.len() + 1 > 40 {
+            break;
+        }
+        if !out.is_empty() {
+            out.push('-');
+        }
+        out.push_str(&word.to_lowercase());
+    }
+    if out.is_empty() {
+        out.push_str("texture");
+    }
+    format!("{out}.png")
+}
+
+/// `amber texture "hexagons with eagles in each one" [-o file.png] [--ai]`
+pub fn texture(args: &[String]) -> Result<()> {
+    use crate::ai;
+    use crate::describe;
+    use crate::texture::{self, Texture};
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{TEXTURE_HELP}");
+        return Ok(());
+    }
+    let mut words = Vec::new();
+    let mut output = None;
+    let mut use_ai = false;
+    let mut setup = ai::Setup::default();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let mut value = || -> Result<&str> {
+            i += 1;
+            args.get(i)
+                .map(String::as_str)
+                .with_context(|| format!("{arg} needs a value"))
+        };
+        match arg {
+            "-o" | "--output" => output = Some(PathBuf::from(value()?)),
+            "--ai" => use_ai = true,
+            "--program" => setup.program = Some(PathBuf::from(value()?)),
+            "--model" => setup.model = Some(PathBuf::from(value()?)),
+            "--steps" => setup.steps = number(arg, value()?)?,
+            "--seed" => setup.seed = Some(number(arg, value()?)?),
+            "--size" => setup.side = number(arg, value()?)?,
+            flag if flag.starts_with("--") => bail!("unknown option {flag}"),
+            word => words.push(word.to_string()),
+        }
+        i += 1;
+    }
+    let words = words.join(" ");
+    if words.trim().is_empty() {
+        bail!("describe the texture.\n\n{TEXTURE_HELP}");
+    }
+    let output = output.unwrap_or_else(|| PathBuf::from(file_name_for(&words)));
+    if use_ai {
+        if let Some(path) = &setup.program
+            && !path.is_file()
+        {
+            bail!("there is no program at {}", path.display());
+        }
+        if let Some(path) = &setup.model
+            && !path.is_file()
+        {
+            bail!("there is no model at {}", path.display());
+        }
+        let folder = ai::folder();
+        let model = ai::find_model(&setup, folder.as_deref());
+        if let Some(model) = &model {
+            eprintln!(
+                "Drawing with {} ({})",
+                model.display(),
+                ai::tuning(model).kind
+            );
+        }
+        let progress: ai::Shared = std::sync::Arc::default();
+        let watch = std::sync::Arc::clone(&progress);
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finished = std::sync::Arc::clone(&done);
+        let reporter = std::thread::spawn(move || {
+            let mut last = String::new();
+            while !finished.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Ok(p) = watch.lock() {
+                    let line = if p.of > 0 {
+                        format!("{} {}/{}", p.phase, p.done, p.of)
+                    } else {
+                        p.phase.clone()
+                    };
+                    if line != last && !line.is_empty() {
+                        eprintln!("{line}");
+                        last = line;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        });
+        let name = describe::short_name(&words);
+        let drawn = ai::draw(
+            &setup,
+            folder.as_deref(),
+            &words,
+            &name,
+            &progress,
+            &crate::csg::CancelToken::new(),
+        );
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = reporter.join();
+        let map = drawn.map_err(anyhow::Error::msg)?;
+        std::fs::write(&output, map.to_png())
+            .with_context(|| format!("could not write {}", output.display()))?;
+        println!(
+            "Saved {} ({} × {}). It repeats without a seam; add it in the Texture tool under Mine.",
+            output.display(),
+            map.width,
+            map.height
+        );
+        return Ok(());
+    }
+    let made = describe::make(&words, &Texture::default()).map_err(anyhow::Error::msg)?;
+    if !made.read.is_empty() {
+        println!("Read: {}", made.read.join(", "));
+    }
+    if !made.unknown.is_empty() {
+        println!("Left out, not understood: {}", made.unknown.join(", "));
+    }
+    let map = match made.picture {
+        Some(map) => map,
+        None => {
+            println!(
+                "That is Amber's own {} texture; saving two repeats of it.",
+                made.texture.pattern.name().to_lowercase()
+            );
+            texture::pattern_picture(&made.texture, 512).map_err(anyhow::Error::msg)?
+        }
+    };
+    std::fs::write(&output, map.to_png())
+        .with_context(|| format!("could not write {}", output.display()))?;
+    println!(
+        "Saved {} ({} × {}): one repeat is {:.1} mm across, {:.2} mm deep{}.",
+        output.display(),
+        map.width,
+        map.height,
+        made.texture.size_mm,
+        made.texture.depth_mm,
+        if made.texture.sunken { ", cut in" } else { "" }
+    );
     Ok(())
 }
 
