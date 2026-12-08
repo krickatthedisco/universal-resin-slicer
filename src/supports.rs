@@ -19,7 +19,7 @@ mod geom;
 mod raft;
 pub mod route;
 
-pub use raft::support_raft;
+pub use raft::{RaftKind, raft, support_raft};
 pub use route::{Forest, Part, RouteParams, TipIn};
 
 use crate::mesh::Mesh;

@@ -83,6 +83,14 @@ amber slice <model.stl|obj|3mf|ply|plate.amber>... [options]
   --light-off S            wait before each exposure
   --anti-alias N           1, 2, 4 or 8
   --supports PRESET        none, light, medium, heavy or hairpin
+  --raft KIND              a raft under each model's supports: skate (a pad
+                           under each foot, nearby pads joined), solid (one
+                           plate) or grid (crossed bars round open squares);
+                           none takes a plate's rafts away
+  --raft-thickness MM      how thick the raft is (default 1)
+  --raft-oversize MM       how far each pad reaches past its foot (default 2)
+  --raft-angle DEG         how far the raft's edge leans out from upright, so
+                           a scraper gets under it (default 30; 0 is straight)
   --hollow MM              hollow each model with this wall
   --infill KIND            leave rods in the hollow: pillars, or lattice
                            (pillars tied by level rods); the hollow stays
@@ -221,6 +229,11 @@ struct Options {
     light_off: Option<f32>,
     anti_alias: Option<u8>,
     supports: Option<usize>,
+    raft: Option<supports::RaftKind>,
+    no_raft: bool,
+    raft_mm: Option<f32>,
+    raft_oversize: Option<f32>,
+    raft_angle: Option<f32>,
     hollow: Option<f32>,
     infill: Option<crate::scene::InfillPattern>,
     infill_spacing: Option<f32>,
@@ -251,6 +264,52 @@ fn number<T: FromStr>(flag: &str, value: &str) -> Result<T> {
         .then(|| value.parse().ok())
         .flatten()
         .with_context(|| format!("{flag} expects a number, got {value}"))
+}
+
+/// The raft flags, on every model: a kind or a size turns rafts on, `none`
+/// takes them away.
+fn apply_raft(opts: &Options, doc: &mut Document) -> Result<()> {
+    let sized = opts.raft_mm.is_some() || opts.raft_oversize.is_some() || opts.raft_angle.is_some();
+    if opts.no_raft && sized {
+        bail!(
+            "--raft none leaves no raft to size; leave out --raft-thickness, --raft-oversize and --raft-angle"
+        );
+    }
+    if !opts.no_raft && opts.raft.is_none() && !sized {
+        return Ok(());
+    }
+    for (value, flag, lo, hi) in [
+        (opts.raft_mm, "--raft-thickness", 0.2, 5.0),
+        (opts.raft_oversize, "--raft-oversize", 0.0, 20.0),
+        (opts.raft_angle, "--raft-angle", 0.0, 70.0),
+    ] {
+        if let Some(v) = value
+            && !(lo..=hi).contains(&v)
+        {
+            bail!("{flag} expects {lo} to {hi}, got {v}");
+        }
+    }
+    for obj in &mut doc.objects {
+        let s = &mut obj.support;
+        s.raft = !opts.no_raft;
+        if let Some(kind) = opts.raft {
+            s.raft_kind = kind;
+        }
+        if let Some(mm) = opts.raft_mm {
+            s.raft_mm = mm;
+        }
+        if let Some(mm) = opts.raft_oversize {
+            s.raft_margin = mm;
+        }
+        if let Some(deg) = opts.raft_angle {
+            s.raft_angle = deg;
+        }
+    }
+    doc.touch();
+    if !opts.no_raft && doc.supports.is_empty() {
+        eprintln!("A raft goes under supports, and this plate has none: add --supports for one.");
+    }
+    Ok(())
 }
 
 /// `none` is no supports; the rest index the presets.
@@ -346,6 +405,22 @@ impl Options {
                     o.anti_alias = Some(aa);
                 }
                 "--supports" => o.supports = support_preset(value()?)?,
+                "--raft" => {
+                    let word = value()?;
+                    if ["none", "off", "no"].contains(&word.trim().to_ascii_lowercase().as_str()) {
+                        o.no_raft = true;
+                        o.raft = None;
+                    } else {
+                        let kind = supports::RaftKind::from_name(word).with_context(|| {
+                            format!("--raft expects skate, solid, grid or none, got {word}")
+                        })?;
+                        o.raft = Some(kind);
+                        o.no_raft = false;
+                    }
+                }
+                "--raft-thickness" => o.raft_mm = Some(number(arg, value()?)?),
+                "--raft-oversize" => o.raft_oversize = Some(number(arg, value()?)?),
+                "--raft-angle" => o.raft_angle = Some(number(arg, value()?)?),
                 "--hollow" => o.hollow = Some(number(arg, value()?)?),
                 "--infill" => {
                     let word = value()?;
@@ -558,6 +633,7 @@ pub fn run(args: &[String]) -> Result<()> {
             doc.add_auto_supports();
         }
     }
+    apply_raft(&opts, &mut doc)?;
     if doc.objects.is_empty() {
         bail!("nothing to slice");
     }
@@ -968,6 +1044,10 @@ pub fn convert(args: &[String]) -> Result<()> {
         (opts.infill.is_some(), "--infill"),
         (opts.anti_alias.is_some(), "--anti-alias"),
         (opts.supports.is_some(), "--supports"),
+        (opts.raft.is_some() || opts.no_raft, "--raft"),
+        (opts.raft_mm.is_some(), "--raft-thickness"),
+        (opts.raft_oversize.is_some(), "--raft-oversize"),
+        (opts.raft_angle.is_some(), "--raft-angle"),
         (opts.hollow.is_some(), "--hollow"),
         (opts.orient, "--orient"),
         (opts.copies > 1, "--copies"),
@@ -1738,6 +1818,48 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn raft_flags_set_every_model() {
+        let mut doc = Document::new();
+        for name in ["a", "b"] {
+            doc.add_mesh(name.into(), crate::shapes::cube(10.0));
+        }
+        let o = Options::parse(&args(&[
+            "--raft",
+            "Grid",
+            "--raft-thickness",
+            "1.5",
+            "--raft-angle",
+            "0",
+        ]))
+        .unwrap();
+        assert_eq!(o.raft, Some(supports::RaftKind::Grid));
+        apply_raft(&o, &mut doc).unwrap();
+        for obj in &doc.objects {
+            let s = obj.support;
+            assert!(s.raft);
+            assert_eq!(s.raft_kind, supports::RaftKind::Grid);
+            assert_eq!((s.raft_mm, s.raft_angle), (1.5, 0.0));
+        }
+        // A size alone turns rafts on and keeps their kind.
+        let o = Options::parse(&args(&["--raft-oversize", "3"])).unwrap();
+        apply_raft(&o, &mut doc).unwrap();
+        assert!(doc.objects.iter().all(|obj| obj.support.raft
+            && obj.support.raft_kind == supports::RaftKind::Grid
+            && obj.support.raft_margin == 3.0));
+        let off = Options::parse(&args(&["--raft", "none"])).unwrap();
+        apply_raft(&off, &mut doc).unwrap();
+        assert!(doc.objects.iter().all(|obj| !obj.support.raft));
+        // Nothing said, nothing changed.
+        apply_raft(&Options::parse(&[]).unwrap(), &mut doc).unwrap();
+        assert!(doc.objects.iter().all(|obj| !obj.support.raft));
+        assert!(Options::parse(&args(&["--raft", "wedge"])).is_err());
+        let both = Options::parse(&args(&["--raft", "none", "--raft-angle", "10"])).unwrap();
+        assert!(apply_raft(&both, &mut doc).is_err());
+        let steep = Options::parse(&args(&["--raft-angle", "80"])).unwrap();
+        assert!(apply_raft(&steep, &mut doc).is_err());
     }
 
     #[test]

@@ -29,6 +29,18 @@
   `--layer-detail` and `--cure-depth`. `amber info` gives the thickness
   range and each layer's thickness.
 
+### Rafts
+
+- Three kinds of raft: a skate (pads under the feet, nearby ones joined), a
+  solid plate under each group of feet, and a grid: the plate's outline
+  with crossed bars round 4 mm open squares and a pad under each foot. The
+  grid's squares have straight walls and go right through, so it takes
+  less resin and less force to peel, and resin drains; the outer edge keeps
+  its lip. On a #3DBenchy the grid's first layer is a fifth smaller than
+  the solid plate's.
+- The command line can add rafts: `--raft skate|solid|grid|none`,
+  `--raft-thickness`, `--raft-oversize` and `--raft-angle`.
+
 ### Print files
 
 - UniFormation JXS files (GKone) open: layers, heights, times, lifts and

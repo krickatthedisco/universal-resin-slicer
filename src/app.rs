@@ -285,6 +285,8 @@ struct Persist {
     /// stays off until the user asks for one.
     #[serde(default, rename = "raft_on")]
     raft: bool,
+    #[serde(default)]
+    raft_kind: crate::supports::RaftKind,
     #[serde(default = "default_raft_mm")]
     raft_mm: f32,
     #[serde(default = "default_raft_margin")]
@@ -557,6 +559,7 @@ impl AmberApp {
         let mut settings = PrintSettings::default();
         let mut preset = 1usize;
         let mut raft = false;
+        let mut raft_kind = crate::supports::RaftKind::Skate;
         let mut raft_mm = 1.0;
         let mut raft_margin = 2.0;
         let mut raft_angle = 30.0;
@@ -588,6 +591,7 @@ impl AmberApp {
             machine.mirror_y = saved.mirror_y;
             preset = saved.preset;
             raft = saved.raft;
+            raft_kind = saved.raft_kind;
             raft_mm = saved.raft_mm;
             raft_margin = saved.raft_margin;
             raft_angle = saved.raft_angle;
@@ -634,6 +638,7 @@ impl AmberApp {
             doc.style = style.sanitized();
         }
         doc.raft = raft;
+        doc.raft_kind = raft_kind;
         doc.raft_mm = raft_mm;
         doc.raft_margin = raft_margin;
         doc.raft_angle = raft_angle;
@@ -2122,6 +2127,7 @@ impl eframe::App for AmberApp {
             mirror_y: machine.mirror_y,
             preset: self.doc.preset,
             raft: self.doc.raft,
+            raft_kind: self.doc.raft_kind,
             raft_mm: self.doc.raft_mm,
             raft_margin: self.doc.raft_margin,
             raft_angle: self.doc.raft_angle,
@@ -5963,35 +5969,52 @@ impl AmberApp {
         mut profile: crate::scene::ModelSupport,
     ) {
         let mut changed = false;
-        changed |= ui.checkbox(&mut profile.raft, "Skate raft").changed();
-        changed |= drag_f32(
-            ui,
-            "Raft thickness",
-            &mut profile.raft_mm,
-            0.05,
-            0.2,
-            5.0,
-            "mm",
+        changed |= ui.checkbox(&mut profile.raft, "Raft").changed();
+        ui.add_enabled_ui(profile.raft, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Kind");
+                for kind in crate::supports::RaftKind::ALL {
+                    changed |= ui
+                        .selectable_value(&mut profile.raft_kind, kind, kind.label())
+                        .on_hover_text(kind.hint())
+                        .changed();
+                }
+            });
+            changed |= drag_f32(
+                ui,
+                "Raft thickness",
+                &mut profile.raft_mm,
+                0.05,
+                0.2,
+                5.0,
+                "mm",
+            );
+            changed |= drag_f32(
+                ui,
+                "Raft oversize",
+                &mut profile.raft_margin,
+                0.05,
+                0.0,
+                20.0,
+                "mm",
+            );
+            changed |= drag_f32(
+                ui,
+                "Raft wall angle",
+                &mut profile.raft_angle,
+                0.5,
+                0.0,
+                70.0,
+                "°",
+            );
+        });
+        ui.label(
+            egui::RichText::new(format!(
+                "{} It goes under the supports that reach the bed, and its edge leans out at the wall angle so a scraper gets under it.",
+                profile.raft_kind.hint()
+            ))
+            .weak(),
         );
-        changed |= drag_f32(
-            ui,
-            "Raft oversize",
-            &mut profile.raft_margin,
-            0.05,
-            0.0,
-            20.0,
-            "mm",
-        );
-        changed |= drag_f32(
-            ui,
-            "Raft wall angle",
-            &mut profile.raft_angle,
-            0.5,
-            0.0,
-            70.0,
-            "°",
-        );
-        ui.label(egui::RichText::new("Only under this model's trunks that reach the bed. Each foot gets a pad and nearby pads join into one skate. The top overhangs so a scraper gets under the lip.").weak());
         changed |= ui
             .checkbox(&mut profile.braces_on, "Diagonal braces")
             .changed();
@@ -7857,9 +7880,9 @@ impl AmberApp {
         if click(
             ui,
             if raft {
-                "Turn skate raft off"
+                "Turn raft off"
             } else {
-                "Turn skate raft on"
+                "Turn raft on"
             },
         ) {
             if let Some(obj) = self.doc.object_mut(id) {

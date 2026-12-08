@@ -43,7 +43,7 @@ those programs; their editions and features change often.
 | Island detection and one-click tips on islands | Have |
 | Braces between trunks | Have |
 | Contact shape and size, neck, trunk, foot settings | Have |
-| Raft | Partly: a skate raft with a lip; no solid or grid raft |
+| Raft | Have (skate, solid or grid, with a lip) |
 | Supports only from the plate | Have |
 
 ## Hollowing and drains
@@ -104,6 +104,6 @@ those programs; their editions and features change often.
 
 ## What is next
 
-The gaps above, roughly in order of how often they come up: a solid or grid
-raft, opening the remaining file kinds, a lithophane tool, an exposure test
-generator, and per-pixel layer editing.
+The gaps above, roughly in order of how often they come up: opening the
+remaining file kinds, a lithophane tool, an exposure test generator, and
+per-pixel layer editing.

@@ -8,7 +8,7 @@ use crate::mesh::{BooleanOp, Mesh, face_normal, load_mesh};
 use crate::paint::{self, Paint};
 pub use crate::slice::InfillPattern;
 use crate::slice::{Drain, Hollow, Solid};
-use crate::supports::{self, Support, SupportStyle, TipSize};
+use crate::supports::{self, RaftKind, Support, SupportStyle, TipSize};
 use crate::texture::{self, Texture};
 use anyhow::Result;
 use glam::{EulerRot, Mat3, Mat4, Quat, Vec3};
@@ -155,6 +155,9 @@ pub struct ModelSupport {
     pub platform_only: bool,
     pub lift_mm: f32,
     pub raft: bool,
+    /// Older projects had only skates.
+    #[serde(default)]
+    pub raft_kind: RaftKind,
     pub raft_mm: f32,
     pub raft_margin: f32,
     pub raft_angle: f32,
@@ -382,6 +385,7 @@ pub struct Document {
     pub drains: Vec<DrainHole>,
     pub selection: Selection,
     pub raft: bool,
+    pub raft_kind: RaftKind,
     pub raft_mm: f32,
     pub raft_margin: f32,
     pub braces_on: bool,
@@ -435,6 +439,7 @@ impl Document {
             drains: Vec::new(),
             selection: Selection::None,
             raft: false,
+            raft_kind: RaftKind::Skate,
             raft_mm: 1.0,
             raft_margin: 2.0,
             braces_on: true,
@@ -508,6 +513,7 @@ impl Document {
             platform_only: self.platform_only,
             lift_mm: self.support_lift_mm,
             raft: self.raft,
+            raft_kind: self.raft_kind,
             raft_mm: self.raft_mm,
             raft_margin: self.raft_margin,
             raft_angle: self.raft_angle,
@@ -527,6 +533,7 @@ impl Document {
         self.platform_only = support.platform_only;
         self.support_lift_mm = support.lift_mm;
         self.raft = support.raft;
+        self.raft_kind = support.raft_kind;
         self.raft_mm = support.raft_mm;
         self.raft_margin = support.raft_margin;
         self.raft_angle = support.raft_angle;
@@ -2464,6 +2471,7 @@ impl Document {
         h.u64(profile.style.fingerprint());
         h.u64(profile.platform_only as u64);
         h.u64(profile.raft as u64);
+        h.u64(profile.raft_kind as u64);
         h.f32(profile.raft_mm);
         h.f32(profile.raft_margin);
         h.f32(profile.raft_angle);
@@ -2573,7 +2581,8 @@ impl Document {
             } else {
                 style.trunk_mm * 2.1
             };
-            supports::support_raft(
+            supports::raft(
+                profile.raft_kind,
                 &forest.bed_points,
                 foot,
                 profile.raft_mm,

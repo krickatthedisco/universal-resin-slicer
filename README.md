@@ -86,8 +86,10 @@ Help → How to print (F1) repeats the steps.
   presets, contact shape and every diameter are adjustable.
 - **Paint** support enforcers (blue) and blockers (red) on the model;
   automatic supports follow the paint.
-- Diagonal braces, a skate raft with a lip a scraper can get under, a lift
-  off the plate, and supports only to the platform.
+- Diagonal braces, a raft with a lip a scraper can get under (a **skate**
+  of joined pads, a **solid** plate, or a **grid** of crossed bars round open
+  squares that uses less resin and lets it drain), a lift off the plate, and
+  supports only to the platform.
 - Islands from the last slice are marked on the plate; click one to plant a
   tip.
 
@@ -195,6 +197,7 @@ every option.
 amber slice model.stl --printer elegoo-saturn-3-ultra --resin "elegoo abs-like grey" --supports medium
 amber slice part.stl --hollow 2 --infill lattice --two-stage -o part.ctb
 amber slice bust.stl --variable-layers --min-layer 0.02 --max-layer 0.1 --layer-detail 0.7
+amber slice mini.stl --supports medium --raft grid --raft-thickness 1.2
 amber slice plate.amber -o plate.3mf            # the plate and its supports as a mesh
 amber slice model.stl --send "Workshop Saturn" --print
 amber info print.ctb --layers                   # what is in a print file

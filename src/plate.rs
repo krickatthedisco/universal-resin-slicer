@@ -311,6 +311,8 @@ mod tests {
         doc.object_mut(id).unwrap().position = Vec3::new(30.0, 4.0, 5.0);
         doc.object_mut(id).unwrap().hollow = true;
         doc.object_mut(id).unwrap().wall_mm = 1.6;
+        doc.object_mut(id).unwrap().support.raft = true;
+        doc.object_mut(id).unwrap().support.raft_kind = crate::supports::RaftKind::Grid;
         doc.tip_size = crate::supports::TipSize::Strong;
         assert!(matches!(
             doc.add_support_at(Vec3::new(32.0, 6.0, 5.0), id),
@@ -340,6 +342,11 @@ mod tests {
         assert_eq!(back.objects[0].name, "cup");
         assert!(back.objects[0].hollow);
         assert!((back.objects[0].wall_mm - 1.6).abs() < 1e-4);
+        assert!(back.objects[0].support.raft);
+        assert_eq!(
+            back.objects[0].support.raft_kind,
+            crate::supports::RaftKind::Grid
+        );
         assert!((back.objects[0].position.x - 30.0).abs() < 1e-4);
         assert_eq!(
             back.objects[0].mesh.triangle_count(),
@@ -360,6 +367,19 @@ mod tests {
         assert_ne!(fresh, id);
         assert_ne!(fresh, support.id);
         assert_ne!(fresh, drain.id);
+    }
+
+    #[test]
+    fn plates_saved_before_raft_kinds_open_with_skates() {
+        let doc = {
+            let mut doc = Document::new();
+            doc.add_mesh("cup".into(), box_mesh([0.0, 0.0, 0.0], [10.0, 12.0, 8.0]));
+            doc
+        };
+        let mut json = serde_json::to_value(doc.objects[0].support).unwrap();
+        json.as_object_mut().unwrap().remove("raft_kind").unwrap();
+        let old: crate::scene::ModelSupport = serde_json::from_value(json).unwrap();
+        assert_eq!(old.raft_kind, crate::supports::RaftKind::Skate);
     }
 
     #[test]

@@ -1,17 +1,20 @@
-//! Skate rafts: pads under the pillars that reach the bed, joined where
-//! they sit close together, with a flared lip a scraper can get under.
+//! Rafts under the pillars that reach the bed, with a flared lip a scraper
+//! can get under. A skate is a pad under each pillar, joined where they sit
+//! close together; a solid raft is one plate under each group of pillars;
+//! a grid raft is that plate's rim with crossed bars inside, open squares
+//! between them, and a pad under each pillar tied to the nearest bars.
 //!
-//! Each pad is a square under a pillar and each join is a square swept from
-//! one pillar to the next, so the footprint is a union of convex shapes.
-//! The raft is meshed from the signed distance to that footprint, sampled
-//! on a fine grid: the bed contact ends where the distance is zero and the
-//! lip ends where the distance reaches the flare. Both edges are cut as
-//! smooth contours, so there are no stair steps, and the top and underside
-//! share their outer edge, so any layout gives one closed shell. With no
-//! flare the sides are straight walls instead.
+//! Every pad, join, plate and bar is a convex shape, so the footprint is a
+//! union of convex shapes. The raft is meshed from the signed distance to
+//! that footprint, sampled on a fine grid: the bed contact ends where the
+//! distance is zero and the lip ends where the distance reaches the flare.
+//! Both edges are cut as smooth contours, so there are no stair steps, and
+//! the top and underside share their outer edge, so any layout gives one
+//! closed shell. With no flare the sides are straight walls instead.
 
 use crate::mesh::Mesh;
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// Grid step in millimetres. Very wide rafts use a coarser one.
@@ -26,6 +29,13 @@ const MIN_FLARE_MM: f32 = 0.02;
 /// so no grid corner sits exactly on a contour.
 const SNAP_MM: f32 = 1e-3;
 
+/// Pillars whose pads come closer than this share a solid or grid raft.
+const GROUP_GAP_MM: f32 = 30.0;
+/// The open squares of a grid raft, between its bars.
+const GRID_HOLE_MM: f32 = 4.0;
+/// Narrower gaps between a grid raft's bars and pads are filled.
+const MIN_HOLE_MM: f32 = 1.0;
+
 /// Every corner on the bed.
 const FLAT: u8 = 0;
 /// Every corner past the lip.
@@ -33,12 +43,78 @@ const OUT: u8 = 1;
 /// The raft's edge crosses this cell.
 const EDGE: u8 = 2;
 
+/// What a raft is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RaftKind {
+    /// A pad under each pillar, nearby pads joined.
+    #[default]
+    Skate,
+    /// One plate under each group of pillars.
+    Solid,
+    /// The plate's rim and crossed bars, with open squares between.
+    Grid,
+}
+
+impl RaftKind {
+    pub const ALL: [RaftKind; 3] = [RaftKind::Skate, RaftKind::Solid, RaftKind::Grid];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RaftKind::Skate => "Skate",
+            RaftKind::Solid => "Solid",
+            RaftKind::Grid => "Grid",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            RaftKind::Skate => {
+                "A pad under each foot of this model's supports, and nearby pads joined. The least resin, and the easiest to scrape off."
+            }
+            RaftKind::Solid => {
+                "One plate under all of this model's supports. It holds on best and takes the most resin."
+            }
+            RaftKind::Grid => {
+                "A plate of crossed bars round open squares, with a pad under each foot. It holds on nearly as well as a solid plate, takes less resin, and lets resin drain through."
+            }
+        }
+    }
+
+    /// The kind called `name`, in any case.
+    pub fn from_name(name: &str) -> Option<RaftKind> {
+        RaftKind::ALL
+            .into_iter()
+            .find(|k| k.label().eq_ignore_ascii_case(name.trim()))
+    }
+}
+
 /// Skate under the supports that reach the bed. Each pillar gets a square pad.
 /// Pads that sit near each other are joined, so the outline follows the
 /// supports instead of the whole part. `oversize` grows each square.
 /// `angle_deg` is the wall measured from vertical. The top is wider than the
 /// bed contact, so the lip overhangs and a scraper can get under it.
 pub fn support_raft(
+    bed_points: &[(f32, f32)],
+    foot_diam_mm: f32,
+    thickness: f32,
+    oversize: f32,
+    angle_deg: f32,
+) -> Option<Mesh> {
+    raft(
+        RaftKind::Skate,
+        bed_points,
+        foot_diam_mm,
+        thickness,
+        oversize,
+        angle_deg,
+    )
+}
+
+/// A raft of `kind` under the pillars that reach the bed at `bed_points`,
+/// `thickness` thick. Each pillar's pad is a square `oversize` wider than
+/// its foot on every side. `angle_deg` is the wall measured from vertical.
+pub fn raft(
+    kind: RaftKind,
     bed_points: &[(f32, f32)],
     foot_diam_mm: f32,
     thickness: f32,
@@ -53,13 +129,39 @@ pub fn support_raft(
     if flare < MIN_FLARE_MM {
         flare = 0.0;
     }
-    let half = (finite(foot_diam_mm, 0.8).max(0.8) * 0.5 + oversize).clamp(1.0, 40.0);
+    let foot = finite(foot_diam_mm, 0.8).max(0.8) * 0.5;
+    let half = (foot + oversize).clamp(1.0, 40.0);
     let pillars: Vec<(f32, f32)> = bed_points
         .iter()
         .copied()
         .filter(|(x, y)| x.is_finite() && y.is_finite())
         .collect();
-    let grid = Grid::around(&pillars, half + flare)?;
+    let groups = if kind == RaftKind::Skate {
+        Vec::new()
+    } else {
+        groups(&pillars, 2.0 * half + GROUP_GAP_MM)
+    };
+    let plates: Vec<Shape> = groups
+        .iter()
+        .map(|group| Shape::hull(pad_corners(group, half)))
+        .collect();
+    let (shapes, clip) = match kind {
+        RaftKind::Skate => (skate(&pillars, half), Vec::new()),
+        RaftKind::Solid => (plates, Vec::new()),
+        RaftKind::Grid => (grid(&plates, &groups, half, foot), plates),
+    };
+    let corners: Vec<(f32, f32)> = shapes
+        .iter()
+        .flat_map(|s| s.outline.iter().map(|p| (p[0], p[1])))
+        .collect();
+    let grid = Grid::around(&corners, flare)?;
+    let field = grid.field(&shapes, &clip, flare, kind == RaftKind::Grid);
+    let mesh = Builder::new(&grid, field, thickness, flare).build();
+    (mesh.triangle_count() > 0).then_some(mesh)
+}
+
+/// A pad under each pillar and a band to each pillar near it.
+fn skate(pillars: &[(f32, f32)], half: f32) -> Vec<Shape> {
     let mut shapes: Vec<Shape> = pillars.iter().map(|&p| Shape::swept(p, p, half)).collect();
     let link = half * 3.2;
     for (i, &a) in pillars.iter().enumerate() {
@@ -70,9 +172,142 @@ pub fn support_raft(
             }
         }
     }
-    let field = grid.field(&shapes, flare);
-    let mesh = Builder::new(&grid, field, thickness, flare).build();
-    (mesh.triangle_count() > 0).then_some(mesh)
+    shapes
+}
+
+/// The corners of every pillar's pad.
+fn pad_corners(pillars: &[(f32, f32)], half: f32) -> Vec<[f32; 2]> {
+    pillars
+        .iter()
+        .flat_map(|&(x, y)| {
+            [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+                .map(|(sx, sy)| [x + sx * half, y + sy * half])
+        })
+        .collect()
+}
+
+/// Pillars in groups: two closer than `link` share a group, and so do
+/// their neighbours in turn. Groups and the pillars in them keep the order
+/// the pillars came in.
+fn groups(pillars: &[(f32, f32)], link: f32) -> Vec<Vec<(f32, f32)>> {
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let n = pillars.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    let mut by_x: Vec<usize> = (0..n).collect();
+    by_x.sort_by(|&a, &b| pillars[a].0.total_cmp(&pillars[b].0).then(a.cmp(&b)));
+    for (k, &i) in by_x.iter().enumerate() {
+        for &j in &by_x[k + 1..] {
+            let (a, b) = (pillars[i], pillars[j]);
+            if b.0 - a.0 > link {
+                break;
+            }
+            if (b.0 - a.0).hypot(b.1 - a.1) <= link {
+                let (ri, rj) = (root(&mut parent, i), root(&mut parent, j));
+                parent[ri.max(rj)] = ri.min(rj);
+            }
+        }
+    }
+    let mut slot: HashMap<usize, usize> = HashMap::new();
+    let mut out: Vec<Vec<(f32, f32)>> = Vec::new();
+    for (i, &p) in pillars.iter().enumerate() {
+        let r = root(&mut parent, i);
+        let k = *slot.entry(r).or_insert_with(|| {
+            out.push(Vec::new());
+            out.len() - 1
+        });
+        out[k].push(p);
+    }
+    out
+}
+
+/// Each group's plate as a rim just inside its outline and bars across it
+/// every `pitch` both ways, from its middle out, and a pad under each
+/// pillar, as wide as its foot `foot` (a half-width) and a little more,
+/// tied to the nearest bar when it does not already touch one. The squares
+/// between the bars stay open, with straight walls. `plates` are the solid
+/// raft's outlines, one for each of the `groups` of pillars; the field is
+/// clipped to them, so nothing reaches past.
+fn grid(plates: &[Shape], groups: &[Vec<(f32, f32)>], half: f32, foot: f32) -> Vec<Shape> {
+    let bar = (foot * 1.5).clamp(1.0, 2.5);
+    let band = bar * 0.5;
+    let pad = (foot + 0.5).clamp(1.0, half);
+    let pitch = bar + GRID_HOLE_MM;
+    let mut shapes = Vec::new();
+    for (plate, group) in plates.iter().zip(groups) {
+        // The rim: a strip `bar` wide inside each side. The outline is
+        // counter-clockwise, so the inside is on the left. Its corners are
+        // square corners of pads, 90° or wider, so the strips meet inside.
+        let n = plate.outline.len();
+        for k in 0..n {
+            let (a, b) = (plate.outline[k], plate.outline[(k + 1) % n]);
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let len = dx.hypot(dy);
+            if len < 1e-6 {
+                continue;
+            }
+            let inward = [-dy / len * bar, dx / len * bar];
+            shapes.push(Shape::hull(vec![
+                a,
+                b,
+                [b[0] + inward[0], b[1] + inward[1]],
+                [a[0] + inward[0], a[1] + inward[1]],
+            ]));
+        }
+        let middle = [
+            (plate.lo[0] + plate.hi[0]) * 0.5,
+            (plate.lo[1] + plate.hi[1]) * 0.5,
+        ];
+        // Bars across each axis, by their place along it.
+        let mut bars: [Vec<(f32, f32, f32)>; 2] = [Vec::new(), Vec::new()];
+        for axis in 0..2 {
+            let count = ((plate.hi[axis] - plate.lo[axis]) * 0.5 / pitch).floor() as i32;
+            for k in -count..=count {
+                let at = middle[axis] + k as f32 * pitch;
+                if let Some((from, to)) = plate.chord(axis, at) {
+                    bars[axis].push((at, from, to));
+                    let (a, b) = if axis == 0 {
+                        ((at, from), (at, to))
+                    } else {
+                        ((from, at), (to, at))
+                    };
+                    shapes.push(Shape::swept(a, b, band));
+                }
+            }
+        }
+        for &p in group {
+            shapes.push(Shape::swept(p, p, pad));
+            // The nearest point on a bar either way: inside the plate, as
+            // the pillar is, so the tie between them is too.
+            let mut nearest: Option<(f32, (f32, f32))> = None;
+            for (axis, bars) in bars.iter().enumerate() {
+                let (along, across) = if axis == 0 { (p.0, p.1) } else { (p.1, p.0) };
+                for &(at, from, to) in bars {
+                    let across = across.clamp(from, to);
+                    let end = if axis == 0 {
+                        (at, across)
+                    } else {
+                        (across, at)
+                    };
+                    let gap = (end.0 - p.0).hypot(end.1 - p.1);
+                    if nearest.is_none_or(|(g, _)| gap < g) && (at - along).abs() < pitch {
+                        nearest = Some((gap, end));
+                    }
+                }
+            }
+            if let Some((gap, end)) = nearest
+                && gap > pad + band
+            {
+                shapes.push(Shape::swept(p, end, band));
+            }
+        }
+    }
+    shapes
 }
 
 /// A pad, or the band joining two pads: a square swept along a segment,
@@ -87,13 +322,12 @@ impl Shape {
     /// The square of half-width `half` swept from `a` to `b`. A pad is a
     /// sweep that goes nowhere.
     fn swept(a: (f32, f32), b: (f32, f32), half: f32) -> Shape {
-        let mut corners = Vec::with_capacity(8);
-        for (x, y) in [a, b] {
-            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
-                corners.push([x + sx * half, y + sy * half]);
-            }
-        }
-        let outline = convex_hull(corners);
+        Shape::hull(pad_corners(&[a, b], half))
+    }
+
+    /// The convex hull of `points`.
+    fn hull(points: Vec<[f32; 2]>) -> Shape {
+        let outline = convex_hull(points);
         let mut lo = [f32::MAX; 2];
         let mut hi = [f32::MIN; 2];
         for p in &outline {
@@ -103,6 +337,33 @@ impl Shape {
             }
         }
         Shape { outline, lo, hi }
+    }
+
+    /// Where the line through `at` across `axis` (x = at for axis 0, y = at
+    /// for axis 1) enters and leaves the outline, along the other axis.
+    fn chord(&self, axis: usize, at: f32) -> Option<(f32, f32)> {
+        let other = 1 - axis;
+        let n = self.outline.len();
+        let (mut from, mut to) = (f32::MAX, f32::MIN);
+        let mut take = |v: f32| {
+            from = from.min(v);
+            to = to.max(v);
+        };
+        for i in 0..n {
+            let (a, b) = (self.outline[i], self.outline[(i + 1) % n]);
+            if at < a[axis].min(b[axis]) || at > a[axis].max(b[axis]) {
+                continue;
+            }
+            let run = b[axis] - a[axis];
+            if run.abs() <= 1e-9 {
+                // A side along the line: both its ends are on it.
+                take(a[other]);
+                take(b[other]);
+            } else {
+                take(a[other] + (b[other] - a[other]) * ((at - a[axis]) / run));
+            }
+        }
+        (to > from).then_some((from, to))
     }
 
     /// Signed distance from `p` to the outline, negative inside.
@@ -214,12 +475,11 @@ impl Grid {
         )
     }
 
-    /// Signed distance from every grid corner to the footprint, negative
-    /// inside. Only distances up to the flare matter: farther corners stay
-    /// at infinity, and pockets the footprint closes in count as inside.
-    fn field(&self, shapes: &[Shape], flare: f32) -> Vec<f32> {
+    /// The signed distance from every grid corner to the union of
+    /// `shapes`, negative inside, where it is within `reach` of their edges
+    /// or inside; infinity farther out.
+    fn nearest(&self, shapes: &[Shape], reach: f32) -> Vec<f32> {
         let (vw, vh) = (self.w + 1, self.h + 1);
-        let reach = flare + 2.0 * self.cell;
         let mut rows: Vec<Vec<u32>> = vec![Vec::new(); vh];
         let index = |v: f32, origin: f32, count: usize| -> usize {
             (((v - origin) / self.cell).max(0.0) as usize).min(count - 1)
@@ -248,7 +508,31 @@ impl Grid {
                 }
             }
         });
-        fill_pockets(&mut u, vw, vh, -reach);
+        u
+    }
+
+    /// Signed distance from every grid corner to the footprint, negative
+    /// inside. Only distances up to the flare matter: farther corners stay
+    /// at infinity, and pockets the footprint closes in count as inside,
+    /// unless `holes` keeps the wide ones open as holes with straight walls.
+    /// The footprint stays inside `clip`, where that holds any outline.
+    fn field(&self, shapes: &[Shape], clip: &[Shape], flare: f32, holes: bool) -> Vec<f32> {
+        let (vw, vh) = (self.w + 1, self.h + 1);
+        let reach = flare + 2.0 * self.cell;
+        let mut u = self.nearest(shapes, reach);
+        if !clip.is_empty() {
+            for (u, outline) in u.iter_mut().zip(self.nearest(clip, reach)) {
+                *u = u.max(outline);
+            }
+        }
+        // Holes keep straight walls: the distance climbs past the flare
+        // within a hundredth of a cell of their edge.
+        let steep = if holes {
+            (100.0 * flare / self.cell).max(1.0)
+        } else {
+            1.0
+        };
+        fill_pockets(&mut u, vw, vh, -reach, holes.then_some(steep));
         for u in &mut u {
             for level in [0.0, flare] {
                 if (*u - level).abs() < SNAP_MM {
@@ -262,8 +546,23 @@ impl Grid {
 
 /// Every corner outside the footprint that the grid's border cannot reach
 /// sits in a pocket the pads close in. Those count as inside, at `deep`.
-fn fill_pockets(u: &mut [f32], w: usize, h: usize, deep: f32) {
-    let mut open = vec![false; u.len()];
+/// With `holes`, a pocket at least [`MIN_HOLE_MM`] across is a hole and is
+/// kept: its distances, and those of the corners round its edge, are
+/// multiplied by the steepness `holes` gives, so its edge stays where it was
+/// and the lip shrinks to a straight wall.
+fn fill_pockets(u: &mut [f32], w: usize, h: usize, deep: f32, holes: Option<f32>) {
+    let neighbours = |i: usize| {
+        let (x, y) = (i % w, i / w);
+        [
+            (x > 0).then(|| i - 1),
+            (x + 1 < w).then(|| i + 1),
+            (y > 0).then(|| i - w),
+            (y + 1 < h).then(|| i + w),
+        ]
+        .into_iter()
+        .flatten()
+    };
+    let mut seen = vec![false; u.len()];
     let mut stack: Vec<usize> = Vec::new();
     for x in 0..w {
         stack.push(x);
@@ -274,27 +573,56 @@ fn fill_pockets(u: &mut [f32], w: usize, h: usize, deep: f32) {
         stack.push(y * w + w - 1);
     }
     while let Some(i) = stack.pop() {
-        if open[i] || u[i] <= 0.0 {
+        if seen[i] || u[i] <= 0.0 {
             continue;
         }
-        open[i] = true;
-        let (x, y) = (i % w, i / w);
-        if x > 0 {
-            stack.push(i - 1);
+        seen[i] = true;
+        stack.extend(neighbours(i));
+    }
+    let mut kept = vec![false; if holes.is_some() { u.len() } else { 0 }];
+    let mut pocket: Vec<usize> = Vec::new();
+    for start in 0..u.len() {
+        if seen[start] || u[start] <= 0.0 {
+            continue;
         }
-        if x + 1 < w {
-            stack.push(i + 1);
+        pocket.clear();
+        let mut wide = false;
+        stack.push(start);
+        while let Some(i) = stack.pop() {
+            if seen[i] || u[i] <= 0.0 {
+                continue;
+            }
+            seen[i] = true;
+            wide |= u[i] > MIN_HOLE_MM * 0.5;
+            pocket.push(i);
+            stack.extend(neighbours(i));
         }
-        if y > 0 {
-            stack.push(i - w);
-        }
-        if y + 1 < h {
-            stack.push(i + w);
+        if holes.is_some() && wide {
+            for &i in &pocket {
+                kept[i] = true;
+            }
+        } else {
+            for &i in &pocket {
+                u[i] = deep;
+            }
         }
     }
-    for (u, open) in u.iter_mut().zip(open) {
-        if *u > 0.0 && !open {
-            *u = deep;
+    let Some(steep) = holes else {
+        return;
+    };
+    // Every corner a cell shares with a hole's corner, the diagonal too.
+    let mut scale = kept.clone();
+    for i in (0..u.len()).filter(|&i| kept[i]) {
+        let (x, y) = (i % w, i / w);
+        for ny in y.saturating_sub(1)..(y + 2).min(h) {
+            for nx in x.saturating_sub(1)..(x + 2).min(w) {
+                scale[ny * w + nx] = true;
+            }
+        }
+    }
+    for (u, scale) in u.iter_mut().zip(scale) {
+        if scale {
+            *u *= steep;
         }
     }
 }
@@ -753,6 +1081,143 @@ mod tests {
         assert!(volume > 850.0, "{volume} mm³");
     }
 
+    /// Holes right through the pieces of a closed mesh: its genus, from
+    /// V − E + F = 2 × pieces − 2 × genus.
+    fn holes_through(m: &Mesh) -> i64 {
+        let mut used: Vec<u32> = m.indices.clone();
+        used.sort_unstable();
+        used.dedup();
+        let (v, f) = (used.len() as i64, m.triangle_count() as i64);
+        let e = 3 * f / 2;
+        (2 * pieces(m) as i64 - (v - e + f)) / 2
+    }
+
+    /// The area of the faces that lie on the bed.
+    fn bed_area(m: &Mesh) -> f32 {
+        m.indices
+            .chunks_exact(3)
+            .map(|t| [t[0], t[1], t[2]].map(|i| m.vertices[i as usize]))
+            .filter(|v| v.iter().all(|p| p[2] == 0.0))
+            .map(|[a, b, c]| {
+                ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs() * 0.5
+            })
+            .sum()
+    }
+
+    #[test]
+    fn every_kind_gives_closed_shells_for_any_layout() {
+        let mut seed = 11;
+        for round in 0..16 {
+            let n = 1 + round % 6 * 4;
+            let spread = 5.0 + (round % 4) as f32 * 15.0;
+            let points: Vec<(f32, f32)> = (0..n)
+                .map(|_| (random(&mut seed) * spread, random(&mut seed) * spread))
+                .collect();
+            for kind in RaftKind::ALL {
+                for (thickness, angle) in [(1.0, 30.0), (0.2, 0.0), (2.0, 10.0), (5.0, 70.0)] {
+                    let m = raft(kind, &points, 2.0, thickness, 1.0, angle).expect("raft");
+                    let what = format!("{kind:?}, round {round}, {thickness} mm at {angle}°");
+                    check(&m, &what);
+                    if kind != RaftKind::Grid {
+                        assert_eq!(holes_through(&m), 0, "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_solid_raft_is_one_plate_under_each_group() {
+        // Feet on a ring: a skate is a ring of pads, filled; a solid raft is
+        // the plate round all of them, a little bigger again.
+        let mut ring: Vec<(f32, f32)> = (0..8)
+            .map(|i| {
+                let a = i as f32 / 8.0 * std::f32::consts::TAU;
+                (20.0 * a.cos(), 20.0 * a.sin())
+            })
+            .collect();
+        let solid = raft(RaftKind::Solid, &ring, 2.0, 1.0, 2.0, 30.0).expect("raft");
+        check(&solid, "solid");
+        assert_eq!(pieces(&solid), 1);
+        assert_eq!(holes_through(&solid), 0);
+        // The octagon through the pads' outer corners holds about 1,650 mm².
+        let volume = solid.signed_volume_mm3();
+        assert!(volume > 1500.0, "{volume} mm³");
+        // Feet far off get a plate of their own instead of a bridge.
+        ring.push((150.0, 0.0));
+        let two = raft(RaftKind::Solid, &ring, 2.0, 1.0, 2.0, 30.0).expect("raft");
+        check(&two, "two groups");
+        assert_eq!(pieces(&two), 2);
+        assert!(two.signed_volume_mm3() < volume + 60.0);
+    }
+
+    #[test]
+    fn a_grid_raft_holds_together_with_open_squares() {
+        let feet = [
+            (0.0, 0.0),
+            (40.0, 0.0),
+            (40.0, 40.0),
+            (0.0, 40.0),
+            (20.0, 20.0),
+            (9.0, 31.0),
+        ];
+        for (thickness, angle) in [(1.0, 30.0), (1.0, 0.0), (2.0, 45.0)] {
+            let solid = raft(RaftKind::Solid, &feet, 2.0, thickness, 1.0, angle).expect("solid");
+            let grid = raft(RaftKind::Grid, &feet, 2.0, thickness, 1.0, angle).expect("grid");
+            let what = format!("{thickness} mm at {angle}°");
+            check(&grid, &what);
+            assert_eq!(pieces(&grid), 1, "{what}: one piece");
+            let holes = holes_through(&grid);
+            // Wider lips need wider squares, so there are fewer of them.
+            assert!(holes >= 10, "{what}: {holes} holes");
+            // The lip overhangs the squares at the top, but on the bed, where
+            // the raft is peeled off the film, they are open.
+            let (s, g) = (solid.signed_volume_mm3(), grid.signed_volume_mm3());
+            assert!(g < s * 0.8, "{what}: grid {g} mm³, solid {s}");
+            let (s, g) = (bed_area(&solid), bed_area(&grid));
+            assert!(g < s * 0.65, "{what}: grid {g} mm² on the bed, solid {s}");
+            // The solid plate's outline, and nothing past it.
+            let (slo, shi) = solid.bounds().unwrap();
+            let (glo, ghi) = grid.bounds().unwrap();
+            for k in 0..2 {
+                let near = |a: f32, b: f32| (a - b).abs() <= 2.0 * CELL_MM;
+                assert!(
+                    near(slo[k], glo[k]) && near(shi[k], ghi[k]),
+                    "{what}: {glo:?} {ghi:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rafts_of_every_kind_come_out_the_same_each_time() {
+        let points = [
+            (0.0, 0.0),
+            (6.0, 1.0),
+            (20.0, 20.0),
+            (3.0, 9.0),
+            (31.0, -4.0),
+        ];
+        for kind in RaftKind::ALL {
+            let a = raft(kind, &points, 2.5, 1.0, 2.0, 30.0).expect("raft");
+            let b = raft(kind, &points, 2.5, 1.0, 2.0, 30.0).expect("raft");
+            assert_eq!(a.vertices, b.vertices, "{kind:?}");
+            assert_eq!(a.indices, b.indices, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn raft_kinds_go_by_name() {
+        for kind in RaftKind::ALL {
+            assert_eq!(RaftKind::from_name(kind.label()), Some(kind));
+            assert_eq!(
+                RaftKind::from_name(&kind.label().to_uppercase()),
+                Some(kind)
+            );
+        }
+        assert_eq!(RaftKind::from_name("wedge"), None);
+    }
+
     #[test]
     fn a_huge_spread_coarsens_the_grid_instead_of_giving_up() {
         let m = support_raft(&[(0.0, 0.0), (900.0, 700.0)], 2.0, 1.0, 1.0, 30.0).expect("raft");
@@ -777,6 +1242,16 @@ mod tests {
         let start = std::time::Instant::now();
         let m = support_raft(&points, 2.0, 1.0, 2.0, 30.0).expect("raft");
         let took = start.elapsed();
+        for kind in [RaftKind::Solid, RaftKind::Grid] {
+            let start = std::time::Instant::now();
+            let r = raft(kind, &points, 2.0, 1.0, 2.0, 30.0).expect("raft");
+            check(&r, &format!("crowded {kind:?}"));
+            eprintln!(
+                "crowded {kind:?}: {} triangles in {:?}",
+                r.triangle_count(),
+                start.elapsed()
+            );
+        }
         check(&m, "crowded");
         assert!(
             m.triangle_count() < 400_000,
