@@ -567,3 +567,26 @@ fn refit_keeps_the_print_its_size_and_place() {
     let fitted = refit(&slice, from, small);
     assert!(fitted.warnings.iter().any(|w| w.contains("cut off")));
 }
+
+#[test]
+fn files_amber_only_writes_say_so() {
+    for (bytes, ext) in [
+        (&b"PK\x03\x04 not really a zip"[..], "cws"),
+        (b"not a phz", "phz"),
+        (b"PK\x03\x04", "nanodlp"),
+        (b"bits", "lgs4k"),
+    ] {
+        let Err(err) = super::open_bytes(bytes, ext) else {
+            panic!(".{ext} opened");
+        };
+        let err = format!("{err:#}");
+        assert!(err.contains("cannot open them yet"), ".{ext}: {err}");
+    }
+    let Err(err) = super::open_bytes(b"bits", "ctb") else {
+        panic!("four bytes opened as a CTB");
+    };
+    assert!(!format!("{err:#}").contains("cannot open them yet"));
+    for format in super::READS {
+        assert!(PrintFormat::ALL.contains(&format));
+    }
+}

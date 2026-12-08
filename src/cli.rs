@@ -216,6 +216,18 @@ struct Options {
     print: bool,
 }
 
+/// A name given without a suffix gets the container's, so the printer's
+/// file list shows it and the next program knows what it holds.
+fn with_suffix(path: PathBuf, ext: &str) -> PathBuf {
+    if path.extension().is_some() || ext.is_empty() {
+        return path;
+    }
+    let mut name = path.into_os_string();
+    name.push(".");
+    name.push(ext);
+    PathBuf::from(name)
+}
+
 fn number<T: FromStr>(flag: &str, value: &str) -> Result<T> {
     // Rust reads "nan" and "inf" as numbers; no setting wants either.
     let word = value.trim().to_ascii_lowercase();
@@ -567,6 +579,7 @@ pub fn run(args: &[String]) -> Result<()> {
         Some(format) => format,
         None => formats::format_for_path(&output, machine.default_format()),
     };
+    let output = with_suffix(output, machine.format_extension(format));
     let solids = doc.solids();
     let drains = doc.drain_inputs();
     let sliced = slice(Request {
@@ -979,6 +992,7 @@ pub fn convert(args: &[String]) -> Result<()> {
         Some(format) => format,
         None => formats::format_for_path(&output, format),
     };
+    let output = with_suffix(output, machine.format_extension(format));
     formats::save_print(&output, &file.slice, machine, &settings, format)
         .with_context(|| format!("could not write {}", output.display()))?;
     if let Some(note) = note {
@@ -1439,6 +1453,7 @@ pub fn repair(args: &[String]) -> Result<()> {
         };
         input.with_file_name(format!("{stem}-fixed.{ext}"))
     });
+    let output = with_suffix(output, "stl");
     let before = mesh.triangle_count();
     let (out, said) = if opts.solid {
         let out = rebuild_solid(&mesh, opts.settings.detail, None).map_err(anyhow::Error::msg)?;
@@ -1535,7 +1550,10 @@ pub fn texture(args: &[String]) -> Result<()> {
     if words.trim().is_empty() {
         bail!("describe the texture.\n\n{TEXTURE_HELP}");
     }
-    let output = output.unwrap_or_else(|| PathBuf::from(file_name_for(&words)));
+    let output = with_suffix(
+        output.unwrap_or_else(|| PathBuf::from(file_name_for(&words))),
+        "png",
+    );
     if use_ai {
         if let Some(path) = &setup.program
             && !path.is_file()
@@ -1691,6 +1709,22 @@ mod tests {
         assert!((out.volume_mm3() - 1000.0).abs() < 1e-2);
         check(&args(&[&fixed.to_string_lossy()])).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn names_without_a_suffix_get_the_containers() {
+        assert_eq!(
+            with_suffix(PathBuf::from("out/cube"), "ctb"),
+            PathBuf::from("out/cube.ctb")
+        );
+        assert_eq!(
+            with_suffix(PathBuf::from("cube.goo"), "ctb"),
+            PathBuf::from("cube.goo")
+        );
+        assert_eq!(
+            with_suffix(PathBuf::from("v1.2/cube"), "pm3m"),
+            PathBuf::from("v1.2/cube.pm3m")
+        );
     }
 
     #[test]

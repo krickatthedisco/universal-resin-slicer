@@ -80,6 +80,32 @@ pub fn open(path: &Path) -> Result<PrintFile> {
 /// Read a print file from memory. The container is told by its first bytes;
 /// the suffix only settles what the bytes leave open.
 pub fn open_bytes(data: &[u8], ext: &str) -> Result<PrintFile> {
+    read_bytes(data, ext).map_err(|err| match crate::formats::format_from_extension(ext) {
+        Some(format) if !READS.contains(&format) => anyhow::anyhow!(
+            "Amber saves .{ext} files but cannot open them yet. It opens CTB (encrypted \
+                 too), CBDDLP and Photon, GOO, Photon Workshop, Anycubic zip, CXDLP, SL1 and \
+                 Chitubox or Klipper zip files."
+        ),
+        _ => err,
+    })
+}
+
+/// The containers [`open`] reads.
+pub const READS: [PrintFormat; 11] = [
+    PrintFormat::Ctb,
+    PrintFormat::CtbEncrypted,
+    PrintFormat::Cbddlp,
+    PrintFormat::Goo,
+    PrintFormat::Photon,
+    PrintFormat::AnycubicZip,
+    PrintFormat::Cxdlp,
+    PrintFormat::CxdlpV4,
+    PrintFormat::Sl1,
+    PrintFormat::ChituZip,
+    PrintFormat::KlipperZip,
+];
+
+fn read_bytes(data: &[u8], ext: &str) -> Result<PrintFile> {
     let parts = if data.starts_with(b"PK\x03\x04") {
         zips::read(data, ext)?
     } else if chitu::recognizes(data) {
