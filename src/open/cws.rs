@@ -5,7 +5,8 @@
 //! `;<Delay> ms`. NovaMaker lifts before each cure and Creation Workshop
 //! after it, so whatever happens between two cures belongs to the second.
 
-use super::zips::{Archive, Packing, ScriptLayer, ini, png_layers_as, png_size, script_move};
+use super::script::{Dialect, Shown, cures};
+use super::zips::{Archive, Packing, ini, png_layers_as, png_size, script_move};
 use super::{Parts, Step, anti_alias, base_settings, times_from_steps};
 use crate::printer::{Move, PrintFormat};
 use anyhow::{Context, Result, bail, ensure};
@@ -52,7 +53,7 @@ pub(super) fn read(zip: &mut Archive) -> Result<Parts> {
         .context("the .cws holds no script")?;
     let script = text(zip, &script_name);
     let v = values(&conf, &profile, &header(&script));
-    let cures = cures(&script);
+    let cures = cures(script.lines(), Dialect::CWS);
     ensure!(!cures.is_empty(), "the script cures no layers");
 
     // The pictures in the order the slice numbers count them.
@@ -78,7 +79,11 @@ pub(super) fn read(zip: &mut Archive) -> Result<Parts> {
         .collect();
     let mut blobs = Vec::with_capacity(cures.len());
     for (k, cure) in cures.iter().enumerate() {
-        let at = match cure.slice {
+        let number = match &cure.shown {
+            Some(Shown::Number(n)) => Some(*n),
+            _ => None,
+        };
+        let at = match number {
             Some(n) => by_number.get(&n).copied().unwrap_or(n),
             None => k,
         };
@@ -86,7 +91,7 @@ pub(super) fn read(zip: &mut Archive) -> Result<Parts> {
             bail!(
                 "layer {} shows picture {}, which the .cws does not hold",
                 k + 1,
-                cure.slice.unwrap_or(k)
+                number.unwrap_or(k)
             );
         };
         blobs.push(zip.bytes(name)?);
@@ -331,150 +336,6 @@ fn xml_values(xml: &str, tag: &str) -> Vec<String> {
     out
 }
 
-/// One cure of a script and the trip and waits since the cure before.
-struct Cure {
-    layer: ScriptLayer,
-    /// The `;<Slice>` number shown for it.
-    slice: Option<usize>,
-    /// The plate moved before the layer was shown: the trip follows the
-    /// cure before, as Creation Workshop runs it.
-    lift_after_cure: bool,
-}
-
-fn cures(script: &str) -> Vec<Cure> {
-    let mut run = Run::default();
-    for line in script.lines() {
-        run.line(line);
-    }
-    if run.light {
-        run.close();
-    }
-    run.cures
-}
-
-/// Where a script has got to.
-#[derive(Default)]
-struct Run {
-    cures: Vec<Cure>,
-    /// The trip and waits toward the next cure.
-    next: ScriptLayer,
-    /// Waits in the dark at a height, sorted into after the lift or before
-    /// the cure once the cure's height is known.
-    rests: Vec<(f32, f32)>,
-    shown: Option<usize>,
-    moved_unshown: bool,
-    light: bool,
-    relative: bool,
-    /// Kept in double precision: thousands of relative moves add up to it.
-    z: f64,
-    /// mm/min.
-    feed: f32,
-}
-
-impl Run {
-    fn line(&mut self, raw: &str) {
-        let line = raw.trim();
-        if let Some(rest) = line.strip_prefix(";<Slice>") {
-            // "Blank" takes the picture down.
-            if let Ok(n) = rest.trim().parse::<usize>() {
-                self.shown = Some(n);
-            }
-            return;
-        }
-        if let Some(rest) = line.strip_prefix(";<Delay>") {
-            let value = rest.trim();
-            // A delay with a leading zero is the time the move before it
-            // takes, not a rest.
-            if value.len() > 1 && value.starts_with('0') {
-                return;
-            }
-            if let Ok(ms) = value.parse::<f32>() {
-                self.wait(ms);
-            }
-            return;
-        }
-        let code = line.split(';').next().unwrap_or("").trim();
-        let Some(command) = code.split_whitespace().next() else {
-            return;
-        };
-        let arg = |letter: char| {
-            code.split_whitespace()
-                .skip(1)
-                .find_map(|w| {
-                    w.strip_prefix(letter)
-                        .or_else(|| w.strip_prefix(letter.to_ascii_lowercase()))
-                })
-                .and_then(|v| v.parse::<f64>().ok())
-                .filter(|v| v.is_finite())
-        };
-        match command.to_ascii_uppercase().as_str() {
-            "G90" => self.relative = false,
-            "G91" => self.relative = true,
-            "G28" => self.z = 0.0,
-            "G0" | "G1" => {
-                if let Some(f) = arg('F') {
-                    self.feed = f as f32;
-                }
-                if let Some(v) = arg('Z') {
-                    let to = if self.relative { self.z + v } else { v };
-                    self.next.moves.push((to as f32, self.feed));
-                    self.z = to;
-                    if self.shown.is_none() {
-                        self.moved_unshown = true;
-                    }
-                }
-            }
-            "M106" => {
-                if arg('S').is_some_and(|s| s > 0.0) {
-                    self.light_on();
-                } else if self.light {
-                    self.close();
-                }
-            }
-            "M107" if self.light => self.close(),
-            "G4" => self.wait(arg('P').unwrap_or_else(|| arg('S').unwrap_or(0.0) * 1000.0) as f32),
-            _ => {}
-        }
-    }
-
-    fn wait(&mut self, ms: f32) {
-        if !ms.is_finite() || ms <= 0.0 {
-            return;
-        }
-        if self.light {
-            self.next.exposure_ms += ms;
-        } else {
-            self.rests.push((self.z as f32, ms));
-        }
-    }
-
-    fn light_on(&mut self) {
-        if self.light {
-            return;
-        }
-        self.light = true;
-        // Heights are whole microns in the files.
-        let z = ((self.z * 1000.0).round() / 1000.0) as f32;
-        self.next.z = z;
-        for (at, ms) in self.rests.drain(..) {
-            if at > z + 1e-3 {
-                self.next.after_lift_ms += ms;
-            } else {
-                self.next.before_cure_ms += ms;
-            }
-        }
-    }
-
-    fn close(&mut self) {
-        self.light = false;
-        self.cures.push(Cure {
-            layer: std::mem::take(&mut self.next),
-            slice: self.shown.take(),
-            lift_after_cure: std::mem::take(&mut self.moved_unshown),
-        });
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -493,14 +354,14 @@ mod tests {
                  G1 Z5.0 F60.0\nG4 P0\n;<Delay> 500\nG1 Z-4.95 F120.0\nG4 P0\n"
             ));
         }
-        let cures = cures(&script);
+        let cures = cures(script.lines(), Dialect::CWS);
         assert_eq!(cures.len(), 3);
         assert_eq!(cures[0].layer.z, 0.0);
         assert!(cures[0].layer.moves.is_empty());
         assert!((cures[1].layer.z - 0.05).abs() < 1e-6);
         assert!((cures[2].layer.z - 0.10).abs() < 1e-6);
         for (i, cure) in cures.iter().enumerate() {
-            assert_eq!(cure.slice, Some(i));
+            assert_eq!(cure.shown, Some(Shown::Number(i)));
             assert_eq!(
                 cure.layer.exposure_ms,
                 if i == 0 { 30000.0 } else { 8000.0 }

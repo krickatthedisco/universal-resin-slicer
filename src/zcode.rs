@@ -193,6 +193,63 @@ fn sign_script(script: &str) -> io::Result<String> {
     Ok(out)
 }
 
+/// The exponent the printer checks signed lines with.
+const PUBLIC_EXPONENT: [u8; 3] = [0x01, 0x00, 0x01];
+
+/// A signed script as the printer reads it, one command a line. Lines that
+/// are not signed with the format's key are taken as they are.
+pub(crate) fn unsign_script(text: &str) -> Vec<String> {
+    let key = Modulus::new(&MODULUS);
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    lines
+        .par_iter()
+        .map(|line| unsign(&key, line).unwrap_or_else(|| line.to_string()))
+        .collect()
+}
+
+/// One signed line: decoded from base64, raised to the public exponent and
+/// its padding taken off.
+fn unsign(key: &Modulus, line: &str) -> Option<String> {
+    let bytes: [u8; 64] = unbase64(line)?.try_into().ok()?;
+    let plain = key.pow(&bytes, &PUBLIC_EXPONENT);
+    let text = plain.strip_prefix(&[0, 1])?;
+    let start = text.iter().position(|&b| b != 0xFF)?;
+    let rest = text[start..].strip_prefix(&[0])?;
+    String::from_utf8(rest.to_vec()).ok()
+}
+
+fn unbase64(s: &str) -> Option<Vec<u8>> {
+    let value = |c: u8| match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    };
+    if s.is_empty() || !s.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    for chunk in s.as_bytes().chunks(4) {
+        let pad = chunk.iter().rev().take_while(|&&c| c == b'=').count();
+        if pad > 2 {
+            return None;
+        }
+        let mut v = 0u32;
+        for &c in &chunk[..4 - pad] {
+            v = v << 6 | u32::from(value(c)?);
+        }
+        v <<= 6 * pad as u32;
+        out.extend_from_slice(&v.to_be_bytes()[1..4 - pad]);
+    }
+    Some(out)
+}
+
 /// `00 01`, `FF` padding, `00`, then the line.
 fn block(line: &str) -> [u8; 64] {
     let bytes = line.as_bytes();
@@ -399,43 +456,13 @@ mod tests {
     use crate::ctb::tests::sample_slice;
     use std::io::Read;
 
-    const PUBLIC_EXPONENT: [u8; 3] = [0x01, 0x00, 0x01];
-
     fn ibee() -> Machine {
         Machine::from_profile(crate::catalog::find("uniz-ibee").unwrap())
     }
 
-    fn unbase64(s: &str) -> Vec<u8> {
-        let value = |c: u8| match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => panic!("not base64: {c}"),
-        };
-        let mut out = Vec::new();
-        for chunk in s.as_bytes().chunks(4) {
-            let pad = chunk.iter().filter(|&&c| c == b'=').count();
-            let mut v = 0u32;
-            for &c in chunk {
-                v = v << 6 | if c == b'=' { 0 } else { u32::from(value(c)) };
-            }
-            out.extend_from_slice(&v.to_be_bytes()[1..4 - pad]);
-        }
-        out
-    }
-
-    /// A signed line read back the way the printer does: raised to the
-    /// public exponent, the padding skipped.
+    /// A signed line read back the way the printer does.
     fn verify(line: &str) -> String {
-        let bytes: [u8; 64] = unbase64(line).try_into().expect("64 bytes");
-        let plain = Modulus::new(&MODULUS).pow(&bytes, &PUBLIC_EXPONENT);
-        assert_eq!(&plain[..2], &[0, 1]);
-        let text = &plain[2..];
-        let start = text.iter().position(|&b| b != 0xFF).unwrap();
-        assert_eq!(text[start], 0);
-        String::from_utf8(text[start + 1..].to_vec()).unwrap()
+        unsign(&Modulus::new(&MODULUS), line).expect("a signed line")
     }
 
     #[test]
@@ -446,7 +473,8 @@ mod tests {
         assert_eq!(base64(b"foo"), "Zm9v");
         assert_eq!(base64(b"foobar"), "Zm9vYmFy");
         assert_eq!(base64(&[0xFB, 0xFF, 0xBF]), "+/+/");
-        assert_eq!(unbase64("Zm9vYmE="), b"fooba");
+        assert_eq!(unbase64("Zm9vYmE=").unwrap(), b"fooba");
+        assert_eq!(unbase64("Zm9v!"), None);
     }
 
     #[test]

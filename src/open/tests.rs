@@ -942,3 +942,82 @@ fn osf_reads_back() {
     // Without its suffix the bytes are not taken for one.
     assert!(open_bytes(&bytes, "ctb").is_err());
 }
+
+#[test]
+fn anet_files_read_back() {
+    let mut s = settings(false);
+    // Whole seconds and millimetres, one lift speed for every layer.
+    s.exposure_s = 3.0;
+    s.lift_mm = 6.0;
+    s.lift_speed = 2.0;
+    let (slice, _) = slice_for(&s);
+    // The format keeps no gray: a pixel prints from half lit.
+    let mut want = slice.clone();
+    for (i, layer) in want.layers.iter_mut().enumerate() {
+        let img: Vec<u8> = pixels(&slice, i)
+            .iter()
+            .map(|&g| if g >= 128 { 255 } else { 0 })
+            .collect();
+        let mut runs = Runs::new(img.len());
+        runs.push_image(&img);
+        let px = runs.finish();
+        layer.rle = px.rle;
+        layer.nonzero = px.nonzero;
+        layer.coverage = px.coverage;
+    }
+    for (ext, name) in [("n4", "Anet N4"), ("n7", "Anet N7")] {
+        let mut m = machine_like(&ext.to_ascii_uppercase());
+        m.pixel_um_y = m.pixel_um;
+        let bytes = crate::anet::encode_anet(&slice, m, &s, "Benchy").unwrap();
+        let read = open_bytes(&bytes, ext).unwrap_or_else(|e| panic!(".{ext}: {e:#}"));
+        assert_eq!(read.format, PrintFormat::Anet);
+        assert_eq!(read.printer, name);
+        assert_eq!(read.version, 3);
+        same_print(&read, &want, &s);
+        let trip = read.settings.layer_move(1);
+        assert!(close(trip.lift_mm, 6.0) && close(trip.lift_speed, 2.0));
+        assert!(close(read.size_mm[0], 64.0 * m.pixel_mm()));
+        let picture = &read.slice.thumbnail;
+        assert_eq!((picture.width, picture.height), (260, 140));
+        assert_eq!(machine_for(&read).format_extension(PrintFormat::Anet), ext);
+    }
+}
+
+#[test]
+fn zcodex_reads_back_with_its_moves() {
+    for two in [false, true] {
+        let s = settings(two);
+        let (slice, _) = slice_for(&s);
+        let m = machine_like("ZCODEX");
+        let bytes = crate::zcodex::encode_zcodex(&slice, m, &s).unwrap();
+        let read = open_bytes(&bytes, "zcodex").unwrap();
+        assert_eq!(read.format, PrintFormat::Zcodex);
+        assert_eq!(read.printer, "Zortrax Inkspire");
+        same_print(&read, &slice, &s);
+        same_moves(&read.settings, &s);
+        assert!(close(read.settings.light_off_s, s.light_off_s));
+        for (got, want) in read.slice.layers.iter().zip(&slice.layers) {
+            assert!(close(got.motion.lift_mm, want.motion.lift_mm));
+        }
+        assert_eq!(machine_for(&read).default_format(), PrintFormat::Zcodex);
+    }
+}
+
+#[test]
+fn zcode_reads_back_through_its_signed_script() {
+    for two in [false, true] {
+        let mut s = settings(two);
+        s.rest_after_lift_s = 0.5;
+        let (slice, _) = slice_for(&s);
+        let m = machine_like("ZCODE");
+        let bytes = crate::zcode::encode_zcode(&slice, m, &s, "job").unwrap();
+        let read = open_bytes(&bytes, "zcode").unwrap();
+        assert_eq!(read.format, PrintFormat::Zcode);
+        same_print(&read, &slice, &s);
+        same_moves(&read.settings, &s);
+        assert!(close(read.settings.rest_after_lift_s, 0.5));
+        assert!(close(read.settings.light_off_s, s.light_off_s));
+        assert!(close(read.size_mm[0], 64.0 * m.pixel_um / 1000.0));
+        assert_eq!(machine_for(&read).default_format(), PrintFormat::Zcode);
+    }
+}

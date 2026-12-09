@@ -8,6 +8,7 @@
 //! writer like a fresh slice. Gray finer than sixteen steps is rounded to the
 //! nearest of the sixteen, finer than any printer's anti-aliasing shows.
 
+mod anet;
 mod anycubic;
 mod chitu;
 mod creality;
@@ -17,6 +18,8 @@ mod lgs;
 mod nanodlp;
 mod osf;
 mod phz;
+mod script;
+mod zcode;
 mod zips;
 
 use crate::catalog;
@@ -53,12 +56,13 @@ pub struct PrintFile {
 pub fn extensions() -> Vec<&'static str> {
     let mut list = vec![
         "ctb", "cbddlp", "photon", "gktwo", "goo", "prz", "cxdlp", "cxdlpv4", "sl1", "sl1s", "zip",
-        "jxs", "cws", "phz", "fdg", "nanodlp", "osf",
+        "jxs", "cws", "phz", "fdg", "nanodlp", "osf", "zcodex", "zcode",
     ];
     for ext in crate::photon::EXTENSIONS
         .iter()
         .chain(&crate::anycubic_zip::EXTENSIONS)
         .chain(&crate::lgs::EXTENSIONS)
+        .chain(&crate::anet::EXTENSIONS)
     {
         if !list.contains(ext) {
             list.push(ext);
@@ -119,6 +123,9 @@ pub const READS: &[PrintFormat] = &[
     PrintFormat::Lgs,
     PrintFormat::NanoDlp,
     PrintFormat::Osf,
+    PrintFormat::Anet,
+    PrintFormat::Zcodex,
+    PrintFormat::Zcode,
 ];
 
 fn read_bytes(data: &[u8], ext: &str) -> Result<PrintFile> {
@@ -138,6 +145,8 @@ fn read_bytes(data: &[u8], ext: &str) -> Result<PrintFile> {
         lgs::read(data)?
     } else if osf::recognizes(data, ext) {
         osf::read(data)?
+    } else if anet::recognizes(data, ext) {
+        anet::read(data, ext)?
     } else {
         bail!("this is not a print file Amber knows (.{ext})");
     };
@@ -1105,6 +1114,10 @@ fn own_machine(file: &PrintFile) -> Machine {
         },
         PrintFormat::NanoDlp => "NANODLP",
         PrintFormat::Osf => "OSF",
+        PrintFormat::Anet if ext == "n7" => "N7",
+        PrintFormat::Anet => "N4",
+        PrintFormat::Zcodex => "ZCODEX",
+        PrintFormat::Zcode => "ZCODE",
         _ => "SL1",
     };
     let name = if file.printer.is_empty() {

@@ -74,6 +74,12 @@ pub(super) fn read(data: &[u8], ext: &str) -> Result<Parts> {
         let script = String::from_utf8_lossy(&zip.bytes("run.gcode")?).into_owned();
         return gcode(&mut zip, &script, PrintFormat::ChituZip);
     }
+    if super::zcode::is_zcodex(&zip) {
+        return super::zcode::read_zcodex(&mut zip);
+    }
+    if super::zcode::is_zcode(&zip) {
+        return super::zcode::read_zcode(&mut zip);
+    }
     if super::nanodlp::recognizes(&zip) {
         return super::nanodlp::read(&mut zip);
     }
