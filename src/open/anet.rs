@@ -23,7 +23,7 @@ pub(super) fn recognizes(data: &[u8], ext: &str) -> bool {
 fn utf16(b: Bytes, at: usize) -> Result<(String, usize)> {
     let len = b.u32be(at)? as usize;
     ensure!(
-        len % 2 == 0 && len < 1 << 20,
+        len.is_multiple_of(2) && len < 1 << 20,
         "a text field claims {len} bytes"
     );
     let units: Vec<u16> = b

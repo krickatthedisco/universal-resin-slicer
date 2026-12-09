@@ -165,33 +165,33 @@ Help → How to print (F1) repeats the steps.
 Amber writes the file each printer's firmware reads, with shaded 3D
 previews:
 
-| File | Suffixes | Printers | Opens too |
-| --- | --- | --- | --- |
-| Photon Workshop v1, 515–518 | `.pwmx`, `.pm3m`, `.pm5s`, `.pws` and the rest | Anycubic Photon and Photon Mono series | yes |
-| Anycubic zip | `.pm7`, `.pm7m`, `.pwsz`, `.pp1`, `.pp1m`, `.pm4u` | Anycubic M7, M7 Max, M7 Pro, P1, P1 Max, Mono 4 Ultra | yes |
-| Chitubox CTB v2–v5 | `.ctb` | Older Chitu boards: Creality LD, EPAX, Elegoo Mars and Mars 2, Peopoly Phenom, Phrozen 4K, QIDI, UniFormation GKtwo | yes |
-| Encrypted CTB | `.ctb` | Elegoo Saturn 2, 8K and 4 Ultra, Mars 3 and 5 Ultra, Jupiter; Phrozen 8K, 16K and Revo; EPAX 5K and 8K; Nova3D Whale; UniFormation GK3; ApexMaker | yes |
-| Elegoo GOO | `.goo`, `.prz` | Elegoo Saturn 3, 3 Ultra and 4, Mars 4 and 5, Jupiter 2 and SE, Phrozen Sonic Mini 8K S | yes |
-| CBDDLP and Photon | `.cbddlp`, `.photon` | Original Anycubic Photon and early Chitu printers | yes |
-| Creality CXDLP v2/v3 and v4 | `.cxdlp`, `.cxdlpv4` | All HALOT and CT printers | yes |
-| Prusa SL1 | `.sl1` | Prusa SL1 and SL1S Speed | yes |
-| Chitubox zip, Klipper zip | `.zip` | Phrozen Shuffle and Sonic, Wanhao D8 and CGR, Kelant, Uniz IBEE (Klipper) | yes |
-| Phrozen PHZ, Voxelab FDG | `.phz`, `.fdg` | Phrozen Sonic Mini, Voxelab Polaris, Proxima, Ceres | no |
-| Longer LGS | `.lgs`, `.lgs30`, `.lgs120`, `.lgs4k` | Longer Orange 10, 30, 120, 4K | no |
-| NanoDLP plate | `.nanodlp` | Concepts3D Athena 8K, 12K, II | no |
-| NovaMaker / Creation Workshop | `.cws` | Nova3D, Wanhao D7 | no |
-| Peopoly OSF | `.osf` | Phenom Forge, Phenom XXL V2 | no |
-| FlashForge SVGX | `.svgx` | Hunter, Explorer MAX, Foto, Focus | no |
-| Anet | `.n4`, `.n7` | Anet N4, N7 | no |
-| UniFormation JXS | `.jxs` | UniFormation GKone | yes |
-| Zortrax ZCODEX | `.zcodex` | Zortrax Inkspire | no |
-| Emake3D QDT | `.qdt` | Emake3D Galaxy 1 | no |
-| Uniz ZCODE | `.zcode` | Uniz IBEE | no |
+| File | Suffixes | Printers |
+| --- | --- | --- |
+| Photon Workshop v1, 515–518 | `.pwmx`, `.pm3m`, `.pm5s`, `.pws` and the rest | Anycubic Photon and Photon Mono series |
+| Anycubic zip | `.pm7`, `.pm7m`, `.pwsz`, `.pp1`, `.pp1m`, `.pm4u` | Anycubic M7, M7 Max, M7 Pro, P1, P1 Max, Mono 4 Ultra |
+| Chitubox CTB v2–v5 | `.ctb` | Older Chitu boards: Creality LD, EPAX, Elegoo Mars and Mars 2, Peopoly Phenom, Phrozen 4K, QIDI, UniFormation GKtwo |
+| Encrypted CTB | `.ctb` | Elegoo Saturn 2, 8K and 4 Ultra, Mars 3 and 5 Ultra, Jupiter; Phrozen 8K, 16K and Revo; EPAX 5K and 8K; Nova3D Whale; UniFormation GK3; ApexMaker |
+| Elegoo GOO | `.goo`, `.prz` | Elegoo Saturn 3, 3 Ultra and 4, Mars 4 and 5, Jupiter 2 and SE, Phrozen Sonic Mini 8K S |
+| CBDDLP and Photon | `.cbddlp`, `.photon` | Original Anycubic Photon and early Chitu printers |
+| Creality CXDLP v2/v3 and v4 | `.cxdlp`, `.cxdlpv4` | All HALOT and CT printers |
+| Prusa SL1 | `.sl1` | Prusa SL1 and SL1S Speed |
+| Chitubox zip, Klipper zip | `.zip` | Phrozen Shuffle and Sonic, Wanhao D8 and CGR, Kelant, Uniz IBEE (Klipper) |
+| Phrozen PHZ, Voxelab FDG | `.phz`, `.fdg` | Phrozen Sonic Mini, Voxelab Polaris, Proxima, Ceres |
+| Longer LGS | `.lgs`, `.lgs30`, `.lgs120`, `.lgs4k` | Longer Orange 10, 30, 120, 4K |
+| NanoDLP plate | `.nanodlp` | Concepts3D Athena 8K, 12K, II |
+| NovaMaker / Creation Workshop | `.cws` | Nova3D, Wanhao D7 |
+| Peopoly OSF | `.osf` | Phenom Forge, Phenom XXL V2 |
+| FlashForge SVGX | `.svgx` | Hunter, Explorer MAX, Foto, Focus |
+| Anet | `.n4`, `.n7` | Anet N4, N7 |
+| UniFormation JXS | `.jxs` | UniFormation GKone |
+| Zortrax ZCODEX | `.zcodex` | Zortrax Inkspire |
+| Emake3D QDT | `.qdt` | Emake3D Galaxy 1 |
+| Uniz ZCODE | `.zcode` | Uniz IBEE |
 
-Files that Amber opens, whether Amber or another slicer wrote them, show in
-Preview with their printer and settings. Change their times and lifts and
-save them again, in any format or for another printer: layers drawn for
-another screen are redrawn at the same size and place.
+Amber opens every one of these files too, whichever slicer wrote it. They
+show in Preview with their printer and settings. Change their times and
+lifts and save them again, in any format or for another printer: layers
+drawn for another screen are redrawn at the same size and place.
 
 ### Printing over the network
 
@@ -229,7 +229,9 @@ amber remote scan
 
 ## Limits worth knowing
 
-- Formats marked "no" above are written but cannot be opened yet.
+- SVGX, QDT and Anet files hold no grey, so they open in black and white.
+  Curves in an SVGX file are read as straight lines between their ends;
+  Amber writes only straight lines.
 - Layers opened from a print file keep 16 grey levels, and a file redrawn
   for another screen is resampled. Slicing the model again is sharper.
 - File formats and network protocols were built from published and

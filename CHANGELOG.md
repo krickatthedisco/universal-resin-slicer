@@ -110,8 +110,17 @@
 
 ### Print files
 
+- Every kind of file Amber writes now opens too, whichever slicer wrote
+  it. New: NovaMaker and Creation Workshop CWS in all three flavours,
+  Phrozen PHZ, Voxelab FDG, Longer LGS (Orange 10, 30, 120 and 4K),
+  NanoDLP plates, Peopoly OSF, Anet N4 and N7, Zortrax ZCODEX, Uniz ZCODE
+  (its signed script read back), Emake3D QDT and FlashForge SVGX (its
+  outlines filled back into pixels). Each opens with its layers, heights
+  and times, and the lifts and waits it keeps.
 - UniFormation JXS files (GKone) open: layers, heights, times, lifts and
   waits. Until now Amber mistook them for Prusa SL1 files.
+- Creation Workshop files now start their script with the build and
+  slicing parameters block, as Creation Workshop writes it.
 
 ### Fixed
 

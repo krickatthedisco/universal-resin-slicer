@@ -78,7 +78,7 @@ those programs; their editions and features change often.
 | Native file for every printer in the catalog | Have (23 kinds, 167 printers) |
 | Encrypted CTB | Have |
 | Previews in the file | Have (shaded 3D render) |
-| Open print files from other slicers | Partly: 12 of the 23 kinds |
+| Open print files from other slicers | Have (all 23 kinds) |
 | Convert between formats and printers | Have |
 | Re-time an existing file | Have |
 | Edit single layers pixel by pixel | Not yet |
@@ -104,5 +104,5 @@ those programs; their editions and features change often.
 
 ## What is next
 
-The gaps above, roughly in order of how often they come up: opening the
-remaining file kinds and per-pixel layer editing.
+The gaps above, roughly in order of how often they come up: per-pixel
+layer editing, then a macOS build.
