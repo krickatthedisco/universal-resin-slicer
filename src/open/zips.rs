@@ -74,6 +74,9 @@ pub(super) fn read(data: &[u8], ext: &str) -> Result<Parts> {
         let script = String::from_utf8_lossy(&zip.bytes("run.gcode")?).into_owned();
         return gcode(&mut zip, &script, PrintFormat::ChituZip);
     }
+    if super::nanodlp::recognizes(&zip) {
+        return super::nanodlp::read(&mut zip);
+    }
     if super::cws::recognizes(&zip) {
         return super::cws::read(&mut zip);
     }
@@ -133,12 +136,7 @@ pub(super) fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
 }
 
 /// A layer picture, row by row into runs, so a 16K layer never needs a
-/// full bitmap.
-pub(super) fn png_layer(bytes: &[u8]) -> Result<(u32, u32, Pixels)> {
-    png_layer_as(bytes, Packing::One)
-}
-
-/// A layer picture holding its pixels as `packing` says; the width is the
+/// full bitmap. It holds its pixels as `packing` says; the width is the
 /// screen's.
 pub(super) fn png_layer_as(bytes: &[u8], packing: Packing) -> Result<(u32, u32, Pixels)> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));

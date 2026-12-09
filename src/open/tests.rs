@@ -570,7 +570,7 @@ fn refit_keeps_the_print_its_size_and_place() {
 
 #[test]
 fn files_amber_only_writes_say_so() {
-    for (bytes, ext) in [(&b"PK\x03\x04"[..], "nanodlp"), (b"bits", "lgs4k")] {
+    for (bytes, ext) in [(&b"bits"[..], "svgx"), (b"bits", "qdt")] {
         let Err(err) = super::open_bytes(bytes, ext) else {
             panic!(".{ext} opened");
         };
@@ -865,4 +865,80 @@ fn phz_and_fdg_read_back() {
             &s,
         );
     }
+}
+
+#[test]
+fn every_longer_file_reads_back() {
+    let s = settings(false);
+    let (slice, _) = slice_for(&s);
+    let m = machine_like("LGS");
+    // The file keeps the lift speed for the way down too.
+    let mut want = s.one_stage();
+    want.retract_speed = want.lift_speed;
+    want.bottom_retract_speed = want.bottom_lift_speed;
+    for (ext, kind) in [
+        ("lgs", "LGS"),
+        ("lgs30", "LGS30"),
+        ("lgs120", "LGS120"),
+        ("lgs4k", "LGS4K"),
+    ] {
+        let bytes = crate::lgs::encode_lgs(&slice, m, &s, ext).unwrap();
+        let read = open_bytes(&bytes, ext).unwrap_or_else(|e| panic!(".{ext}: {e:#}"));
+        assert_eq!(read.format, PrintFormat::Lgs);
+        assert_eq!(read.kind, kind);
+        same_print(&read, &slice, &s);
+        same_moves(&read.settings, &want);
+        assert!(close(read.settings.light_off_s, s.light_off_s));
+        assert!(close(read.size_mm[0], slice.width as f32 * m.pixel_mm()));
+        // A printer made from the file saves the same kind again.
+        let again = machine_for(&read);
+        assert_eq!(again.format_extension(PrintFormat::Lgs), ext);
+    }
+}
+
+#[test]
+fn nanodlp_plates_read_back() {
+    let mut s = settings(false);
+    s.rest_after_lift_s = 0.5;
+    s.transition_layers = 1;
+    let (slice, _) = slice_for(&s);
+    // Three pixels to each picture pixel.
+    let slice = narrowed(&slice, 63);
+    let mut m = machine_like("NANODLP");
+    m.res_x = 63;
+    let bytes = crate::nanodlp::encode_nanodlp(&slice, m, &s, "plate").unwrap();
+    let read = open_bytes(&bytes, "nanodlp").unwrap();
+    assert_eq!(read.format, PrintFormat::NanoDlp);
+    assert_eq!(read.printer, m.name);
+    same_print(&read, &slice, &s);
+    let r = &read.settings;
+    assert_eq!(r.transition_layers, 1);
+    assert!(close(r.lift_mm, s.lift_mm) && close(r.bottom_lift_mm, s.bottom_lift_mm));
+    assert!(close(r.rest_after_lift_s, 0.5));
+    assert!(close(r.light_off_s, s.light_off_s));
+    assert!(close(read.size_mm[0], 63.0 * m.pixel_mm()));
+    assert_eq!(machine_for(&read).default_format(), PrintFormat::NanoDlp);
+}
+
+#[test]
+fn osf_reads_back() {
+    let mut s = settings(false);
+    s.rest_after_lift_s = 0.5;
+    s.anti_alias = 4;
+    let (slice, _) = slice_for(&s);
+    let m = machine_like("OSF");
+    let bytes = crate::osf::encode_osf(&slice, m, &s).unwrap();
+    let read = open_bytes(&bytes, "osf").unwrap();
+    assert_eq!(read.format, PrintFormat::Osf);
+    assert_eq!(read.kind, "OSF v4");
+    same_print(&read, &slice, &s);
+    same_moves(&read.settings, &s.one_stage());
+    assert!(close(read.settings.rest_after_lift_s, 0.5));
+    assert!(close(read.settings.light_off_s, s.light_off_s));
+    assert!(read.settings.anti_alias > 1);
+    let pixel = m.pixel_mm().max(m.pixel_mm_y());
+    assert!((read.size_mm[0] - 64.0 * pixel).abs() < 0.01);
+    assert_eq!(machine_for(&read).default_format(), PrintFormat::Osf);
+    // Without its suffix the bytes are not taken for one.
+    assert!(open_bytes(&bytes, "ctb").is_err());
 }

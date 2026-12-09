@@ -13,6 +13,9 @@ mod chitu;
 mod creality;
 mod cws;
 mod elegoo;
+mod lgs;
+mod nanodlp;
+mod osf;
 mod phz;
 mod zips;
 
@@ -50,11 +53,12 @@ pub struct PrintFile {
 pub fn extensions() -> Vec<&'static str> {
     let mut list = vec![
         "ctb", "cbddlp", "photon", "gktwo", "goo", "prz", "cxdlp", "cxdlpv4", "sl1", "sl1s", "zip",
-        "jxs", "cws", "phz", "fdg",
+        "jxs", "cws", "phz", "fdg", "nanodlp", "osf",
     ];
     for ext in crate::photon::EXTENSIONS
         .iter()
         .chain(&crate::anycubic_zip::EXTENSIONS)
+        .chain(&crate::lgs::EXTENSIONS)
     {
         if !list.contains(ext) {
             list.push(ext);
@@ -112,6 +116,9 @@ pub const READS: &[PrintFormat] = &[
     PrintFormat::Cws,
     PrintFormat::Phz,
     PrintFormat::Fdg,
+    PrintFormat::Lgs,
+    PrintFormat::NanoDlp,
+    PrintFormat::Osf,
 ];
 
 fn read_bytes(data: &[u8], ext: &str) -> Result<PrintFile> {
@@ -127,6 +134,10 @@ fn read_bytes(data: &[u8], ext: &str) -> Result<PrintFile> {
         creality::read(data)?
     } else if phz::recognizes(data) {
         phz::read(data)?
+    } else if lgs::recognizes(data) {
+        lgs::read(data)?
+    } else if osf::recognizes(data, ext) {
+        osf::read(data)?
     } else {
         bail!("this is not a print file Amber knows (.{ext})");
     };
@@ -1086,6 +1097,14 @@ fn own_machine(file: &PrintFile) -> Machine {
         PrintFormat::Cws => "CWS",
         PrintFormat::Phz => "PHZ",
         PrintFormat::Fdg => "FDG",
+        PrintFormat::Lgs => match file.kind.as_str() {
+            "LGS30" => "LGS30",
+            "LGS120" => "LGS120",
+            "LGS4K" => "LGS4K",
+            _ => "LGS",
+        },
+        PrintFormat::NanoDlp => "NANODLP",
+        PrintFormat::Osf => "OSF",
         _ => "SL1",
     };
     let name = if file.printer.is_empty() {
