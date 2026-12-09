@@ -11,7 +11,7 @@
 
 use crate::archive::{self, PngKind, num, one_line};
 use crate::printer::{Leg, LiftSupport, Machine, Move, PrintSettings};
-use crate::slice::{Slice, rle_bounds};
+use crate::slice::{Slice, TripAt, rle_bounds};
 use std::fmt::Write as _;
 use std::io::{self, BufWriter, Seek, Write};
 use std::path::Path;
@@ -105,7 +105,7 @@ fn steps(slice: &Slice, s: &PrintSettings) -> Vec<Step> {
         .map(|layer| Step {
             z: layer.z_top_mm,
             exposure_s: layer.exposure_s,
-            trip: slice.written_move(layer, s, LiftSupport::ALL),
+            trip: slice.written_move(layer, s, LiftSupport::ALL, TripAt::Before),
         })
         .collect()
 }

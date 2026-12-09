@@ -14,7 +14,7 @@
 
 use crate::archive::{self, PngKind, num, xml_escape};
 use crate::printer::{Leg, LiftSupport, Machine, PrintSettings};
-use crate::slice::Slice;
+use crate::slice::{Slice, TripAt};
 use std::fmt::Write as _;
 use std::io::{self, BufWriter, Seek, Write};
 use std::path::Path;
@@ -297,7 +297,7 @@ pub fn gcode(slice: &Slice, machine: Machine, s: &PrintSettings) -> String {
     let um = |v: f32| (v as f64 * 1000.0).round() as i64;
     for (i, layer) in slice.layers.iter().enumerate() {
         let exposure = layer.exposure_s;
-        let trip = slice.written_move(layer, s, LiftSupport::ALL);
+        let trip = slice.written_move(layer, s, LiftSupport::ALL, TripAt::Before);
         let (lift, up) = (trip.lift_mm, trip.lift_speed);
         let z = layer.z_top_mm;
         let _ = writeln!(g, ";LAYER_START:{i}\n;PositionZ:{}mm", num(z, 3));

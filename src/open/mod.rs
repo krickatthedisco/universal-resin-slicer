@@ -16,7 +16,7 @@ mod zips;
 
 use crate::catalog;
 use crate::printer::{Machine, Move, PrintFormat, PrintSettings};
-use crate::slice::{Layer, Slice, rle_runs};
+use crate::slice::{Layer, Slice, TripAt, rle_runs};
 use crate::thumbs::Picture;
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
@@ -381,8 +381,12 @@ fn finish(parts: Parts, extension: &str) -> Result<PrintFile> {
     } else {
         0.05
     };
-    // Tops that never rise are not tops: count layers instead.
-    let rising = steps.windows(2).all(|w| w[1].z_top_mm > w[0].z_top_mm) && steps[0].z_top_mm > 0.0;
+    // Tops that never rise are not tops: count layers instead. A top the
+    // same as the one before is another step of that layer, cured in parts
+    // for models with their own exposure.
+    let rising = steps.windows(2).all(|w| w[1].z_top_mm >= w[0].z_top_mm)
+        && steps[0].z_top_mm > 0.0
+        && (steps.len() < 2 || steps[steps.len() - 1].z_top_mm > steps[0].z_top_mm);
     let mut layers = Vec::with_capacity(steps.len());
     let mut below = 0.0f32;
     let mut misfits = 0usize;
@@ -393,7 +397,13 @@ fn finish(parts: Parts, extension: &str) -> Result<PrintFile> {
             layer_mm * (i + 1) as f32
         };
         misfits += usize::from(!px.fits);
-        let thickness_mm = if top > below { top - below } else { layer_mm };
+        let thickness_mm = if top > below {
+            top - below
+        } else if rising && i > 0 {
+            0.0
+        } else {
+            layer_mm
+        };
         layers.push(Layer {
             index: i as u32,
             z_top_mm: top,
@@ -486,7 +496,7 @@ pub fn estimate_seconds(slice: &Slice, s: &PrintSettings) -> u32 {
     slice
         .layers
         .iter()
-        .map(|l| l.exposure_s + s.wait_s() + l.motion.seconds())
+        .map(|l| l.exposure_s + s.wait_s() + slice.trip_at(l, TripAt::After).seconds())
         .sum::<f32>()
         .round() as u32
 }

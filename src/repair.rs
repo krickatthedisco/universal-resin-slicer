@@ -109,6 +109,7 @@ pub struct Done {
     pub closed_holes: usize,
     pub removed_parts: usize,
     pub removed_hidden: usize,
+    pub filled_hollows: usize,
 }
 
 impl Done {
@@ -189,6 +190,12 @@ impl Done {
                 )
             ));
         }
+        if self.filled_hollows > 0 {
+            parts.push(format!(
+                "filled {}",
+                n(self.filled_hollows, "hollow", "hollows")
+            ));
+        }
         let mut text = match parts.len() {
             0 => "nothing needed fixing".to_string(),
             1 => parts.remove(0),
@@ -219,6 +226,8 @@ pub enum Mark {
     Tiny,
     /// A face of a part hidden inside another.
     Hidden,
+    /// A face of a hollow's wall.
+    Hollow,
     /// A face that passes through another.
     Crossing,
     /// A face on a wall too thin to print.
@@ -235,6 +244,7 @@ impl Mark {
             Mark::Turned => "faces turned the wrong way",
             Mark::Tiny => "tiny loose parts",
             Mark::Hidden => "parts hidden inside others",
+            Mark::Hollow => "hollows sealed inside",
             Mark::Crossing => "faces passing through others",
             Mark::Thin => "walls thinner than the limit",
         }
@@ -248,6 +258,7 @@ impl Mark {
             Mark::Turned => [0.85, 0.35, 1.0],
             Mark::Tiny => [0.25, 0.85, 1.0],
             Mark::Hidden => [0.4, 0.55, 1.0],
+            Mark::Hollow => [0.55, 0.85, 0.35],
             Mark::Crossing => [1.0, 0.25, 0.2],
             Mark::Thin => [0.1, 0.8, 0.7],
         }
@@ -327,6 +338,10 @@ pub enum Fix {
     Tiny,
     /// Tidy, turn, and remove parts hidden inside others.
     Hidden,
+    /// Tidy, turn, close holes so the inside is known, then fill every
+    /// hollow: its walls go, and so does any part inside it, so the part
+    /// prints solid. Never part of [`Fix::All`], which keeps hollows.
+    Cavities,
     /// Everything, in order.
     All,
 }
@@ -339,6 +354,7 @@ impl Fix {
             Fix::Turn => "Turn outward",
             Fix::Holes => "Close",
             Fix::Tiny | Fix::Hidden => "Remove",
+            Fix::Cavities => "Fill",
             Fix::All => "Fix all",
         }
     }
@@ -473,11 +489,11 @@ impl Report {
         let mut hollows = row(
             ("Hollows", "hollow"),
             self.hollows,
-            "Spaces inside parts, faced inward. They are meant to be there and are kept.",
-            None,
-            None,
+            "Spaces sealed inside parts, faced inward. Fix all keeps them, as a model made hollow on purpose has them. Fill makes the part solid: for a model that should not be hollow, or one whose hollow would trap resin. Amber's own Hollow, with drain holes, can hollow it again.",
+            Some(Fix::Cavities),
+            Some(Mark::Hollow),
         );
-        hollows.detail = Some("kept".into());
+        hollows.detail = Some("kept by Fix all".into());
         rows.push(hollows);
         rows.retain(|r| r.count > 0);
         rows
@@ -600,7 +616,7 @@ pub fn check(mesh: &Mesh, settings: &Settings) -> (Report, Marks) {
             }
             PartKind::Hollow => {
                 report.hollows += 1;
-                None
+                Some(Mark::Hollow)
             }
             PartKind::Tiny => {
                 report.tiny_parts += 1;
@@ -641,12 +657,23 @@ pub fn fix(mesh: &Mesh, which: Fix, settings: &Settings) -> (Mesh, Done) {
     let (partner, doubled) = pair_faces(&work);
     done.split_edges = doubled.len();
     done.split_corners = split_fans(&mut work, &partner).0;
-    let turn = matches!(which, Fix::Turn | Fix::Holes | Fix::Hidden | Fix::All);
+    let turn = matches!(
+        which,
+        Fix::Turn | Fix::Holes | Fix::Hidden | Fix::Cavities | Fix::All
+    );
     if turn {
         done.turned_faces = turn_outward(&mut work).len();
     }
-    if matches!(which, Fix::Holes | Fix::All) {
+    if matches!(which, Fix::Holes | Fix::Cavities | Fix::All) {
         done.closed_holes = close_holes(&mut work, settings.smooth_fill);
+    }
+    if which == Fix::Cavities {
+        // First the hollows' walls; then whatever sat inside a hollow is
+        // inside solid, facing the same way, and goes too.
+        done.filled_hollows = drop_parts(&mut work, settings, PartKind::Hollow);
+        if done.filled_hollows > 0 {
+            done.removed_hidden = drop_parts(&mut work, settings, PartKind::Hidden);
+        }
     }
     if matches!(which, Fix::Tiny | Fix::Hidden | Fix::All) {
         let parts = parts_of(&work);
@@ -685,6 +712,32 @@ pub fn fix(mesh: &Mesh, which: Fix, settings: &Settings) -> (Mesh, Done) {
     }
     drop_unused_corners(&mut work);
     (work, done)
+}
+
+/// Removes every part of `kind`, as the parts sort now. Returns how many.
+fn drop_parts(work: &mut Mesh, settings: &Settings, kind: PartKind) -> usize {
+    let parts = parts_of(work);
+    let kinds = sort_parts(work, &parts, settings.tiny_share);
+    let mut drop = vec![false; work.triangle_count()];
+    let mut count = 0;
+    for (part, k) in parts.iter().zip(&kinds) {
+        if *k == kind {
+            count += 1;
+            for &f in &part.faces {
+                drop[f as usize] = true;
+            }
+        }
+    }
+    if count > 0 {
+        work.indices = work
+            .indices
+            .chunks_exact(3)
+            .zip(&drop)
+            .filter(|(_, d)| !**d)
+            .flat_map(|(t, _)| [t[0], t[1], t[2]])
+            .collect();
+    }
+    count
 }
 
 /// Pulls apart what touches without joining: faces round an edge shared by
@@ -2650,6 +2703,59 @@ mod tests {
         let (out, done) = fixed(&hollow);
         assert!(!done.changed(), "{done:?}");
         assert!((out.signed_volume_mm3() - (1000.0 - 216.0)).abs() < 1e-2);
+    }
+
+    #[test]
+    fn fill_makes_a_hollow_solid_and_drops_what_sat_inside() {
+        let outer = box_mesh([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+        let mut inner = box_mesh([2.0, 2.0, 2.0], [8.0, 8.0, 8.0]);
+        inner.flip_winding();
+        // A ball in the hollow, as a rattle or a part left in a shell.
+        let ball = box_mesh([4.0, 4.0, 4.0], [6.0, 6.0, 6.0]);
+        let mesh = joined(&[outer.clone(), inner.clone(), ball]);
+        let r = report(&mesh);
+        assert_eq!(r.hollows, 1, "{r:?}");
+        let row = r
+            .rows()
+            .into_iter()
+            .find(|row| row.label == "Hollows")
+            .unwrap();
+        assert_eq!(row.fix, Some(Fix::Cavities));
+        // Fix all keeps it.
+        let (_, done) = fixed(&mesh);
+        assert_eq!(done.filled_hollows, 0);
+        let (out, done) = fix(&mesh, Fix::Cavities, &Settings::default());
+        assert_eq!(done.filled_hollows, 1, "{done:?}");
+        assert_eq!(done.removed_hidden, 1, "{done:?}");
+        assert!(
+            done.summary().contains("filled 1 hollow"),
+            "{}",
+            done.summary()
+        );
+        assert_eq!(out.triangle_count(), 12);
+        assert!((out.signed_volume_mm3() - 1000.0).abs() < 1e-2);
+        let after = report(&out);
+        assert_eq!((after.hollows, after.parts), (0, 1), "{after:?}");
+        // A solid model has nothing to fill.
+        let (same, done) = fix(&outer, Fix::Cavities, &Settings::default());
+        assert!(!done.changed());
+        assert_eq!(same.triangle_count(), 12);
+        // Two hollows side by side both fill.
+        let mut second = box_mesh([8.5, 8.5, 8.5], [9.5, 9.5, 9.5]);
+        second.flip_winding();
+        let mut first = box_mesh([1.0, 1.0, 1.0], [7.0, 7.0, 7.0]);
+        first.flip_winding();
+        let two = joined(&[outer, first, second]);
+        let (out, done) = fix(
+            &two,
+            Fix::Cavities,
+            &Settings {
+                tiny_share: 0.0,
+                ..Settings::default()
+            },
+        );
+        assert_eq!(done.filled_hollows, 2, "{done:?}");
+        assert!((out.signed_volume_mm3() - 1000.0).abs() < 1e-2);
     }
 
     #[test]

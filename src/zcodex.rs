@@ -12,7 +12,7 @@
 
 use crate::archive::{self, PngKind, num, one_line};
 use crate::printer::{LiftSupport, Machine, PrintSettings};
-use crate::slice::Slice;
+use crate::slice::{Slice, TripAt};
 use serde_json::json;
 use std::fmt::Write as _;
 use std::io::{self, BufWriter, Seek, Write};
@@ -189,7 +189,7 @@ pub fn gcode(slice: &Slice, machine: Machine, s: &PrintSettings) -> String {
     let mut g = String::with_capacity(slice.layers.len() * 96 + 64);
     let mut z = 0i64;
     for (i, layer) in slice.layers.iter().enumerate() {
-        let trip = slice.written_move(layer, s, LiftSupport::ALL);
+        let trip = slice.written_move(layer, s, LiftSupport::ALL, TripAt::Before);
         let up = trip.lift_speed;
         let target = um(layer.z_top_mm);
         let step = target - z;

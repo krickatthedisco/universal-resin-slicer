@@ -64,7 +64,8 @@ combine, hollow, texture) that needs an exact inside.
   not joined, so a never-joined STL reads as "loose corners", not as
   thousands of holes.
 - C4. Hollows (parts inside parts wound the other way) are reported as
-  hollows, never as a problem.
+  hollows, never as a problem, and marked on the model so they can be
+  found.
 - C5. Overlaps are found by testing faces against each other through the
   spatial index, so a million-face model checks in seconds, in the
   background, with progress and Stop.
@@ -148,6 +149,11 @@ combine, hollow, texture) that needs an exact inside.
   stays unchanged, face for face).
 - F11. Fixes that can take a while run in the background with progress and
   Stop, like the other model edits.
+- F13. Fill makes a model with sealed hollows solid, on request only: it
+  tidies, turns and closes holes so the inside is known, removes the walls
+  of every hollow, and then any part that sat inside a hollow, which is
+  now hidden in solid. Fix all never fills, since a model can be hollow on
+  purpose; Amber's own Hollow, with drain holes, can hollow it again.
 - F12. Thin walls are only reported: making a wall thicker changes the
   design, so Amber says where they are and leaves the choice to the user.
   Faces passing through others are reported the same way, as notes: the
@@ -160,7 +166,8 @@ combine, hollow, texture) that needs an exact inside.
 - L2. `amber repair model.stl -o fixed.stl` runs Fix all and writes the
   result (STL or OBJ); `--join` then joins overlapping parts; `--solid`
   rebuilds it as one solid instead, `--detail N` setting the grid;
-  `--smooth` patches holes to follow the surface; `--weld MM` and
+  `--smooth` patches holes to follow the surface; `--fill` also fills
+  sealed hollows (after `--solid` too); `--weld MM` and
   `--tiny PERCENT` set the distances. `amber check` exits with status 1
   when a model needs fixing; `--deep` adds overlaps and thin walls as
   notes.
@@ -176,6 +183,7 @@ combine, hollow, texture) that needs an exact inside.
 | A smooth fill on a cut sphere stays close to the sphere. | F5 |
 | A cube with flipped faces, and an inside-out cube, both end up facing out. | F4 |
 | A hollow box keeps its hollow through Fix all. | C4, F4 |
+| Fill turns a hollow box with a ball inside into one solid box with the box's volume, and fills two hollows side by side. | F13 |
 | Two cubes touching at a corner: one pinched corner, split into two closed cubes. | F3 |
 | Two cubes touching along an edge, and a fin on a cube: doubled edges, split. | F3 |
 | A big cube plus a speck: one tiny part, removed; the cube stays. | F6 |

@@ -10,7 +10,7 @@
 //! implemented by UVtools.
 
 use crate::printer::{LiftSupport, Machine, Move, PrintSettings};
-use crate::slice::{Slice, rle_runs};
+use crate::slice::{Slice, TripAt, rle_runs};
 use crate::thumbs;
 use rayon::prelude::*;
 use std::io::{self, BufWriter, Write};
@@ -218,7 +218,7 @@ fn encode_into<W: Write>(
             .map(|layer| encode_layer(rle_runs(&layer.rle), pixels))
             .collect();
         for (layer, blob) in slice.layers[start..end].iter().zip(&blobs) {
-            let m = slice.written_move(layer, &s, LiftSupport::ALL);
+            let m = slice.written_move(layer, &s, LiftSupport::ALL, TripAt::After);
             let mut d = Be(Vec::with_capacity(LAYER_DEF));
             d.u16(0)
                 .f32(machine.size_z)

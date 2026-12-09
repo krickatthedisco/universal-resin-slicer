@@ -16,7 +16,7 @@
 //! the format that every reading printer expects.
 
 use crate::printer::{LiftSupport, Machine, Move, PrintSettings};
-use crate::slice::{Slice, rle_runs};
+use crate::slice::{Slice, TripAt, rle_runs};
 use crate::thumbs;
 use aes::Aes256;
 use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
@@ -245,8 +245,10 @@ impl<'a> Job<'a> {
 
     /// The trip a layer gets in the file.
     fn stages(&self, layer: &crate::slice::Layer) -> Stages {
-        let global = self.s.layer_move(layer.index);
-        Stages::of(self.support.written(layer.motion, global))
+        Stages::of(
+            self.slice
+                .written_move(layer, &self.s, self.support, TripAt::After),
+        )
     }
 
     fn total_height(&self) -> f32 {

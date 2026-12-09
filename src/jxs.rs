@@ -12,7 +12,7 @@
 
 use crate::archive::{self, PngKind, num, one_line};
 use crate::printer::{Leg, LiftSupport, Machine, PrintSettings};
-use crate::slice::Slice;
+use crate::slice::{Slice, TripAt};
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::io::{self, BufWriter, Seek, Write};
@@ -137,7 +137,7 @@ fn plan(slice: &Slice, machine: Machine, s: &PrintSettings) -> Plan {
     let mut footer = String::new();
     for (i, layer) in slice.layers.iter().enumerate() {
         let exposure_s = layer.exposure_s;
-        let trip = slice.written_move(layer, s, LiftSupport::ALL);
+        let trip = slice.written_move(layer, s, LiftSupport::ALL, TripAt::Before);
         let target = (layer.z_top_mm as f64 * 1000.0).round() as i64;
         let step = target - z_um;
         let lift = (trip.lift_mm as f64 * 1000.0).round() as i64;

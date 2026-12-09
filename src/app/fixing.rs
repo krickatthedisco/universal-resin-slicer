@@ -464,6 +464,7 @@ impl AmberApp {
                             Fix::Holes => "Closes every hole with faces that follow its rim.",
                             Fix::Tiny => "Removes the tiny loose parts. The biggest part is never removed.",
                             Fix::Hidden => "Removes the parts hidden inside others.",
+                            Fix::Cavities => "Fills every hollow sealed inside the model, so it prints solid: the hollow's walls go, and anything inside it. Holes are closed first. Amber's own Hollow, with drain holes, can hollow it again.",
                             Fix::All => "",
                         })
                         .clicked()

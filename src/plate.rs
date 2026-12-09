@@ -76,6 +76,9 @@ struct ObjectJson {
     paint: Option<String>,
     #[serde(default)]
     texture: Texture,
+    /// The model's own normal exposure, if it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exposure_s: Option<f32>,
 }
 
 pub struct PlateData {
@@ -140,6 +143,7 @@ pub fn write_plate(path: &Path, plate: &PlateData) -> Result<()> {
             label: obj.label.as_deref().cloned(),
             paint,
             texture: obj.texture,
+            exposure_s: obj.exposure_s,
         });
     }
     let json = PlateJson {
@@ -235,6 +239,7 @@ pub fn read_plate(path: &Path) -> Result<PlateData> {
             paint: paint.map(Arc::new),
             paint_rev: next_mesh_rev(),
             texture: saved.texture,
+            exposure_s: saved.exposure_s,
         });
     }
     Ok(PlateData {

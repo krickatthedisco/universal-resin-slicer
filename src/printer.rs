@@ -415,6 +415,18 @@ impl Machine {
         }
     }
 
+    /// True when a file of `format` for this printer can cure a layer in
+    /// steps, as models with their own exposure need: it keeps each
+    /// layer's own position, exposure and lift, so steps can share a
+    /// height and stay put between them. Photon Workshop files count
+    /// layer heights rather than positions, and Anycubic printers have
+    /// their own exposure test instead.
+    pub fn stacks_exposures(self, format: PrintFormat) -> bool {
+        !matches!(format, PrintFormat::Photon | PrintFormat::AnycubicZip)
+            && format.keeps_layer_heights()
+            && self.lift_support(format).per_layer
+    }
+
     pub fn pixel_mm(self) -> f32 {
         self.pixel_um / 1000.0
     }
@@ -581,6 +593,18 @@ impl Move {
 
     /// The same trip with the speed of a slow part that is not there set
     /// to the speed that takes its place, so equal trips compare equal.
+    /// No trip at all: the next layer cures where this one did, at the
+    /// same speeds should a printer lift anyway.
+    pub fn stay(self) -> Self {
+        Self {
+            lift_mm: 0.0,
+            peel_mm: 0.0,
+            approach_mm: 0.0,
+            ..self
+        }
+        .canonical()
+    }
+
     pub fn canonical(mut self) -> Self {
         if self.peel() <= 0.0 {
             self.peel_mm = 0.0;

@@ -11,7 +11,7 @@
 //! Table layout as written by Photon Workshop and documented by UVtools.
 
 use crate::printer::{LiftSupport, Machine, Move, PrintSettings};
-use crate::slice::{Slice, rle_runs};
+use crate::slice::{Slice, TripAt, rle_runs};
 use crate::thumbs;
 use rayon::prelude::*;
 use std::io::{self, BufWriter, Cursor, Seek, SeekFrom, Write};
@@ -403,7 +403,9 @@ fn encode_into<W: Write + Seek>(
             let addr = pos32(w)?;
             let data: &[u8] = blob.as_deref().unwrap_or(&layer.rle);
             w.write_all(data)?;
-            let m = slice.written_move(layer, &s, support).single();
+            let m = slice
+                .written_move(layer, &s, support, TripAt::After)
+                .single();
             recs.push(Rec {
                 addr,
                 len: data.len() as u32,

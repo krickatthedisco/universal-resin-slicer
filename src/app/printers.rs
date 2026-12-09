@@ -427,6 +427,10 @@ impl AmberApp {
             return;
         };
         let format = self.chosen_format();
+        if let Some(why) = self.own_exposure_trouble(format) {
+            self.status = why;
+            return;
+        }
         let ext = self.machine.format_extension(format);
         let file = remote::file_name(&sanitize_filename(&self.export_name, ext));
         let path =

@@ -31,7 +31,7 @@ pub fn write_print(
     settings: &PrintSettings,
     format: PrintFormat,
 ) -> std::io::Result<()> {
-    if let Some(why) = cannot_hold(slice, format) {
+    if let Some(why) = cannot_hold(slice, machine, format) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, why));
     }
     match format {
@@ -73,9 +73,13 @@ pub fn write_print(
     }
 }
 
-/// Why `format` cannot hold `slice`, if it cannot: a file with one layer
-/// height for the whole print cannot hold variable layers.
-pub fn cannot_hold(slice: &Slice, format: PrintFormat) -> Option<String> {
+/// Why `format` cannot hold `slice` for `machine`, if it cannot: a file
+/// with one layer height for the whole print cannot hold variable layers,
+/// and only some files can cure a layer in steps.
+pub fn cannot_hold(slice: &Slice, machine: Machine, format: PrintFormat) -> Option<String> {
+    if slice.stacks_exposures() && !machine.stacks_exposures(format) {
+        return Some(no_steps(machine, format));
+    }
     if slice.heights_vary() && !format.keeps_layer_heights() {
         let (thin, thick) = slice.thickness_range();
         return Some(format!(
@@ -84,6 +88,35 @@ pub fn cannot_hold(slice: &Slice, format: PrintFormat) -> Option<String> {
         ));
     }
     None
+}
+
+/// The files `machine` reads that can cure a layer in steps.
+pub fn stacking_formats(machine: Machine) -> Vec<PrintFormat> {
+    PrintFormat::ALL
+        .into_iter()
+        .filter(|&f| machine.reads_format(f) && machine.stacks_exposures(f))
+        .collect()
+}
+
+/// Why models with their own exposure cannot go in a `format` file.
+pub fn no_steps(machine: Machine, format: PrintFormat) -> String {
+    let can: Vec<&str> = stacking_formats(machine)
+        .into_iter()
+        .filter(|&f| f != format)
+        .map(|f| f.label())
+        .collect();
+    if can.is_empty() {
+        return format!(
+            "{} cannot cure a layer in steps, which models with their own exposure need, and {} reads no file that can. Give every model the plate's exposure.",
+            format.label(),
+            machine.name
+        );
+    }
+    format!(
+        "{} cannot cure a layer in steps, which models with their own exposure need. Save as {} instead, or give every model the plate's exposure.",
+        format.label(),
+        can.join(" or ")
+    )
 }
 
 /// Write the print in a hidden folder beside `path`, then move it into

@@ -19,6 +19,7 @@ pub mod cws;
 pub mod cxdlp;
 pub mod describe;
 pub mod emboss;
+pub mod exposure_test;
 pub mod formats;
 pub mod gcode_zip;
 pub mod goo;
@@ -62,6 +63,7 @@ pub fn start() -> anyhow::Result<()> {
     own::startup();
     match args.first().map(String::as_str) {
         Some("slice") => return cli::run(&args[1..]),
+        Some("exposure-test") => return cli::exposure_test(&args[1..]),
         Some("printers") => return cli::list_printers(&args[1..]),
         Some("resins") => return cli::list_resins(&args[1..]),
         Some("info") => return cli::info(&args[1..]),

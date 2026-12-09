@@ -16,7 +16,7 @@
 
 use crate::archive;
 use crate::printer::{LiftSupport, Machine, PrintSettings};
-use crate::slice::{Slice, rle_bounds, rle_parts};
+use crate::slice::{Slice, TripAt, rle_bounds, rle_parts};
 use rayon::prelude::*;
 use serde::Serialize;
 use std::io::{self, BufWriter, Seek, Write};
@@ -598,7 +598,9 @@ fn layers(slice: &Slice, s: &PrintSettings) -> Layers {
         .layers
         .iter()
         .map(|layer| {
-            let m = slice.written_move(layer, s, SUPPORT).single();
+            let m = slice
+                .written_move(layer, s, SUPPORT, TripAt::After)
+                .single();
             LayerEntry {
                 exposure_time: mm(layer.exposure_s),
                 layer_index: layer.index,

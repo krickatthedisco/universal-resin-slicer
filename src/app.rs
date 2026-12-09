@@ -2,6 +2,7 @@
 
 mod describing;
 mod design;
+mod exposure;
 mod fixing;
 mod lithophane;
 mod modeling;
@@ -535,6 +536,7 @@ pub struct AmberApp {
     litho: lithophane::Lithophane,
     /// Printers on the network, and the window that shows them.
     printers: printers::Printers,
+    exposure_test: exposure::ExposureTest,
     /// Send the slice to this printer once slicing ends, and print it when true.
     send_after: Option<(String, bool)>,
     /// Your own printers and saved settings.
@@ -784,6 +786,7 @@ impl AmberApp {
                     .unwrap_or_default(),
             ),
             printers: printers::Printers::default(),
+            exposure_test: exposure::ExposureTest::default(),
             send_after: None,
             yours: yours::Yours::default(),
             opened: None,
@@ -1206,7 +1209,7 @@ impl AmberApp {
         }
         // Slicing the plate puts its layers where the opened file's were.
         self.close_print_file();
-        let solids = self.doc.solids();
+        let groups = self.doc.solid_groups();
         let drains = self.doc.drain_inputs();
         let machine = self.machine;
         let settings = self.settings.clone();
@@ -1214,30 +1217,35 @@ impl AmberApp {
         let cancel = Arc::new(AtomicBool::new(false));
         let done = Arc::new(Mutex::new(None));
         let generation = self.doc.changed;
-        let max_z = solids
+        let max_z = groups
             .iter()
+            .flat_map(|g| &g.solids)
             .flat_map(|s| s.vertices.iter().map(|v| v[2]))
             .fold(0.0f32, f32::max);
+        // Models with their own exposure slice once per time.
+        let passes = slice::stack::times(&groups, &settings).len().max(1) as u32;
         let total = Arc::new(AtomicU32::new(
-            ((max_z / settings.layer_mm.max(0.01)).ceil() as u32).max(1),
+            ((max_z / settings.layer_mm.max(0.01)).ceil() as u32).max(1) * passes,
         ));
         let progress_thread = Arc::clone(&progress);
         let cancel_thread = Arc::clone(&cancel);
         let done_thread = Arc::clone(&done);
         let total_thread = Arc::clone(&total);
         std::thread::spawn(move || {
-            if settings.variable_layers {
+            if settings.variable_layers && passes == 1 {
+                let solids: Vec<slice::Solid> =
+                    groups.iter().flat_map(|g| g.solids.clone()).collect();
                 let planned = slice::heights::plan(&solids, &settings.sanitized(), max_z);
                 total_thread.store(planned.len().max(1) as u32, Ordering::Relaxed);
             }
-            let result = slice::slice(slice::Request {
-                solids: &solids,
-                drains: &drains,
+            let result = slice::stack::slice_groups(
+                groups,
+                &drains,
                 machine,
-                settings: &settings,
-                cancel: Some(cancel_thread),
-                progress: Some(progress_thread),
-            });
+                &settings,
+                Some(cancel_thread),
+                Some(progress_thread),
+            );
             if let Ok(mut guard) = done_thread.lock() {
                 *guard = Some(result);
             }
@@ -1252,6 +1260,18 @@ impl AmberApp {
             started: std::time::Instant::now(),
         });
         self.status = "Slicing…".into();
+    }
+
+    /// Why the plate's models with their own exposure cannot go in a
+    /// `format` file, if they cannot.
+    pub(super) fn own_exposure_trouble(&self, format: PrintFormat) -> Option<String> {
+        if self.opened.is_some()
+            || self.doc.own_exposures(self.settings.exposure_s).is_empty()
+            || self.machine.stacks_exposures(format)
+        {
+            return None;
+        }
+        Some(formats::no_steps(self.machine, format))
     }
 
     fn chosen_format(&self) -> PrintFormat {
@@ -1422,6 +1442,10 @@ impl AmberApp {
             return;
         };
         let format = formats::format_for_path(&path, chosen);
+        if let Some(why) = self.own_exposure_trouble(format) {
+            self.status = why;
+            return;
+        }
         let bytes = slice_bytes(slice);
         let (slice, from) = self.slice_to_write(slice);
         let (machine, settings) = (self.machine, self.settings.clone());
@@ -2310,6 +2334,7 @@ impl eframe::App for AmberApp {
         self.show_part_menu(&ctx);
         self.show_help(&ctx);
         self.show_printers(&ctx);
+        self.show_exposure_test(&ctx);
         self.show_own_printer(&ctx);
     }
 }
@@ -2411,7 +2436,16 @@ impl AmberApp {
                     }
                 });
                 ui.menu_button("Calibration models", |ui| {
-                    ui.label("These pages have the real exposure tests. Amber does not ship the files.");
+                    if ui
+                        .button("Exposure test…")
+                        .on_hover_text("Cards of pins, fins, slits and holes, each cured for its own time, in one print.")
+                        .clicked()
+                    {
+                        self.open_exposure_test();
+                        ui.close();
+                    }
+                    ui.separator();
+                    ui.label("These pages have other exposure tests. Amber does not ship their files.");
                     if ui
                         .button("AmeraLabs Town…")
                         .on_hover_text("Download the town, then right-click it and choose Arrange on the RERF grid.")
@@ -4217,9 +4251,58 @@ impl AmberApp {
                 ui.label("Name");
                 ui.text_edit_singleline(&mut obj.name);
             });
+            self.own_exposure_row(ui, id);
         }
         ui.add_space(6.0);
         self.model_actions(ui);
+    }
+
+    /// The selected model's own exposure: off cures it for the plate's
+    /// time, on for its own.
+    fn own_exposure_row(&mut self, ui: &mut egui::Ui, id: u64) {
+        let id = self.doc.owner(id);
+        if self
+            .doc
+            .object(id)
+            .is_none_or(|o| o.kind == VolumeKind::Negative)
+        {
+            return;
+        }
+        let now = self.doc.own_time(id);
+        let mut own = now.is_some();
+        let mut time = now.unwrap_or(self.settings.exposure_s);
+        let mut changed = false;
+        let mut started = false;
+        ui.horizontal(|ui| {
+            let check = ui.checkbox(&mut own, "Own exposure").on_hover_text(
+                "Cures this model for its own time instead of the plate's. Amber cures each layer in steps: every model for the shortest time, then the models that need longer for the rest. Text on the model and its other parts take the same time.",
+            );
+            changed |= check.changed();
+            started |= check.changed();
+            let field = ui.add_enabled(
+                own,
+                egui::DragValue::new(&mut time)
+                    .update_while_editing(false)
+                    .speed(0.05)
+                    .range(crate::slice::stack::OWN_EXPOSURE_S)
+                    .max_decimals(2)
+                    .suffix(" s"),
+            );
+            changed |= field.changed();
+            started |= field.drag_started() || (field.changed() && !field.dragged());
+        });
+        if started && !self.gesture {
+            self.doc.remember_time(id);
+            // A drag is one step however far it goes.
+            self.gesture = ui.input(|i| i.pointer.primary_down());
+        }
+        if changed {
+            self.doc.set_own_time(id, own.then_some(time));
+            self.invalidate_slice();
+        }
+        if own && let Some(why) = self.own_exposure_trouble(self.chosen_format()) {
+            ui.colored_label(ui.visuals().warn_fg_color, why);
+        }
     }
 
     fn model_actions(&mut self, ui: &mut egui::Ui) {
@@ -6330,6 +6413,12 @@ impl AmberApp {
         changed |= drag_f32(ui, "Layer height", &mut s.layer_mm, 0.005, 0.01, 0.2, "mm");
         changed |= variable_layers_ui(ui, s, self.machine, format);
         changed |= drag_f32(ui, "Exposure", &mut s.exposure_s, 0.05, 0.5, 20.0, "s");
+        let find_time = ui
+            .small_button("Find it with an exposure test…")
+            .on_hover_text(
+                "Cards of pins, fins, slits and holes cured for several times, in one print.",
+            )
+            .clicked();
         changed |= drag_f32(
             ui,
             "Bottom exposure",
@@ -6527,6 +6616,9 @@ impl AmberApp {
         });
         if changed {
             self.invalidate_slice();
+        }
+        if find_time {
+            self.open_exposure_test();
         }
         ui.add_space(6.0);
         ui.label("File name on the USB stick");
@@ -8177,12 +8269,20 @@ impl AmberApp {
             } else {
                 format!("z {:.2} mm", layer.z_top_mm)
             };
+            // A layer cured in steps for models with their own exposure:
+            // which step this is, and the light it adds.
+            let time = match slice.step_of(self.preview_index) {
+                (_, 1) => format!("{:.2} s", layer.exposure_s),
+                (1, steps) => format!("step 1 of {steps}, {:.2} s", layer.exposure_s),
+                (step, steps) => {
+                    format!("step {step} of {steps}, {:.2} s more", layer.exposure_s)
+                }
+            };
             (
                 format!(
-                    "Layer {} / {}    {height}    {:.2} s    {} px    {} islands",
+                    "Layer {} / {}    {height}    {time}    {} px    {} islands",
                     layer.index + 1,
                     count,
-                    layer.exposure_s,
                     layer.nonzero,
                     layer.islands.len()
                 ),

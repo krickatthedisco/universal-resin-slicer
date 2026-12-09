@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub mod heights;
 mod hollow;
+pub mod stack;
 pub use heights::Slab;
 use hollow::Field;
 
@@ -3053,16 +3054,21 @@ impl Slice {
     /// layer height. Only a file that gives each layer its own height or
     /// position can hold such a slice.
     pub fn heights_vary(&self) -> bool {
-        self.layers
-            .windows(2)
-            .any(|w| (w[1].thickness_mm - w[0].thickness_mm).abs() > 1e-4)
+        let (thin, thick) = self.thickness_range();
+        thick - thin > 1e-4
     }
 
-    /// The thinnest and thickest layer, in mm.
+    /// The thinnest and thickest layer, in mm. The later steps of a layer
+    /// cured in steps add no height and do not count.
     pub fn thickness_range(&self) -> (f32, f32) {
-        self.layers.iter().fold((f32::MAX, 0.0f32), |(lo, hi), l| {
-            (lo.min(l.thickness_mm), hi.max(l.thickness_mm))
-        })
+        let range = self
+            .layers
+            .iter()
+            .filter(|l| l.thickness_mm > 0.0)
+            .fold((f32::MAX, 0.0f32), |(lo, hi), l| {
+                (lo.min(l.thickness_mm), hi.max(l.thickness_mm))
+            });
+        if range.0 > range.1 { (0.0, 0.0) } else { range }
     }
 
     /// Give every layer the exposure `s` sets for it: the bottom time, the
@@ -3085,10 +3091,69 @@ impl Slice {
         }
     }
 
-    /// The trip a layer gets in a file with `support`.
-    pub fn written_move(&self, layer: &Layer, s: &PrintSettings, support: LiftSupport) -> Move {
-        support.written(layer.motion, s.layer_move(layer.index))
+    /// The trip a layer gets in a file with `support` that runs it `at`
+    /// the layer's cure.
+    pub fn written_move(
+        &self,
+        layer: &Layer,
+        s: &PrintSettings,
+        support: LiftSupport,
+        at: TripAt,
+    ) -> Move {
+        let trip = self.trip_at(layer, at);
+        let global = s.layer_move(layer.index);
+        // A step that stays put stays put, even where the file keeps the
+        // trip's second stage only once for the whole print.
+        if support.per_layer && trip.lift_mm <= 0.0 {
+            let stay = global.stay();
+            return support.written(stay, stay);
+        }
+        support.written(trip, global)
     }
+
+    /// The trip `layer` keeps in a file that runs it `at` the cure. A
+    /// layer cured in steps trips once: before its first step, or after
+    /// its last, with the trip whichever of its steps kept it.
+    pub fn trip_at(&self, layer: &Layer, at: TripAt) -> Move {
+        let i = layer.index as usize;
+        let same = |l: &Layer| (l.z_top_mm - layer.z_top_mm).abs() < 1e-5;
+        if self.layers.get(i).is_none_or(|l| !same(l)) {
+            return layer.motion;
+        }
+        let first = (0..i)
+            .rev()
+            .take_while(|&j| same(&self.layers[j]))
+            .last()
+            .unwrap_or(i);
+        let last = (i + 1..self.layers.len())
+            .take_while(|&j| same(&self.layers[j]))
+            .last()
+            .unwrap_or(i);
+        if first == last {
+            return layer.motion;
+        }
+        let runs = match at {
+            TripAt::Before => i == first,
+            TripAt::After => i == last,
+        };
+        if !runs {
+            return layer.motion.stay();
+        }
+        self.layers[first..=last]
+            .iter()
+            .map(|l| l.motion)
+            .max_by(|a, b| a.lift_mm.total_cmp(&b.lift_mm))
+            .unwrap_or(layer.motion)
+    }
+}
+
+/// When a file runs the trip between layers: before the next layer's cure,
+/// as layer scripts move, or after the layer's own cure, as the binary
+/// files' lift does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TripAt {
+    Before,
+    After,
 }
 
 /// Walk a layer's runs as `(gray, length)` without building the bitmap.

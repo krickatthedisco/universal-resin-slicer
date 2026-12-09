@@ -24,12 +24,13 @@
 pub mod network;
 
 use crate::catalog;
+use crate::exposure_test;
 use crate::formats::{self, format_from_extension};
 use crate::plate;
 use crate::printer::{Machine, Move, PrintFormat, PrintSettings};
 use crate::resins;
 use crate::scene::{Document, Selection};
-use crate::slice::{Request, slice};
+use crate::slice::stack;
 use crate::supports;
 use anyhow::{Context, Result, anyhow, bail};
 use std::path::PathBuf;
@@ -123,6 +124,26 @@ amber printers remove ID                   forget a printer you added
 amber resins [words] [--printer ID]        list resins; with a printer, mark
                                            the ones with published times on it";
 
+const EXPOSURE_TEST_HELP: &str = "\
+amber exposure-test [options]              cards of pins, fins, slits and
+                                           holes that show the time a resin
+                                           wants, sliced into a print file
+  --from S, --to S         the shortest and longest time (default: half the
+                           exposure to half again)
+  --cards N                how many cards, up to 16 (default 8, or as many
+                           as fit the plate)
+  --rerf                   eight cards numbered by zone, in a file named
+                           R_E_R_F that an Anycubic printer cures a little
+                           longer zone by zone (the default on Anycubic)
+  --one                    one card at the plate's --exposure
+
+  And the slice options: --printer, --resin, --settings, --exposure,
+  --layer, --format, -o and the rest. Each card's base is thicker than the
+  bottom and transition layers, so its pins and fins print at its own
+  time. Cards cured for their own times need a file that cures a layer in
+  steps; Amber names the ones the printer reads when its usual file
+  cannot.";
+
 const REPAIR_HELP: &str = "\
 amber check <model>... [options]           report holes, flipped faces, loose
                                            parts and other problems, as Amber
@@ -137,6 +158,8 @@ amber repair <model> [options]             fix what the check finds and save it
   -o, --output FILE        where to write, .stl or .obj (default: the model's
                            name with -fixed added)
   --smooth                 patch holes to follow the curve round them
+  --fill                   also fill the hollows sealed inside the model, so
+                           it prints solid (they are kept otherwise)
   --join                   then join parts that pass through each other into
                            one exact solid
   --solid                  instead rebuild the model as one closed solid,
@@ -194,7 +217,7 @@ amber convert <print file> [options]       save a print file again: in another
 
 pub fn help() -> String {
     format!(
-        "{HELP}\n\n{PRINT_FILE_HELP}\n\n{REPAIR_HELP}\n\n{TEXTURE_HELP}\n\n{}\n\n{}",
+        "{HELP}\n\n{EXPOSURE_TEST_HELP}\n\n{PRINT_FILE_HELP}\n\n{REPAIR_HELP}\n\n{TEXTURE_HELP}\n\n{}\n\n{}",
         lithophane_help(),
         network::HELP
     )
@@ -245,6 +268,17 @@ struct Options {
     keep_place: bool,
     send: Option<String>,
     print: bool,
+    /// What `amber exposure-test` asks for; `None` for `amber slice`.
+    test: Option<TestOptions>,
+}
+
+/// The cards `amber exposure-test` makes.
+#[derive(Default)]
+struct TestOptions {
+    from: Option<f32>,
+    to: Option<f32>,
+    cards: Option<usize>,
+    plan: Option<exposure_test::Plan>,
 }
 
 /// A name given without a suffix gets the container's, so the printer's
@@ -353,8 +387,14 @@ fn format_named(name: &str) -> Result<PrintFormat> {
 
 impl Options {
     fn parse(args: &[String]) -> Result<Self> {
+        Self::parse_with(args, None)
+    }
+
+    /// The options, and the exposure test's own when `test` is given.
+    fn parse_with(args: &[String], test: Option<TestOptions>) -> Result<Self> {
         let mut o = Options {
             copies: 1,
+            test,
             ..Options::default()
         };
         let mut i = 0;
@@ -451,6 +491,22 @@ impl Options {
                 "--keep-place" => o.keep_place = true,
                 "--send" => o.send = Some(value()?.to_string()),
                 "--print" => o.print = true,
+                "--from" | "--to" | "--cards" | "--rerf" | "--one" if o.test.is_some() => {
+                    let test = o.test.get_or_insert_default();
+                    match arg {
+                        "--from" => test.from = Some(number(arg, value()?)?),
+                        "--to" => test.to = Some(number(arg, value()?)?),
+                        "--cards" => {
+                            let cards: usize = number(arg, value()?)?;
+                            if !(1..=exposure_test::MOST).contains(&cards) {
+                                bail!("--cards expects 1 to {}, got {cards}", exposure_test::MOST);
+                            }
+                            test.cards = Some(cards);
+                        }
+                        "--rerf" => test.plan = Some(exposure_test::Plan::Rerf),
+                        _ => test.plan = Some(exposure_test::Plan::One),
+                    }
+                }
                 flag if flag.starts_with('-') && flag.len() > 1 => bail!("unknown option {flag}"),
                 path => o.inputs.push(PathBuf::from(path)),
             }
@@ -469,6 +525,41 @@ pub fn run(args: &[String]) -> Result<()> {
     if opts.inputs.is_empty() {
         bail!("name a model to slice.\n\n{HELP}");
     }
+    slice_with(opts)
+}
+
+/// `amber exposure-test`: cards that show the time a resin wants, sliced
+/// into a print file.
+pub fn exposure_test(args: &[String]) -> Result<()> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{EXPOSURE_TEST_HELP}");
+        return Ok(());
+    }
+    let opts = Options::parse_with(args, Some(TestOptions::default()))?;
+    if let Some(path) = opts.inputs.first() {
+        bail!(
+            "an exposure test makes its own cards; leave out {}",
+            path.display()
+        );
+    }
+    for (given, flag) in [
+        (opts.supports.is_some(), "--supports"),
+        (opts.raft.is_some() || opts.raft_mm.is_some(), "--raft"),
+        (opts.hollow.is_some(), "--hollow"),
+        (opts.copies > 1, "--copies"),
+        (opts.orient, "--orient"),
+        (opts.variable_layers, "--variable-layers"),
+    ] {
+        if given {
+            bail!("the cards print flat on the plate on even layers; leave out {flag}");
+        }
+    }
+    slice_with(opts)
+}
+
+/// Slices the models or plate `opts` names, or makes the exposure test it
+/// asks for, and writes the print file.
+fn slice_with(opts: Options) -> Result<()> {
     let (plates, meshes): (Vec<&PathBuf>, Vec<&PathBuf>) = opts.inputs.iter().partition(|p| {
         p.extension()
             .and_then(|e| e.to_str())
@@ -585,6 +676,20 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     apply_options(&opts, &mut settings);
 
+    // The exposure test's cards, in place of models.
+    let mut test_note = None;
+    if let Some(test) = &opts.test {
+        let early = opts
+            .format
+            .or_else(|| {
+                opts.output
+                    .as_ref()
+                    .map(|path| formats::format_for_path(path, machine.default_format()))
+            })
+            .unwrap_or_else(|| machine.default_format());
+        test_note = Some(place_test(test, &mut doc, machine, &settings, early)?);
+    }
+
     let mut added = Vec::new();
     for path in &meshes {
         let id = doc
@@ -677,7 +782,10 @@ pub fn run(args: &[String]) -> Result<()> {
     let format = opts.format.unwrap_or_else(|| machine.default_format());
     let output = opts.output.clone().unwrap_or_else(|| {
         let first = meshes.first().or(plates.first()).copied();
-        let stem = first.cloned().unwrap_or_else(|| PathBuf::from("print"));
+        let stem = match &test_note {
+            Some((plan, _)) => PathBuf::from(test_stem(*plan)),
+            None => first.cloned().unwrap_or_else(|| PathBuf::from("print")),
+        };
         stem.with_extension(machine.format_extension(format))
     });
     let format = match opts.format {
@@ -701,21 +809,29 @@ pub fn run(args: &[String]) -> Result<()> {
             own.label()
         );
     }
-    let solids = doc.solids();
+    // Models with their own exposure need a file that cures a layer in
+    // steps, even when they all share one time.
+    if !doc.own_exposures(settings.exposure_s).is_empty() && !machine.stacks_exposures(format) {
+        bail!("{}", formats::no_steps(machine, format));
+    }
     let drains = doc.drain_inputs();
-    let sliced = slice(Request {
-        solids: &solids,
-        drains: &drains,
-        machine,
-        settings: &settings,
-        cancel: None,
-        progress: None,
-    })
-    .map_err(|e| anyhow::anyhow!(e))?;
+    let sliced = stack::slice_groups(doc.solid_groups(), &drains, machine, &settings, None, None)
+        .map_err(|e| anyhow::anyhow!(e))?;
     formats::save_print(&output, &sliced, machine, &settings, format)
         .with_context(|| format!("could not write {}", output.display()))?;
     if let Some(note) = note {
         println!("{note}");
+    }
+    if let Some((plan, note)) = &test_note {
+        println!("{note}");
+        let stem = output.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        if *plan == exposure_test::Plan::Rerf && stem != test_stem(*plan) {
+            println!(
+                "The printer runs a RERF only from a file named {}.{}.",
+                test_stem(*plan),
+                machine.format_extension(format)
+            );
+        }
     }
     let native_ext = machine.format_extension(format);
     if !machine.reads_format(format) {
@@ -762,6 +878,98 @@ pub fn run(args: &[String]) -> Result<()> {
         network::send(target, &output, None, opts.print)?;
     }
     Ok(())
+}
+
+/// What the exposure test's file is called when no name is given.
+fn test_stem(plan: exposure_test::Plan) -> &'static str {
+    match plan {
+        exposure_test::Plan::Rerf => "R_E_R_F",
+        _ => "exposure-test",
+    }
+}
+
+/// Puts the exposure test `test` asks for on the plate, for `format`
+/// files. Returns how it prints and what to tell about it.
+fn place_test(
+    test: &TestOptions,
+    doc: &mut Document,
+    machine: Machine,
+    settings: &PrintSettings,
+    format: PrintFormat,
+) -> Result<(exposure_test::Plan, String)> {
+    use exposure_test::Plan;
+    let anycubic = exposure_test::runs_rerf(machine);
+    let wants_times = test.from.is_some() || test.to.is_some() || test.cards.is_some();
+    let plan = test.plan.unwrap_or(if wants_times {
+        Plan::Steps
+    } else {
+        exposure_test::plan_for(machine, format)
+    });
+    if plan == Plan::Steps
+        && !machine.stacks_exposures(format)
+        && formats::stacking_formats(machine).is_empty()
+    {
+        bail!(
+            "{} reads no file that cures a layer in steps, so cards with their own times cannot print together. {}",
+            machine.name,
+            if anycubic {
+                "Leave out --from, --to and --cards for its own RERF, or pass --one for one card at --exposure."
+            } else {
+                "Pass --one for one card at --exposure, and print one for each time."
+            }
+        );
+    }
+    if plan == Plan::Rerf && !anycubic {
+        bail!(
+            "a RERF is Anycubic's own test; {} cures every zone for the same time. Leave out --rerf.",
+            machine.name
+        );
+    }
+    if plan != Plan::Steps && (test.from.is_some() || test.to.is_some() || test.cards.is_some()) {
+        bail!(
+            "--from, --to and --cards are for cards cured for their own times; leave out --rerf and --one"
+        );
+    }
+    let plate = [machine.size_x, machine.size_y];
+    let (lo, hi) = exposure_test::range_round(settings.exposure_s);
+    let from = test.from.unwrap_or(lo);
+    let to = test.to.unwrap_or(hi);
+    let range = crate::slice::stack::OWN_EXPOSURE_S;
+    for time in [from, to] {
+        if !range.contains(&time) {
+            bail!(
+                "a card's time goes from {} to {} s, got {time}",
+                range.start(),
+                range.end()
+            );
+        }
+    }
+    let cards = test
+        .cards
+        .unwrap_or_else(|| exposure_test::room_for(plate).clamp(1, 8));
+    let times = exposure_test::times(from, to, cards);
+    let models = exposure_test::models(plan, &times, settings, plate).map_err(|e| anyhow!(e))?;
+    let count = models.len();
+    doc.add_models(models, true);
+    let shown: Vec<String> = times
+        .iter()
+        .map(|&t| exposure_test::label(t, &times))
+        .collect();
+    let note = match plan {
+        Plan::Steps => format!(
+            "{count} cards, each cured for its own time: {}. The card that keeps the thin pins and fins and the narrow slits and holes has the time to use.",
+            shown.join(", ")
+        ),
+        Plan::Rerf => format!(
+            "{count} cards numbered by zone. The printer cures each zone a little longer than the last, from {:.2} s in zone 1, the front-left box; its screen or manual says the times.",
+            settings.exposure_s
+        ),
+        Plan::One => format!(
+            "One card at {:.2} s. Print it, then make another with a different --exposure.",
+            settings.exposure_s
+        ),
+    };
+    Ok((plan, note))
 }
 
 /// The resin a name or part of a name picks out.
@@ -931,7 +1139,17 @@ fn describe_print(path: &str, file: &crate::open::PrintFile, every_layer: bool) 
             px * 1000.0,
             py * 1000.0
         ),
-        if slice.heights_vary() {
+        if slice.stacks_exposures() {
+            let heights = 1 + slice
+                .layers
+                .windows(2)
+                .filter(|w| (w[1].z_top_mm - w[0].z_top_mm).abs() >= 1e-5)
+                .count();
+            format!(
+                "  layers      {heights} of {:.3} mm, {top:.2} mm high, cured in {count} steps for models with their own exposure",
+                s.layer_mm
+            )
+        } else if slice.heights_vary() {
             let (thin, thick) = slice.thickness_range();
             format!(
                 "  layers      {count} of {thin:.3} to {thick:.3} mm (variable; {:.3} mm at the bottom), {top:.2} mm high",
@@ -1439,6 +1657,7 @@ struct RepairOptions {
     deep: bool,
     join: bool,
     solid: bool,
+    fill: bool,
 }
 
 impl RepairOptions {
@@ -1450,6 +1669,7 @@ impl RepairOptions {
             deep: false,
             join: false,
             solid: false,
+            fill: false,
         };
         let mut i = 0;
         while i < args.len() {
@@ -1486,6 +1706,7 @@ impl RepairOptions {
                 "-o" | "--output" if repairing => opts.output = Some(PathBuf::from(value()?)),
                 "--smooth" if repairing => opts.settings.smooth_fill = true,
                 "--join" if repairing => opts.join = true,
+                "--fill" if repairing => opts.fill = true,
                 "--solid" if repairing => opts.solid = true,
                 "--detail" if repairing => {
                     let steps: u32 = number(arg, value()?)?;
@@ -1623,16 +1844,30 @@ pub fn repair(args: &[String]) -> Result<()> {
     let output = with_suffix(output, "stl");
     let before = mesh.triangle_count();
     let (out, said) = if opts.solid {
-        let out = rebuild_solid(&mesh, opts.settings.detail, None).map_err(anyhow::Error::msg)?;
-        (
-            out,
-            format!(
-                "Rebuilt as one solid on a {}-step grid",
-                opts.settings.detail
-            ),
-        )
+        let mut out =
+            rebuild_solid(&mesh, opts.settings.detail, None).map_err(anyhow::Error::msg)?;
+        let mut said = format!(
+            "Rebuilt as one solid on a {}-step grid",
+            opts.settings.detail
+        );
+        if opts.fill {
+            let (solid, filled) = fix(&out, Fix::Cavities, &opts.settings);
+            if filled.filled_hollows > 0 {
+                out = solid;
+                said = format!("{said}, then {}", filled.summary().to_lowercase());
+            }
+        }
+        (out, said)
     } else {
-        let (fixed, done) = fix(&mesh, Fix::All, &opts.settings);
+        let (mut fixed, mut done) = fix(&mesh, Fix::All, &opts.settings);
+        if opts.fill {
+            let (solid, filled) = fix(&fixed, Fix::Cavities, &opts.settings);
+            if filled.filled_hollows > 0 {
+                fixed = solid;
+                done.filled_hollows = filled.filled_hollows;
+                done.removed_hidden += filled.removed_hidden;
+            }
+        }
         if opts.join {
             let joined = join_overlaps(&fixed, &opts.settings, None).map_err(anyhow::Error::msg)?;
             (
@@ -2494,6 +2729,68 @@ mod tests {
         .unwrap();
         let bytes = std::fs::read(&out).unwrap();
         assert!(bytes.len() > 1000);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn exposure_test_flags_belong_to_the_test() {
+        let test = || Some(TestOptions::default());
+        assert!(Options::parse(&args(&["--from", "1"])).is_err());
+        let o = Options::parse_with(&args(&["--from", "1", "--to", "3", "--cards", "4"]), test())
+            .unwrap();
+        let t = o.test.unwrap();
+        assert_eq!((t.from, t.to, t.cards), (Some(1.0), Some(3.0), Some(4)));
+        assert!(Options::parse_with(&args(&["--cards", "0"]), test()).is_err());
+        assert!(Options::parse_with(&args(&["--cards", "17"]), test()).is_err());
+        let rerf = Options::parse_with(&args(&["--rerf"]), test()).unwrap();
+        assert_eq!(rerf.test.unwrap().plan, Some(exposure_test::Plan::Rerf));
+        assert!(exposure_test(&args(&["cube.stl"])).is_err());
+        assert!(exposure_test(&args(&["--supports", "light"])).is_err());
+    }
+
+    #[test]
+    fn an_exposure_test_prints_each_card_for_its_time() {
+        let dir = std::env::temp_dir().join(format!("amber-cli-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("cards.goo");
+        exposure_test(&args(&[
+            "--printer",
+            "elegoo-saturn-3-ultra",
+            "--from",
+            "2",
+            "--to",
+            "3",
+            "--cards",
+            "3",
+            "-o",
+            out.to_str().unwrap(),
+        ]))
+        .unwrap();
+        let file = crate::open::open(&out).unwrap();
+        assert!(file.slice.stacks_exposures());
+        // The tallest layers cure in three steps: 2 s, then 0.5 s and 0.5 s
+        // more for the cards that need longer.
+        let top = file.slice.layers.last().unwrap().z_top_mm;
+        let last: Vec<f32> = file
+            .slice
+            .layers
+            .iter()
+            .filter(|l| (l.z_top_mm - top).abs() < 1e-5)
+            .map(|l| (l.exposure_s * 100.0).round() / 100.0)
+            .collect();
+        assert_eq!(last, vec![2.0, 0.5, 0.5]);
+        // A RERF is Anycubic's; other printers say so.
+        let rerf = dir.join("R_E_R_F.goo");
+        let err = exposure_test(&args(&[
+            "--printer",
+            "elegoo-saturn-3-ultra",
+            "--rerf",
+            "-o",
+            rerf.to_str().unwrap(),
+        ]))
+        .unwrap_err();
+        assert!(err.to_string().contains("Anycubic"), "{err}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

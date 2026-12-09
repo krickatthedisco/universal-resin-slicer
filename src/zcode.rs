@@ -15,7 +15,7 @@
 
 use crate::archive::{self, PngKind, num, xml_escape};
 use crate::printer::{Leg, LiftSupport, Machine, PrintSettings};
-use crate::slice::Slice;
+use crate::slice::{Slice, TripAt};
 use rayon::prelude::*;
 use std::fmt::Write as _;
 use std::io::{self, BufWriter, Seek, Write};
@@ -117,7 +117,7 @@ pub fn gcode(slice: &Slice, machine: Machine, s: &PrintSettings) -> String {
     let mut last_lift = s.lift_mm;
     for (i, layer) in slice.layers.iter().enumerate() {
         let exposure_s = layer.exposure_s;
-        let trip = slice.written_move(layer, s, LiftSupport::ALL);
+        let trip = slice.written_move(layer, s, LiftSupport::ALL, TripAt::Before);
         let lift_mm = trip.lift_mm;
         let at = layer.z_top_mm;
         let _ = writeln!(g, "M6054 \"{}.png\";", i + 1);

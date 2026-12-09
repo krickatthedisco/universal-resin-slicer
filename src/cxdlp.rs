@@ -18,7 +18,7 @@
 
 use crate::ctb::{preview_rle15, rle7_from_runs};
 use crate::printer::{LiftSupport, Machine, PrintSettings};
-use crate::slice::{Slice, for_each_row, rle_bounds, rle_parts, rle_runs};
+use crate::slice::{Slice, TripAt, for_each_row, rle_bounds, rle_parts, rle_runs};
 use crate::thumbs;
 use rayon::prelude::*;
 use std::io::{self, BufWriter, Write};
@@ -530,7 +530,7 @@ pub fn encode_cxdlp_v4(
             let i = layer.index as usize;
             let at = out.len() as u32;
             let exposure = layer.exposure_s;
-            let m = slice.written_move(layer, &s, LiftSupport::ALL);
+            let m = slice.written_move(layer, &s, LiftSupport::ALL, TripAt::After);
             let [(lift, up), (lift2, up2)] = m.lift_stages();
             let [(_, down), (retract2, down2)] = m.retract_stages();
             for v in [

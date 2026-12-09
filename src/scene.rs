@@ -212,6 +212,10 @@ pub struct Object {
     pub paint_rev: u64,
     /// How the painted texture looks.
     pub texture: Texture,
+    /// Its own normal exposure in seconds, for an exposure test or a model
+    /// that wants more or less light than the rest of the plate. `None`
+    /// cures it for the plate's time.
+    pub exposure_s: Option<f32>,
 }
 
 impl Object {
@@ -369,6 +373,8 @@ enum Undo {
     /// Where several models stood, turned and scaled, as one step: a
     /// layout moves them all at once.
     Placed(Vec<(u64, [Vec3; 3])>),
+    /// The own exposure of each part of a model before it changed.
+    Times(Vec<(u64, Option<f32>)>),
     /// A split, an assemble, a boolean, or a RERF layout. The whole plate
     /// goes back, because those edits add and remove several models at once.
     Plate {
@@ -568,6 +574,33 @@ impl Document {
         id
     }
 
+    /// Puts `models` on the plate as one step that one undo takes back.
+    /// With `clear`, the models, supports and holes on the plate go first.
+    /// Returns the new models' ids, in order.
+    pub fn add_models(&mut self, models: Vec<NewModel>, clear: bool) -> Vec<u64> {
+        self.push_undo(self.plate_snapshot());
+        if clear {
+            self.objects.clear();
+            self.supports.clear();
+            self.drains.clear();
+        }
+        let mut ids = Vec::with_capacity(models.len());
+        for model in models {
+            let id = self.spawn_object(model.name, model.mesh);
+            if let Some(obj) = self.object_mut(id) {
+                obj.position = model.at;
+                obj.rotation_deg = Vec3::new(0.0, 0.0, model.turn_deg);
+                obj.exposure_s = model.exposure_s;
+            }
+            ids.push(id);
+        }
+        self.selection = ids
+            .first()
+            .map_or(Selection::None, |&id| Selection::Object(id));
+        self.touch();
+        ids
+    }
+
     /// Adds a solid at `at` on the plate. Joined to a host, it becomes
     /// another part of the host's object: one that adds resin, or a
     /// negative that cuts the other parts.
@@ -658,6 +691,7 @@ impl Document {
             paint: None,
             paint_rev: next_mesh_rev(),
             texture: Texture::default(),
+            exposure_s: None,
         });
         if let Some(obj) = self.objects.last_mut() {
             cache_bounds(obj);
@@ -992,6 +1026,11 @@ impl Document {
                     })
                     .collect(),
             )),
+            Undo::Times(list) => Some(Undo::Times(
+                list.iter()
+                    .filter_map(|(id, _)| self.object(*id).map(|o| (*id, o.exposure_s)))
+                    .collect(),
+            )),
             Undo::Xform { id, .. } => {
                 let obj = self.object(*id)?;
                 Some(Undo::Xform {
@@ -1065,6 +1104,13 @@ impl Document {
                         obj.position = position;
                         obj.rotation_deg = rotation_deg;
                         obj.scale = scale;
+                    }
+                }
+            }
+            Undo::Times(list) => {
+                for (id, time) in list {
+                    if let Some(obj) = self.object_mut(id) {
+                        obj.exposure_s = time;
                     }
                 }
             }
@@ -2861,6 +2907,94 @@ impl Document {
     }
 
     pub fn solids(&self) -> Vec<Solid> {
+        let mut solids = self.model_solids(|_| true);
+        solids.extend(self.support_solids());
+        solids
+    }
+
+    /// The plate's solids by the time they cure for: each own exposure
+    /// apart, and first everything with the plate's, supports and rafts
+    /// included.
+    pub fn solid_groups(&self) -> Vec<crate::slice::stack::Group> {
+        let mut times: Vec<Option<f32>> = vec![None];
+        for obj in &self.objects {
+            let time = self.own_time(obj.id);
+            if time.is_some() && !times.contains(&time) {
+                times.push(time);
+            }
+        }
+        times
+            .into_iter()
+            .map(|time| {
+                let mut solids = self.model_solids(|own| own == time);
+                if time.is_none() {
+                    solids.extend(self.support_solids());
+                }
+                crate::slice::stack::Group {
+                    solids,
+                    exposure_s: time,
+                }
+            })
+            .collect()
+    }
+
+    /// The own exposures on the plate that differ from the plate's
+    /// `plate_s`, short to long.
+    pub fn own_exposures(&self, plate_s: f32) -> Vec<f32> {
+        let mut times: Vec<f32> = self
+            .objects
+            .iter()
+            .filter(|o| o.kind == VolumeKind::Part)
+            .filter_map(|o| self.own_time(o.id))
+            .filter(|t| (t - plate_s).abs() > 0.005)
+            .collect();
+        times.sort_by(f32::total_cmp);
+        times.dedup_by(|a, b| (*a - *b).abs() <= 0.005);
+        times
+    }
+
+    /// The own exposure of the model `id` is part of, which its other parts
+    /// and the text on it share. `None` cures it for the plate's time.
+    pub fn own_time(&self, id: u64) -> Option<f32> {
+        let group = self.object(id)?.assembly_id();
+        self.objects
+            .iter()
+            .filter(|o| o.assembly_id() == group)
+            .find_map(|o| o.exposure_s)
+    }
+
+    /// Gives the model `id` is part of its own exposure `time`, or the
+    /// plate's with `None`: every part of it and the text on it.
+    pub fn set_own_time(&mut self, id: u64, time: Option<f32>) {
+        let Some(group) = self.object(id).map(Object::assembly_id) else {
+            return;
+        };
+        for obj in &mut self.objects {
+            if obj.assembly_id() == group {
+                obj.exposure_s = time;
+            }
+        }
+        self.changed = self.changed.wrapping_add(1);
+    }
+
+    /// Remembers the exposure of every part of the model `id` is part of,
+    /// so an undo puts it back.
+    pub fn remember_time(&mut self, id: u64) {
+        let Some(group) = self.object(id).map(Object::assembly_id) else {
+            return;
+        };
+        let list = self
+            .objects
+            .iter()
+            .filter(|o| o.assembly_id() == group)
+            .map(|o| (o.id, o.exposure_s))
+            .collect();
+        self.push_undo(Undo::Times(list));
+    }
+
+    /// Each model's solid and its cuts, for the models whose own exposure
+    /// `want` takes.
+    fn model_solids(&self, want: impl Fn(Option<f32>) -> bool) -> Vec<Solid> {
         let mut solids = Vec::new();
         let mut seen = HashSet::new();
         for obj in &self.objects {
@@ -2873,6 +3007,9 @@ impl Document {
                 .iter()
                 .filter(|member| member.assembly_id() == group)
                 .collect();
+            if !want(members.iter().find_map(|m| m.exposure_s)) {
+                continue;
+            }
             let mut positive = Mesh::empty();
             let mut hollow_from = None;
             let mut closed = true;
@@ -2923,6 +3060,12 @@ impl Document {
                 });
             }
         }
+        solids
+    }
+
+    /// Every support and raft, baked.
+    fn support_solids(&self) -> Vec<Solid> {
+        let mut solids = Vec::new();
         let (rafts, forest) = self.baked_supports();
         for raft in rafts {
             solids.push(Solid {
@@ -3389,6 +3532,7 @@ impl Document {
             paint: None,
             paint_rev: next_mesh_rev(),
             texture: Texture::default(),
+            exposure_s: None,
         };
         cache_bounds(&mut obj);
         self.objects.push(obj);
@@ -3569,24 +3713,38 @@ impl Default for Document {
     }
 }
 
+/// A model to put on the plate with [`Document::add_models`].
+#[derive(Debug)]
+pub struct NewModel {
+    pub name: String,
+    /// In the model's own frame; it turns about that frame's origin.
+    pub mesh: Mesh,
+    /// Where the model's origin goes.
+    pub at: Vec3,
+    /// How far it turns about Z, in degrees.
+    pub turn_deg: f32,
+    pub exposure_s: Option<f32>,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct RerfSpread {
     pub count: u32,
     pub scale: f32,
 }
 
-struct RerfSlot {
-    index: u8,
-    center_x: f32,
-    center_y: f32,
-    width: f32,
-    depth: f32,
+/// One box of the RERF grid: its zone number, its middle and its size.
+pub(crate) struct RerfSlot {
+    pub(crate) index: u8,
+    pub(crate) center_x: f32,
+    pub(crate) center_y: f32,
+    pub(crate) width: f32,
+    pub(crate) depth: f32,
 }
 
 /// Four columns and two rows. Zone 1 is the front-left box (low X, low Y),
 /// then left to right, front row then back row. A model is fit inside its
 /// box with a small margin so it does not cross into the next exposure.
-fn rerf_slots(plate_x: f32, plate_y: f32) -> Vec<RerfSlot> {
+pub(crate) fn rerf_slots(plate_x: f32, plate_y: f32) -> Vec<RerfSlot> {
     const COLS: u32 = 4;
     const ROWS: u32 = 2;
     if plate_x < 48.0 || plate_y < 24.0 {
@@ -4526,6 +4684,58 @@ mod tests {
         assert!(doc.redo());
         let (min, _) = Document::world_bounds(doc.object(b).unwrap()).unwrap();
         assert!((min.x - 73.5).abs() < 1e-3, "{min}");
+    }
+
+    #[test]
+    fn a_models_own_exposure_covers_its_parts_and_undoes() {
+        let mut doc = Document::new();
+        let a = doc.add_mesh("a".into(), box_mesh([0.0, 0.0, 0.0], [8.0, 8.0, 4.0]));
+        let b = doc.add_mesh("b".into(), box_mesh([20.0, 0.0, 0.0], [28.0, 8.0, 4.0]));
+        let part = doc.add_mesh("a2".into(), box_mesh([0.0, 10.0, 0.0], [8.0, 18.0, 4.0]));
+        doc.object_mut(part).unwrap().assembly = a;
+        doc.object_mut(a).unwrap().assembly = a;
+        assert_eq!(doc.own_time(a), None);
+        doc.remember_time(part);
+        doc.set_own_time(part, Some(3.5));
+        // The time is the whole model's: both its parts, not the other.
+        assert_eq!(doc.own_time(a), Some(3.5));
+        assert_eq!(doc.own_time(part), Some(3.5));
+        assert_eq!(doc.own_time(b), None);
+        assert_eq!(doc.own_exposures(2.0), vec![3.5]);
+        assert!(doc.own_exposures(3.5).is_empty());
+        let groups = doc.solid_groups();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].exposure_s, None);
+        assert_eq!(groups[0].solids.len(), 1);
+        assert_eq!(groups[1].exposure_s, Some(3.5));
+        assert_eq!(groups[1].solids.len(), 1);
+        assert!(doc.undo());
+        assert_eq!(doc.own_time(a), None);
+        assert!(doc.redo());
+        assert_eq!(doc.own_time(part), Some(3.5));
+    }
+
+    #[test]
+    fn models_added_together_undo_together() {
+        let mut doc = Document::new();
+        let old = doc.add_mesh("old".into(), box_mesh([0.0, 0.0, 0.0], [8.0, 8.0, 4.0]));
+        let card = |x: f32| NewModel {
+            name: format!("card {x}"),
+            mesh: box_mesh([-5.0, -5.0, 0.0], [5.0, 5.0, 1.0]),
+            at: Vec3::new(x, 30.0, 0.0),
+            turn_deg: 90.0,
+            exposure_s: Some(x / 10.0),
+        };
+        let ids = doc.add_models(vec![card(20.0), card(40.0)], true);
+        assert_eq!(ids.len(), 2);
+        assert!(doc.object(old).is_none());
+        let placed = doc.object(ids[1]).unwrap();
+        assert_eq!(placed.position, Vec3::new(40.0, 30.0, 0.0));
+        assert_eq!(placed.rotation_deg.z, 90.0);
+        assert_eq!(placed.exposure_s, Some(4.0));
+        assert!(doc.undo());
+        assert!(doc.object(old).is_some());
+        assert!(ids.iter().all(|&id| doc.object(id).is_none()));
     }
 
     #[test]
