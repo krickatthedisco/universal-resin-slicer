@@ -11,7 +11,9 @@
 mod anycubic;
 mod chitu;
 mod creality;
+mod cws;
 mod elegoo;
+mod phz;
 mod zips;
 
 use crate::catalog;
@@ -48,7 +50,7 @@ pub struct PrintFile {
 pub fn extensions() -> Vec<&'static str> {
     let mut list = vec![
         "ctb", "cbddlp", "photon", "gktwo", "goo", "prz", "cxdlp", "cxdlpv4", "sl1", "sl1s", "zip",
-        "jxs",
+        "jxs", "cws", "phz", "fdg",
     ];
     for ext in crate::photon::EXTENSIONS
         .iter()
@@ -82,17 +84,19 @@ pub fn open(path: &Path) -> Result<PrintFile> {
 /// the suffix only settles what the bytes leave open.
 pub fn open_bytes(data: &[u8], ext: &str) -> Result<PrintFile> {
     read_bytes(data, ext).map_err(|err| match crate::formats::format_from_extension(ext) {
-        Some(format) if !READS.contains(&format) => anyhow::anyhow!(
-            "Amber saves .{ext} files but cannot open them yet. It opens CTB (encrypted \
-                 too), CBDDLP and Photon, GOO, Photon Workshop, Anycubic zip, CXDLP, SL1, \
-                 UniFormation JXS and Chitubox or Klipper zip files."
-        ),
+        Some(format) if !READS.contains(&format) => {
+            let names: Vec<&str> = READS.iter().map(|f| f.label()).collect();
+            anyhow::anyhow!(
+                "Amber saves .{ext} files but cannot open them yet. It opens {}.",
+                names.join(", ")
+            )
+        }
         _ => err,
     })
 }
 
 /// The containers [`open`] reads.
-pub const READS: [PrintFormat; 12] = [
+pub const READS: &[PrintFormat] = &[
     PrintFormat::Ctb,
     PrintFormat::CtbEncrypted,
     PrintFormat::Cbddlp,
@@ -105,6 +109,9 @@ pub const READS: [PrintFormat; 12] = [
     PrintFormat::ChituZip,
     PrintFormat::KlipperZip,
     PrintFormat::Jxs,
+    PrintFormat::Cws,
+    PrintFormat::Phz,
+    PrintFormat::Fdg,
 ];
 
 fn read_bytes(data: &[u8], ext: &str) -> Result<PrintFile> {
@@ -118,6 +125,8 @@ fn read_bytes(data: &[u8], ext: &str) -> Result<PrintFile> {
         anycubic::read(data, ext)?
     } else if creality::recognizes(data) {
         creality::read(data)?
+    } else if phz::recognizes(data) {
+        phz::read(data)?
     } else {
         bail!("this is not a print file Amber knows (.{ext})");
     };
@@ -322,6 +331,43 @@ pub(crate) fn steps_from_settings(s: &PrintSettings, count: usize) -> Vec<Step> 
             motion: s.layer_move(i),
         })
         .collect()
+}
+
+/// The bottom, transition and normal times of a file that keeps only each
+/// layer's own: the first layer's time for the bottom layers, as many as
+/// share it; the time most later layers have for the rest; and the layers
+/// between, whose times step from one to the other, as transition layers.
+pub(crate) fn times_from_steps(s: &mut PrintSettings, steps: &[Step]) {
+    let Some(first) = steps.first() else {
+        return;
+    };
+    let ms = |t: f32| (t * 1000.0).round() as i64;
+    let bottom = ms(first.exposure_s);
+    let n = steps
+        .iter()
+        .take_while(|st| ms(st.exposure_s) == bottom)
+        .count();
+    s.bottom_exposure_s = first.exposure_s;
+    s.transition_layers = 0;
+    if n == steps.len() {
+        s.exposure_s = first.exposure_s;
+        return;
+    }
+    let mut counts: std::collections::HashMap<i64, usize> = Default::default();
+    for st in &steps[n..] {
+        *counts.entry(ms(st.exposure_s)).or_default() += 1;
+    }
+    let normal = counts
+        .into_iter()
+        .max_by_key(|&(t, count)| (count, std::cmp::Reverse(t)))
+        .map_or(bottom, |(t, _)| t);
+    s.exposure_s = normal as f32 / 1000.0;
+    s.bottom_layers = n as u32;
+    let (lo, hi) = (bottom.min(normal), bottom.max(normal));
+    s.transition_layers = steps[n..]
+        .iter()
+        .take_while(|st| (lo + 1..hi).contains(&ms(st.exposure_s)))
+        .count() as u32;
 }
 
 /// Decode every layer in parallel, in order.
@@ -1035,6 +1081,11 @@ fn own_machine(file: &PrintFile) -> Machine {
         PrintFormat::CxdlpV4 => "CXDLPV4",
         PrintFormat::ChituZip => "ZIP",
         PrintFormat::KlipperZip => "KLIPPER",
+        PrintFormat::Cws if file.kind.contains("RGB") => "RGB",
+        PrintFormat::Cws if file.kind.starts_with("Creation Workshop") => "XML",
+        PrintFormat::Cws => "CWS",
+        PrintFormat::Phz => "PHZ",
+        PrintFormat::Fdg => "FDG",
         _ => "SL1",
     };
     let name = if file.printer.is_empty() {

@@ -34,6 +34,10 @@ impl<'a> Archive<'a> {
         self.names.iter().any(|n| n == name)
     }
 
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
     pub fn bytes(&mut self, name: &str) -> Result<Vec<u8>> {
         let mut entry = self
             .zip
@@ -70,6 +74,9 @@ pub(super) fn read(data: &[u8], ext: &str) -> Result<Parts> {
         let script = String::from_utf8_lossy(&zip.bytes("run.gcode")?).into_owned();
         return gcode(&mut zip, &script, PrintFormat::ChituZip);
     }
+    if super::cws::recognizes(&zip) {
+        return super::cws::read(&mut zip);
+    }
     let klipper = zip
         .names
         .iter()
@@ -77,6 +84,9 @@ pub(super) fn read(data: &[u8], ext: &str) -> Result<Parts> {
         .cloned();
     if let Some(name) = klipper {
         let script = String::from_utf8_lossy(&zip.bytes(&name)?).into_owned();
+        if ext == "cws" || super::cws::is_cws_script(&script) {
+            return super::cws::read(&mut zip);
+        }
         return gcode(&mut zip, &script, PrintFormat::KlipperZip);
     }
     bail!(
@@ -84,36 +94,88 @@ pub(super) fn read(data: &[u8], ext: &str) -> Result<Parts> {
     )
 }
 
+/// How a layer picture holds the screen's pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Packing {
+    /// One pixel each. Color pictures give their red channel, which a gray
+    /// layer stored as color copies into all three.
+    One,
+    /// Three pixels in each picture pixel, left to right as red, green and
+    /// blue: monochrome screens driven as color ones.
+    Rgb,
+    /// As [`Packing::Rgb`], blue first.
+    Bgr,
+}
+
+impl Packing {
+    fn per_pixel(self) -> usize {
+        if self == Self::One { 1 } else { 3 }
+    }
+
+    /// One row of picture samples, `channels` a pixel, as screen grays.
+    fn unpack(self, data: &[u8], channels: usize, out: &mut Vec<u8>) {
+        out.clear();
+        for px in data.chunks_exact(channels) {
+            match self {
+                Self::One => out.push(px[0]),
+                Self::Rgb => out.extend_from_slice(&px[..3]),
+                Self::Bgr => out.extend_from_slice(&[px[2], px[1], px[0]]),
+            }
+        }
+    }
+}
+
+/// A PNG's width and height, from its header.
+pub(super) fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let reader = png::Decoder::new(Cursor::new(bytes)).read_info().ok()?;
+    let info = reader.info();
+    Some((info.width, info.height))
+}
+
 /// A layer picture, row by row into runs, so a 16K layer never needs a
-/// full bitmap. Color pictures give the red channel, which a gray layer
-/// stored as color copies into all three.
+/// full bitmap.
 pub(super) fn png_layer(bytes: &[u8]) -> Result<(u32, u32, Pixels)> {
+    png_layer_as(bytes, Packing::One)
+}
+
+/// A layer picture holding its pixels as `packing` says; the width is the
+/// screen's.
+pub(super) fn png_layer_as(bytes: &[u8], packing: Packing) -> Result<(u32, u32, Pixels)> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().context("not a PNG picture")?;
-    let (width, height, interlaced) = {
+    let (png_width, height, interlaced) = {
         let info = reader.info();
         (info.width, info.height, info.interlaced)
     };
+    let width = png_width * packing.per_pixel() as u32;
     let total = width as usize * height as usize;
+    let mut runs = Runs::new(total);
+    let mut gray = Vec::with_capacity(width as usize);
     if interlaced {
-        let img = image::load_from_memory(bytes)
-            .context("could not decode an interlaced PNG")?
-            .to_luma8();
-        let mut runs = Runs::new(total);
-        runs.push_image(img.as_raw());
+        let img = image::load_from_memory(bytes).context("could not decode an interlaced PNG")?;
+        if packing == Packing::One {
+            runs.push_image(img.to_luma8().as_raw());
+        } else {
+            let rgb = img.to_rgb8();
+            for row in rgb.as_raw().chunks_exact(png_width as usize * 3) {
+                packing.unpack(row, 3, &mut gray);
+                runs.push_image(&gray);
+            }
+        }
         return Ok((width, height, runs.finish()));
     }
     let channels = reader.output_color_type().0.samples();
-    let mut runs = Runs::new(total);
-    let mut gray = Vec::with_capacity(width as usize);
+    ensure!(
+        packing == Packing::One || channels >= 3,
+        "the layers pack three pixels into each, but they are gray pictures"
+    );
     while let Some(row) = reader.next_row().context("the PNG is damaged")? {
         let data = row.data();
         if channels == 1 {
             runs.push_image(data);
         } else {
-            gray.clear();
-            gray.extend(data.chunks_exact(channels).map(|px| px[0]));
+            packing.unpack(data, channels, &mut gray);
             runs.push_image(&gray);
         }
     }
@@ -123,11 +185,19 @@ pub(super) fn png_layer(bytes: &[u8]) -> Result<(u32, u32, Pixels)> {
 /// Decode layer pictures in parallel; every one must have the size of the
 /// first.
 fn png_layers(blobs: &[Vec<u8>]) -> Result<(u32, u32, Vec<Pixels>)> {
+    png_layers_as(blobs, Packing::One)
+}
+
+/// [`png_layers`] for pictures that hold their pixels as `packing` says.
+pub(super) fn png_layers_as(
+    blobs: &[Vec<u8>],
+    packing: Packing,
+) -> Result<(u32, u32, Vec<Pixels>)> {
     ensure!(!blobs.is_empty(), "the zip holds no layer pictures");
     let decoded = blobs
         .par_iter()
         .enumerate()
-        .map(|(i, blob)| png_layer(blob).with_context(|| format!("layer {}", i + 1)))
+        .map(|(i, blob)| png_layer_as(blob, packing).with_context(|| format!("layer {}", i + 1)))
         .collect::<Result<Vec<_>>>()?;
     let (width, height) = (decoded[0].0, decoded[0].1);
     let mut pixels = Vec::with_capacity(decoded.len());
@@ -143,7 +213,7 @@ fn png_layers(blobs: &[Vec<u8>]) -> Result<(u32, u32, Vec<Pixels>)> {
 }
 
 /// `key = value` lines.
-fn ini(text: &str) -> HashMap<String, String> {
+pub(super) fn ini(text: &str) -> HashMap<String, String> {
     text.lines()
         .filter_map(|line| {
             let (k, v) = line.split_once('=')?;
@@ -152,7 +222,7 @@ fn ini(text: &str) -> HashMap<String, String> {
         .collect()
 }
 
-fn number(map: &HashMap<String, String>, keys: &[&str]) -> Option<f32> {
+pub(super) fn number(map: &HashMap<String, String>, keys: &[&str]) -> Option<f32> {
     keys.iter()
         .find_map(|k| map.get(*k))
         .and_then(|v| v.trim().trim_end_matches("mm").parse::<f32>().ok())
@@ -253,13 +323,13 @@ fn sl1(zip: &mut Archive, ext: &str) -> Result<Parts> {
 /// before to this one as (height, mm/min), what it cures for, and the waits
 /// at the top of the lift and before the cure.
 #[derive(Default)]
-struct ScriptLayer {
-    z: f32,
-    moves: Vec<(f32, f32)>,
-    exposure_ms: f32,
-    after_lift_ms: f32,
-    before_cure_ms: f32,
-    image: Option<String>,
+pub(super) struct ScriptLayer {
+    pub z: f32,
+    pub moves: Vec<(f32, f32)>,
+    pub exposure_ms: f32,
+    pub after_lift_ms: f32,
+    pub before_cure_ms: f32,
+    pub image: Option<String>,
 }
 
 /// Header `;key:value` lines and every layer between `;LAYER_START` and
@@ -359,7 +429,7 @@ fn parse_script(script: &str) -> (HashMap<String, String>, Vec<ScriptLayer>) {
 /// peel, then down in one or two, the last being the slow approach. The
 /// lift counts from `base`: the new layer for scripts that move to heights,
 /// the layer just cured for those that move by distances.
-fn script_move(from: f32, z: f32, base: f32, moves: &[(f32, f32)]) -> Move {
+pub(super) fn script_move(from: f32, z: f32, base: f32, moves: &[(f32, f32)]) -> Move {
     let mm_s = |feed: f32| feed / 60.0;
     let top = moves.iter().map(|m| m.0).fold(z, f32::max);
     // Not a number, as from "Z nan" in a broken script, counts as no lift,

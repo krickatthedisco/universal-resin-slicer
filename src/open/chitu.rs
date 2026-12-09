@@ -142,7 +142,7 @@ fn common(b: Bytes, s: &mut PrintSettings) -> Result<Common> {
     Ok(c)
 }
 
-fn check_screen(width: u32, height: u32, count: usize) -> Result<()> {
+pub(super) fn check_screen(width: u32, height: u32, count: usize) -> Result<()> {
     ensure!(
         width > 0 && height > 0 && width <= 1 << 16 && height <= 1 << 16,
         "the file gives a {width}×{height} screen"
@@ -175,7 +175,7 @@ fn print_params(b: Bytes, at: usize, s: &mut PrintSettings) -> Result<(Trip, Tri
 }
 
 /// Address of a layer's data: an offset within a 4 GiB page.
-fn address(low: u32, page: u32) -> usize {
+pub(super) fn address(low: u32, page: u32) -> usize {
     (page as u64 * (1u64 << 32) + low as u64) as usize
 }
 

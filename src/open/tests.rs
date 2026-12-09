@@ -570,12 +570,7 @@ fn refit_keeps_the_print_its_size_and_place() {
 
 #[test]
 fn files_amber_only_writes_say_so() {
-    for (bytes, ext) in [
-        (&b"PK\x03\x04 not really a zip"[..], "cws"),
-        (b"not a phz", "phz"),
-        (b"PK\x03\x04", "nanodlp"),
-        (b"bits", "lgs4k"),
-    ] {
+    for (bytes, ext) in [(&b"PK\x03\x04"[..], "nanodlp"), (b"bits", "lgs4k")] {
         let Err(err) = super::open_bytes(bytes, ext) else {
             panic!(".{ext} opened");
         };
@@ -587,7 +582,7 @@ fn files_amber_only_writes_say_so() {
     };
     assert!(!format!("{err:#}").contains("cannot open them yet"));
     for format in super::READS {
-        assert!(PrintFormat::ALL.contains(&format));
+        assert!(PrintFormat::ALL.contains(format));
     }
 }
 
@@ -652,6 +647,16 @@ fn variable_layers_read_back_from_every_file_that_keeps_them() {
         let bytes = encode_gcode_zip(&slice, machine_like(name), &s, flavor, "job").unwrap();
         files.push((bytes, "zip"));
     }
+    files.push((
+        crate::cws::encode_cws(
+            &slice,
+            machine_like("CWS"),
+            &s,
+            crate::cws::Flavor::NovaMaker,
+        )
+        .unwrap(),
+        "cws",
+    ));
     for (bytes, ext) in &files {
         let read = open_bytes(bytes, ext).unwrap_or_else(|e| panic!(".{ext}: {e:#}"));
         same_print(&read, &slice, &s);
@@ -747,5 +752,117 @@ fn jxs_reads_back_with_its_moves_and_waits() {
     assert!(read.settings.variable_layers);
     for (got, want) in read.slice.layers.iter().zip(&slice.layers) {
         assert!(close(got.thickness_mm, want.thickness_mm));
+    }
+}
+
+/// The sample print cut to the first `width` columns.
+fn narrowed(slice: &Slice, width: u32) -> Slice {
+    let mut out = slice.clone();
+    out.width = width;
+    for (i, layer) in out.layers.iter_mut().enumerate() {
+        let img: Vec<u8> = pixels(slice, i)
+            .chunks(slice.width as usize)
+            .flat_map(|row| row[..width as usize].to_vec())
+            .collect();
+        let mut runs = Runs::new(img.len());
+        runs.push_image(&img);
+        let px = runs.finish();
+        layer.rle = px.rle;
+        layer.nonzero = px.nonzero;
+        layer.coverage = px.coverage;
+    }
+    out
+}
+
+#[test]
+fn cws_reads_back_in_every_flavor() {
+    use crate::cws::{Flavor, encode_cws};
+    for (flavor, name, kind) in [
+        (Flavor::NovaMaker, "CWS", "NovaMaker CWS"),
+        (Flavor::NovaMakerRgb, "RGB", "NovaMaker CWS (RGB)"),
+        (Flavor::CreationWorkshop, "XML", "Creation Workshop CWS"),
+    ] {
+        for two in [false, true] {
+            let mut s = settings(two);
+            s.rest_after_lift_s = 0.5;
+            let (mut slice, _) = slice_for(&s);
+            let mut m = machine_like(name);
+            if flavor == Flavor::NovaMakerRgb {
+                // Three pixels to each picture pixel.
+                slice = narrowed(&slice, 63);
+                m.res_x = 63;
+            }
+            let bytes = encode_cws(&slice, m, &s, flavor).unwrap();
+            let read = open_bytes(&bytes, "cws").unwrap_or_else(|e| panic!("{kind}: {e:#}"));
+            assert_eq!(read.format, PrintFormat::Cws);
+            assert_eq!(read.kind, kind);
+            same_print(&read, &slice, &s);
+            same_moves(&read.settings, &s);
+            assert!(close(read.settings.rest_after_lift_s, 0.5), "{kind}");
+            assert!(close(read.settings.light_off_s, s.light_off_s), "{kind}");
+            for (got, want) in read.slice.layers.iter().zip(&slice.layers) {
+                assert!(close(got.motion.lift_mm, want.motion.lift_mm), "{kind}");
+            }
+            // The screen's size from its pixels per millimetre.
+            assert!(
+                close(read.size_mm[0], slice.width as f32 * m.pixel_mm()),
+                "{kind}"
+            );
+            assert!(
+                close(read.size_mm[1], slice.height as f32 * m.pixel_mm_y()),
+                "{kind}"
+            );
+            // A printer made from the file writes the same flavor again.
+            assert_eq!(Flavor::for_machine(machine_for(&read)), flavor, "{kind}");
+            // Renamed to .zip it still opens as what it is.
+            let again = open_bytes(&bytes, "zip").unwrap();
+            assert_eq!(again.format, PrintFormat::Cws);
+        }
+    }
+}
+
+#[test]
+fn phz_and_fdg_read_back() {
+    use crate::phz::{Kind, encode};
+    for (kind, name, format) in [
+        (Kind::Phz, "PHZ", PrintFormat::Phz),
+        (Kind::Fdg, "FDG", PrintFormat::Fdg),
+    ] {
+        let s = settings(false);
+        let (slice, _) = slice_for(&s);
+        let m = machine_like(name);
+        let bytes = encode(&slice, m, &s, kind).unwrap();
+        let read = open_bytes(&bytes, kind.extension()).unwrap();
+        assert_eq!(read.format, format);
+        assert_eq!(read.printer, m.name);
+        assert_eq!(read.size_mm, [m.size_x, m.size_y, m.size_z]);
+        same_print(&read, &slice, &s);
+        // One retract speed serves bottom and normal layers alike.
+        let mut want = s.one_stage();
+        want.bottom_retract_speed = want.retract_speed;
+        want.bottom_approach_speed = want.retract_speed;
+        same_moves(&read.settings, &want);
+        assert!(close(read.settings.light_off_s, s.light_off_s));
+        assert_eq!(machine_for(&read).default_format(), format);
+        // Chitubox scrambles the layers when the header has a key.
+        let mut scrambled = bytes.clone();
+        let (key_at, table_at) = if kind == Kind::Phz {
+            (88, 36)
+        } else {
+            (92, 52)
+        };
+        scrambled[key_at..key_at + 4].copy_from_slice(&0x5EED_1234u32.to_le_bytes());
+        let table = u32::from_le_bytes(bytes[table_at..table_at + 4].try_into().unwrap()) as usize;
+        for i in 0..slice.layers.len() {
+            let rec = table + i * 36;
+            let at = u32::from_le_bytes(bytes[rec + 12..rec + 16].try_into().unwrap()) as usize;
+            let len = u32::from_le_bytes(bytes[rec + 16..rec + 20].try_into().unwrap()) as usize;
+            crate::ctb::xor_layer(0x5EED_1234, i as u32, &mut scrambled[at..at + len]);
+        }
+        same_print(
+            &open_bytes(&scrambled, kind.extension()).unwrap(),
+            &slice,
+            &s,
+        );
     }
 }

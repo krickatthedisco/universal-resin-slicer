@@ -130,11 +130,12 @@ fn encode_into<W: Write + Seek>(
         }
     }
     archive::write_layers(&mut zip, slice, flavor.png(), |i| layer_name(i, n))?;
-    archive::write_text(
-        &mut zip,
-        &format!("{JOB}.gcode"),
-        gcode(slice, machine, &s).as_bytes(),
-    )?;
+    let mut script = String::new();
+    if flavor == Flavor::CreationWorkshop {
+        script.push_str(&build_header(slice, machine, &s));
+    }
+    script.push_str(&gcode(slice, machine, &s));
+    archive::write_text(&mut zip, &format!("{JOB}.gcode"), script.as_bytes())?;
     zip.finish()?;
     Ok(())
 }
@@ -256,6 +257,59 @@ fn build_config(machine: Machine, s: &PrintSettings) -> String {
         let _ = writeln!(out, "  <{key}>{}</{key}>", xml_escape(&value));
     }
     out.push_str("</SliceBuildConfig>\n");
+    out
+}
+
+/// The build parameters Creation Workshop heads its scripts with, which
+/// its profile leaves out: layer height, times and bottom layers.
+fn build_header(slice: &Slice, machine: Machine, s: &PrintSettings) -> String {
+    let one = s.one_stage();
+    let lines: [(&str, String); 18] = [
+        (
+            "Pix per mm X",
+            format!("{} px/mm", num(1.0 / machine.pixel_mm(), 4)),
+        ),
+        (
+            "Pix per mm Y",
+            format!("{} px/mm", num(1.0 / machine.pixel_mm_y(), 4)),
+        ),
+        ("X Resolution", format!("{} px", machine.res_x)),
+        ("Y Resolution", format!("{} px", machine.res_y)),
+        ("Layer Thickness", format!("{} mm", num(s.layer_mm, 4))),
+        ("Layer Time", format!("{} ms", ms(s.exposure_s))),
+        (
+            "Bottom Layers Time",
+            format!("{} ms", ms(s.bottom_exposure_s)),
+        ),
+        ("Number of Bottom Layers", s.bottom_layers.to_string()),
+        (
+            "Blanking Layer Time",
+            format!("{} ms", ms(s.light_off_s + s.rest_before_s)),
+        ),
+        ("Build Direction", "Bottom_Up".into()),
+        ("Lift Distance", format!("{} mm", num(s.lift_mm, 2))),
+        (
+            "Z Lift Feed Rate",
+            format!("{} mm/min", num(one.lift_speed * 60.0, 2)),
+        ),
+        (
+            "Z Bottom Lift Feed Rate",
+            format!("{} mm/min", num(one.bottom_lift_speed * 60.0, 2)),
+        ),
+        (
+            "Z Lift Retract Rate",
+            format!("{} mm/min", num(one.retract_speed * 60.0, 2)),
+        ),
+        ("Anti Aliasing Value", s.anti_alias.to_string()),
+        ("Platform X Size", format!("{} mm", num(machine.size_x, 2))),
+        ("Platform Y Size", format!("{} mm", num(machine.size_y, 2))),
+        ("Platform Z Size", format!("{} mm", num(machine.size_z, 2))),
+    ];
+    let mut out = String::from(";(****Build and Slicing Parameters****)\n");
+    for (key, value) in lines {
+        let _ = writeln!(out, ";({key:<24}= {value} )");
+    }
+    let _ = writeln!(out, ";(Number of Slices        = {} )", slice.layers.len());
     out
 }
 
