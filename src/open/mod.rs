@@ -18,7 +18,9 @@ mod lgs;
 mod nanodlp;
 mod osf;
 mod phz;
+mod qdt;
 mod script;
+mod svgx;
 mod zcode;
 mod zips;
 
@@ -56,7 +58,7 @@ pub struct PrintFile {
 pub fn extensions() -> Vec<&'static str> {
     let mut list = vec![
         "ctb", "cbddlp", "photon", "gktwo", "goo", "prz", "cxdlp", "cxdlpv4", "sl1", "sl1s", "zip",
-        "jxs", "cws", "phz", "fdg", "nanodlp", "osf", "zcodex", "zcode",
+        "jxs", "cws", "phz", "fdg", "nanodlp", "osf", "zcodex", "zcode", "qdt", "svgx",
     ];
     for ext in crate::photon::EXTENSIONS
         .iter()
@@ -126,6 +128,8 @@ pub const READS: &[PrintFormat] = &[
     PrintFormat::Anet,
     PrintFormat::Zcodex,
     PrintFormat::Zcode,
+    PrintFormat::Qdt,
+    PrintFormat::Svgx,
 ];
 
 fn read_bytes(data: &[u8], ext: &str) -> Result<PrintFile> {
@@ -147,6 +151,10 @@ fn read_bytes(data: &[u8], ext: &str) -> Result<PrintFile> {
         osf::read(data)?
     } else if anet::recognizes(data, ext) {
         anet::read(data, ext)?
+    } else if qdt::recognizes(data) {
+        qdt::read(data)?
+    } else if svgx::recognizes(data) {
+        svgx::read(data)?
     } else {
         bail!("this is not a print file Amber knows (.{ext})");
     };
@@ -1118,6 +1126,8 @@ fn own_machine(file: &PrintFile) -> Machine {
         PrintFormat::Anet => "N4",
         PrintFormat::Zcodex => "ZCODEX",
         PrintFormat::Zcode => "ZCODE",
+        PrintFormat::Qdt => "QDT",
+        PrintFormat::Svgx => "SVGX",
         _ => "SL1",
     };
     let name = if file.printer.is_empty() {

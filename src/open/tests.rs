@@ -569,20 +569,19 @@ fn refit_keeps_the_print_its_size_and_place() {
 }
 
 #[test]
-fn files_amber_only_writes_say_so() {
-    for (bytes, ext) in [(&b"bits"[..], "svgx"), (b"bits", "qdt")] {
-        let Err(err) = super::open_bytes(bytes, ext) else {
-            panic!(".{ext} opened");
-        };
-        let err = format!("{err:#}");
-        assert!(err.contains("cannot open them yet"), ".{ext}: {err}");
+fn every_kind_amber_writes_opens_too() {
+    for format in PrintFormat::ALL.iter() {
+        assert!(super::READS.contains(format), "{format:?} does not open");
     }
-    let Err(err) = super::open_bytes(b"bits", "ctb") else {
-        panic!("four bytes opened as a CTB");
-    };
-    assert!(!format!("{err:#}").contains("cannot open them yet"));
     for format in super::READS {
         assert!(PrintFormat::ALL.contains(format));
+    }
+    // Files that are not what their name says still fail, and say why.
+    for ext in ["ctb", "svgx", "qdt", "n4"] {
+        let Err(err) = super::open_bytes(b"bits", ext) else {
+            panic!("four bytes opened as .{ext}");
+        };
+        assert!(!format!("{err:#}").contains("cannot open them yet"));
     }
 }
 
@@ -951,20 +950,7 @@ fn anet_files_read_back() {
     s.lift_mm = 6.0;
     s.lift_speed = 2.0;
     let (slice, _) = slice_for(&s);
-    // The format keeps no gray: a pixel prints from half lit.
-    let mut want = slice.clone();
-    for (i, layer) in want.layers.iter_mut().enumerate() {
-        let img: Vec<u8> = pixels(&slice, i)
-            .iter()
-            .map(|&g| if g >= 128 { 255 } else { 0 })
-            .collect();
-        let mut runs = Runs::new(img.len());
-        runs.push_image(&img);
-        let px = runs.finish();
-        layer.rle = px.rle;
-        layer.nonzero = px.nonzero;
-        layer.coverage = px.coverage;
-    }
+    let want = printed(&slice);
     for (ext, name) in [("n4", "Anet N4"), ("n7", "Anet N7")] {
         let mut m = machine_like(&ext.to_ascii_uppercase());
         m.pixel_um_y = m.pixel_um;
@@ -1020,4 +1006,64 @@ fn zcode_reads_back_through_its_signed_script() {
         assert!(close(read.size_mm[0], 64.0 * m.pixel_um / 1000.0));
         assert_eq!(machine_for(&read).default_format(), PrintFormat::Zcode);
     }
+}
+
+/// The print as a file without gray keeps it: a pixel prints from half lit.
+fn printed(slice: &Slice) -> Slice {
+    let mut want = slice.clone();
+    for (i, layer) in want.layers.iter_mut().enumerate() {
+        let img: Vec<u8> = pixels(slice, i)
+            .iter()
+            .map(|&g| if g >= 128 { 255 } else { 0 })
+            .collect();
+        let mut runs = Runs::new(img.len());
+        runs.push_image(&img);
+        let px = runs.finish();
+        layer.rle = px.rle;
+        layer.nonzero = px.nonzero;
+        layer.coverage = px.coverage;
+    }
+    want
+}
+
+#[test]
+fn qdt_reads_back_its_mirrored_runs() {
+    let s = settings(false);
+    let (mut slice, _) = slice_for(&s);
+    // A fourth layer, so two of them are stored mirrored.
+    let mut extra = slice.layers[1].clone();
+    extra.index = 3;
+    extra.z_top_mm = 0.2;
+    slice.layers.push(extra);
+    let want = printed(&slice);
+    let bytes = crate::qdt::encode_qdt(&slice, &s).unwrap();
+    let read = open_bytes(&bytes, "qdt").unwrap();
+    assert_eq!(read.format, PrintFormat::Qdt);
+    assert_eq!(read.printer, "Emake3D Galaxy 1");
+    assert!(close(read.settings.layer_mm, 0.05));
+    assert_eq!(read.slice.layers.len(), 4);
+    for (i, (got, want_layer)) in read.slice.layers.iter().zip(&want.layers).enumerate() {
+        assert_eq!(pixels(&read.slice, i), pixels(&want, i), "layer {i}");
+        assert!(close(got.z_top_mm, want_layer.z_top_mm));
+    }
+    assert!(read.slice.warnings.is_empty(), "{:?}", read.slice.warnings);
+}
+
+#[test]
+fn svgx_outlines_fill_back_into_pixels() {
+    let s = settings(false);
+    let (slice, _) = slice_for(&s);
+    let want = printed(&slice);
+    let m = machine_like("SVGX");
+    let bytes = crate::svgx::encode_svgx(&slice, m, &s).unwrap();
+    let read = open_bytes(&bytes, "svgx").unwrap();
+    assert_eq!(read.format, PrintFormat::Svgx);
+    assert_eq!(read.printer, m.name);
+    same_print(&read, &want, &s);
+    assert!(close(read.size_mm[0], 64.0 * m.pixel_mm()));
+    assert!(close(read.size_mm[1], 40.0 * m.pixel_mm_y()));
+    let picture = &read.slice.thumbnail;
+    assert_eq!((picture.width, picture.height), (200, 240));
+    assert_eq!(machine_for(&read).default_format(), PrintFormat::Svgx);
+    assert!(read.slice.warnings.is_empty(), "{:?}", read.slice.warnings);
 }
