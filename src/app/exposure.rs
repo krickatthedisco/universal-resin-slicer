@@ -68,6 +68,7 @@ impl AmberApp {
             .collapsible(false)
             .resizable(true)
             .default_width(440.0)
+            .default_pos(egui::pos2(360.0, 80.0))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, true])
@@ -169,7 +170,7 @@ impl AmberApp {
             }
             Plan::Rerf => {
                 ui.label(format!(
-                    "Eight cards, numbered by zone. Save the file as R_E_R_F.{ext} and the printer cures each zone a little longer than the last, from the plate's {plate_s:.2} s in zone 1, the front-left box, often in 0.25 s steps. Its screen or manual says the times; the card with the best number is the time to use."
+                    "Eight cards, numbered by zone. Save the file as R_E_R_F.{ext} and the printer cures each zone a little longer than the last, from the plate's {plate_s:.2} s in zone 1, the front-left box, often in 0.25 s steps. Its screen or manual gives each zone's time: the best card's zone has the time to use."
                 ));
                 if exposure_test::rerf_layout([plate.x, plate.y]).is_none() {
                     ui.colored_label(

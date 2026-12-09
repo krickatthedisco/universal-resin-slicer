@@ -60,6 +60,42 @@
   `--layer-detail` and `--cure-depth`. `amber info` gives the thickness
   range and each layer's thickness.
 
+### Exposure test and exposure per model
+
+- Any model can cure for its own exposure (Own exposure under its name in
+  the model list). Amber cures each layer in steps: every model for the
+  shortest time, then the models that need longer for the rest, so each
+  pixel gets its model's time. Text on a model and the other parts of an
+  assembly take the model's time, and undo covers it.
+- An exposure test (File → Calibration models → Exposure test…, or the
+  button beside Exposure) puts cards of pins, fins, slits and holes on the
+  plate, one for each time from a range you set, up to 16, each labelled
+  with its time and cured for it, all in one print. Too little light and
+  the thin pins and fins go missing; too much and the narrow slits and
+  small holes close. Each card's base is thicker than the bottom and
+  transition layers, so its features print at its own time.
+- On Anycubic printers the test lays eight numbered cards on the RERF zones
+  and names the file R_E_R_F, so the printer steps the time zone by zone.
+  Printers whose files cannot cure a layer in steps print one card at the
+  plate's time.
+- Steps go in CTB v3 and up, encrypted CTB, GOO, CXDLP v4, Chitubox and
+  Klipper zip, CWS, JXS, ZCODEX and ZCODE files. A layer cured in steps
+  lifts once: each step adds only its light and the wait before it.
+  Other files refuse such a plate and name the file the printer reads that
+  can hold it. Models with their own times print on one layer height, so
+  variable layers are left off for them.
+- Preview says which step of a layer is shown and the light it adds;
+  `amber info` counts heights and steps.
+- Command line: `amber exposure-test` with `--from`, `--to`, `--cards`,
+  `--rerf` or `--one` and the slice options. `amber slice` gives a saved
+  plate's models their own times.
+
+### Mesh repair
+
+- Fill makes a model with hollows sealed inside it solid: on the Hollows
+  row in Mesh, and `amber repair --fill`. The hollow's walls go, and
+  anything sealed inside it. Hollows are now marked on the model.
+
 ### Rafts
 
 - Three kinds of raft: a skate (pads under the feet, nearby ones joined), a

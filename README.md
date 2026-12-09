@@ -127,7 +127,8 @@ Help → How to print (F1) repeats the steps.
   [docs/lithophanes.md](docs/lithophanes.md).
 - **Cut** on a plane at any angle with pegs or pins, **Combine**, **Drill**
   holes for magnets, screws and nut traps, and **Mesh**: check and repair
-  (holes, flipped faces, loose parts, inside walls and more), simplify,
+  (holes, flipped faces, loose parts, inside walls and more, and fill
+  sealed hollows), simplify,
   smooth, wrap in a hull, mirror. See [docs/mesh-repair.md](docs/mesh-repair.md)
   and [docs/textures.md](docs/textures.md).
 
@@ -143,6 +144,13 @@ Help → How to print (F1) repeats the steps.
   detail you want; at the middle setting no surface steps more than with
   even layers, and walls print faster. Each layer's exposure follows its
   thickness, and the layer bar in Preview shows how thick each one is.
+- **Exposure test:** cards of pins, fins, slits and holes, one for each
+  time in a range, all in one print, each labelled with its time (File →
+  Calibration models → Exposure test). Anycubic printers get eight numbered
+  cards on the RERF zones.
+- **Exposure per model:** any model can cure for its own time. Amber cures
+  each layer in steps, every model for the shortest time and the others
+  for the rest, in the files that can hold steps.
 - Exposure for normal, bottom and transition layers; light-off and rest
   times; **two-stage lift** (slow peel, fast travel, slow approach) and
   **dynamic lift** (smaller layers lift less and faster), each written into
@@ -211,6 +219,7 @@ amber info print.ctb --layers                   # what is in a print file
 amber convert print.pwmx --printer anycubic-photon-mono-m7 --exposure 2.2
 amber printers saturn                           # printer ids
 amber resins --printer prusa-sl1s-speed         # resins with published times
+amber exposure-test --printer elegoo-saturn-4-ultra-12k --from 1.5 --to 4 --cards 8
 amber check model.stl --deep
 amber repair model.stl --smooth -o fixed.stl
 amber texture "hexagons with an eagle in each one" -o hex.png
@@ -236,6 +245,10 @@ amber remote scan
   CXDLP v2 and v3, LGS, NanoDLP, OSF, SVGX, Anet, QDT) say so before
   slicing. Firmware follows those per-layer values, but print a small test
   first on a printer you have not used them with.
+- Models with their own exposure need a file that can cure a layer in
+  steps (CTB v3 and up, encrypted CTB, GOO, CXDLP v4, Chitubox and Klipper
+  zip, CWS, JXS, ZCODEX, ZCODE), and print on one layer height. Other
+  printers say so, and their exposure test prints one card at a time.
 - [docs/parity.md](docs/parity.md) lists what Amber covers next to other
   resin slicers, and what is still missing.
 
