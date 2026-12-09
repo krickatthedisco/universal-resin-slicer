@@ -1067,3 +1067,40 @@ fn svgx_outlines_fill_back_into_pixels() {
     assert_eq!(machine_for(&read).default_format(), PrintFormat::Svgx);
     assert!(read.slice.warnings.is_empty(), "{:?}", read.slice.warnings);
 }
+
+#[test]
+fn drawn_pixels_are_saved_with_the_file() {
+    use crate::layer_edit::{Brush, Mark, draw};
+    let s = settings(false);
+    let (slice, _) = slice_for(&s);
+    let m = machine_like("GOO");
+    let bytes = crate::goo::encode_goo(&slice, m, &s).unwrap();
+    let mut read = open_bytes(&bytes, "goo").unwrap();
+    let machine = machine_for(&read);
+    let before = read.slice.cured_ml;
+    // A dark band through the middle rows of the top two layers, which
+    // stays in the middle however the printer turns its layers.
+    let brush = Brush {
+        size: 1,
+        square: true,
+        aspect: 1.0,
+        gray: 0,
+    };
+    let band = Mark::Box([0, 15], [63, 24]);
+    let edit = draw(&mut read.slice, machine, 1..=2, brush, &[band])
+        .unwrap()
+        .expect("pixels changed");
+    assert_eq!(edit.drawn, vec![1, 2]);
+    assert!(edit.lit < 0 && read.slice.cured_ml < before);
+    for i in 1..=2 {
+        let img = pixels(&read.slice, i);
+        assert!(img[15 * 64..25 * 64].iter().all(|&p| p == 0), "layer {i}");
+    }
+    let again = crate::goo::encode_goo(&read.slice, machine, &s).unwrap();
+    let back = open_bytes(&again, "goo").unwrap();
+    for i in 0..read.slice.layers.len() {
+        assert_eq!(pixels(&back.slice, i), pixels(&read.slice, i), "layer {i}");
+    }
+    assert_ne!(pixels(&back.slice, 1), pixels(&slice, 1));
+    assert_eq!(pixels(&back.slice, 0), pixels(&slice, 0));
+}

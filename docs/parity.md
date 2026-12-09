@@ -81,7 +81,8 @@ those programs; their editions and features change often.
 | Open print files from other slicers | Have (all 23 kinds) |
 | Convert between formats and printers | Have |
 | Re-time an existing file | Have |
-| Edit single layers pixel by pixel | Not yet |
+| Edit single layers pixel by pixel | Have (brush, line, box and fill, on one layer or a run of them, with undo) |
+| Islands in opened print files | Have (found as the file opens, with steps between them) |
 
 ## Printing
 
@@ -104,5 +105,5 @@ those programs; their editions and features change often.
 
 ## What is next
 
-The gaps above, roughly in order of how often they come up: per-pixel
-layer editing, then a macOS build.
+The gaps left above: a macOS build, and showing a printer's camera inside
+Amber rather than linking to it.

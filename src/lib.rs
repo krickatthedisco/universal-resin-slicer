@@ -25,6 +25,7 @@ pub mod gcode_zip;
 pub mod goo;
 pub mod jxs;
 pub mod label;
+pub mod layer_edit;
 pub mod lgs;
 pub mod litho;
 pub mod mesh;

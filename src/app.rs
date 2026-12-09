@@ -6,6 +6,7 @@ mod exposure;
 mod fixing;
 mod lithophane;
 mod modeling;
+mod pixels;
 mod printers;
 mod yours;
 
@@ -537,6 +538,8 @@ pub struct AmberApp {
     /// Printers on the network, and the window that shows them.
     printers: printers::Printers,
     exposure_test: exposure::ExposureTest,
+    /// Drawing on layers in Preview.
+    pixels: pixels::PixelEditor,
     /// Send the slice to this printer once slicing ends, and print it when true.
     send_after: Option<(String, bool)>,
     /// Your own printers and saved settings.
@@ -787,6 +790,7 @@ impl AmberApp {
             ),
             printers: printers::Printers::default(),
             exposure_test: exposure::ExposureTest::default(),
+            pixels: pixels::PixelEditor::default(),
             send_after: None,
             yours: yours::Yours::default(),
             opened: None,
@@ -813,6 +817,7 @@ impl AmberApp {
             // The plate changed: a slice of it takes the file's place.
             self.close_print_file();
         }
+        self.pixels.forget();
         self.slice = None;
         self.screen_tex = None;
         self.preview_tex = None;
@@ -1002,6 +1007,7 @@ impl AmberApp {
             settings,
             before,
         });
+        self.pixels.forget();
         self.slice = Some(Arc::new(slice));
         self.slice_gen = self.doc.changed;
         self.screen_tex = None;
@@ -1013,6 +1019,8 @@ impl AmberApp {
         self.preview_index = layers.saturating_sub(1);
         self.preview_zoom = 0.0;
         self.view = View::Preview;
+        // Print files keep no islands: find them.
+        self.hunt_islands();
     }
 
     /// Close the opened print file and give the window back the printer,
@@ -1026,6 +1034,7 @@ impl AmberApp {
         self.settings = settings;
         self.export_as = export_as;
         self.export_name = export_name;
+        self.pixels.forget();
         self.slice = None;
         self.screen_tex = None;
         self.preview_tex = None;
@@ -1170,6 +1179,7 @@ impl AmberApp {
                         self.island_marks.len()
                     );
                 }
+                self.pixels.forget();
                 self.slice = Some(Arc::new(slice));
                 self.screen_tex = None;
                 self.slice_gen = generation;
@@ -1935,11 +1945,30 @@ impl AmberApp {
         if save && self.job.is_none() {
             self.export_print(None);
         }
-        if undo {
+        // In Preview, undo takes back pixel edits first.
+        let in_preview = self.view == View::Preview;
+        if undo && !(in_preview && self.undo_pixels()) {
             self.undo_edit();
         }
-        if redo {
+        if redo && !(in_preview && self.redo_pixels()) {
             self.redo_edit();
+        }
+        if in_preview && self.pixels.on {
+            let (smaller, bigger, escape) = ctx.input(|i| {
+                (
+                    i.key_pressed(Key::OpenBracket),
+                    i.key_pressed(Key::CloseBracket),
+                    i.key_pressed(Key::Escape),
+                )
+            });
+            if smaller || bigger {
+                self.pixels.resize(bigger);
+            }
+            if escape && self.pixels.cancel() {
+                self.preview_plate = None;
+                self.preview_stamp = None;
+                self.status = "Dropped that stroke.".into();
+            }
         }
         if delete {
             self.doc.delete_selection();
@@ -2230,6 +2259,8 @@ impl eframe::App for AmberApp {
         self.poll_job(&ctx);
         self.poll_export(&ctx);
         self.poll_opening(&ctx);
+        self.poll_drawing(&ctx);
+        self.poll_islands(&ctx);
         self.poll_mesh_export(&ctx);
         self.poll_printers(&ctx);
         self.poll_shape_job(&ctx);
@@ -8303,6 +8334,7 @@ impl AmberApp {
                             format!("seals a cavity ({seals} px)"),
                         );
                     }
+                    self.pixel_toolbar(ui, count);
                     self.preview_image(ui);
                 },
             );
@@ -8469,13 +8501,21 @@ impl AmberApp {
         center = slice::clamp_preview_center(center, zoom, aspect, src_w, src_h, tw, th);
         let size = egui::vec2(avail.x.max(1.0), image_h);
         let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
-        if response.double_clicked() {
+        // While drawing on the layer, the left button draws and the others pan.
+        let editing = self.pixels.on;
+        let panning = if editing {
+            response.dragged_by(egui::PointerButton::Secondary)
+                || response.dragged_by(egui::PointerButton::Middle)
+        } else {
+            response.dragged()
+        };
+        if response.double_clicked() && !editing {
             self.preview_zoom = 0.0;
             zoom = fit;
             center = [src_w as f32 * 0.5, src_h as f32 * 0.5];
             center = slice::clamp_preview_center(center, zoom, aspect, src_w, src_h, tw, th);
         }
-        if response.dragged() {
+        if panning {
             let delta = response.drag_delta();
             center[0] -= delta.x * ppp / zoom;
             center[1] -= delta.y * ppp / (zoom * aspect);
@@ -8498,9 +8538,9 @@ impl AmberApp {
                 self.preview_zoom = zoom;
             }
         }
-        if response.dragged() {
+        if panning {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-        } else {
+        } else if !editing {
             response.clone().on_hover_cursor(egui::CursorIcon::Grab);
         }
         center = slice::clamp_preview_center(center, zoom, aspect, src_w, src_h, tw, th);
@@ -8510,6 +8550,22 @@ impl AmberApp {
             } else {
                 self.preview_zoom = zoom;
                 self.preview_center = center;
+            }
+        }
+        let view = editing.then_some(pixels::LayerView {
+            rect,
+            center,
+            zoom,
+            aspect,
+            texture: [tw, th],
+            ppp,
+        });
+        if let Some(view) = view
+            && self.pixel_input(ui, &response, view)
+        {
+            self.preview_stamp = None;
+            if !self.ensure_preview_plate() {
+                return;
             }
         }
         let stamp = PreviewStamp {
@@ -8564,6 +8620,9 @@ impl AmberApp {
                 egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                 egui::Color32::WHITE,
             );
+        }
+        if let Some(view) = view {
+            self.pixel_overlay(ui, &response, view);
         }
     }
 

@@ -2273,6 +2273,30 @@ fn find_islands(
     .collect()
 }
 
+/// The islands of one layer, as slicing marks them: lit areas of `rle`, at
+/// least 8 pixels, that touch nothing lit in `below`, the layer under it.
+/// Both are `width` × `height` runs; `z` is the layer's height.
+pub fn islands_in(
+    rle: &[u8],
+    below: &[u8],
+    width: u32,
+    height: u32,
+    machine: Machine,
+    z: f32,
+) -> Result<Vec<Island>, String> {
+    let (w, h) = (width as i32, height as i32);
+    let img = image_from_rle(rle, w, h)?;
+    if img.width <= 0 {
+        return Ok(Vec::new());
+    }
+    let under = image_from_rle(below, w, h)?;
+    let mut bits = Bits::new(width as usize, height as usize);
+    if under.width > 0 {
+        paint_bits(&mut bits, &under, &lit_spans(&under));
+    }
+    Ok(find_islands(&img, &lit_spans(&img), &bits, machine, z))
+}
+
 /// Close small gaps, then paint the interior solid. Gray speckles and
 /// pinholes up to about twice `radius` become 255. A cavity much larger
 /// than that, such as a hollow, is left alone. The outer anti-aliased

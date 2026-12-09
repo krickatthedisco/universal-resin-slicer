@@ -108,6 +108,23 @@
 - The command line can add rafts: `--raft skate|solid|grid|none`,
   `--raft-thickness`, `--raft-oversize` and `--raft-angle`.
 
+### Pixel editing
+
+- Edit pixels, above the layer in Preview, draws on the layers themselves:
+  a brush, straight strokes, boxes and fills that light or darken printer
+  pixels in any of 16 grays, on the layer shown or on a run of layers
+  below and above it as well. The brush can be round or square, and stays
+  round on screens whose pixels are taller than wide. A fill takes the
+  whole lit area joined to a pixel, or the whole dark one, so Fill with
+  Dark takes an island away and Fill with Light closes a hole. Undo and
+  redo have their own history; Ctrl+Z, Ctrl+Y, and [ and ] for the brush
+  size work as elsewhere. Large edits run alongside the window, the
+  volume, weight and dynamic lifts follow the change, and Export saves
+  the layers as drawn.
+- Opened print files now show their islands, found while the file opens,
+  tinted red as on a fresh slice. Buttons above the layer step to the next
+  layer with islands, up or down.
+
 ### Print files
 
 - Every kind of file Amber writes now opens too, whichever slicer wrote

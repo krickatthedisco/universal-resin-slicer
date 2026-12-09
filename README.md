@@ -157,6 +157,12 @@ Help → How to print (F1) repeats the steps.
   the files that keep them.
 - Layer preview with zoom to single printer pixels, islands tinted, and a
   print time split into light and lifting. Volume, weight and cost.
+- **Pixel editing** on any layer, sliced here or opened from a file: a
+  brush, straight strokes, boxes and fills light or darken printer pixels,
+  on one layer or on a run of layers at once, in any of 16 grays, with
+  their own undo. Fill with Dark on an island takes it away; fill a hole
+  with Light to close it. Buttons step from one layer with islands to the
+  next.
 - Your own printers (screen, build height, image flips, file type) and your
   own saved print settings, per printer or for all.
 
@@ -189,9 +195,10 @@ previews:
 | Uniz ZCODE | `.zcode` | Uniz IBEE |
 
 Amber opens every one of these files too, whichever slicer wrote it. They
-show in Preview with their printer and settings. Change their times and
-lifts and save them again, in any format or for another printer: layers
-drawn for another screen are redrawn at the same size and place.
+show in Preview with their printer and settings, and Amber finds their
+islands. Change their times and lifts, or their pixels, and save them
+again, in any format or for another printer: layers drawn for another
+screen are redrawn at the same size and place.
 
 ### Printing over the network
 
