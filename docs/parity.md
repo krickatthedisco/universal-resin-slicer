@@ -91,7 +91,7 @@ those programs; their editions and features change often.
 | Send to the printer over the local network | Have (SDCP 1 and 3, early Chitu, PrusaLink, NanoDLP) |
 | Watch progress live, pause, resume, stop | Have (also Anycubic WiFi and HALOT) |
 | Files on the printer: list, start, delete | Have, where the printer allows |
-| Camera | Partly: the link, where the printer offers one |
+| Camera | Have: live in a window (the printer's own over SDCP 3, or any RTSP H.264 or HTTP Motion JPEG camera), and save a picture |
 | Makers' cloud services | Not planned: Amber talks to printers directly |
 
 ## Other
@@ -105,5 +105,4 @@ those programs; their editions and features change often.
 
 ## What is next
 
-The gaps left above: a macOS build, and showing a printer's camera inside
-Amber rather than linking to it.
+The gap left above: a macOS build.

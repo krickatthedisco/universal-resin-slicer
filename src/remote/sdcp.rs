@@ -161,7 +161,7 @@ fn ack_problem(cmd: u32, ack: u64) -> String {
         (128, 5) => "The file was sliced for a different screen resolution.".into(),
         (128, 6) => "The printer does not know this file format.".into(),
         (128, 7) => "The file was sliced for a different printer model.".into(),
-        (386, 1) => "Too many people are watching the camera already.".into(),
+        (386, 1) => "The printer is already showing its camera to as many viewers as it can. Close the camera in the printer's app or another slicer and try again. If nothing else is watching, the printer may still count an old viewer: restarting the printer frees it.".into(),
         (386, 2) => "This printer has no camera.".into(),
         _ => format!("The printer turned the request down (code {ack})."),
     }
@@ -492,6 +492,12 @@ impl V3 {
                     about.push((label.to_string(), value));
                 }
             }
+            if let (Some(watching), Some(most)) = (
+                number(&a["NumberOfVideoStreamConnected"]),
+                number(&a["MaximumVideoStreamAllowed"]),
+            ) {
+                about.push(("Camera viewers".into(), format!("{watching} of {most}")));
+            }
             if !about.is_empty() {
                 self.last
                     .details
@@ -641,16 +647,36 @@ impl Link for V3 {
 
     fn camera(&mut self) -> Result<String, String> {
         let answer = self.ask(386, json!({"Enable": 1}))?;
-        let url = text(&answer["VideoUrl"]);
-        if url.is_empty() {
-            return Err("The printer did not give a camera address.".into());
-        }
-        Ok(if url.contains("://") {
-            url
-        } else {
-            format!("http://{url}")
-        })
+        camera_address(&text(&answer["VideoUrl"]))
     }
+
+    fn camera_off(&mut self) -> Result<(), String> {
+        self.ask(386, json!({"Enable": 0})).map(|_| ())
+    }
+}
+
+/// The camera address a printer gave, with its scheme: resin printers
+/// stream RTSP on port 554 and leave the scheme out, as some boards that
+/// stream pictures over HTTP do too.
+pub(super) fn camera_address(url: &str) -> Result<String, String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err("The printer did not give a camera address.".into());
+    }
+    if url.contains("://") {
+        return Ok(url.to_string());
+    }
+    let authority = url.split('/').next().unwrap_or_default();
+    let port = match authority.rsplit_once(':') {
+        // An IPv6 address without a port ends in ']'.
+        Some((host, port)) if !host.is_empty() && !port.contains(']') => port.parse::<u16>().ok(),
+        _ => None,
+    };
+    let scheme = match port {
+        None | Some(554) => "rtsp",
+        Some(_) => "http",
+    };
+    Ok(format!("{scheme}://{url}"))
 }
 
 // ---------------------------------------------------------------------------

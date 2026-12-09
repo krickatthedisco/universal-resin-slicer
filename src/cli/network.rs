@@ -20,6 +20,9 @@ amber remote add HOST [options]            save a printer; without --kind,
                            on a HALOT, or a NanoDLP API token
   --machine ID             the printer from `amber printers` it is, so
                            `amber slice --send` slices for it
+  --camera URL             a camera to watch it by, when it is not the
+                           printer's own: rtsp://… (H.264) or http://…
+                           (Motion JPEG or pictures)
 amber remote list                          the saved printers
 amber remote forget PRINTER                stop knowing a saved printer
 amber remote status PRINTER [--watch]      how it is doing; --watch keeps
@@ -30,7 +33,9 @@ amber remote print PRINTER FILE            start a file already on the printer
 amber remote pause PRINTER                 (and resume, stop)
 amber remote files PRINTER                 the print files on the printer
 amber remote delete PRINTER FILE
-amber remote camera PRINTER                where to watch its camera
+amber remote camera PRINTER [--picture FILE]
+                                           where to watch its camera;
+                                           --picture saves one picture as PNG
 
   PRINTER is a saved printer's name, or an address (with :port when it is
   not the usual one) and --kind, --user and --password as needed. Saved
@@ -49,6 +54,8 @@ struct Args {
     watch: bool,
     print: bool,
     as_name: Option<String>,
+    camera: Option<String>,
+    picture: Option<PathBuf>,
 }
 
 impl Args {
@@ -87,6 +94,8 @@ impl Args {
                 "--watch" => a.watch = true,
                 "--print" => a.print = true,
                 "--as" => a.as_name = Some(value()?),
+                "--camera" => a.camera = Some(value()?),
+                "--picture" => a.picture = Some(PathBuf::from(value()?)),
                 flag if flag.starts_with("--") => bail!("unknown option {flag}"),
                 word => a.words.push(word.to_string()),
             }
@@ -187,7 +196,18 @@ pub fn run(args: &[String]) -> Result<()> {
                 } else {
                     format!("  slices for {}", p.machine)
                 };
-                println!("{:<24} {:<14} {}{machine}", p.name, p.kind.short(), p.host);
+                let camera = if p.camera.is_empty() {
+                    String::new()
+                } else {
+                    // Without the login, which may hold a password.
+                    format!("  camera {}", remote::camera::shown_address(&p.camera))
+                };
+                println!(
+                    "{:<24} {:<14} {}{machine}{camera}",
+                    p.name,
+                    p.kind.short(),
+                    p.host
+                );
             }
             Ok(())
         }
@@ -268,12 +288,88 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         "camera" => {
             let printer = reach_it(0)?;
-            let url = link_to(&printer)?.camera().map_err(|err| anyhow!(err))?;
-            println!("{url}");
+            // The camera set for the printer, or the printer's own.
+            let mut link = None;
+            let url = if printer.camera.is_empty() {
+                let mut l = link_to(&printer)?;
+                let url = l.camera().map_err(|err| anyhow!(err))?;
+                link = Some(l);
+                url
+            } else {
+                printer.camera.clone()
+            };
+            let Some(path) = &a.picture else {
+                println!("{url}");
+                return Ok(());
+            };
+            eprintln!(
+                "Waiting for a picture from {}…",
+                remote::camera::shown_address(&url)
+            );
+            let picture = grab(&url, Duration::from_secs(30));
+            // The printer can stop keeping its camera on.
+            if let Some(mut l) = link {
+                let _ = l.camera_off();
+            }
+            let frame = picture?;
+            let file = std::fs::File::create(path)
+                .with_context(|| format!("cannot write {}", path.display()))?;
+            let mut encoder = png::Encoder::new(
+                std::io::BufWriter::new(file),
+                frame.width as u32,
+                frame.height as u32,
+            );
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .and_then(|mut w| w.write_image_data(&frame.rgba))
+                .with_context(|| format!("cannot write {}", path.display()))?;
+            println!(
+                "Saved a {} × {} picture from {} to {}",
+                frame.width,
+                frame.height,
+                printer.name,
+                path.display()
+            );
             Ok(())
         }
         other => bail!("unknown remote command {other}.\n\n{HELP}"),
     }
+}
+
+/// One picture from the camera at `url`, waiting up to `wait`.
+fn grab(url: &str, wait: Duration) -> Result<remote::camera::Frame> {
+    use remote::camera::{Seeing, Viewer};
+    let mut viewer = Viewer::start(url, || {}, None);
+    let end = Instant::now() + wait;
+    let mut said = String::new();
+    let picture = loop {
+        if let Some(frame) = viewer.take_frame() {
+            break Ok(frame);
+        }
+        match viewer.watching().seeing {
+            Seeing::Failed(why) => break Err(anyhow!(why)),
+            Seeing::Retrying(why) if why != said => {
+                eprintln!("{why}");
+                said = why;
+            }
+            _ => {}
+        }
+        if viewer.finished() {
+            break Err(anyhow!("The camera stopped before a picture came."));
+        }
+        if Instant::now() >= end {
+            break Err(anyhow!(
+                "No picture came from the camera in {} s.",
+                wait.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    // End the stream properly: cameras keep a viewer's place until told.
+    viewer.stop_and_wait(Duration::from_secs(3));
+    picture
 }
 
 /// A file by what it is shown as or known by.
@@ -338,6 +434,13 @@ fn add(a: &Args) -> Result<()> {
             format!("unknown printer {machine}. `amber printers` lists the ids.")
         })?;
         printer.machine = profile.id.to_string();
+    }
+    if let Some(camera) = &a.camera {
+        let camera = camera.trim();
+        if let Some(problem) = remote::camera::address_problem(camera) {
+            bail!("--camera {camera}: {problem}");
+        }
+        printer.camera = camera.to_string();
     }
     // Make sure it answers before saving it.
     let snapshot = link_to(&printer)?
@@ -473,8 +576,14 @@ mod tests {
             "--print",
             "--as",
             "ring.sl1s",
+            "--camera",
+            "rtsp://10.0.0.6/live",
+            "--picture",
+            "shot.png",
         ]))
         .unwrap();
+        assert_eq!(a.camera.as_deref(), Some("rtsp://10.0.0.6/live"));
+        assert_eq!(a.picture, Some(PathBuf::from("shot.png")));
         assert_eq!(a.words, ["10.0.0.5"]);
         assert_eq!(a.kind, Some(Kind::PrusaLink));
         assert_eq!(

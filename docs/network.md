@@ -14,13 +14,13 @@ slices if needed, writes the file the printer reads and sends it.
 
 | Kind | Printers | Port | Found by a scan | Send a file | Start, pause, resume, stop | Files on it | Camera | Login |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| SDCP 3 | Newer Chitu WiFi boards, such as the Elegoo Saturn 4 Ultra, Saturn 4 Ultra 16K and Mars 5 Ultra | 3030 (WebSocket), 3000 (UDP to find it) | yes | yes | yes | list, delete | yes, where the printer has one | none |
-| SDCP 1 | Chitu WiFi boards of the generation before, such as the Elegoo Saturn 3 Ultra | 3000 (UDP); the printer connects back to Amber | yes | yes (the printer downloads it from Amber) | yes | no | no | none |
-| Early Chitu WiFi | The first Chitu boards with WiFi, such as the Anycubic Photon and Photon S and the Phrozen Shuffle | 3000 (UDP) | yes | yes, in small pieces (slow: think minutes for a big file) | yes | list, delete | no | none |
-| Anycubic WiFi | Anycubic Photon Mono X, Mono X 6K and Mono SE | 6000 (TCP) | no: add it by address | **no**: these print from their USB stick | yes | list, delete | no | none |
-| Creality HALOT | HALOT printers with WiFi | 18188 (WebSocket) | no | no | pause, resume, stop | no | no | the password set on the printer |
-| PrusaLink | Prusa SL1 and SL1S Speed | 80 (HTTP) | no | yes | yes | list, delete | no | user `maker` and the password from the printer, or an API key |
-| NanoDLP | Any printer run by NanoDLP (often a Raspberry Pi) | 80 (HTTP) | no | yes, as a plate | yes | list, delete | no | an API token, only if you set one |
+| SDCP 3 | Newer Chitu WiFi boards, such as the Elegoo Saturn 4 Ultra, Saturn 4 Ultra 16K and Mars 5 Ultra | 3030 (WebSocket), 3000 (UDP to find it) | yes | yes | yes | list, delete | its own, where it has one, or one you set | none |
+| SDCP 1 | Chitu WiFi boards of the generation before, such as the Elegoo Saturn 3 Ultra | 3000 (UDP); the printer connects back to Amber | yes | yes (the printer downloads it from Amber) | yes | no | one you set | none |
+| Early Chitu WiFi | The first Chitu boards with WiFi, such as the Anycubic Photon and Photon S and the Phrozen Shuffle | 3000 (UDP) | yes | yes, in small pieces (slow: think minutes for a big file) | yes | list, delete | one you set | none |
+| Anycubic WiFi | Anycubic Photon Mono X, Mono X 6K and Mono SE | 6000 (TCP) | no: add it by address | **no**: these print from their USB stick | yes | list, delete | one you set | none |
+| Creality HALOT | HALOT printers with WiFi | 18188 (WebSocket) | no | no | pause, resume, stop | no | one you set | the password set on the printer |
+| PrusaLink | Prusa SL1 and SL1S Speed | 80 (HTTP) | no | yes | yes | list, delete | one you set | user `maker` and the password from the printer, or an API key |
+| NanoDLP | Any printer run by NanoDLP (often a Raspberry Pi) | 80 (HTTP) | no | yes, as a plate | yes | list, delete | one you set | an API token, only if you set one |
 
 What "Send a file" means differs: an SDCP 3, PrusaLink or NanoDLP printer
 takes the upload, an SDCP 1 printer fetches the file from a small web
@@ -82,6 +82,52 @@ went wrong. When a print finishes or fails, Amber's window asks for your
 attention (the taskbar icon flashes or bounces) and the event is noted
 under **Lately**.
 
+## Cameras
+
+**Camera** on a printer's card opens a window with the camera's picture,
+live. Under it are the way the pictures come and their size and rate,
+**Save picture**, which saves the picture shown as a PNG, and **Copy
+address**, for opening the stream in a video player. Open as many as you
+like, one for each printer.
+
+- **The printer's own camera**: Elegoo's SDCP 3 printers with a camera,
+  such as the Saturn 4 Ultra and Mars 5 Ultra, are asked to turn it on and
+  say where it streams (RTSP, H.264, on port 554). When the window closes,
+  Amber ends the stream and tells the printer.
+- **A camera of your own**, for any printer: put its address in the
+  printer's **Camera** field (**Change…** on the card). Amber shows:
+  - RTSP cameras sending H.264: `rtsp://192.168.1.60:554/stream1`. Most IP
+    cameras, and go2rtc or MediaMTX restreaming a USB camera.
+  - HTTP cameras sending Motion JPEG: `http://192.168.1.61:8080/?action=stream`
+    (mjpg-streamer), `http://192.168.1.61:81/stream` (ESP32-CAM).
+  - HTTP addresses that give one picture each time they are asked
+    (`…/snapshot.jpg`): Amber asks every second.
+
+  Put a user name and password in the address when the camera wants them:
+  `rtsp://user:password@192.168.1.60/stream1`. A camera set this way is
+  used instead of the printer's own.
+
+Things to know:
+
+- The printers allow only a couple of viewers at a time (the printer's
+  app, another slicer and Amber each count), and some keep counting a
+  viewer that vanished without saying goodbye until they are restarted.
+  Amber always ends its streams properly, also when it closes. If a
+  printer says too many are watching while nothing else is, restart the
+  printer.
+- During the first layers of a print the window waits, and starts the
+  camera from layer 3: printers asked to stream then can stop streaming
+  until they are restarted. **Start it now** starts it anyway.
+- A camera that does not answer, or stops, is tried again after 5 and then
+  20 seconds, then left alone until you press **Try again**, so it is not
+  pestered.
+- Pictures come over UDP where they can. When none come (a firewall, or a
+  router between you and the camera), Amber asks for them over the RTSP
+  connection instead. If your system asks whether Amber may use the
+  network, allow it.
+- H.265 (HEVC) cameras are not supported: set the camera to H.264. Amber
+  reaches cameras over plain `rtsp://` and `http://`, not `https://`.
+
 ## Where printers are kept
 
 Saved printers live in `printers.json` in Amber's data folder
@@ -102,6 +148,9 @@ amber remote send Saturn plate.goo --print
 amber remote pause Saturn               # and resume, stop
 amber remote files Saturn
 amber slice part.stl -o part.goo --send Saturn --print
+amber remote camera Saturn                # where its camera streams
+amber remote camera Saturn --picture shot.png
+amber remote add 192.168.1.50 --kind prusalink --name SL1S --camera http://192.168.1.61:81/stream
 ```
 
 `amber slice … --send PRINTER` slices for the printer's profile when you
@@ -125,12 +174,23 @@ open-source projects show of it:
 - HALOT: [Creality-Control](https://github.com/Klangen82/Creality-Control).
 - PrusaLink: Prusa's [PrusaLink](https://github.com/prusa3d/Prusa-Link) OpenAPI description.
 - NanoDLP: the [NanoDLP API documentation](https://github.com/nanodlp/api-docs).
+- Cameras: RTSP 1.0 ([RFC 2326](https://www.rfc-editor.org/rfc/rfc2326)),
+  RTP ([RFC 3550](https://www.rfc-editor.org/rfc/rfc3550)) and its H.264
+  payload ([RFC 6184](https://www.rfc-editor.org/rfc/rfc6184)); how the
+  SDCP 3 resin printers stream, and how they count viewers, from
+  [sdcp-saturn-4-ultra](https://github.com/alfiedennen/sdcp-saturn-4-ultra).
+  H.264 is decoded by the [rusty_h264](https://crates.io/crates/rusty_h264-decoder)
+  crate (BSD-2-Clause), which matched FFmpeg's pictures exactly on the
+  Baseline, Main and High test streams.
 
 Amber's code is its own; only the protocols' facts came from these. Every
 protocol is tested against a stand-in printer that follows the same
 description: finding it, logging in, sending a file (including stopping
 partway), starting, pausing, resuming and stopping, listing and deleting
-files, and a printer that cannot be reached. These are not real printers.
+files, and a printer that cannot be reached. Cameras are tested against
+stand-in RTSP and HTTP cameras: over UDP and TCP, with and without a
+login, losing packets, refusing, going quiet and closing. These are not
+real printers or cameras.
 Firmware differs between models and versions, so if your printer does
 something the stand-ins do not, please open an issue with what the
 **Lately** list or `amber remote status` says.

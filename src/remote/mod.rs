@@ -24,6 +24,7 @@
 //! added by address.
 
 mod anycubic;
+pub mod camera;
 mod chitu;
 mod halot;
 mod http;
@@ -221,6 +222,10 @@ pub struct Printer {
     /// The catalog printer it is, to slice for.
     #[serde(default)]
     pub machine: String,
+    /// A camera to watch it by, when it is not the printer's own: an
+    /// `rtsp://` or `http://` address.
+    #[serde(default)]
+    pub camera: String,
 }
 
 impl Printer {
@@ -237,6 +242,7 @@ impl Printer {
             password: String::new(),
             id: String::new(),
             machine: String::new(),
+            camera: String::new(),
         }
     }
 
@@ -398,9 +404,13 @@ pub trait Link: Send {
         let _ = file;
         Err("This printer cannot delete files over the network.".into())
     }
-    /// Where to watch its camera.
+    /// Turns its camera on, and says where to watch it.
     fn camera(&mut self) -> Result<String, String> {
         Err("This printer has no camera Amber can show.".into())
+    }
+    /// Says the camera is no longer watched.
+    fn camera_off(&mut self) -> Result<(), String> {
+        Ok(())
     }
     /// The name a sent file is started by, when the printer renames it.
     fn sent_as(&self, name: &str) -> String {
@@ -667,7 +677,11 @@ pub enum Order {
     Stop,
     Files,
     Delete(RemoteFile),
+    /// Turn the camera on and say where it is: the answer goes to
+    /// [`Watch::take_camera`].
     Camera,
+    /// The camera is no longer watched.
+    CameraOff,
 }
 
 /// Something that happened, to tell the person.
@@ -701,7 +715,9 @@ pub struct Seen {
     pub unreachable: Option<String>,
     pub files: Option<Vec<RemoteFile>>,
     pub sending: Option<Sending>,
-    pub camera: Option<String>,
+    /// The answer to the last [`Order::Camera`]: where to watch, or why
+    /// not.
+    pub camera: Option<Result<String, String>>,
     /// What it is being asked to do now.
     pub working: Option<String>,
     pub events: Vec<Event>,
@@ -745,6 +761,16 @@ impl Watch {
             cancel,
             quit,
         }
+    }
+
+    /// Takes the answer to the last [`Order::Camera`], if it has come.
+    pub fn take_camera(&self) -> Option<Result<String, String>> {
+        self.seen.lock().ok().and_then(|mut s| s.camera.take())
+    }
+
+    /// Somewhere to send orders from another thread.
+    pub fn orders(&self) -> mpsc::Sender<Order> {
+        self.orders.clone()
     }
 
     pub fn order(&self, order: Order) {
@@ -964,16 +990,25 @@ impl Worker {
                 result.map(|()| format!("Deleted {} from {name}.", file.name))
             }
             Order::Camera => {
-                self.working(Some("Asking for the camera…".into()));
-                match self.link().and_then(|l| l.camera()) {
-                    Ok(url) => {
-                        if let Ok(mut seen) = self.seen.lock() {
-                            seen.camera = Some(url.clone());
-                        }
-                        Ok(format!("{name}'s camera is at {url}"))
-                    }
-                    Err(err) => Err(err),
+                // The camera window shows the answer, so it is not logged.
+                self.working(Some("Turning the camera on…".into()));
+                let answer = self.link().and_then(|l| l.camera());
+                if answer.is_err() {
+                    self.link = None;
                 }
+                if let Ok(mut seen) = self.seen.lock() {
+                    seen.camera = Some(answer);
+                }
+                self.working(None);
+                return;
+            }
+            Order::CameraOff => {
+                if let Ok(link) = self.link()
+                    && link.camera_off().is_err()
+                {
+                    self.link = None;
+                }
+                return;
             }
         };
         self.working(None);
@@ -1225,5 +1260,6 @@ pub fn file_name(name: &str) -> String {
     }
 }
 
+// The stand-in printers are shared with the window's tests.
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

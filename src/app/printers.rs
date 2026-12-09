@@ -1,6 +1,8 @@
 //! Printers on the network: the Printers window, the button in the top bar
 //! that says how they are doing, and sending the slice to one of them.
 
+mod camera;
+
 use super::*;
 use crate::remote::{self, Event, Found, Kind, Order, Printer, RemoteFile, State, Watch};
 use egui_phosphor::regular as icon;
@@ -47,6 +49,7 @@ enum Act {
     Remove(String),
     Files(String),
     AskStop(String),
+    Camera(String),
 }
 
 #[derive(Default)]
@@ -68,6 +71,10 @@ pub(super) struct Printers {
     /// What happened lately, oldest first: when, what, and whether it went wrong.
     log: Vec<(Instant, String, bool)>,
     note: Option<String>,
+    /// Open camera windows.
+    cameras: Vec<camera::CameraView>,
+    /// A window to bring to the front.
+    raise: Option<egui::Id>,
 }
 
 impl Printers {
@@ -740,6 +747,21 @@ impl AmberApp {
                         ui.end_row();
                     }
 
+                    ui.label("Camera");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut form.printer.camera)
+                            .hint_text(if form.printer.kind.can().camera {
+                                "The printer's own"
+                            } else {
+                                "rtsp://… or http://…"
+                            })
+                            .desired_width(260.0),
+                    )
+                    .on_hover_text(
+                        "A camera to watch this printer by: an RTSP address sending H.264 video, or an HTTP address sending Motion JPEG or pictures. Put a user name and password in the address when the camera needs them: rtsp://user:password@camera/stream. Leave it empty to watch the printer's own camera, where it has one.",
+                    );
+                    ui.end_row();
+
                     ui.label("Slices for");
                     ui.horizontal(|ui| {
                         let shown = if form.printer.machine.is_empty() {
@@ -773,9 +795,19 @@ impl AmberApp {
             let taken = saved_names
                 .iter()
                 .any(|n| n.eq_ignore_ascii_case(&name) && form.editing.as_deref() != Some(n.as_str()));
-            let ready = !name.is_empty() && !form.printer.host.trim().is_empty() && !taken;
+            let camera = form.printer.camera.trim();
+            let camera_problem = (!camera.is_empty())
+                .then(|| remote::camera::address_problem(camera))
+                .flatten();
+            let ready = !name.is_empty()
+                && !form.printer.host.trim().is_empty()
+                && !taken
+                && camera_problem.is_none();
             if taken {
                 ui.colored_label(ui.visuals().warn_fg_color, "Another printer has that name.");
+            }
+            if let Some(problem) = camera_problem {
+                ui.colored_label(ui.visuals().warn_fg_color, problem);
             }
             ui.horizontal(|ui| {
                 if ui.add_enabled(ready, egui::Button::new("Save")).clicked() {
@@ -793,6 +825,7 @@ impl AmberApp {
             let mut printer = form.printer;
             printer.name = printer.name.trim().to_string();
             printer.host = printer.host.trim().to_string();
+            printer.camera = printer.camera.trim().to_string();
             match &form.editing {
                 Some(old) => {
                     if let Some(slot) = self.printers.saved.iter_mut().find(|p| p.name == *old) {
@@ -978,25 +1011,23 @@ impl AmberApp {
                 {
                     acts.push(Act::Files(name.clone()));
                 }
-                if can.camera {
-                    match &seen.camera {
-                        Some(url) => {
-                            ui.hyperlink_to(format!("{}  Camera", icon::CAMERA), url);
-                        }
-                        None => {
-                            if ui
-                                .add_enabled(
-                                    online,
-                                    egui::Button::new(format!("{}  Camera", icon::CAMERA)),
-                                )
-                                .on_hover_text(
-                                    "Ask the printer for its camera stream, to open in a browser.",
-                                )
-                                .clicked()
-                            {
-                                acts.push(Act::Order(name.clone(), Order::Camera));
-                            }
-                        }
+                let own = !printer.camera.trim().is_empty();
+                if can.camera || own {
+                    let showing = self.printers.cameras.iter().any(|v| v.printer == name);
+                    if ui
+                        .add_enabled(
+                            own || seen.online,
+                            egui::Button::new(format!("{}  Camera", icon::VIDEO_CAMERA))
+                                .selected(showing),
+                        )
+                        .on_hover_text(if own {
+                            "Watch the camera set for this printer."
+                        } else {
+                            "Watch the printer's camera."
+                        })
+                        .clicked()
+                    {
+                        acts.push(Act::Camera(name.clone()));
                     }
                 }
             });
@@ -1121,6 +1152,7 @@ impl AmberApp {
                 }
             }
             Act::AskStop(name) => self.printers.stopping = Some(name),
+            Act::Camera(name) => self.open_camera(&name),
         }
     }
 }

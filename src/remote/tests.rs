@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 // ---------------------------------------------------------------------------
 // Pieces the stand-ins share
 
-fn here(port: u16) -> String {
+pub(crate) fn here(port: u16) -> String {
     format!("127.0.0.1:{port}")
 }
 
@@ -327,17 +327,19 @@ fn sdcp_states_read_as_words() {
 // SDCP 3: a WebSocket and an upload address on one port
 
 #[derive(Default)]
-struct V3Board {
-    status: u64,
-    file: String,
-    layer: u64,
+pub(crate) struct V3Board {
+    pub status: u64,
+    pub file: String,
+    pub layer: u64,
     received: Vec<u8>,
     uuid: String,
     files: HashMap<String, Vec<u8>>,
     pieces: usize,
+    /// What the camera was told, in order: on is 1, off 0.
+    pub camera: Vec<u64>,
 }
 
-fn sdcp3_printer() -> (u16, u16, Arc<Mutex<V3Board>>) {
+pub(crate) fn sdcp3_printer() -> (u16, u16, Arc<Mutex<V3Board>>) {
     let board = Arc::new(Mutex::new(V3Board::default()));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -461,7 +463,16 @@ fn sdcp3_socket(stream: TcpStream, board: &Mutex<V3Board>) {
                     b.files.remove(&name);
                 }
             }
-            386 => answer = json!({"Ack": 0, "VideoUrl": "127.0.0.1:3031/video"}),
+            386 => {
+                let enable = data["Data"]["Enable"].as_u64().unwrap();
+                b.camera.push(enable);
+                // The board's own address and port, without a scheme.
+                answer = if enable == 1 {
+                    json!({"Ack": 0, "VideoUrl": "127.0.0.1:554/video"})
+                } else {
+                    json!({"Ack": 0})
+                };
+            }
             _ => answer = json!({"Ack": 1}),
         }
         let response = json!({
@@ -556,7 +567,9 @@ fn sdcp3_sends_in_pieces_then_prints_pauses_and_stops() {
         (files[0].name.as_str(), files[0].size),
         ("ring.goo", Some(2_500_000))
     );
-    assert_eq!(link.camera().unwrap(), "http://127.0.0.1:3031/video");
+    assert_eq!(link.camera().unwrap(), "rtsp://127.0.0.1:554/video");
+    link.camera_off().unwrap();
+    assert_eq!(board.lock().unwrap().camera, [1, 0]);
     link.delete(&files[0]).unwrap();
     assert!(board.lock().unwrap().files.is_empty());
     assert!(link.start("gone.goo").unwrap_err().contains("cannot find"));
@@ -634,6 +647,53 @@ fn a_watched_printer_takes_a_file_and_starts_it() {
         matches!(&events[0], Event::Finished(m) if m.contains("cube.goo")),
         "{events:?}"
     );
+}
+
+#[test]
+fn the_watch_turns_the_camera_on_and_off() {
+    let (port, _, board) = sdcp3_printer();
+    let mut printer = Printer::new("Saturn", Kind::Sdcp3, &here(port));
+    printer.id = "BOARD3".into();
+    let watch = Watch::start(printer, || {});
+    assert!(watch.take_camera().is_none());
+    watch.order(Order::Camera);
+    let mut answer = None;
+    wait_for("the camera", Duration::from_secs(10), || {
+        answer = watch.take_camera();
+        answer.is_some()
+    });
+    assert_eq!(answer, Some(Ok("rtsp://127.0.0.1:554/video".to_string())));
+    // Taken: it is not handed over twice.
+    assert!(watch.take_camera().is_none());
+    // Turned off from another thread, as the viewer does when it ends.
+    let orders = watch.orders();
+    thread::spawn(move || orders.send(Order::CameraOff).unwrap())
+        .join()
+        .unwrap();
+    wait_for("the camera off", Duration::from_secs(10), || {
+        board.lock().unwrap().camera == [1, 0]
+    });
+    // Neither went in the log.
+    assert!(watch.events().is_empty());
+}
+
+#[test]
+fn camera_addresses_get_their_scheme() {
+    for (given, wanted) in [
+        ("192.168.1.20:554/video", "rtsp://192.168.1.20:554/video"),
+        ("192.168.1.20/video", "rtsp://192.168.1.20/video"),
+        ("192.168.1.20:3031/video", "http://192.168.1.20:3031/video"),
+        ("[fe80::1]/video", "rtsp://[fe80::1]/video"),
+        ("[fe80::1]:8080/video", "http://[fe80::1]:8080/video"),
+        (
+            " http://192.168.1.20:3031/video ",
+            "http://192.168.1.20:3031/video",
+        ),
+        ("rtsp://192.168.1.20/video", "rtsp://192.168.1.20/video"),
+    ] {
+        assert_eq!(sdcp::camera_address(given).unwrap(), wanted, "{given}");
+    }
+    assert!(sdcp::camera_address("").is_err());
 }
 
 #[test]

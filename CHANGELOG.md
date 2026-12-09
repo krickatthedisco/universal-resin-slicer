@@ -139,6 +139,28 @@
 - Creation Workshop files now start their script with the build and
   slicing parameters block, as Creation Workshop writes it.
 
+### Printer cameras
+
+- A printer's camera now plays live in a window of its own inside Amber,
+  with its size and frame rate, a button to save the picture shown as a
+  PNG and one to copy the stream's address. Elegoo's SDCP 3 printers with
+  a camera (Saturn 4 Ultra, Mars 5 Ultra) are asked to turn theirs on. Any
+  printer can be given a camera of its own: an RTSP camera sending H.264,
+  or an HTTP camera sending Motion JPEG or one picture at a time
+  (mjpg-streamer, ustreamer, ESP32 cameras, go2rtc and the like).
+- The video is decoded inside Amber with nothing else to install: H.264
+  in the Baseline, Main and High profiles, B-frames included, over UDP or
+  TCP, with a user name and password where the camera asks for them.
+- Printers keep only a viewer or two, and hold a viewer's place until it
+  says goodbye. Amber always ends the stream properly, also when the
+  window or Amber closes, and tells the printer its camera is no longer
+  watched. A camera that does not answer is tried three times, slowly,
+  then left alone. A printer's own camera starts from the print's third
+  layer, because printers asked to stream during the first layers can stop
+  streaming until they are restarted; **Start it now** skips the wait.
+- `amber remote camera PRINTER --picture shot.png` saves one picture, and
+  `amber remote add … --camera URL` gives a printer a camera.
+
 ### Fixed
 
 - Printers whose screen pixels are not square (most 12K and 16K screens,

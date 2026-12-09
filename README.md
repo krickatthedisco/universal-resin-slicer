@@ -206,7 +206,11 @@ Find printers on your network, watch each print live from the top bar, send
 the slice and start it, pause, resume and stop, and manage the files on the
 printer. Supported: Elegoo and other Chitu WiFi boards (SDCP 1 and 3, and
 the early UDP boards), Anycubic WiFi, Creality HALOT, Prusa SL1/SL1S
-(PrusaLink) and NanoDLP. No cloud service is involved. See
+(PrusaLink) and NanoDLP. No cloud service is involved.
+
+Watch a printer's camera live in Amber: the printer's own on an Elegoo
+Saturn 4 Ultra or Mars 5 Ultra, or a camera you point at any printer (an
+RTSP camera sending H.264, or an HTTP camera sending Motion JPEG). See
 [docs/network.md](docs/network.md) for what each kind can do and how to set
 it up.
 
@@ -232,6 +236,7 @@ amber repair model.stl --smooth -o fixed.stl
 amber texture "hexagons with an eagle in each one" -o hex.png
 amber lithophane moon.jpg --preset moon --diameter 150
 amber remote scan
+amber remote camera "Workshop Saturn" --picture shot.png
 ```
 
 ## Limits worth knowing

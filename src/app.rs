@@ -2246,6 +2246,8 @@ impl eframe::App for AmberApp {
         if let Some(export) = self.export.take() {
             let _ = export.worker.join();
         }
+        // Say goodbye to cameras: printers keep a viewer's place until told.
+        self.close_cameras(std::time::Duration::from_secs(2));
         if let (Some(gl), Some(renderer)) = (gl, &self.renderer)
             && let Ok(gpu) = renderer.lock()
         {
@@ -2365,6 +2367,7 @@ impl eframe::App for AmberApp {
         self.show_part_menu(&ctx);
         self.show_help(&ctx);
         self.show_printers(&ctx);
+        self.show_cameras(&ctx);
         self.show_exposure_test(&ctx);
         self.show_own_printer(&ctx);
     }

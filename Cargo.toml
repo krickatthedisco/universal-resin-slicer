@@ -43,6 +43,10 @@ ureq = { version = "3.6", default-features = false }
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 md-5 = "0.11"
 des = "0.9"
+# Printer cameras send H.264. A pure Rust decoder, so no C++ is needed to
+# build Amber. Its default features would also replace the memory allocator
+# of the whole program, so only the decoder and its SIMD are turned on.
+rusty_h264-decoder = { version = "0.17.4", default-features = false, features = ["std", "asm"] }
 
 [dev-dependencies]
 # Packs a test SVGZ. Already in the build through usvg.
