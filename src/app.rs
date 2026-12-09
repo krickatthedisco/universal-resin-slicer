@@ -3,6 +3,7 @@
 mod describing;
 mod design;
 mod fixing;
+mod lithophane;
 mod modeling;
 mod printers;
 mod yours;
@@ -57,6 +58,9 @@ enum Tool {
     Drill,
     /// Repairs, simplifies and smooths a model's mesh (Design).
     Mesh,
+    /// Makes a plate from a picture that shows it when lit from behind
+    /// (Design).
+    Lithophane,
     /// Turns the face you click down onto the plate (Prepare).
     LayFlat,
 }
@@ -527,6 +531,8 @@ pub struct AmberApp {
     /// The shape the Shapes tool adds next, and what it does.
     shape: crate::solids::Shape,
     shape_use: ShapeUse,
+    /// The Lithophane tool's settings and picture.
+    litho: lithophane::Lithophane,
     /// Printers on the network, and the window that shows them.
     printers: printers::Printers,
     /// Send the slice to this printer once slicing ends, and print it when true.
@@ -771,6 +777,12 @@ impl AmberApp {
             ),
             shape: crate::solids::Shape::default(),
             shape_use: ShapeUse::Model,
+            litho: lithophane::Lithophane::with_settings(
+                cc.storage
+                    .and_then(|storage| storage.get_string("amber.litho"))
+                    .and_then(|raw| serde_json::from_str(&raw).ok())
+                    .unwrap_or_default(),
+            ),
             printers: printers::Printers::default(),
             send_after: None,
             yours: yours::Yours::default(),
@@ -1529,6 +1541,12 @@ impl AmberApp {
             self.open_print_file(path);
             return;
         }
+        // A picture becomes a lithophane.
+        if self.litho_dropped(&path) {
+            self.tool = Tool::Lithophane;
+            self.view = View::Design;
+            return;
+        }
         if ext == "svg" || ext == "svgz" {
             let keep = self.art_template.as_ref().and_then(|t| t.art.clone());
             if let Some(art) = self.load_svg(&path, keep.as_ref()) {
@@ -2164,6 +2182,9 @@ impl eframe::App for AmberApp {
         if let Ok(raw) = serde_json::to_string(&self.describe.setup) {
             storage.set_string("amber.ai", raw);
         }
+        if let Ok(raw) = serde_json::to_string(&self.litho.settings) {
+            storage.set_string("amber.litho", raw);
+        }
     }
 
     fn on_exit(&mut self, gl: Option<&glow::Context>) {
@@ -2189,6 +2210,7 @@ impl eframe::App for AmberApp {
         self.poll_printers(&ctx);
         self.poll_shape_job(&ctx);
         self.poll_mesh_check(&ctx);
+        self.poll_lithophane(&ctx);
         self.handle_keys(&ctx);
         self.fit_paint_action();
         if !ctx.input(|i| i.pointer.primary_down() || i.pointer.secondary_down()) {
@@ -2659,6 +2681,12 @@ impl AmberApp {
                     icon::PAINT_ROLLER,
                     "Texture",
                     "Pick a texture from the library, or add your own picture, and paint it onto a model.",
+                ),
+                (
+                    Tool::Lithophane,
+                    icon::IMAGE,
+                    "Lithophane",
+                    "Turn pictures into lithophanes that show them when lit from behind: plates in any outline, curved photos, lamps and lampshades, picture boxes and moon globes, with stands, hangers and light fittings.",
                 ),
                 (
                     Tool::Cut,
@@ -4342,6 +4370,7 @@ impl AmberApp {
             Tool::Combine => self.combine_ui(ui),
             Tool::Drill => self.drill_ui(ui),
             Tool::Mesh => self.mesh_ui(ui),
+            Tool::Lithophane => self.lithophane_ui(ui),
             Tool::LayFlat => self.lay_flat_ui(ui),
         }
     }

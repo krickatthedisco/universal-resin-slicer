@@ -1,0 +1,1470 @@
+//! The Lithophane tool: pictures made into plates, lamps, cubes and globes
+//! that show them when lit from behind.
+//!
+//! The panel takes the pictures and the shape, and shows the lithophane lit
+//! from behind as the settings change. Made in the background, it lands on
+//! the plate as models of its own. While those models are there and
+//! unchanged, changing a setting makes them again in place, so the plate
+//! shows the lithophane in the round as it is tuned.
+
+use super::design::mm_field;
+use super::*;
+use crate::litho::{
+    self, Fit, Fitting, FrameStyle, Hanger, Light, Litho, Outline, Picture, Shape, Socket, Stand,
+    Top,
+};
+use std::hash::{Hash, Hasher};
+use std::time::{Duration, Instant};
+
+/// Samples along the preview's longer side.
+const PREVIEW_SAMPLES: u32 = 360;
+/// The preview's height on screen at most, in points.
+const PREVIEW_HEIGHT: f32 = 210.0;
+/// The side of a picture's thumbnail, in points.
+const THUMB: f32 = 44.0;
+/// How long the settings stay put before the plate's lithophane is made
+/// again.
+const SETTLE: Duration = Duration::from_millis(450);
+/// The kinds of picture the file picker offers.
+const PICTURE_KINDS: [&str; 9] = [
+    "png", "jpg", "jpeg", "bmp", "webp", "tga", "tif", "tiff", "gif",
+];
+
+/// Work done off the main thread, and its answer once there is one. The
+/// window is woken when it is done, so the answer shows without waiting
+/// for the mouse to move.
+struct Job<T> {
+    /// What it was started for.
+    key: u64,
+    done: Arc<Mutex<Option<Result<T, String>>>>,
+}
+
+impl<T: Send + 'static> Job<T> {
+    fn start(
+        key: u64,
+        ctx: &egui::Context,
+        work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+    ) -> Self {
+        let done = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&done);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("something went wrong in the making")))
+                .map_err(|err| format!("{err:#}"));
+            if let Ok(mut slot) = slot.lock() {
+                *slot = Some(answer);
+            }
+            ctx.request_repaint();
+        });
+        Job { key, done }
+    }
+
+    fn take(&self) -> Option<Result<T, String>> {
+        self.done.lock().ok().and_then(|mut slot| slot.take())
+    }
+}
+
+/// A picture chosen for a side or for the lid.
+struct Chosen {
+    /// The file's name without its suffix.
+    name: String,
+    picture: Arc<Picture>,
+    /// Tells this picture from every other, so a change of picture is a
+    /// change of lithophane.
+    serial: u64,
+    thumb: Option<egui::TextureHandle>,
+}
+
+/// The preview on screen, and what it was made from.
+struct Shown {
+    key: u64,
+    texture: egui::TextureHandle,
+    extent: [f32; 3],
+    /// Its height without a stand, base or loop.
+    tall: f32,
+    notes: Vec<String>,
+}
+
+/// A lithophane being made for the plate.
+struct Making {
+    job: Job<litho::Made>,
+    started: Instant,
+    /// The models it takes the place of when the plate's lithophane is made
+    /// again; none to add new models.
+    replace: Option<Vec<u64>>,
+    /// What to call new models.
+    name: String,
+}
+
+/// The lithophane on the plate that this tool made last: its models, their
+/// meshes as the tool left them, and what it was made from.
+struct OnPlate {
+    ids: Vec<u64>,
+    revs: Vec<u64>,
+    key: u64,
+}
+
+/// Where a picture goes.
+#[derive(Clone, Copy)]
+enum Slot {
+    Side(usize),
+    Lid,
+}
+
+/// The Lithophane tool's settings, pictures and work under way.
+pub(super) struct Lithophane {
+    pub(super) settings: Litho,
+    /// A picture for each side that takes one. A side without its own
+    /// takes the first picture there is.
+    sides: Vec<Option<Chosen>>,
+    lid: Option<Chosen>,
+    next_serial: u64,
+    shown: Option<Shown>,
+    looking: Option<Job<litho::Preview>>,
+    /// Why the last preview could not be made.
+    trouble: Option<String>,
+    making: Option<Making>,
+    on_plate: Option<OnPlate>,
+    /// Make the plate's lithophane again as the settings change.
+    follow: bool,
+    /// The settings and pictures as last seen, and when they changed.
+    seen: u64,
+    changed_at: Instant,
+}
+
+impl Default for Lithophane {
+    fn default() -> Self {
+        Self::with_settings(Litho::default())
+    }
+}
+
+/// The pictures for each side, with their serials.
+type Pictures = Vec<(u64, Arc<Picture>)>;
+
+impl Lithophane {
+    pub(super) fn with_settings(settings: Litho) -> Self {
+        Lithophane {
+            settings,
+            sides: Vec::new(),
+            lid: None,
+            next_serial: 1,
+            shown: None,
+            looking: None,
+            trouble: None,
+            making: None,
+            on_plate: None,
+            follow: true,
+            seen: 0,
+            changed_at: Instant::now(),
+        }
+    }
+
+    /// The picture for each side, in order round the lamp: a side without
+    /// its own takes the first chosen. Empty while none is chosen.
+    fn pictures(&self) -> Pictures {
+        let Some(first) = self.sides.iter().flatten().next() else {
+            return Vec::new();
+        };
+        (0..self.settings.panels())
+            .map(|j| {
+                let c = self.sides.get(j).and_then(Option::as_ref).unwrap_or(first);
+                (c.serial, Arc::clone(&c.picture))
+            })
+            .collect()
+    }
+
+    /// The lid's picture, when the cube has a lid and one is chosen.
+    fn lid_picture(&self) -> Option<(u64, Arc<Picture>)> {
+        if !self.settings.has_lid() {
+            return None;
+        }
+        self.lid
+            .as_ref()
+            .map(|c| (c.serial, Arc::clone(&c.picture)))
+    }
+
+    /// What the lithophane is made from, as a number that changes with it.
+    fn key(&self, pictures: &Pictures, lid: Option<u64>) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        serde_json::to_string(&self.settings.sanitized())
+            .unwrap_or_default()
+            .hash(&mut h);
+        for (serial, _) in pictures {
+            serial.hash(&mut h);
+        }
+        lid.hash(&mut h);
+        h.finish()
+    }
+
+    /// The name of the first picture chosen.
+    fn picture_name(&self) -> Option<&str> {
+        self.sides.iter().flatten().next().map(|c| c.name.as_str())
+    }
+
+    fn slot_mut(&mut self, slot: Slot) -> &mut Option<Chosen> {
+        match slot {
+            Slot::Side(j) => {
+                if self.sides.len() <= j {
+                    self.sides.resize_with(j + 1, || None);
+                }
+                &mut self.sides[j]
+            }
+            Slot::Lid => &mut self.lid,
+        }
+    }
+
+    /// Puts `picture` in `slot`.
+    fn put(&mut self, slot: Slot, name: String, picture: Picture) {
+        let serial = self.next_serial;
+        self.next_serial += 1;
+        *self.slot_mut(slot) = Some(Chosen {
+            name,
+            picture: Arc::new(picture),
+            serial,
+            thumb: None,
+        });
+    }
+}
+
+/// What each side's picture is called in the panel.
+fn side_names(s: &Litho) -> Vec<String> {
+    match s.shape {
+        Shape::Cube if !s.panorama => ["Front", "Right side", "Back", "Left side"]
+            .map(String::from)
+            .to_vec(),
+        Shape::Prism if !s.panorama => (1..=s.sides.clamp(3, 12))
+            .map(|n| {
+                if n == 1 {
+                    "Side 1, the front".to_string()
+                } else {
+                    format!("Side {n}")
+                }
+            })
+            .collect(),
+        _ => vec!["Picture".to_string()],
+    }
+}
+
+fn shape_icon(shape: Shape) -> &'static str {
+    use egui_phosphor::regular as icon;
+    match shape {
+        Shape::Flat => icon::IMAGE_SQUARE,
+        Shape::Curved => icon::BEZIER_CURVE,
+        Shape::Cylinder => icon::CYLINDER,
+        Shape::Lampshade => icon::LAMP,
+        Shape::Prism => icon::HEXAGON,
+        Shape::Cube => icon::CUBE,
+        Shape::Globe => icon::GLOBE,
+    }
+}
+
+/// A drop-down of choices with a label before it. True when it changed.
+fn choice<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut T,
+    all: &[T],
+    name: impl Fn(T) -> &'static str,
+    tip: &str,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(label);
+        egui::ComboBox::from_id_salt(("litho", label))
+            .selected_text(name(*value))
+            .show_ui(ui, |ui| {
+                for &option in all {
+                    changed |= ui.selectable_value(value, option, name(option)).changed();
+                }
+            })
+            .response
+            .on_hover_text(tip);
+    });
+    changed
+}
+
+/// A height that can follow the picture: 0 is "follow".
+fn height_field(ui: &mut egui::Ui, height: &mut f32, now: Option<f32>, tip: &str) {
+    let mut follow = *height <= 0.0;
+    if ui
+        .checkbox(&mut follow, "Height follows the picture")
+        .on_hover_text(
+            "Keeps the picture's own shape: the height comes from the width and the picture.",
+        )
+        .changed()
+    {
+        *height = if follow {
+            0.0
+        } else {
+            now.map_or(100.0, |h| h.round().max(10.0))
+        };
+    }
+    if !follow {
+        mm_field(ui, "height", height, 10.0..=800.0, tip);
+    }
+}
+
+/// A slider with a hover.
+fn slider(ui: &mut egui::Ui, slider: egui::Slider, tip: &str) {
+    ui.add(slider.update_while_editing(false))
+        .on_hover_text(tip);
+}
+
+/// Whether a box `size` big fits on `plate`, turned either way across it.
+fn fits(size: [f32; 3], plate: Vec3) -> bool {
+    let [x, y, z] = size;
+    z <= plate.z + 0.01
+        && ((x <= plate.x + 0.01 && y <= plate.y + 0.01)
+            || (x <= plate.y + 0.01 && y <= plate.x + 0.01))
+}
+
+impl AmberApp {
+    pub(super) fn lithophane_ui(&mut self, ui: &mut egui::Ui) {
+        use egui_phosphor::regular as icon;
+        ui.heading(format!("{}  Lithophane", icon::IMAGE));
+        ui.label(
+            "A picture that shows when lit from behind: thick resin where it is dark, thin where it is light.",
+        );
+        self.litho_presets(ui);
+        self.litho_shapes(ui);
+        ui.separator();
+        self.litho_pictures(ui);
+        let pictures = self.litho.pictures();
+        let lid = self.litho.lid_picture();
+        let key = self
+            .litho
+            .key(&pictures, lid.as_ref().map(|(serial, _)| *serial));
+        if key != self.litho.seen {
+            self.litho.seen = key;
+            self.litho.changed_at = Instant::now();
+        }
+        if pictures.is_empty() {
+            ui.separator();
+            self.litho_settings(ui);
+            return;
+        }
+        self.litho_look(ui, &pictures, key);
+        self.litho_action(ui, key, &pictures, lid.as_ref());
+        ui.separator();
+        self.litho_settings(ui);
+    }
+
+    /// Ready-made designs to start from.
+    fn litho_presets(&mut self, ui: &mut egui::Ui) {
+        let mut picked = None;
+        ui.horizontal(|ui| {
+            ui.label("Start from");
+            egui::ComboBox::from_id_salt("litho-preset")
+                .selected_text("a ready-made design…")
+                .show_ui(ui, |ui| {
+                    for (name, label) in Litho::PRESETS {
+                        if ui.selectable_label(false, label).clicked() {
+                            picked = Some(name);
+                        }
+                    }
+                })
+                .response
+                .on_hover_text(
+                    "Sets the shape, size and light fitting for a common design. Your thickness and picture settings stay.",
+                );
+        });
+        if let Some(name) = picked
+            && let Some(preset) = Litho::preset(name)
+        {
+            self.litho.settings = preset.with_look_of(&self.litho.settings);
+        }
+    }
+
+    /// The shapes, one button each.
+    fn litho_shapes(&mut self, ui: &mut egui::Ui) {
+        let s = &mut self.litho.settings;
+        ui.horizontal_wrapped(|ui| {
+            for &shape in Shape::ALL {
+                let on = s.shape == shape;
+                if ui
+                    .selectable_label(on, format!("{}  {}", shape_icon(shape), shape.label()))
+                    .on_hover_text(shape.about())
+                    .clicked()
+                {
+                    s.shape = shape;
+                }
+            }
+        });
+    }
+
+    /// The pictures: one for each side that takes one, and the lid's.
+    fn litho_pictures(&mut self, ui: &mut egui::Ui) {
+        use egui_phosphor::regular as icon;
+        let names = side_names(&self.litho.settings);
+        let several = names.len() > 1;
+        let mut pick = None;
+        let mut pick_many = false;
+        let mut clear = None;
+        let any = self.litho.sides.iter().flatten().next().is_some();
+        if !any {
+            ui.label(
+                "Choose a photo or a drawing, or drop one on the window. Strong light and shade work best.",
+            );
+        }
+        let mut rows: Vec<(Slot, String)> = names
+            .into_iter()
+            .enumerate()
+            .map(|(j, name)| (Slot::Side(j), name))
+            .collect();
+        if self.litho.settings.has_lid() {
+            rows.push((Slot::Lid, "Lid, if you like".to_string()));
+        }
+        let ctx = ui.ctx().clone();
+        for (slot, label) in rows {
+            let first = matches!(slot, Slot::Side(0));
+            let chosen = self.litho.slot_mut(slot);
+            ui.horizontal(|ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(THUMB, THUMB), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(rect, 3.0, ui.visuals().extreme_bg_color);
+                if let Some(c) = chosen.as_mut() {
+                    let thumb = c.thumb.get_or_insert_with(|| {
+                        let (size, bytes) = c.picture.thumbnail(96);
+                        ctx.load_texture(
+                            format!("litho-thumb-{}", c.serial),
+                            egui::ColorImage::from_gray(size, &bytes),
+                            egui::TextureOptions::LINEAR,
+                        )
+                    });
+                    let size = thumb.resolution_vec2();
+                    let k = THUMB / size.x.max(size.y);
+                    let image = egui::Rect::from_center_size(rect.center(), size * k);
+                    egui::Image::new((thumb.id(), image.size()))
+                        .corner_radius(3.0)
+                        .paint_at(ui, image);
+                }
+                ui.vertical(|ui| {
+                    ui.strong(&label);
+                    match chosen.as_ref() {
+                        Some(c) => {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{}, {} × {}",
+                                    c.name, c.picture.width, c.picture.height
+                                ))
+                                .weak(),
+                            );
+                        }
+                        None if matches!(slot, Slot::Lid) => {
+                            ui.label(egui::RichText::new("Plain, without a picture").weak());
+                        }
+                        None if any && !first => {
+                            ui.label(egui::RichText::new("The first picture again").weak());
+                        }
+                        None => {}
+                    }
+                    ui.horizontal(|ui| {
+                        let text = if chosen.is_some() {
+                            format!("{}  Another…", icon::FOLDER_OPEN)
+                        } else {
+                            format!("{}  Choose…", icon::FOLDER_OPEN)
+                        };
+                        if ui
+                            .button(text)
+                            .on_hover_text("PNG, JPEG, BMP, WebP, TGA, TIFF or GIF.")
+                            .clicked()
+                        {
+                            pick = Some(slot);
+                        }
+                        if chosen.is_some()
+                            && ui
+                                .button(icon::X)
+                                .on_hover_text("Take this picture away.")
+                                .clicked()
+                        {
+                            clear = Some(slot);
+                        }
+                    });
+                });
+            });
+        }
+        if several
+            && ui
+                .button(format!("{}  Choose a picture for each side…", icon::IMAGES))
+                .on_hover_text(
+                    "Pick several pictures at once. They go round the sides in the order of their names.",
+                )
+                .clicked()
+        {
+            pick_many = true;
+        }
+        if let Some(slot) = clear {
+            *self.litho.slot_mut(slot) = None;
+        }
+        if let Some(slot) = pick {
+            self.litho_choose(slot);
+        }
+        if pick_many {
+            self.litho_choose_many();
+        }
+    }
+
+    /// Asks for a picture for `slot`.
+    fn litho_choose(&mut self, slot: Slot) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Pictures", &PICTURE_KINDS)
+            .pick_file()
+        else {
+            return;
+        };
+        self.litho_take(slot, &path);
+    }
+
+    /// Asks for pictures for the sides, first to last.
+    fn litho_choose_many(&mut self) {
+        let Some(mut paths) = rfd::FileDialog::new()
+            .add_filter("Pictures", &PICTURE_KINDS)
+            .pick_files()
+        else {
+            return;
+        };
+        paths.sort();
+        let panels = self.litho.settings.panels();
+        for (j, path) in paths.iter().take(panels).enumerate() {
+            self.litho_take(Slot::Side(j), path);
+        }
+        if paths.len() > panels {
+            self.status = format!("{panels} sides take a picture; the first {panels} were used.");
+        }
+    }
+
+    /// Reads the picture at `path` into `slot`.
+    fn litho_take(&mut self, slot: Slot, path: &std::path::Path) {
+        match Picture::open(path) {
+            Ok(picture) => {
+                let name = path.file_stem().map_or_else(
+                    || "Picture".to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                );
+                self.status =
+                    format!("{name} is ready. Set the shape and size, then add the lithophane.");
+                self.litho.put(slot, name, picture);
+            }
+            Err(err) => self.status = format!("That picture could not be read: {err:#}"),
+        }
+    }
+
+    /// Takes a picture dropped on the window or opened with Amber, for the
+    /// first side still without one. False when the file is not a picture.
+    pub(super) fn litho_dropped(&mut self, path: &std::path::Path) -> bool {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if !PICTURE_KINDS.contains(&ext.as_str()) {
+            return false;
+        }
+        // The first side without a picture, or the first side.
+        let panels = self.litho.settings.panels();
+        let free = (0..panels)
+            .find(|&j| self.litho.sides.get(j).is_none_or(Option::is_none))
+            .unwrap_or(0);
+        self.litho_take(Slot::Side(free), path);
+        true
+    }
+
+    /// The lithophane lit from behind, its size, and anything to watch.
+    fn litho_look(&mut self, ui: &mut egui::Ui, pictures: &Pictures, key: u64) {
+        use egui_phosphor::regular as icon;
+        // A finished preview goes on screen.
+        if let Some(job) = &self.litho.looking
+            && let Some(answer) = job.take()
+        {
+            let done = job.key;
+            self.litho.looking = None;
+            match answer {
+                Ok(look) => {
+                    let image = egui::ColorImage::from_rgba_unmultiplied(look.size, &look.rgba);
+                    let texture =
+                        ui.ctx()
+                            .load_texture("litho-preview", image, egui::TextureOptions::LINEAR);
+                    self.litho.shown = Some(Shown {
+                        key: done,
+                        texture,
+                        extent: look.extent,
+                        tall: look.sheet[2],
+                        notes: look.notes,
+                    });
+                    self.litho.trouble = None;
+                }
+                Err(err) => self.litho.trouble = Some(err),
+            }
+        }
+        // One at a time, always for the latest settings.
+        let stale = self.litho.shown.as_ref().is_none_or(|s| s.key != key);
+        if stale && self.litho.looking.is_none() {
+            let sides: Vec<Arc<Picture>> = pictures.iter().map(|(_, p)| Arc::clone(p)).collect();
+            let settings = self.litho.settings.clone();
+            self.litho.looking = Some(Job::start(key, ui.ctx(), move || {
+                litho::preview(&sides, &settings, PREVIEW_SAMPLES)
+            }));
+        }
+        if self.litho.looking.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(40));
+        }
+        let Some(shown) = &self.litho.shown else {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Lighting it up…");
+            });
+            return;
+        };
+        let size = shown.texture.resolution_vec2();
+        let width = ui.available_width();
+        let k = (width / size.x).min(PREVIEW_HEIGHT / size.y);
+        let (rect, response) = ui.allocate_exact_size(
+            egui::vec2(width, (size.y * k).max(40.0) + 12.0),
+            egui::Sense::hover(),
+        );
+        if ui.is_rect_visible(rect) {
+            // A light box: dark round the lithophane, as it looks lit in a
+            // dim room.
+            ui.painter()
+                .rect_filled(rect, 4.0, egui::Color32::from_rgb(28, 24, 20));
+            let image = egui::Rect::from_center_size(rect.center(), size * k);
+            egui::Image::new((shown.texture.id(), image.size())).paint_at(ui, image);
+        }
+        let about = if self.litho.settings.shape.lamp() {
+            "How it looks lit from inside, unrolled flat and seen from outside."
+        } else {
+            "How it looks with a light behind it."
+        };
+        response.on_hover_text(about);
+        let [x, y, z] = shown.extent;
+        let mut size_line = format!("About {x:.0} × {y:.0} × {z:.0} mm as it prints");
+        if self.litho.settings.has_lid() {
+            size_line.push_str(", and a lid");
+        }
+        ui.label(size_line).on_hover_text(
+            "Across and front to back on the plate, and tall, with its stand, base or loop.",
+        );
+        let plate = self.plate();
+        if !fits(shown.extent, plate) {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!(
+                    "{}  That is more than this printer holds: {:.0} × {:.0} × {:.0} mm. Make it smaller, or lay it on the plate another way.",
+                    icon::WARNING,
+                    plate.x,
+                    plate.y,
+                    plate.z
+                ),
+            );
+        }
+        for note in &shown.notes {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!("{}  {note}", icon::WARNING),
+            );
+        }
+        if let Some(trouble) = &self.litho.trouble {
+            ui.colored_label(ui.visuals().warn_fg_color, trouble);
+        }
+    }
+
+    /// Checks the lithophane this tool put on the plate is still there as
+    /// it left it, and forgets it otherwise: models changed by hand, undone
+    /// or deleted are not made again over the top.
+    fn litho_link(&mut self) -> Option<(Vec<u64>, u64)> {
+        let on = self.litho.on_plate.as_ref()?;
+        let same = on
+            .ids
+            .iter()
+            .zip(&on.revs)
+            .all(|(&id, &rev)| self.doc.object(id).is_some_and(|o| o.mesh_rev == rev));
+        if !same {
+            self.litho.on_plate = None;
+            return None;
+        }
+        Some((on.ids.clone(), on.key))
+    }
+
+    /// Add to the plate, or bring the plate's lithophane up to date.
+    fn litho_action(
+        &mut self,
+        ui: &mut egui::Ui,
+        key: u64,
+        pictures: &Pictures,
+        lid: Option<&(u64, Arc<Picture>)>,
+    ) {
+        use egui_phosphor::regular as icon;
+        let link = if self.litho.making.is_none() {
+            self.litho_link()
+        } else {
+            self.litho
+                .on_plate
+                .as_ref()
+                .map(|on| (on.ids.clone(), on.key))
+        };
+        if let Some(making) = &self.litho.making {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                let seconds = making.started.elapsed().as_secs();
+                let what = if making.replace.is_some() {
+                    "Making the plate's lithophane again"
+                } else {
+                    "Making the lithophane"
+                };
+                if seconds >= 2 {
+                    ui.label(format!("{what}… {seconds} s"));
+                } else {
+                    ui.label(format!("{what}…"));
+                }
+            });
+        } else {
+            let primary = egui::Color32::from_rgb(176, 92, 32);
+            let mut add = false;
+            let mut update = None;
+            match &link {
+                Some((ids, made)) if *made != key => {
+                    if ui
+                        .add(
+                            egui::Button::new(format!(
+                                "{}  Update the lithophane on the plate",
+                                icon::ARROWS_CLOCKWISE
+                            ))
+                            .fill(primary),
+                        )
+                        .on_hover_text("Makes it again with these settings, where it stands.")
+                        .clicked()
+                    {
+                        update = Some(ids.clone());
+                    }
+                }
+                Some(_) => {
+                    ui.label(
+                        egui::RichText::new("The lithophane on the plate is up to date.").weak(),
+                    );
+                }
+                None => {
+                    if ui
+                        .add(
+                            egui::Button::new(format!("{}  Add lithophane", icon::PLUS))
+                                .fill(primary),
+                        )
+                        .clicked()
+                    {
+                        add = true;
+                    }
+                }
+            }
+            if link.is_some()
+                && ui
+                    .button(format!("{}  Add another", icon::PLUS))
+                    .on_hover_text("A new one beside it, leaving the one on the plate as it is.")
+                    .clicked()
+            {
+                add = true;
+            }
+            // Made again by itself once the settings settle.
+            let settled = self.litho.changed_at.elapsed() >= SETTLE
+                && !ui.ctx().input(|i| i.pointer.any_down());
+            if update.is_none()
+                && !add
+                && self.litho.follow
+                && let Some((ids, made)) = &link
+                && *made != key
+            {
+                if settled {
+                    update = Some(ids.clone());
+                } else {
+                    ui.ctx().request_repaint_after(SETTLE);
+                }
+            }
+            if add || update.is_some() {
+                self.litho_make(ui.ctx(), update.filter(|_| !add), key, pictures, lid);
+            }
+        }
+        ui.checkbox(
+            &mut self.litho.follow,
+            "Update it on the plate as I change things",
+        )
+        .on_hover_text(
+            "While the lithophane this tool made last is on the plate, changes here make it again in place, so the plate shows it in the round. Models you change by hand are left alone.",
+        );
+    }
+
+    /// Starts making the lithophane: new models, or new meshes for `replace`.
+    fn litho_make(
+        &mut self,
+        ctx: &egui::Context,
+        replace: Option<Vec<u64>>,
+        key: u64,
+        pictures: &Pictures,
+        lid: Option<&(u64, Arc<Picture>)>,
+    ) {
+        let sides: Vec<Arc<Picture>> = pictures.iter().map(|(_, p)| Arc::clone(p)).collect();
+        let lid = lid.map(|(_, p)| Arc::clone(p));
+        let settings = self.litho.settings.clone();
+        let name = match self.litho.picture_name() {
+            Some(picture) => format!("Lithophane {picture}"),
+            None => "Lithophane".to_string(),
+        };
+        let job = Job::start(key, ctx, move || {
+            litho::make(&sides, lid.as_deref(), &settings)
+        });
+        self.litho.making = Some(Making {
+            job,
+            started: Instant::now(),
+            replace,
+            name,
+        });
+    }
+
+    /// Puts a finished lithophane on the plate.
+    pub(super) fn poll_lithophane(&mut self, ctx: &egui::Context) {
+        let Some(making) = &self.litho.making else {
+            return;
+        };
+        let Some(answer) = making.job.take() else {
+            // For the seconds counter; the job wakes the window when done.
+            ctx.request_repaint_after(Duration::from_millis(250));
+            return;
+        };
+        let Some(making) = self.litho.making.take() else {
+            return;
+        };
+        match answer {
+            Ok(made) => self.place_lithophane(made, making),
+            Err(err) => self.status = format!("The lithophane could not be made: {err}"),
+        }
+        ctx.request_repaint();
+    }
+
+    fn place_lithophane(&mut self, made: litho::Made, making: Making) {
+        let plate = self.plate();
+        let updating = making.replace.is_some();
+        let old = making.replace.unwrap_or_default();
+        let count = made.pieces.len();
+        let mut ids = Vec::new();
+        let mut whole = true;
+        let mut triangles = 0;
+        let mut first_size = [0.0; 3];
+        for (i, piece) in made.pieces.into_iter().enumerate() {
+            triangles += piece.mesh.triangle_count();
+            let size = piece.mesh.bounds().map_or([0.0; 3], |(lo, hi)| {
+                [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]]
+            });
+            if i == 0 {
+                first_size = size;
+            }
+            match old.get(i) {
+                Some(&id) if self.doc.object(id).is_some() => {
+                    self.doc.replace_mesh(id, piece.mesh);
+                    ids.push(id);
+                }
+                // Deleted while it was being made: left deleted.
+                Some(_) => whole = false,
+                None => {
+                    let name = if i == 0 {
+                        making.name.clone()
+                    } else {
+                        format!("{} {}", making.name, piece.name.to_lowercase())
+                    };
+                    let at = self.free_spot(Vec3::from_array(size), plate);
+                    ids.push(self.doc.add_solid(name, piece.mesh, at, None));
+                }
+            }
+        }
+        // A piece no longer made, such as a lid turned off, goes.
+        for &id in old.iter().skip(count) {
+            if self.doc.object(id).is_some() {
+                self.doc.selection = Selection::Object(id);
+                self.doc.delete_selection();
+                self.picked.remove(&id);
+            }
+        }
+        if !updating && let Some(&id) = ids.first() {
+            self.picked.clear();
+            self.picked.insert(id);
+            self.doc.selection = Selection::Object(id);
+        }
+        self.litho.on_plate = whole.then(|| OnPlate {
+            revs: ids
+                .iter()
+                .filter_map(|&id| self.doc.object(id).map(|o| o.mesh_rev))
+                .collect(),
+            ids,
+            key: making.job.key,
+        });
+        self.export_name = default_export_name(&self.doc, self.machine.extension);
+        self.invalidate_slice();
+        let [x, y, z] = first_size;
+        let mut status = if updating {
+            format!(
+                "Updated the lithophane on the plate: {x:.0} × {y:.0} × {z:.0} mm, {} triangles.",
+                crate::cli::grouped(triangles)
+            )
+        } else {
+            format!(
+                "Added the lithophane: {x:.0} × {y:.0} × {z:.0} mm, {} triangles. It stands the way it prints best and needs no supports.",
+                crate::cli::grouped(triangles)
+            )
+        };
+        if count > 1 && !updating {
+            status.push_str(" The lid prints beside it, top down.");
+        }
+        for note in made.notes {
+            status.push(' ');
+            status.push_str(&note);
+        }
+        self.status = status;
+    }
+
+    /// Every setting, in sections for what it changes.
+    fn litho_settings(&mut self, ui: &mut egui::Ui) {
+        let tall = self.litho.shown.as_ref().map(|s| s.tall);
+        let s = &mut self.litho.settings;
+        egui::CollapsingHeader::new("Size and shape")
+            .id_salt("litho-size")
+            .default_open(true)
+            .show(ui, |ui| litho_size(ui, s, tall));
+        egui::CollapsingHeader::new("Thickness")
+            .id_salt("litho-thickness")
+            .default_open(true)
+            .show(ui, |ui| litho_thickness(ui, s));
+        egui::CollapsingHeader::new("Picture")
+            .id_salt("litho-picture")
+            .show(ui, |ui| litho_tone(ui, s));
+        let frame = match s.shape {
+            Shape::Flat | Shape::Curved => "Frame",
+            Shape::Globe => "Rim round the opening",
+            _ => "Rims and corners",
+        };
+        egui::CollapsingHeader::new(frame)
+            .id_salt("litho-frame")
+            .show(ui, |ui| litho_frame(ui, s));
+        if s.shape.lamp() {
+            egui::CollapsingHeader::new("Light fitting")
+                .id_salt("litho-fitting")
+                .default_open(true)
+                .show(ui, |ui| litho_fitting(ui, s));
+        } else {
+            egui::CollapsingHeader::new("Stand and hanger")
+                .id_salt("litho-stand")
+                .show(ui, |ui| litho_stand(ui, s));
+        }
+        ui.label(
+            egui::RichText::new(
+                "Print it in white or natural resin. A plate stands on its edge and a lamp on its end, so neither needs supports. Light it from the side with the relief.",
+            )
+            .weak(),
+        );
+    }
+}
+
+/// The measurements that matter for the shape.
+/// `tall` is how tall it comes out now, for a height that stops following
+/// the picture.
+fn litho_size(ui: &mut egui::Ui, s: &mut Litho, tall: Option<f32>) {
+    match s.shape {
+        Shape::Flat | Shape::Curved => {
+            let curved = s.shape == Shape::Curved;
+            mm_field(
+                ui,
+                "width",
+                &mut s.width_mm,
+                10.0..=600.0,
+                if curved {
+                    "Measured round the outside of the curve, frame included."
+                } else {
+                    "Frame included."
+                },
+            );
+            height_field(ui, &mut s.height_mm, tall, "Frame included.");
+            choice(
+                ui,
+                "outline",
+                &mut s.outline,
+                &Outline::ALL,
+                Outline::label,
+                "The plate's shape. The picture fills it, and the frame follows its edge.",
+            );
+            if s.outline == Outline::Rectangle {
+                let most = s.width_mm * 0.5;
+                mm_field(
+                    ui,
+                    "round corners",
+                    &mut s.corner_mm,
+                    0.0..=most,
+                    "Rounds the plate's four corners.",
+                );
+            }
+            if curved {
+                slider(
+                    ui,
+                    egui::Slider::new(&mut s.curve_deg, 5.0..=330.0)
+                        .suffix("°")
+                        .text("bend")
+                        .max_decimals(0),
+                    "How far the plate bends round, picture outside. 120° stands on its own; more wraps it round a light.",
+                );
+            }
+        }
+        Shape::Cylinder => {
+            mm_field(
+                ui,
+                "diameter",
+                &mut s.diameter_mm,
+                20.0..=600.0,
+                "Across the outside.",
+            );
+            height_field(ui, &mut s.height_mm, tall, "Rims included.");
+        }
+        Shape::Lampshade => {
+            mm_field(
+                ui,
+                "bottom across",
+                &mut s.bottom_mm,
+                20.0..=600.0,
+                "Across the outside at the bottom, as it stands in use.",
+            );
+            mm_field(
+                ui,
+                "top across",
+                &mut s.top_mm,
+                10.0..=600.0,
+                "Across the outside at the top, as it stands in use.",
+            );
+            height_field(ui, &mut s.height_mm, tall, "Upright, rims included.");
+        }
+        Shape::Prism => {
+            ui.add(
+                egui::Slider::new(&mut s.sides, 3..=12)
+                    .update_while_editing(false)
+                    .text("sides"),
+            );
+            mm_field(
+                ui,
+                "side width",
+                &mut s.side_mm,
+                10.0..=400.0,
+                "Each flat side, corner to corner on the outside.",
+            );
+            let n = s.sides.clamp(3, 12) as f32;
+            let corners = s.side_mm / (std::f32::consts::PI / n).sin();
+            let flats = s.side_mm / (std::f32::consts::PI / n).tan();
+            ui.label(
+                egui::RichText::new(format!(
+                    "{corners:.0} mm across the corners, {flats:.0} mm across the sides"
+                ))
+                .weak(),
+            );
+            height_field(ui, &mut s.height_mm, tall, "Rims included.");
+            ui.checkbox(&mut s.panorama, "One picture all the way round")
+                .on_hover_text("A wide picture across every side, instead of one picture a side.");
+        }
+        Shape::Cube => {
+            mm_field(
+                ui,
+                "width",
+                &mut s.cube_mm[0],
+                20.0..=400.0,
+                "Front and back, outside.",
+            );
+            mm_field(
+                ui,
+                "depth",
+                &mut s.cube_mm[1],
+                20.0..=400.0,
+                "The sides, outside.",
+            );
+            height_field(ui, &mut s.height_mm, tall, "Rims included, lid not.");
+            ui.checkbox(&mut s.panorama, "One picture all the way round")
+                .on_hover_text(
+                    "A wide picture across the four sides, instead of one picture a side.",
+                );
+            ui.checkbox(&mut s.lid, "Make a lid").on_hover_text(
+                "A lid that sits in the top, with a picture of its own if you like. It prints as a piece of its own.",
+            );
+        }
+        Shape::Globe => {
+            mm_field(
+                ui,
+                "diameter",
+                &mut s.globe_mm,
+                30.0..=400.0,
+                "Across the ball, outside.",
+            );
+            let most = s.globe_mm * 0.95;
+            mm_field(
+                ui,
+                "opening",
+                &mut s.opening_mm,
+                10.0..=most,
+                "The hole underneath for the light. It stands on this.",
+            );
+            choice(
+                ui,
+                "top",
+                &mut s.top,
+                Top::ALL,
+                Top::label,
+                "A small hole at the top lets resin drain and air in while it prints.",
+            );
+            match s.top {
+                Top::Vent => {
+                    let most = s.globe_mm * 0.5;
+                    mm_field(
+                        ui,
+                        "vent",
+                        &mut s.vent_mm,
+                        2.0..=most,
+                        "The hole at the top.",
+                    );
+                }
+                Top::Loop => {
+                    mm_field(
+                        ui,
+                        "loop",
+                        &mut s.hanger_mm,
+                        1.0..=50.0,
+                        "Inside the loop, for a cord or a hook.",
+                    );
+                }
+                Top::Closed => {}
+            }
+            ui.checkbox(&mut s.whole_sphere, "The picture covers the whole ball")
+                .on_hover_text(
+                    "For a moon or a world map: a picture twice as wide as it is tall, stretched pole to pole. Otherwise the picture is a band round the middle.",
+                );
+        }
+    }
+}
+
+/// How thick the relief is, and how fine.
+fn litho_thickness(ui: &mut egui::Ui, s: &mut Litho) {
+    mm_field(
+        ui,
+        "thinnest",
+        &mut s.thinnest_mm,
+        0.2..=10.0,
+        "Where the picture is white. Thinner lets more light through; under 0.6 mm breaks easily.",
+    );
+    mm_field(
+        ui,
+        "thickest",
+        &mut s.thickest_mm,
+        0.3..=20.0,
+        "Where the picture is black. About 3 mm suits white resin; less for gray or tinted resin.",
+    );
+    slider(
+        ui,
+        egui::Slider::new(&mut s.step_mm, 0.05..=1.0)
+            .logarithmic(true)
+            .suffix(" mm")
+            .text("detail")
+            .max_decimals(2),
+        "The distance between samples of the picture. Smaller keeps finer detail and makes more triangles; big lithophanes use a little more so they stay quick to slice.",
+    );
+    ui.checkbox(&mut s.negative, "Negative")
+        .on_hover_text("Thick where the picture is light.");
+    ui.checkbox(&mut s.relief_outside, "Relief on the outside")
+        .on_hover_text(
+            "The relief faces out and the smooth side faces the light. Usually the relief faces the light and the outside is smooth.",
+        );
+}
+
+/// The picture's tone and how it sits.
+fn litho_tone(ui: &mut egui::Ui, s: &mut Litho) {
+    use egui_phosphor::regular as icon;
+    let t = &mut s.tone;
+    slider(
+        ui,
+        egui::Slider::new(&mut t.brightness, -1.0..=1.0)
+            .text("brightness")
+            .max_decimals(2),
+        "Lighter makes it thinner all over.",
+    );
+    slider(
+        ui,
+        egui::Slider::new(&mut t.contrast, -0.95..=0.95)
+            .text("contrast")
+            .max_decimals(2),
+        "More spreads the grays toward black and white.",
+    );
+    slider(
+        ui,
+        egui::Slider::new(&mut t.gamma, 0.2..=5.0)
+            .logarithmic(true)
+            .text("gamma")
+            .max_decimals(2),
+        "Above 1 lightens the middle grays, below 1 darkens them.",
+    );
+    ui.checkbox(&mut t.auto_levels, "Stretch to black and white")
+        .on_hover_text(
+            "Makes the picture's own darkest part black and its lightest white, for a dull photo.",
+        );
+    ui.horizontal(|ui| {
+        if ui
+            .button(icon::ARROW_COUNTER_CLOCKWISE)
+            .on_hover_text("Turn a quarter to the left.")
+            .clicked()
+        {
+            t.turn = (t.turn + 3) % 4;
+        }
+        if ui
+            .button(icon::ARROW_CLOCKWISE)
+            .on_hover_text("Turn a quarter to the right.")
+            .clicked()
+        {
+            t.turn = (t.turn + 1) % 4;
+        }
+        ui.label(format!("turned {}°", u32::from(t.turn % 4) * 90));
+        ui.checkbox(&mut t.mirror, "Mirror")
+            .on_hover_text("Flip left for right.");
+    });
+    let stretched = s.shape == Shape::Globe && s.whole_sphere;
+    if !stretched {
+        ui.horizontal_wrapped(|ui| {
+            for fit in Fit::ALL {
+                ui.radio_value(&mut s.fit, *fit, fit.label());
+            }
+        })
+        .response
+        .on_hover_text("When the picture is another shape than its space.");
+    }
+    let goes_round = matches!(s.shape, Shape::Cylinder | Shape::Lampshade | Shape::Globe)
+        || (matches!(s.shape, Shape::Prism | Shape::Cube) && s.panorama);
+    if goes_round {
+        slider(
+            ui,
+            egui::Slider::new(&mut s.repeat, 1..=12).text("times round"),
+            "How many times the picture goes round.",
+        );
+    }
+}
+
+/// The frame of a plate, or the rims of a lamp.
+fn litho_frame(ui: &mut egui::Ui, s: &mut Litho) {
+    let plate = matches!(s.shape, Shape::Flat | Shape::Curved);
+    mm_field(
+        ui,
+        "width",
+        &mut s.frame_mm,
+        0.0..=60.0,
+        if plate {
+            "The border round the picture. 0 for none."
+        } else {
+            "The plain band at each end, and between the pictures of a prism or cube. 0 for none."
+        },
+    );
+    mm_field(
+        ui,
+        "thickness",
+        &mut s.frame_thick_mm,
+        0.5..=30.0,
+        "Thicker than the picture makes it stiff and frames it in shadow.",
+    );
+    choice(
+        ui,
+        "style",
+        &mut s.frame_style,
+        FrameStyle::ALL,
+        FrameStyle::label,
+        "How the frame's front looks: flat, standing out, rounded or sloped.",
+    );
+    if s.frame_style == FrameStyle::Raised {
+        mm_field(
+            ui,
+            "stands out",
+            &mut s.raise_mm,
+            0.1..=10.0,
+            "How far the frame stands out in front of the picture.",
+        );
+    }
+}
+
+/// What a plate stands on or hangs from.
+fn litho_stand(ui: &mut egui::Ui, s: &mut Litho) {
+    ui.horizontal(|ui| {
+        ui.label("stand");
+        for stand in Stand::ALL {
+            ui.radio_value(&mut s.stand, *stand, stand.label());
+        }
+    });
+    if s.stand == Stand::Foot {
+        mm_field(
+            ui,
+            "foot depth",
+            &mut s.stand_mm[0],
+            5.0..=200.0,
+            "Front to back. A third of the height stands steady.",
+        );
+        mm_field(
+            ui,
+            "foot height",
+            &mut s.stand_mm[1],
+            1.0..=50.0,
+            "How tall the foot is.",
+        );
+    }
+    ui.horizontal(|ui| {
+        ui.label("hanger");
+        for hanger in Hanger::ALL {
+            ui.radio_value(&mut s.hanger, *hanger, hanger.label());
+        }
+    });
+    if s.hanger != Hanger::None {
+        let what = if s.hanger == Hanger::Hole {
+            "hole"
+        } else {
+            "loop"
+        };
+        mm_field(
+            ui,
+            what,
+            &mut s.hanger_mm,
+            1.0..=50.0,
+            "Across the inside, for a cord, a ribbon or a hook.",
+        );
+    }
+}
+
+/// The light a lamp holds, or the socket it hangs on.
+fn litho_fitting(ui: &mut egui::Ui, s: &mut Litho) {
+    ui.horizontal_wrapped(|ui| {
+        for fitting in Fitting::ALL {
+            ui.radio_value(&mut s.fitting, *fitting, fitting.label());
+        }
+    })
+    .response
+    .on_hover_text(
+        "Open stands over a light. A light base holds a tea light or a puck light. A socket ring goes over a lamp holder.",
+    );
+    match s.fitting {
+        Fitting::Open => {}
+        Fitting::Light => {
+            choice(
+                ui,
+                "light",
+                &mut s.light,
+                Light::ALL,
+                Light::label,
+                "A tea light is 38 mm across and 16 tall; a puck light about 70 by 20.",
+            );
+            if s.light == Light::Custom {
+                mm_field(
+                    ui,
+                    "light across",
+                    &mut s.light_mm[0],
+                    5.0..=400.0,
+                    "Measure your light.",
+                );
+                mm_field(
+                    ui,
+                    "light tall",
+                    &mut s.light_mm[1],
+                    1.0..=200.0,
+                    "Measure your light.",
+                );
+            }
+            mm_field(
+                ui,
+                "room round it",
+                &mut s.clearance_mm,
+                0.0..=10.0,
+                "Added to the light's width, so it drops in easily.",
+            );
+            mm_field(
+                ui,
+                "base height",
+                &mut s.base_mm,
+                0.0..=200.0,
+                "0 makes it as tall as the light, so the light hides inside it.",
+            );
+            mm_field(
+                ui,
+                "base rim",
+                &mut s.rim_mm,
+                0.0..=50.0,
+                "How far the base reaches out past the lamp.",
+            );
+        }
+        Fitting::Socket => {
+            choice(
+                ui,
+                "socket",
+                &mut s.socket,
+                Socket::ALL,
+                Socket::label,
+                "The lamp holder the ring goes over. Its shade ring holds the lamp on.",
+            );
+            match s.socket.hole_mm() {
+                Some(hole) => {
+                    ui.label(egui::RichText::new(format!("{hole:.1} mm hole")).weak());
+                }
+                None => {
+                    mm_field(
+                        ui,
+                        "hole",
+                        &mut s.hole_mm,
+                        2.0..=300.0,
+                        "Measure the holder's thread, and add a little.",
+                    );
+                }
+            }
+            ui.checkbox(&mut s.at_top, "Hangs from the socket")
+                .on_hover_text(
+                    "The socket is at the top: a pendant. It prints upside down, with its pictures turned to match.",
+                );
+            mm_field(
+                ui,
+                "ring width",
+                &mut s.ring_mm,
+                1.0..=100.0,
+                "The ring round the hole.",
+            );
+            mm_field(
+                ui,
+                "ring thickness",
+                &mut s.ring_thick_mm,
+                0.8..=30.0,
+                "Thick enough to carry the lamp.",
+            );
+            ui.add(
+                egui::Slider::new(&mut s.spokes, 0..=12)
+                    .update_while_editing(false)
+                    .text("spokes"),
+            )
+            .on_hover_text(
+                "Spokes from the ring to the wall let the heat out. 0 makes a solid plate.",
+            );
+            if s.spokes > 0 {
+                mm_field(
+                    ui,
+                    "spoke width",
+                    &mut s.spoke_mm,
+                    1.0..=50.0,
+                    "Each spoke's width.",
+                );
+            }
+        }
+    }
+    ui.checkbox(&mut s.notch, "Notch for a cord")
+        .on_hover_text("A notch at the back of the fitting end, for a cable or a switch.");
+    if s.notch {
+        mm_field(
+            ui,
+            "notch width",
+            &mut s.notch_mm[0],
+            2.0..=100.0,
+            "Across.",
+        );
+        mm_field(
+            ui,
+            "notch height",
+            &mut s.notch_mm[1],
+            2.0..=200.0,
+            "Up from the end.",
+        );
+    }
+}

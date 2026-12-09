@@ -28,7 +28,7 @@ those programs; their editions and features change often.
 | Surface textures (knurl, patterns, your own pictures) | Have |
 | Save the whole plate as a project | Have (`.amber`) |
 | Export the plate as a mesh with supports | Have (3MF, STL, OBJ) |
-| Lithophane from a photo | Not yet |
+| Lithophane from a photo | Have (plates in eight outlines, curved, cylinder, lampshade, prism, cube with lid, globe; light bases, socket rings, stands and hangers) |
 
 ## Supports
 
@@ -105,5 +105,5 @@ those programs; their editions and features change often.
 ## What is next
 
 The gaps above, roughly in order of how often they come up: opening the
-remaining file kinds, a lithophane tool, an exposure test generator, and
-per-pixel layer editing.
+remaining file kinds, an exposure test generator, and per-pixel layer
+editing.

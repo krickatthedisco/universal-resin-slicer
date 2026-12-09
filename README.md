@@ -118,6 +118,13 @@ Help → How to print (F1) repeats the steps.
   **Describe a texture** in words ("diamond plate with TK on every other
   diamond") and Amber draws it, or use a local image model
   (stable-diffusion.cpp) you install yourself.
+- **Lithophane:** pictures made into plates in eight outlines, curved
+  photos, cylinder, lampshade and prism lamps, picture boxes with lids, and
+  moon globes. Every size is adjustable. Frames, stands and hangers, bases
+  for tea lights and puck lights, socket rings for E12, E14, E26, E27, B22
+  and harp fittings, pendants and cord notches. It shows lit from behind as
+  you tune it, and prints standing up without supports. See
+  [docs/lithophanes.md](docs/lithophanes.md).
 - **Cut** on a plane at any angle with pegs or pins, **Combine**, **Drill**
   holes for magnets, screws and nut traps, and **Mesh**: check and repair
   (holes, flipped faces, loose parts, inside walls and more), simplify,
@@ -207,6 +214,7 @@ amber resins --printer prusa-sl1s-speed         # resins with published times
 amber check model.stl --deep
 amber repair model.stl --smooth -o fixed.stl
 amber texture "hexagons with an eagle in each one" -o hex.png
+amber lithophane moon.jpg --preset moon --diameter 150
 amber remote scan
 ```
 
@@ -228,9 +236,8 @@ amber remote scan
   CXDLP v2 and v3, LGS, NanoDLP, OSF, SVGX, Anet, QDT) say so before
   slicing. Firmware follows those per-layer values, but print a small test
   first on a printer you have not used them with.
-- Lithophanes are not in this version. [docs/parity.md](docs/parity.md)
-  lists what Amber covers next to other resin slicers, and what is still
-  missing.
+- [docs/parity.md](docs/parity.md) lists what Amber covers next to other
+  resin slicers, and what is still missing.
 
 ## Build
 

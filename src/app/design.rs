@@ -28,7 +28,7 @@ fn shape_icon(kind: ShapeKind) -> &'static str {
 }
 
 /// A millimetre field with a label.
-fn mm_field(
+pub(super) fn mm_field(
     ui: &mut egui::Ui,
     label: &str,
     value: &mut f32,
@@ -127,6 +127,13 @@ impl AmberApp {
                 format!(
                     "{}  Texture: knurling, wood, leather, or your own picture",
                     icon::PAINT_ROLLER
+                ),
+            ),
+            (
+                Tool::Lithophane,
+                format!(
+                    "{}  Lithophane: a picture that shows when lit from behind",
+                    icon::IMAGE
                 ),
             ),
             (
@@ -1006,7 +1013,7 @@ impl AmberApp {
 
     /// A place on the plate for a new model `size` big: right of the others
     /// if there is room, otherwise the middle.
-    fn free_spot(&self, size: Vec3, plate: Vec3) -> Vec3 {
+    pub(super) fn free_spot(&self, size: Vec3, plate: Vec3) -> Vec3 {
         let middle = Vec3::new(plate.x * 0.5, plate.y * 0.5, 0.0);
         let mut right = f32::MIN;
         let mut y = middle.y;

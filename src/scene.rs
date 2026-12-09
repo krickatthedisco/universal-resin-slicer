@@ -1582,6 +1582,25 @@ impl Document {
         Some(health)
     }
 
+    /// Gives model `id` a new mesh in its own frame: one a tool made again
+    /// with other settings. Where the model is, how it is turned and its
+    /// size stay as they were, and its lowest point stays at the same
+    /// height. One undo step. False when the model is gone.
+    pub fn replace_mesh(&mut self, id: u64, mesh: Mesh) -> bool {
+        let Some(before) = self.object(id).cloned() else {
+            return false;
+        };
+        self.keep_floor(id, |obj| {
+            obj.mesh = mesh;
+            obj.mesh_rev = next_mesh_rev();
+            obj.drop_paint();
+            cache_bounds(obj);
+        });
+        self.push_undo(Undo::Object(Box::new(before)));
+        self.touch();
+        true
+    }
+
     pub fn auto_orient_all(&mut self) {
         let ids: Vec<u64> = self.objects.iter().map(|o| o.id).collect();
         for id in ids {

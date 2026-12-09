@@ -1,0 +1,752 @@
+use super::*;
+use std::f32::consts::PI;
+
+/// A picture that runs from black on the left to white on the right.
+fn ramp(width: u32, height: u32) -> Picture {
+    let gray = (0..height)
+        .flat_map(|_| (0..width).map(move |x| x as f32 / (width - 1) as f32))
+        .collect();
+    Picture::from_gray(width, height, gray).unwrap()
+}
+
+/// White with a black square in the middle.
+fn spot(width: u32, height: u32) -> Picture {
+    let gray = (0..height)
+        .flat_map(|y| {
+            (0..width).map(move |x| {
+                let (dx, dy) = (
+                    (x as f32 + 0.5) / width as f32 - 0.5,
+                    (y as f32 + 0.5) / height as f32 - 0.5,
+                );
+                if dx.abs() < 0.15 && dy.abs() < 0.15 {
+                    0.0
+                } else {
+                    1.0
+                }
+            })
+        })
+        .collect();
+    Picture::from_gray(width, height, gray).unwrap()
+}
+
+/// Every piece closed, wound one way and outside out, standing on the bed.
+fn check(made: &Made, what: &str) {
+    assert!(!made.pieces.is_empty(), "{what}: nothing made");
+    for piece in &made.pieces {
+        let m = &piece.mesh;
+        assert!(m.triangle_count() > 0, "{what}: {} is empty", piece.name);
+        let health = m.health();
+        assert!(health.closed(), "{what}: {} {health:?}", piece.name);
+        assert_eq!(health.flipped, 0, "{what}: {} {health:?}", piece.name);
+        assert!(
+            m.signed_volume_mm3() > 0.0,
+            "{what}: {} inside out",
+            piece.name
+        );
+        let (lo, hi) = m.bounds().unwrap();
+        assert!(
+            lo[2].abs() < 1e-4,
+            "{what}: {} floats at {}",
+            piece.name,
+            lo[2]
+        );
+        assert!(
+            (lo[0] + hi[0]).abs() < 1e-3 && (lo[1] + hi[1]).abs() < 1e-3,
+            "{what}: {} is off centre",
+            piece.name
+        );
+    }
+}
+
+fn size(m: &Mesh) -> [f32; 3] {
+    let (lo, hi) = m.bounds().unwrap();
+    [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]]
+}
+
+/// Quick settings: coarse samples keep the tests fast.
+fn quick(shape: Shape) -> Litho {
+    Litho {
+        shape,
+        step_mm: 0.6,
+        ..Litho::default()
+    }
+}
+
+#[test]
+fn a_flat_plate_is_as_big_as_asked_and_reads_from_the_front() {
+    let s = Litho {
+        width_mm: 40.0,
+        frame_mm: 2.0,
+        step_mm: 0.5,
+        ..Litho::default()
+    };
+    let made = make(&[ramp(80, 60)], None, &s).unwrap();
+    check(&made, "flat");
+    let m = &made.pieces[0].mesh;
+    // 40 wide, and as tall as the picture keeps its shape: 36 × 27 inside
+    // a 2 mm frame.
+    let [x, y, z] = size(m);
+    assert!(
+        (x - 40.0).abs() < 0.02 && (z - 31.0).abs() < 0.02,
+        "{x} {z}"
+    );
+    assert!((y - 3.0).abs() < 0.01, "{y}");
+    // Seen from the front (−y), −x is on the left, where the picture is
+    // black: thickest there, thinnest on the right.
+    let depth_at = |x: f32| {
+        m.vertices
+            .iter()
+            .filter(|v| (v[0] - x).abs() < 0.3 && (v[2] - 15.0).abs() < 0.3)
+            .fold(f32::MIN, |d, v| d.max(v[1]))
+    };
+    let front = m.vertices.iter().map(|v| v[1]).fold(f32::MAX, f32::min);
+    assert!((depth_at(-17.0) - front - 3.0).abs() < 0.1);
+    assert!((depth_at(17.0) - front - 0.8).abs() < 0.1);
+    // The plain front is drawn in strips: far fewer triangles than samples.
+    let samples = (40.0 / 0.5) * (31.0 / 0.5);
+    assert!((m.triangle_count() as f32) < 3.0 * samples);
+}
+
+#[test]
+fn negative_and_outside_relief() {
+    let base = Litho {
+        width_mm: 40.0,
+        frame_mm: 0.0,
+        step_mm: 0.5,
+        ..Litho::default()
+    };
+    // The deepest and shallowest points at a place across, partway up.
+    let at = |m: &Mesh, x: f32| {
+        m.vertices
+            .iter()
+            .filter(|v| (v[0] - x).abs() < 0.3 && (v[2] - 10.0).abs() < 0.3)
+            .fold((f32::MAX, f32::MIN), |(lo, hi), v| {
+                (lo.min(v[1]), hi.max(v[1]))
+            })
+    };
+    let faces = |m: &Mesh| {
+        let (lo, hi) = m.bounds().unwrap();
+        (lo[1], hi[1])
+    };
+    let negative = Litho {
+        negative: true,
+        ..base.clone()
+    };
+    let made = make(&[ramp(80, 60)], None, &negative).unwrap();
+    check(&made, "negative");
+    let m = &made.pieces[0].mesh;
+    let (front, _) = faces(m);
+    // Black on the left is thin now, and white on the right thick.
+    assert!(at(m, -19.0).1 - front < 1.0);
+    assert!(at(m, 19.0).1 - front > 2.5);
+    // Relief outside: the back is flat and the front carries the picture.
+    let outside = Litho {
+        relief_outside: true,
+        ..base
+    };
+    let made = make(&[ramp(80, 60)], None, &outside).unwrap();
+    check(&made, "outside");
+    let m = &made.pieces[0].mesh;
+    let (_, back) = faces(m);
+    assert!((back - at(m, -19.0).0 - 3.0).abs() < 0.15);
+    assert!((back - at(m, 19.0).0 - 0.8).abs() < 0.15);
+}
+
+#[test]
+fn every_outline_frame_and_hanger_makes_a_closed_plate() {
+    let pic = spot(60, 60);
+    for outline in Outline::ALL {
+        for style in FrameStyle::ALL {
+            let s = Litho {
+                outline,
+                frame_style: *style,
+                width_mm: 50.0,
+                corner_mm: 6.0,
+                hanger: Hanger::Hole,
+                ..quick(Shape::Flat)
+            };
+            let made = make(std::slice::from_ref(&pic), None, &s).unwrap();
+            check(&made, &format!("{outline:?} {style:?}"));
+            // The hanger tab sits above the plate, or in a heart's dip.
+            let tall = size(&made.pieces[0].mesh)[2];
+            assert!(
+                tall > 50.5 || outline == Outline::Heart,
+                "{outline:?}: {tall}"
+            );
+        }
+    }
+    for hanger in Hanger::ALL {
+        for stand in Stand::ALL {
+            let s = Litho {
+                hanger: *hanger,
+                stand: *stand,
+                outline: Outline::Heart,
+                width_mm: 60.0,
+                ..quick(Shape::Flat)
+            };
+            let made = make(std::slice::from_ref(&pic), None, &s).unwrap();
+            check(&made, &format!("{hanger:?} {stand:?}"));
+            if *stand == Stand::Foot {
+                // The foot reaches out front and back.
+                assert!(size(&made.pieces[0].mesh)[1] >= 29.9);
+            }
+        }
+    }
+}
+
+#[test]
+fn curved_plates_keep_their_arc() {
+    for curve in [30.0f32, 120.0, 300.0] {
+        let s = Litho {
+            shape: Shape::Curved,
+            width_mm: 90.0,
+            frame_mm: 3.0,
+            curve_deg: curve,
+            stand: Stand::Foot,
+            hanger: Hanger::Loop,
+            ..quick(Shape::Curved)
+        };
+        let made = make(&[ramp(60, 40)], None, &s).unwrap();
+        check(&made, &format!("{curve}°"));
+        assert!(made.notes.is_empty(), "{:?}", made.notes);
+        // Without the foot and loop, the outside's arc is the plate's
+        // width, so its radius follows.
+        let bare = Litho {
+            stand: Stand::None,
+            hanger: Hanger::None,
+            ..s
+        };
+        let m = &make(&[ramp(60, 40)], None, &bare).unwrap().pieces[0].mesh;
+        let radius = 90.0 / curve.to_radians();
+        let (lo, hi) = m.bounds().unwrap();
+        let axis = [(lo[0] + hi[0]) * 0.5, lo[1] + radius];
+        let (mut outer, mut inner) = (0.0f32, f32::MAX);
+        for v in &m.vertices {
+            let d = (v[0] - axis[0]).hypot(v[1] - axis[1]);
+            outer = outer.max(d);
+            inner = inner.min(d);
+        }
+        assert!(
+            (outer - radius).abs() < 2e-3 * radius,
+            "{curve}°: {outer} vs {radius}"
+        );
+        assert!((radius - inner - 3.0).abs() < 0.02, "{curve}°: {inner}");
+    }
+    // Too tight a curve for its thickness is eased, with a note.
+    let tight = Litho {
+        shape: Shape::Curved,
+        width_mm: 20.0,
+        thickest_mm: 5.0,
+        frame_thick_mm: 5.0,
+        curve_deg: 330.0,
+        ..quick(Shape::Curved)
+    };
+    let made = make(&[ramp(20, 20)], None, &tight).unwrap();
+    check(&made, "tight");
+    assert_eq!(made.notes.len(), 1);
+}
+
+#[test]
+fn lamps_are_as_big_as_asked() {
+    let pic = spot(90, 60);
+    let cases = [
+        (Shape::Cylinder, [80.0, 80.0, 100.0]),
+        (Shape::Lampshade, [110.0, 110.0, 100.0]),
+        (Shape::Cube, [80.0, 60.0, 100.0]),
+        (Shape::Globe, [100.0, 100.0, 0.0]),
+    ];
+    for (shape, want) in cases {
+        let s = Litho {
+            height_mm: 100.0,
+            cube_mm: [80.0, 60.0],
+            ..quick(shape)
+        };
+        let made = make(std::slice::from_ref(&pic), None, &s).unwrap();
+        check(&made, &format!("{shape:?}"));
+        let got = size(&made.pieces[0].mesh);
+        for axis in 0..3 {
+            if want[axis] > 0.0 {
+                assert!(
+                    (got[axis] - want[axis]).abs() < 0.01 * want[axis] + 0.05,
+                    "{shape:?}: {got:?}"
+                );
+            }
+        }
+    }
+    // A prism of six 45 mm sides is 90 mm across its corners.
+    let made = make(std::slice::from_ref(&pic), None, &quick(Shape::Prism)).unwrap();
+    check(&made, "prism");
+    let got = size(&made.pieces[0].mesh);
+    assert!((got[0] - 90.0).abs() < 0.05, "{got:?}");
+    // A globe a hair under 100 mm tall: its opening is cut off the bottom.
+    let made = make(std::slice::from_ref(&pic), None, &quick(Shape::Globe)).unwrap();
+    let tall = size(&made.pieces[0].mesh)[2];
+    let cut = 50.0 - (50.0f32 * 50.0 - 30.0 * 30.0).sqrt();
+    assert!((tall - (100.0 - cut)).abs() < 0.5, "{tall}");
+}
+
+/// How deep the wall of a lamp `radius` round is at `angle` degrees round
+/// from +x, halfway up: where a cut across it there reaches furthest in.
+fn wall_at(m: &Mesh, radius: f32, angle: f32) -> f32 {
+    let (lo, hi) = m.bounds().unwrap();
+    let c = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5];
+    let z = (lo[2] + hi[2]) * 0.5 + 0.0123;
+    let a = angle.to_radians();
+    let mut deepest = 0.0f32;
+    for t in m.indices.chunks(3) {
+        let p = [0, 1, 2].map(|j| m.vertices[t[j] as usize]);
+        for e in 0..3 {
+            let (p0, p1) = (p[e], p[(e + 1) % 3]);
+            if (p0[2] - z) * (p1[2] - z) >= 0.0 {
+                continue;
+            }
+            let f = (z - p0[2]) / (p1[2] - p0[2]);
+            let x = p0[0] + f * (p1[0] - p0[0]) - c[0];
+            let y = p0[1] + f * (p1[1] - p0[1]) - c[1];
+            let off = (y.atan2(x) - a + PI).rem_euclid(2.0 * PI) - PI;
+            if off.abs() < 0.04 {
+                deepest = deepest.max(radius - x.hypot(y));
+            }
+        }
+    }
+    deepest
+}
+
+#[test]
+fn the_picture_faces_the_front_and_turns_over_with_a_hanging_lamp() {
+    // A dark square in the middle of the picture comes out thickest at
+    // the front, −y, and thin at the back.
+    let s = Litho {
+        height_mm: 60.0,
+        frame_mm: 2.0,
+        ..quick(Shape::Cylinder)
+    };
+    let made = make(&[spot(120, 40)], None, &s).unwrap();
+    let m = &made.pieces[0].mesh;
+    assert!(wall_at(m, 40.0, -90.0) > 2.8, "{}", wall_at(m, 40.0, -90.0));
+    assert!(wall_at(m, 40.0, 90.0) < 1.0);
+    // The picture runs left to right counterclockwise seen from above, so
+    // the seam is at the back: its left edge, black, just past 90°.
+    let made = make(&[ramp(120, 40)], None, &s).unwrap();
+    let m = &made.pieces[0].mesh;
+    assert!(wall_at(m, 40.0, 100.0) > wall_at(m, 40.0, 80.0) + 1.5);
+    // Hanging from its socket it prints upside down, so the seam prints
+    // at the front and the picture runs the other way; turned over to
+    // hang, it is just like the standing one.
+    let hanging = Litho {
+        fitting: Fitting::Socket,
+        at_top: true,
+        socket: Socket::E14,
+        ..s.clone()
+    };
+    let made = make(&[ramp(120, 40)], None, &hanging).unwrap();
+    check(&made, "hanging");
+    let m = &made.pieces[0].mesh;
+    assert!(wall_at(m, 40.0, -100.0) > wall_at(m, 40.0, -80.0) + 1.5);
+    let made = make(&[spot(120, 40)], None, &hanging).unwrap();
+    assert!(wall_at(&made.pieces[0].mesh, 40.0, 90.0) > 2.8);
+    // A cube's sides keep their pictures the right way round too.
+    let cube = Litho {
+        height_mm: 50.0,
+        frame_mm: 2.0,
+        ..quick(Shape::Cube)
+    };
+    let made = make(&[spot(60, 40), ramp(60, 40)], None, &cube).unwrap();
+    let m = &made.pieces[0].mesh;
+    assert!(wall_at(m, 40.0, -90.0) > 2.8, "front shows the spot");
+    let made = make(
+        &[spot(60, 40), ramp(60, 40)],
+        None,
+        &Litho {
+            fitting: Fitting::Socket,
+            at_top: true,
+            ..cube
+        },
+    )
+    .unwrap();
+    check(&made, "hanging cube");
+    assert!(
+        wall_at(&made.pieces[0].mesh, 40.0, 90.0) > 2.8,
+        "turned over"
+    );
+}
+
+#[test]
+fn fittings_bases_and_notches_close() {
+    let pic = spot(60, 60);
+    for shape in [
+        Shape::Cylinder,
+        Shape::Lampshade,
+        Shape::Prism,
+        Shape::Cube,
+        Shape::Globe,
+    ] {
+        for fitting in Fitting::ALL {
+            for notch in [false, true] {
+                for spokes in [0, 3] {
+                    let s = Litho {
+                        fitting: *fitting,
+                        notch,
+                        spokes,
+                        height_mm: 60.0,
+                        socket: Socket::E14,
+                        ..quick(shape)
+                    };
+                    let made = make(std::slice::from_ref(&pic), None, &s).unwrap();
+                    check(
+                        &made,
+                        &format!("{shape:?} {fitting:?} notch {notch} spokes {spokes}"),
+                    );
+                    if *fitting == Fitting::Light {
+                        // The base raises the lamp by the light's height.
+                        let tall = size(&made.pieces[0].mesh)[2];
+                        assert!(
+                            tall > 60.0 + 15.0 || shape == Shape::Globe,
+                            "{shape:?}: {tall}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cubes_and_prisms_take_a_picture_a_side_and_a_lid() {
+    let pics = [spot(40, 40), ramp(40, 40), spot(30, 50)];
+    let s = Litho {
+        lid: true,
+        height_mm: 50.0,
+        cube_mm: [60.0, 50.0],
+        ..quick(Shape::Cube)
+    };
+    let made = make(&pics, None, &s).unwrap();
+    check(&made, "cube with lid");
+    assert_eq!(made.pieces.len(), 2);
+    let lid = &made.pieces[1].mesh;
+    let [x, y, z] = size(lid);
+    assert!(
+        (x - 60.0).abs() < 0.05 && (y - 50.0).abs() < 0.05,
+        "{x} {y}"
+    );
+    assert!((z - 7.0).abs() < 0.05, "{z}");
+    let with_picture = make(&pics, Some(&spot(50, 40)), &s).unwrap();
+    check(&with_picture, "cube with a picture on its lid");
+    let panorama = Litho {
+        panorama: true,
+        lid: false,
+        ..s.clone()
+    };
+    let made = make(&pics, None, &panorama).unwrap();
+    check(&made, "panorama cube");
+    assert_eq!(made.pieces.len(), 1);
+    for sides in [3, 5, 8, 12] {
+        let s = Litho {
+            sides,
+            side_mm: 30.0,
+            height_mm: 40.0,
+            ..quick(Shape::Prism)
+        };
+        check(&make(&pics, None, &s).unwrap(), &format!("{sides} sides"));
+    }
+}
+
+#[test]
+fn globes_close_or_vent_at_the_top_and_stand_flat() {
+    let pic = ramp(80, 40);
+    for top in Top::ALL {
+        for whole_sphere in [true, false] {
+            let s = Litho {
+                top: *top,
+                whole_sphere,
+                globe_mm: 70.0,
+                opening_mm: 40.0,
+                ..quick(Shape::Globe)
+            };
+            let made = make(std::slice::from_ref(&pic), None, &s).unwrap();
+            check(&made, &format!("{top:?}"));
+            let sealed = made.notes.iter().any(|n| n.contains("sealed"));
+            assert_eq!(sealed, *top != Top::Vent, "{top:?}: {:?}", made.notes);
+            // It stands on a flat ring: points on the bed from the inside
+            // of the opening's rim to its outside.
+            let m = &made.pieces[0].mesh;
+            let (lo, hi) = m.bounds().unwrap();
+            let c = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5];
+            let on_bed: Vec<f32> = m
+                .vertices
+                .iter()
+                .filter(|v| v[2] < 1e-3)
+                .map(|v| (v[0] - c[0]).hypot(v[1] - c[1]))
+                .collect();
+            let (near, far) = on_bed
+                .iter()
+                .fold((f32::MAX, 0.0f32), |(a, b), &r| (a.min(r), b.max(r)));
+            assert!(near < 18.5 && far > 19.9, "{top:?}: {near} to {far}");
+        }
+    }
+    // Small openings lean out a long way: a note says so.
+    let s = Litho {
+        opening_mm: 30.0,
+        ..quick(Shape::Globe)
+    };
+    let made = make(std::slice::from_ref(&pic), None, &s).unwrap();
+    assert!(
+        made.notes.iter().any(|n| n.contains("opening")),
+        "{:?}",
+        made.notes
+    );
+}
+
+#[test]
+fn lampshades_stand_flat_on_their_rim() {
+    let s = Litho {
+        height_mm: 80.0,
+        ..quick(Shape::Lampshade)
+    };
+    let made = make(&[ramp(80, 40)], None, &s).unwrap();
+    check(&made, "lampshade");
+    let m = &made.pieces[0].mesh;
+    let (lo, hi) = m.bounds().unwrap();
+    let c = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5];
+    // The rim's inside and outside both reach the bed.
+    let radii: Vec<f32> = m
+        .vertices
+        .iter()
+        .filter(|v| v[2] < 1e-3)
+        .map(|v| (v[0] - c[0]).hypot(v[1] - c[1]))
+        .collect();
+    let lowest = radii.iter().copied().fold(f32::MAX, f32::min);
+    let highest = radii.iter().copied().fold(0.0f32, f32::max);
+    assert!(
+        (highest - 55.0).abs() < 0.05 && lowest < 52.5,
+        "{lowest} {highest}"
+    );
+}
+
+#[test]
+fn fine_detail_turns_to_shading() {
+    // One-pixel stripes, far finer than the samples: the plate comes out
+    // mid-gray all over instead of picking stripes at random.
+    let (w, h) = (400u32, 100u32);
+    let gray = (0..h)
+        .flat_map(|_| (0..w).map(|x| (x % 2) as f32))
+        .collect();
+    let picture = Picture::from_gray(w, h, gray).unwrap();
+    let s = Litho {
+        width_mm: 20.0,
+        frame_mm: 0.0,
+        step_mm: 0.5,
+        ..Litho::default()
+    };
+    let m = &make(&[picture], None, &s).unwrap().pieces[0].mesh;
+    let front = m.vertices.iter().map(|v| v[1]).fold(f32::MAX, f32::min);
+    let middle = (0.8 + 3.0) * 0.5;
+    for v in m.vertices.iter().filter(|v| v[1] > front + 0.01) {
+        assert!((v[1] - front - middle).abs() < 0.15, "{v:?}");
+    }
+}
+
+#[test]
+fn big_lamps_keep_to_the_sample_budget() {
+    let s = Litho {
+        shape: Shape::Cylinder,
+        diameter_mm: 300.0,
+        height_mm: 300.0,
+        step_mm: 0.05,
+        ..Litho::default()
+    };
+    let built = shapes::build(
+        &s.sanitized(),
+        &[ramp(400, 300)],
+        None,
+        Detail::Preview(100.0),
+    )
+    .unwrap();
+    assert!(
+        built.body.samples.len() < 15_000,
+        "{}",
+        built.body.samples.len()
+    );
+    // The full budget, worked out without building it.
+    let corners = (PI * 300.0) * 300.0 / 0.05f32.max((PI * 300.0 * 300.0 / 1.6e6).sqrt()).powi(2);
+    assert!(corners <= 1.7e6, "{corners}");
+}
+
+#[test]
+fn previews_show_light_where_it_is_thin() {
+    let s = Litho {
+        width_mm: 60.0,
+        frame_mm: 4.0,
+        outline: Outline::Oval,
+        ..Litho::default()
+    };
+    let Preview {
+        size: [w, h], rgba, ..
+    } = preview(&[ramp(90, 60)], &s, 200).unwrap();
+    assert!(w <= 220 && h <= 220 && w > 100, "{w} × {h}");
+    let px = |x: usize, y: usize| &rgba[(y * w + x) * 4..][..4];
+    // The corners are outside the oval: clear.
+    assert_eq!(px(0, 0)[3], 0);
+    // Right of the middle is lighter than left of it.
+    let (left, right) = (px(w / 3, h / 2), px(2 * w / 3, h / 2));
+    assert!(left[3] == 255 && right[3] == 255);
+    assert!(right[0] > left[0], "{left:?} {right:?}");
+    for shape in Shape::ALL {
+        let s = Litho {
+            shape: *shape,
+            ..Litho::default()
+        };
+        let Preview {
+            size: [w, h], rgba, ..
+        } = preview(&[spot(60, 40)], &s, 160).unwrap();
+        assert_eq!(rgba.len(), w * h * 4, "{shape:?}");
+        assert!(rgba.chunks(4).any(|p| p[3] == 255), "{shape:?}");
+    }
+}
+
+#[test]
+fn odd_settings_still_make_closed_pieces() {
+    let s = Litho {
+        width_mm: -5.0,
+        height_mm: f32::NAN,
+        thinnest_mm: 5.0,
+        thickest_mm: 1.0,
+        frame_mm: -3.0,
+        curve_deg: 999.0,
+        step_mm: f32::NAN,
+        sides: 99,
+        repeat: 0,
+        ..Litho::default()
+    };
+    for shape in Shape::ALL {
+        let s = Litho {
+            shape: *shape,
+            ..s.clone()
+        };
+        let made = make(&[ramp(3, 2)], None, &s).unwrap();
+        check(&made, &format!("odd {shape:?}"));
+    }
+    let tall = ramp(2, 400);
+    check(&make(&[tall], None, &quick(Shape::Flat)).unwrap(), "tall");
+    assert!(make::<Picture>(&[], None, &Litho::default()).is_err());
+    assert_eq!(Shape::from_name("Globe"), Some(Shape::Globe));
+    assert_eq!(Socket::from_name("e27"), Some(Socket::E27));
+    assert!(Shape::names().contains("lampshade"));
+}
+
+#[test]
+fn previews_know_how_big_it_prints_and_what_to_watch() {
+    let cases = [
+        (
+            "plate on a foot",
+            Litho {
+                stand: Stand::Foot,
+                ..quick(Shape::Flat)
+            },
+        ),
+        (
+            "curved plate with a loop",
+            Litho {
+                hanger: Hanger::Loop,
+                stand: Stand::Foot,
+                ..quick(Shape::Curved)
+            },
+        ),
+        (
+            "lampshade on a light base",
+            Litho {
+                fitting: Fitting::Light,
+                light: Light::Puck,
+                ..quick(Shape::Lampshade)
+            },
+        ),
+        (
+            "prism on a light base",
+            Litho {
+                fitting: Fitting::Light,
+                rim_mm: 5.0,
+                ..quick(Shape::Prism)
+            },
+        ),
+        (
+            "cube with a socket",
+            Litho {
+                fitting: Fitting::Socket,
+                ..quick(Shape::Cube)
+            },
+        ),
+        (
+            "globe on a light, with a loop",
+            Litho {
+                fitting: Fitting::Light,
+                top: Top::Loop,
+                ..quick(Shape::Globe)
+            },
+        ),
+    ];
+    for (what, s) in cases {
+        let pic = [ramp(60, 40)];
+        let made = make(&pic, None, &s).unwrap();
+        let real = size(&made.pieces[0].mesh);
+        let seen = preview(&pic, &s, 240).unwrap();
+        for axis in 0..3 {
+            // Within a preview sample or two of the real thing.
+            let slack = 0.03 * real[axis].max(10.0) + 1.5;
+            assert!(
+                (seen.extent[axis] - real[axis]).abs() < slack,
+                "{what}: {:?} against {real:?}",
+                seen.extent
+            );
+        }
+        assert_eq!(seen.notes, made.notes, "{what}");
+        assert!(seen.sheet[2] <= seen.extent[2] + 1e-3, "{what}");
+    }
+    // A plate's own height is the one asked for, its foot aside.
+    let plate = Litho {
+        height_mm: 60.0,
+        stand: Stand::Foot,
+        ..quick(Shape::Flat)
+    };
+    let seen = preview(&[ramp(60, 40)], &plate, 240).unwrap();
+    assert!((seen.sheet[2] - 60.0).abs() < 1.0, "{:?}", seen.sheet);
+    assert!(seen.extent[2] > seen.sheet[2] + 1.0, "{:?}", seen.extent);
+    // Notes about the light come before anything is made.
+    let tight = Litho {
+        fitting: Fitting::Light,
+        light: Light::Custom,
+        light_mm: [90.0, 20.0],
+        ..quick(Shape::Cylinder)
+    };
+    let seen = preview(&[ramp(60, 40)], &tight, 120).unwrap();
+    assert!(
+        seen.notes.iter().any(|n| n.contains("light is wider")),
+        "{:?}",
+        seen.notes
+    );
+}
+
+#[test]
+fn every_ready_made_design_prints_without_warnings() {
+    for (name, _) in Litho::PRESETS {
+        let s = Litho {
+            step_mm: 0.8,
+            ..Litho::preset(name).unwrap()
+        };
+        let lid = spot(40, 40);
+        let made = make(&[ramp(60, 40)], Some(&lid), &s).unwrap();
+        check(&made, name);
+        assert!(made.notes.is_empty(), "{name}: {:?}", made.notes);
+        assert_eq!(made.pieces.len(), if s.has_lid() { 2 } else { 1 }, "{name}");
+    }
+    assert!(Litho::preset("no such thing").is_none());
+    assert_eq!(Litho::preset("Night light").unwrap().shape, Shape::Prism);
+    // A design keeps the thickness and picture settings it is given.
+    let tuned = Litho {
+        thickest_mm: 4.0,
+        negative: true,
+        ..Litho::default()
+    };
+    let moon = Litho::preset("moon").unwrap().with_look_of(&tuned);
+    assert_eq!(moon.shape, Shape::Globe);
+    assert!(moon.negative && moon.thickest_mm == 4.0);
+}

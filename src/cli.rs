@@ -16,6 +16,8 @@
 //! `amber texture "hexagons with eagles in each one"` draws a texture from
 //! a description and saves it as a 16-bit heightmap.
 //!
+//! `amber lithophane photo.jpg --preset moon` makes a lithophane to print.
+//!
 //! `amber remote …` finds printers on the network, watches them, and sends
 //! them files; `amber slice … --send PRINTER --print` slices and prints.
 
@@ -192,7 +194,8 @@ amber convert <print file> [options]       save a print file again: in another
 
 pub fn help() -> String {
     format!(
-        "{HELP}\n\n{PRINT_FILE_HELP}\n\n{REPAIR_HELP}\n\n{TEXTURE_HELP}\n\n{}",
+        "{HELP}\n\n{PRINT_FILE_HELP}\n\n{REPAIR_HELP}\n\n{TEXTURE_HELP}\n\n{}\n\n{}",
+        lithophane_help(),
         network::HELP
     )
 }
@@ -1812,6 +1815,356 @@ pub fn texture(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+const LITHOPHANE_HELP: &str = "\
+amber lithophane <picture>... [options]    make a lithophane: a picture that
+                                           shows when lit from behind, as a
+                                           plate, a curved photo, a lamp, a
+                                           box or a globe, saved as an STL
+                                           standing the way it prints best.
+                                           A prism or cube takes a picture a
+                                           side, in the order given
+  -o, --output FILE        where to write, .stl or .obj (default: the first
+                           picture's name with -lithophane added); a cube's
+                           lid goes beside it with -lid added
+  --preset NAME            start from a ready-made design: {PRESETS}
+  --shape NAME             {SHAPES} (default flat)
+  --preview FILE           also save how it looks lit from behind, as a PNG
+
+  Size, in millimetres; frames and rims included
+  --width MM               a flat or curved plate's width; curved, round
+                           the outside (default 100)
+  --height MM              its height (default: follows the picture)
+  --outline NAME           a plate's outline: {OUTLINES}
+  --corner MM              rounds a rectangle's corners
+  --curve DEG              how far a curved plate bends round (default 120)
+  --diameter MM            a cylinder's or a globe's outside diameter
+  --bottom MM, --top MM    a lampshade's outside diameter at each end, as
+                           it stands in use
+  --sides N, --side MM     a prism's sides, 3 to 12, and the width of each
+  --cube WxD               a cube's width and depth (default 80x80)
+  --panorama               one picture all the way round a prism or cube
+  --lid                    a lid for the cube, printed beside it
+  --lid-picture FILE       a lid with a picture of its own
+  --opening MM             a globe's opening underneath (default 60)
+  --globe-top NAME         {TOPS} (default vent)
+  --vent MM                the vent hole at a globe's top (default 8)
+  --band                   a globe's picture as a band round the middle,
+                           not over the whole ball
+
+  Relief and picture
+  --thinnest MM            where the picture is white (default 0.8)
+  --thickest MM            where it is black (default 3)
+  --detail MM              distance between samples (default 0.2)
+  --negative               thick where the picture is light
+  --relief-outside         the relief outside, the smooth side to the light
+  --brightness N, --contrast N   from -1 to 1
+  --gamma N                above 1 lightens the middle grays
+  --auto-levels            stretch the picture to black and white
+  --mirror                 flip left for right
+  --turn N                 quarter turns clockwise
+  --fit NAME               fill, fit or stretch, when the picture is another
+                           shape than its space (default fill)
+  --repeat N               times the picture goes round a lamp or globe
+
+  Frame
+  --frame MM               a plate's border, or a lamp's rims (default 3)
+  --frame-thickness MM     (default 3)
+  --frame-style NAME       {FRAMES}
+  --raise MM               how far a raised frame stands out (default 1)
+
+  Plates
+  --stand foot|none        a foot to stand on
+  --foot DxH               its depth and height (default 30x6)
+  --hanger NAME            {HANGERS}
+  --hanger-size MM         across the hole or the loop's inside; also a
+                           globe's loop (default 5)
+
+  Lamps
+  --fitting NAME           open, light (a base holding a light) or socket
+                           (a ring for a lamp holder) (default open)
+  --light NAME             tealight, puck, or WxH for your own light
+  --clearance MM           room round the light (default 1)
+  --base MM                the light base's height (default: the light's)
+  --rim MM                 how far the base reaches past the lamp (default 2)
+  --socket NAME            {SOCKETS}, or the hole's diameter
+  --hanging                the lamp hangs from its socket: it prints upside
+                           down with its pictures turned to match
+  --ring MM, --ring-thickness MM   the socket ring (default 6 and 3)
+  --spokes N, --spoke MM   spokes from the ring to the wall; 0 makes a
+                           solid plate (default 3 of 6 mm)
+  --notch WxH              a notch at the back for a cord";
+
+/// Two sizes written as `20x30`.
+fn two_sizes(flag: &str, value: &str) -> Result<[f32; 2]> {
+    let parts: Vec<&str> = value.split(['x', 'X', '×', ',']).collect();
+    match parts.as_slice() {
+        [a, b] => Ok([number(flag, a)?, number(flag, b)?]),
+        _ => bail!("{flag} expects two sizes such as 20x30, got {value}"),
+    }
+}
+
+/// What `amber lithophane` was asked for.
+#[derive(Debug, Default)]
+struct LithoJob {
+    pictures: Vec<PathBuf>,
+    lid: Option<PathBuf>,
+    output: Option<PathBuf>,
+    preview: Option<PathBuf>,
+    settings: crate::litho::Litho,
+}
+
+impl LithoJob {
+    fn parse(args: &[String]) -> Result<LithoJob> {
+        use crate::litho::{
+            Fit, Fitting, FrameStyle, Hanger, Light, Litho, Outline, Shape, Socket, Stand, Top,
+        };
+        fn named<T>(flag: &str, value: &str, found: Option<T>, names: &str) -> Result<T> {
+            found.with_context(|| format!("{flag} takes one of {names}, not {value}"))
+        }
+        let mut job = LithoJob::default();
+        // A design first, whatever the order: the other flags change it.
+        if let Some(at) = args.iter().position(|a| a == "--preset") {
+            let name = args.get(at + 1).context("--preset needs a value")?;
+            let names = Litho::PRESETS.map(|(n, _)| n).join(", ");
+            job.settings = named("--preset", name, Litho::preset(name), &names)?;
+        }
+        let s = &mut job.settings;
+        let mut i = 0;
+        while i < args.len() {
+            let arg = args[i].as_str();
+            let mut value = || -> Result<&str> {
+                i += 1;
+                args.get(i)
+                    .map(String::as_str)
+                    .with_context(|| format!("{arg} needs a value"))
+            };
+            match arg {
+                "-o" | "--output" => job.output = Some(PathBuf::from(value()?)),
+                "--preview" => job.preview = Some(PathBuf::from(value()?)),
+                "--preset" => {
+                    value()?;
+                }
+                "--shape" => {
+                    let v = value()?;
+                    s.shape = named(arg, v, Shape::from_name(v), &Shape::names())?;
+                }
+                "--width" => s.width_mm = number(arg, value()?)?,
+                "--height" => s.height_mm = number(arg, value()?)?,
+                "--outline" => {
+                    let v = value()?;
+                    let names = Outline::ALL.map(|o| o.name()).join(", ");
+                    s.outline = named(arg, v, Outline::from_name(v), &names)?;
+                }
+                "--corner" => s.corner_mm = number(arg, value()?)?,
+                "--curve" => s.curve_deg = number(arg, value()?)?,
+                "--diameter" => {
+                    let d = number(arg, value()?)?;
+                    s.diameter_mm = d;
+                    s.globe_mm = d;
+                }
+                "--bottom" => s.bottom_mm = number(arg, value()?)?,
+                "--top" => s.top_mm = number(arg, value()?)?,
+                "--sides" => s.sides = number(arg, value()?)?,
+                "--side" => s.side_mm = number(arg, value()?)?,
+                "--cube" => s.cube_mm = two_sizes(arg, value()?)?,
+                "--panorama" => s.panorama = true,
+                "--lid" => s.lid = true,
+                "--lid-picture" => {
+                    job.lid = Some(PathBuf::from(value()?));
+                    s.lid = true;
+                }
+                "--opening" => s.opening_mm = number(arg, value()?)?,
+                "--globe-top" => {
+                    let v = value()?;
+                    s.top = named(arg, v, Top::from_name(v), &Top::names())?;
+                }
+                "--vent" => s.vent_mm = number(arg, value()?)?,
+                "--band" => s.whole_sphere = false,
+                "--thinnest" => s.thinnest_mm = number(arg, value()?)?,
+                "--thickest" => s.thickest_mm = number(arg, value()?)?,
+                "--detail" => s.step_mm = number(arg, value()?)?,
+                "--negative" => s.negative = true,
+                "--relief-outside" => s.relief_outside = true,
+                "--brightness" => s.tone.brightness = number(arg, value()?)?,
+                "--contrast" => s.tone.contrast = number(arg, value()?)?,
+                "--gamma" => s.tone.gamma = number(arg, value()?)?,
+                "--auto-levels" => s.tone.auto_levels = true,
+                "--mirror" => s.tone.mirror = true,
+                "--turn" => s.tone.turn = (number::<u32>(arg, value()?)? % 4) as u8,
+                "--fit" => {
+                    let v = value()?;
+                    s.fit = named(arg, v, Fit::from_name(v), &Fit::names())?;
+                }
+                "--repeat" => s.repeat = number(arg, value()?)?,
+                "--frame" => s.frame_mm = number(arg, value()?)?,
+                "--frame-thickness" => s.frame_thick_mm = number(arg, value()?)?,
+                "--frame-style" => {
+                    let v = value()?;
+                    s.frame_style = named(arg, v, FrameStyle::from_name(v), &FrameStyle::names())?;
+                }
+                "--raise" => s.raise_mm = number(arg, value()?)?,
+                "--stand" => {
+                    let v = value()?;
+                    s.stand = named(arg, v, Stand::from_name(v), &Stand::names())?;
+                }
+                "--foot" => {
+                    s.stand_mm = two_sizes(arg, value()?)?;
+                    s.stand = Stand::Foot;
+                }
+                "--hanger" => {
+                    let v = value()?;
+                    s.hanger = named(arg, v, Hanger::from_name(v), &Hanger::names())?;
+                }
+                "--hanger-size" => s.hanger_mm = number(arg, value()?)?,
+                "--fitting" => {
+                    let v = value()?;
+                    s.fitting = named(arg, v, Fitting::from_name(v), &Fitting::names())?;
+                }
+                "--light" => {
+                    let v = value()?;
+                    match Light::from_name(v) {
+                        Some(light) => s.light = light,
+                        None => {
+                            s.light_mm = two_sizes(arg, v).with_context(|| {
+                                format!("{arg} takes tealight, puck, or a size such as 40x20")
+                            })?;
+                            s.light = Light::Custom;
+                        }
+                    }
+                    if s.fitting == Fitting::Open {
+                        s.fitting = Fitting::Light;
+                    }
+                }
+                "--clearance" => s.clearance_mm = number(arg, value()?)?,
+                "--base" => s.base_mm = number(arg, value()?)?,
+                "--rim" => s.rim_mm = number(arg, value()?)?,
+                "--socket" => {
+                    let v = value()?;
+                    match Socket::from_name(v) {
+                        Some(socket) => s.socket = socket,
+                        None => {
+                            s.hole_mm = number(arg, v).with_context(|| {
+                                format!("{arg} takes one of {}, or a hole size", Socket::names())
+                            })?;
+                            s.socket = Socket::Custom;
+                        }
+                    }
+                    s.fitting = Fitting::Socket;
+                }
+                "--hanging" => {
+                    s.at_top = true;
+                    s.fitting = Fitting::Socket;
+                }
+                "--ring" => s.ring_mm = number(arg, value()?)?,
+                "--ring-thickness" => s.ring_thick_mm = number(arg, value()?)?,
+                "--spokes" => s.spokes = number(arg, value()?)?,
+                "--spoke" => s.spoke_mm = number(arg, value()?)?,
+                "--notch" => {
+                    s.notch_mm = two_sizes(arg, value()?)?;
+                    s.notch = true;
+                }
+                flag if flag.starts_with('-') && flag.len() > 1 => bail!("unknown option {flag}"),
+                picture => job.pictures.push(PathBuf::from(picture)),
+            }
+            i += 1;
+        }
+        if job.pictures.is_empty() {
+            bail!("name a picture.\n\n{}", lithophane_help());
+        }
+        Ok(job)
+    }
+}
+
+/// The help for `amber lithophane`, with the names each choice takes.
+fn lithophane_help() -> String {
+    use crate::litho::{FrameStyle, Hanger, Litho, Outline, Shape, Socket, Top};
+    LITHOPHANE_HELP
+        .replace("{PRESETS}", &Litho::PRESETS.map(|(n, _)| n).join(", "))
+        .replace("{SHAPES}", &Shape::names())
+        .replace("{OUTLINES}", &Outline::ALL.map(|o| o.name()).join(", "))
+        .replace("{TOPS}", &Top::names())
+        .replace("{FRAMES}", &FrameStyle::names())
+        .replace("{HANGERS}", &Hanger::names())
+        .replace(
+            "{SOCKETS}",
+            &Socket::ALL
+                .iter()
+                .filter(|s| s.hole_mm().is_some())
+                .map(|s| s.name())
+                .collect::<Vec<_>>()
+                .join(", "),
+        )
+}
+
+/// `amber lithophane photo.jpg --shape cylinder --diameter 80 --light tealight`
+pub fn lithophane(args: &[String]) -> Result<()> {
+    use crate::litho::{self, Picture};
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{}", lithophane_help());
+        return Ok(());
+    }
+    let job = LithoJob::parse(args)?;
+    let pictures = job
+        .pictures
+        .iter()
+        .map(|path| Picture::open(path))
+        .collect::<Result<Vec<_>>>()?;
+    let lid = job.lid.as_deref().map(Picture::open).transpose()?;
+    let made = litho::make(&pictures, lid.as_ref(), &job.settings)?;
+    let output = job.output.clone().unwrap_or_else(|| {
+        let first = &job.pictures[0];
+        let stem = first
+            .file_stem()
+            .map_or_else(|| "picture".into(), |s| s.to_string_lossy().into_owned());
+        first.with_file_name(format!("{stem}-lithophane.stl"))
+    });
+    let output = with_suffix(output, "stl");
+    for (i, piece) in made.pieces.iter().enumerate() {
+        let path = if i == 0 {
+            output.clone()
+        } else {
+            let stem = output
+                .file_stem()
+                .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+            let ext = output
+                .extension()
+                .map_or_else(|| "stl".into(), |e| e.to_string_lossy().into_owned());
+            output.with_file_name(format!("{stem}-{}.{ext}", piece.name.to_lowercase()))
+        };
+        crate::mesh::save_mesh(&piece.mesh, &path)
+            .with_context(|| format!("could not write {}", path.display()))?;
+        let (lo, hi) = piece.mesh.bounds().unwrap_or(([0.0; 3], [0.0; 3]));
+        println!(
+            "Saved {}: {} lithophane, {:.0} × {:.0} × {:.0} mm, {} triangles.",
+            path.display(),
+            piece.name.to_lowercase(),
+            hi[0] - lo[0],
+            hi[1] - lo[1],
+            hi[2] - lo[2],
+            grouped(piece.mesh.triangle_count())
+        );
+    }
+    for note in &made.notes {
+        println!("Note: {note}");
+    }
+    if let Some(path) = &job.preview {
+        let look = litho::preview(&pictures, &job.settings, 800)?;
+        let [w, h] = look.size;
+        let image = image::RgbaImage::from_raw(w as u32, h as u32, look.rgba)
+            .context("the preview came out the wrong size")?;
+        let path = with_suffix(path.clone(), "png");
+        image
+            .save(&path)
+            .with_context(|| format!("could not write {}", path.display()))?;
+        println!("Saved the preview, lit from behind, as {}.", path.display());
+    }
+    println!(
+        "It stands the way it prints best and needs no supports: `amber slice {}` makes the print file.",
+        output.display()
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1931,6 +2284,94 @@ mod tests {
             with_suffix(PathBuf::from("v1.2/cube"), "pm3m"),
             PathBuf::from("v1.2/cube.pm3m")
         );
+    }
+
+    #[test]
+    fn lithophane_flags_set_the_design() {
+        use crate::litho::{Fitting, FrameStyle, Light, Shape, Socket};
+        let job = LithoJob::parse(&args(&[
+            "a.png",
+            "b.png",
+            "--shape",
+            "prism",
+            "--sides",
+            "5",
+            "--side",
+            "40",
+            "--light",
+            "50x18",
+            "--notch",
+            "10x6",
+            "--frame-style",
+            "rounded",
+            "--turn",
+            "5",
+            "-o",
+            "out/lamp",
+        ]))
+        .unwrap();
+        assert_eq!(job.pictures.len(), 2);
+        assert_eq!(
+            job.output.as_deref(),
+            Some(std::path::Path::new("out/lamp"))
+        );
+        let s = &job.settings;
+        assert_eq!((s.shape, s.sides, s.side_mm), (Shape::Prism, 5, 40.0));
+        assert_eq!(
+            (s.fitting, s.light, s.light_mm),
+            (Fitting::Light, Light::Custom, [50.0, 18.0])
+        );
+        assert!(s.notch && s.notch_mm == [10.0, 6.0]);
+        assert_eq!(s.frame_style, FrameStyle::Rounded);
+        assert_eq!(s.tone.turn, 1);
+        // The design comes first, wherever it is named; the flags change it.
+        let moon =
+            LithoJob::parse(&args(&["--diameter", "150", "m.png", "--preset", "moon"])).unwrap();
+        assert_eq!(moon.settings.shape, Shape::Globe);
+        assert_eq!(moon.settings.globe_mm, 150.0);
+        let shade = LithoJob::parse(&args(&["a.png", "--socket", "33", "--hanging"])).unwrap();
+        assert_eq!(shade.settings.socket, Socket::Custom);
+        assert_eq!(shade.settings.hole_mm, 33.0);
+        assert!(shade.settings.at_top && shade.settings.fitting == Fitting::Socket);
+        for bad in [
+            &["a.png", "--shape", "teapot"][..],
+            &["a.png", "--light", "lava"],
+            &["a.png", "--cube", "80"],
+            &["a.png", "--wobble"],
+            &["--shape", "cube"],
+            &["a.png", "--preset", "spaceship"],
+        ] {
+            assert!(LithoJob::parse(&args(bad)).is_err(), "{bad:?}");
+        }
+        let help = lithophane_help();
+        assert!(help.contains("night-light") && help.contains("e27") && !help.contains('{'));
+    }
+
+    #[test]
+    fn lithophane_writes_its_pieces_and_a_preview() {
+        let dir = std::env::temp_dir().join(format!("amber-cli-litho-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let picture = dir.join("sunset.png");
+        image::GrayImage::from_fn(60, 40, |x, _| image::Luma([(x * 4) as u8]))
+            .save(&picture)
+            .unwrap();
+        let look = dir.join("look.png");
+        lithophane(&args(&[
+            &picture.to_string_lossy(),
+            "--preset",
+            "box",
+            "--detail",
+            "0.8",
+            "--preview",
+            &look.to_string_lossy(),
+        ]))
+        .unwrap();
+        for name in ["sunset-lithophane.stl", "sunset-lithophane-lid.stl"] {
+            let mesh = crate::mesh::load_mesh(&dir.join(name)).unwrap();
+            assert!(mesh.health().closed(), "{name}");
+        }
+        assert!(image::open(&look).unwrap().width() > 100);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

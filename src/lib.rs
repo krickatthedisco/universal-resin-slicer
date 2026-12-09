@@ -25,6 +25,7 @@ pub mod goo;
 pub mod jxs;
 pub mod label;
 pub mod lgs;
+pub mod litho;
 pub mod mesh;
 pub mod nanodlp;
 pub mod open;
@@ -68,6 +69,7 @@ pub fn start() -> anyhow::Result<()> {
         Some("check") => return cli::check(&args[1..]),
         Some("repair") => return cli::repair(&args[1..]),
         Some("texture") => return cli::texture(&args[1..]),
+        Some("lithophane") => return cli::lithophane(&args[1..]),
         Some("remote") => return cli::network::run(&args[1..]),
         Some("--version" | "-V") => {
             println!("Amber {VERSION}");

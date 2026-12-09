@@ -818,12 +818,27 @@ pub struct Heightmap {
 /// Pictures are shrunk to at most this many pixels on the long side.
 const PICTURE_SIDE: u32 = 1024;
 
+/// Reads a picture of any kind Amber knows, turned the way the camera that
+/// took it says it should stand.
+pub fn open_picture(bytes: &[u8]) -> image::ImageResult<image::DynamicImage> {
+    use image::ImageDecoder;
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()?
+        .into_decoder()?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut picture = image::DynamicImage::from_decoder(decoder)?;
+    picture.apply_orientation(orientation);
+    Ok(picture)
+}
+
 impl Heightmap {
     /// Reads a PNG, JPEG, BMP, WebP, TGA, TIFF or GIF picture. Colour turns
     /// to grey, and see-through parts count as black.
     pub fn from_picture(bytes: &[u8], name: &str) -> Result<Heightmap, String> {
-        let picture = image::load_from_memory(bytes)
-            .map_err(|e| format!("That picture could not be read ({e})."))?;
+        let picture =
+            open_picture(bytes).map_err(|e| format!("That picture could not be read ({e})."))?;
         let grey = picture.into_luma_alpha16();
         let (w, h) = grey.dimensions();
         if w < 2 || h < 2 {

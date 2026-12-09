@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+### Lithophanes
+
+- A Lithophane tool in the Design tab, and `amber lithophane` on the
+  command line. Seven shapes: flat plates in eight outlines (rectangle with
+  rounded corners if you like, oval or circle, heart, hexagon, octagon,
+  star, arch, diamond), curved plates, cylinders, lampshades, prisms of 3
+  to 12 sides, cubes with a lid if you like, and globes. Every size is set
+  in millimetres, and the height can follow the picture.
+- Light fittings for lamps: a base for a tea light, a puck light or a light
+  of your own size; a socket ring with spokes, or a solid plate, for E12,
+  E14, E26, E27, B22 and harp fittings or a hole of your own; lamps that
+  hang from their socket; and a notch for a cord. Plates take a foot, a
+  hanging hole or a loop. Globes take a vent, a closed top or a loop.
+- Four frame styles (flat, raised, rounded, beveled), negative pictures,
+  relief inside or out, brightness, contrast, gamma, a stretch to black and
+  white, mirror, quarter turns, fill, fit or stretch, and repeats round a
+  lamp. A prism or cube takes a picture a side or one panorama all the way
+  round, and a cube's lid can carry a picture of its own.
+- Everything comes out standing the way resin prints it best, without
+  supports: plates on their edge, so the shading is drawn at the screen's
+  pixel size; lamps on their fitting end; globes on their opening, on a
+  flat ring. Pieces are closed solids, and the slicer joins their fittings
+  to them.
+- The panel shows the lithophane lit from behind as you change it, with
+  its size as it prints and notes for walls that lean too far, lights wider
+  than the lamp, socket holes too wide for their ring and sealed hollows.
+  On the plate it updates in place as the settings change, with undo. Ten
+  ready-made designs to start from, from a photo on a foot to a moon lamp.
+  Pictures can be dropped on the window, and photos stand the way the
+  camera says.
+
 ### Variable layer height
 
 - Amber plans each layer's thickness from the model's surfaces: thin
