@@ -1196,6 +1196,7 @@ pub(crate) mod tests {
             thumbnail: thumb,
             cavity_ml: 0.0,
             sealed_layers: 0,
+            cups: Vec::new(),
         };
         (slice, images)
     }

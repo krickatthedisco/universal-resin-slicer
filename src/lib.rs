@@ -35,6 +35,7 @@ pub mod litho;
 pub mod mesh;
 pub mod nanodlp;
 pub mod open;
+pub mod orient;
 pub mod osf;
 pub mod own;
 pub mod paint;

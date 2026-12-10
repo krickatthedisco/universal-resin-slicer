@@ -303,6 +303,7 @@ fn stack(parts: Vec<(Slice, f32)>, s: &PrintSettings, solids: &[Solid]) -> Slice
         thumbnail: crate::thumbs::render(solids),
         cavity_ml: parts.iter().map(|(p, _)| p.cavity_ml).sum(),
         sealed_layers: parts.iter().map(|(p, _)| p.sealed_layers).sum(),
+        cups: parts.iter().flat_map(|(p, _)| p.cups.clone()).collect(),
     };
     slice.seconds = crate::open::estimate_seconds(&slice, s);
     slice

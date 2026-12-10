@@ -49,6 +49,13 @@ one's firmware reads.
   round a post). They had no way down and showed red.
 - Overlapping supports slice as one solid, and skate rafts are always
   closed.
+- Auto orient looks at every way up for the one that needs the fewest
+  supports at the model's own overhang angle, and tilts large flat faces
+  off the bed so no layer cures far past the one below. On Amber's test
+  shapes at Medium it takes up to three quarters fewer tips (a #3DBenchy
+  139 to 126, a tilted plate 85 to 29, stairs 154 to 60), and the layer
+  area that reaches more than 1 mm past the layer below falls from
+  hundreds of mm² to almost none. `amber slice --orient` does the same.
 
 ### Rafts
 
@@ -274,6 +281,13 @@ one's firmware reads.
   never write over each other's.
 - Saving a plate writes the new file beside the old one and swaps it in
   once it is whole, so a crash or a full disk no longer leaves half a plate.
+- Slicing finds suction cups: a hollow closed toward the plate and open
+  toward the film, such as a cup printed standing on its floor, which each
+  lift pulls on like a plunger. The status line, the plate's checklist and
+  the layer view name it, a blue ring marks its floor where a vent lets
+  resin in, and the command line prints where to put the vent.
+- Island marks and suction cup rings are drawn wider and show through the
+  model in front of them, so one under an overhang is not missed.
 - Import PLY. Export the plate as 3MF, STL or OBJ with its supports.
 - A command line for everything: `amber slice`, `info`, `convert`,
   `printers`, `resins`, `check`, `repair`, `texture` and `remote`.
@@ -289,6 +303,11 @@ one's firmware reads.
   infinity.
 - An output name without a suffix gets the container's suffix.
 - Long status messages no longer run into the version number.
+- A turned model that fits the plate no longer shows red or warns that it
+  is outside the build area. The check measured the box around the
+  unturned model, turned with it, which is larger than the model.
+- Lay flat and auto orient turn a model about its middle, so it stays
+  where it was on the plate.
 - Printers whose screen pixels are not square (most 12K and 16K screens,
   such as 19 × 24 µm or 14 × 19 µm) showed every layer in Preview stretched
   sideways by the pixels' shape, so a #3DBenchy's round chimney looked

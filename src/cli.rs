@@ -702,7 +702,26 @@ fn slice_with(opts: Options) -> Result<()> {
     }
     for &id in &added {
         if opts.orient {
-            doc.auto_orient(id);
+            // Turned for the supports it will get.
+            if let Some(preset) = opts.supports {
+                doc.selection = Selection::Object(id);
+                doc.set_preset(preset);
+            }
+            let name = doc
+                .object(id)
+                .map(|obj| obj.name.clone())
+                .unwrap_or_default();
+            match doc.auto_orient(id) {
+                Some(found) if found.turned => println!(
+                    "Turned {name} for fewer supports: overhang {} → {} mm², low points {} → {}.",
+                    grouped(found.before.overhang_mm2.round() as usize),
+                    grouped(found.after.overhang_mm2.round() as usize),
+                    found.before.low_points,
+                    found.after.low_points
+                ),
+                Some(_) => println!("{name} is already the way up with the fewest supports."),
+                None => {}
+            }
         }
         doc.drop_object(id);
         if let Some(wall) = opts.hollow.filter(|w| *w > 0.0)
@@ -878,6 +897,24 @@ fn slice_with(opts: Options) -> Result<()> {
         println!(
             "{islands} island regions start in mid-air. Pass --supports medium, or use Support sliced islands in the window."
         );
+    }
+    if !sliced.cups.is_empty() {
+        let places: Vec<String> = sliced
+            .cups
+            .iter()
+            .map(|cup| {
+                format!(
+                    "X {:.1}, Y {:.1} mm, {:.2} mm up",
+                    cup.x_mm, cup.y_mm, cup.z_mm
+                )
+            })
+            .collect();
+        let which = if places.len() == 1 {
+            "the suction cup"
+        } else {
+            "each suction cup"
+        };
+        println!("Vent {which} through its floor at {}.", places.join("; "));
     }
     if let Some(target) = &target {
         network::send(target, &output, None, opts.print)?;

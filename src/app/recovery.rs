@@ -11,6 +11,7 @@ use crate::plate::{self, PlateData, Summary};
 use anyhow::Result;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -88,13 +89,10 @@ impl Recovery {
     }
 
     pub fn in_folder(dir: Option<PathBuf>) -> Self {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| since.as_millis());
         let offer = dir.as_deref().and_then(claim);
         Self {
             dir,
-            id: format!("{stamp}-{}", std::process::id()),
+            id: format!("{}-{}", stamp(), std::process::id()),
             lock: None,
             on_disk: None,
             waiting: None,
@@ -322,6 +320,21 @@ fn remove(dir: &Path, id: &str, lock: File) {
 }
 
 /// Copies are named by the time their window started and its process.
+/// Milliseconds since 1970, never the same twice in one run, so two
+/// windows' copies in one process (the tests make several) keep apart.
+fn stamp() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64);
+    let before = LAST
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+            Some(now.max(last + 1))
+        })
+        .unwrap_or(now);
+    now.max(before + 1)
+}
+
 fn is_id(id: &str) -> bool {
     id.split_once('-').is_some_and(|(stamp, process)| {
         !stamp.is_empty()

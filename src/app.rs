@@ -12,7 +12,7 @@ mod recovery;
 mod yours;
 
 use crate::catalog;
-use crate::cli::plural;
+use crate::cli::{grouped, plural};
 use crate::formats;
 use crate::label::Label;
 use crate::mesh::{BooleanOp, calibration_cube, overhang_bridge};
@@ -32,6 +32,9 @@ use glow::HasContext;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
+
+const ORIENT_HINT: &str =
+    "Way up with the fewest supports at the model's overhang angle · tilts flat faces off the bed";
 
 /// Said wherever a model can be hollowed or given infill: the inside of a
 /// hollow part is very hard to cure, so solid is the safer print.
@@ -1196,6 +1199,13 @@ impl AmberApp {
                             "red island mark",
                             "red island marks"
                         )
+                    );
+                }
+                if !slice.cups.is_empty() {
+                    self.status = format!(
+                        "{} · {} on the plate",
+                        self.status,
+                        plural(slice.cups.len(), "blue cup ring", "blue cup rings")
                     );
                 }
                 self.pixels.forget();
@@ -3020,7 +3030,7 @@ impl AmberApp {
                     .filter(move |o| o.assembly_id() == group)
             };
             let lowest = members()
-                .filter_map(Document::display_bounds)
+                .filter_map(|obj| self.doc.placed_bounds(obj))
                 .map(|(min, _)| min.z)
                 .fold(f32::MAX, f32::min);
             lowest > 0.4
@@ -3429,7 +3439,7 @@ impl AmberApp {
             .doc
             .objects
             .iter()
-            .filter_map(Document::display_bounds)
+            .filter_map(|obj| self.doc.placed_bounds(obj))
             .map(|(_, max)| max.z)
             .fold(0.0f32, f32::max);
         let current = self
@@ -3484,6 +3494,17 @@ impl AmberApp {
         }
         if let Some(name) = self.doc.hollow_without_drain() {
             lines.push(warning(format!("{name} is hollow with no drain hole")));
+        }
+        match current.map(|slice| slice.cups.as_slice()) {
+            None | Some([]) => {}
+            Some([cup]) => lines.push(warning(format!(
+                "Suction cup from {:.1} to {:.1} mm · vent its floor at the blue ring",
+                cup.z_mm, cup.top_mm
+            ))),
+            Some(many) => lines.push(warning(format!(
+                "{} suction cups · vent each floor at its blue ring",
+                many.len()
+            ))),
         }
         if self.slice.is_none() {
             lines.push("Not sliced".into());
@@ -4921,6 +4942,27 @@ impl AmberApp {
         });
     }
 
+    /// Turns a model the way up with the fewest supports, and says what
+    /// that saved.
+    fn orient_for_supports(&mut self, id: u64) {
+        let Some(found) = self.doc.auto_orient(id) else {
+            return;
+        };
+        self.invalidate_slice();
+        let (before, after) = (found.before, found.after);
+        self.status = if found.turned {
+            format!(
+                "Turned for fewer supports · overhang {} → {} mm² · low points {} → {}",
+                grouped(before.overhang_mm2.round() as usize),
+                grouped(after.overhang_mm2.round() as usize),
+                before.low_points,
+                after.low_points
+            )
+        } else {
+            "Already the way up with the fewest supports · dropped to the bed".into()
+        };
+    }
+
     fn rotate_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Rotate");
         ui.label(keys("Ctrl-drag: snap to 15°"));
@@ -4930,10 +4972,12 @@ impl AmberApp {
         };
         self.edit_vec(ui, id, "rot", 0.5, "°");
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Auto orient").clicked() {
-                self.doc.auto_orient(id);
-                self.invalidate_slice();
-                self.status = "Oriented for fewer overhangs and dropped to the bed".into();
+            if ui
+                .button("Auto orient")
+                .on_hover_text(ORIENT_HINT)
+                .clicked()
+            {
+                self.orient_for_supports(id);
             }
             if ui.button("Largest face down").clicked() {
                 self.doc.place_on_largest_face(id);
@@ -7284,6 +7328,7 @@ impl AmberApp {
                 if let Some(frame) = &frame {
                     gpu.sync(gl, frame);
                 }
+                gpu.pin_px = 2.5 * info.pixels_per_point;
                 // Mark lines are set in points; the renderer works in pixels.
                 let marks = marks.as_ref().map(|m| MarkFrame {
                     line_px: m.line_px * info.pixels_per_point,
@@ -7483,15 +7528,32 @@ impl AmberApp {
     }
 
     fn paint_islands(&self, frame: &mut PlateFrame) {
-        if self.model_stamp() != self.island_stamp {
+        if self.model_stamp() == self.island_stamp {
+            let color = [0.90, 0.22, 0.18];
+            for &(x, y, z) in &self.island_marks {
+                let arm = 0.7;
+                frame.add_pin(Vec3::new(x - arm, y, z), Vec3::new(x + arm, y, z), color);
+                frame.add_pin(Vec3::new(x, y - arm, z), Vec3::new(x, y + arm, z), color);
+                frame.add_pin(Vec3::new(x, y, z), Vec3::new(x, y, z + 1.4), color);
+            }
+        }
+        // A blue ring on the floor of each suction cup, where a vent goes,
+        // with a stem down through the floor. Cups go stale with the slice.
+        if self.slice_gen != self.doc.changed {
             return;
         }
-        let color = [0.90, 0.22, 0.18];
-        for &(x, y, z) in &self.island_marks {
-            let arm = 0.7;
-            frame.add_line(Vec3::new(x - arm, y, z), Vec3::new(x + arm, y, z), color);
-            frame.add_line(Vec3::new(x, y - arm, z), Vec3::new(x, y + arm, z), color);
-            frame.add_line(Vec3::new(x, y, z), Vec3::new(x, y, z + 1.4), color);
+        let blue = [0.30, 0.62, 0.98];
+        for cup in self.slice.iter().flat_map(|slice| &slice.cups) {
+            let centre = Vec3::new(cup.x_mm, cup.y_mm, cup.z_mm);
+            let radius = 2.0;
+            let point = |k: usize| {
+                let turn = k as f32 / 16.0 * std::f32::consts::TAU;
+                centre + Vec3::new(turn.cos(), turn.sin(), 0.0) * radius
+            };
+            for k in 0..16 {
+                frame.add_pin(point(k), point(k + 1), blue);
+            }
+            frame.add_pin(centre + Vec3::Z * 0.5, centre - Vec3::Z * 2.5, blue);
         }
     }
 
@@ -8279,10 +8341,12 @@ impl AmberApp {
             self.invalidate_slice();
             close = true;
         }
-        if click(ui, "Auto orient") {
-            self.doc.auto_orient(id);
-            self.invalidate_slice();
-            self.status = "Oriented for fewer overhangs and dropped to the bed".into();
+        if ui
+            .button("Auto orient")
+            .on_hover_text(ORIENT_HINT)
+            .clicked()
+        {
+            self.orient_for_supports(id);
             close = true;
         }
         if click(ui, "Largest face down") {
@@ -8666,7 +8730,7 @@ impl AmberApp {
             ui.label("Islands are marked in red on the plate (Prepare)");
         }
         let varies = slice.heights_vary();
-        let (caption, seals) = {
+        let (caption, seals, cup) = {
             let layer = &slice.layers[self.preview_index];
             let height = if varies {
                 format!(
@@ -8685,6 +8749,14 @@ impl AmberApp {
                     format!("step {step} of {steps} · +{:.2} s", layer.exposure_s)
                 }
             };
+            // The widest suction cup open toward the film at this layer.
+            let middle = layer.z_top_mm - layer.thickness_mm * 0.5;
+            let cup = slice
+                .cups
+                .iter()
+                .filter(|cup| (cup.z_mm..=cup.top_mm).contains(&middle))
+                .map(|cup| cup.area_mm2)
+                .fold(0.0f32, f32::max);
             (
                 format!(
                     "Layer {} / {}    {height}    {time}    {} px    {}",
@@ -8694,6 +8766,7 @@ impl AmberApp {
                     plural(layer.islands.len(), "island", "islands")
                 ),
                 layer.seals_cavity_px,
+                cup,
             )
         };
         let avail = ui.available_size();
@@ -8708,6 +8781,15 @@ impl AmberApp {
                         ui.colored_label(
                             egui::Color32::from_rgb(90, 160, 220),
                             format!("seals a cavity ({seals} px)"),
+                        );
+                    }
+                    if cup > 0.0 {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(77, 158, 250),
+                            format!("suction cup · {cup:.0} mm² open toward the film"),
+                        )
+                        .on_hover_text(
+                            "Closed below and open toward the film · each lift pulls on it · a vent near its floor (blue ring on the plate) lets resin in",
                         );
                     }
                     self.pixel_toolbar(ui, count);

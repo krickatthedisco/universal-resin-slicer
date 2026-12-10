@@ -519,6 +519,7 @@ fn finish(parts: Parts, extension: &str) -> Result<PrintFile> {
         thumbnail,
         cavity_ml: 0.0,
         sealed_layers: 0,
+        cups: Vec::new(),
     };
     slice.seconds = estimate_seconds(&slice, &settings);
     let mut settings = settings;
@@ -875,6 +876,7 @@ pub fn refit(slice: &Slice, from: Machine, to: Machine) -> Slice {
         thumbnail: slice.thumbnail.clone(),
         cavity_ml: slice.cavity_ml,
         sealed_layers: slice.sealed_layers,
+        cups: slice.cups.clone(),
     }
 }
 

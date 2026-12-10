@@ -11,9 +11,11 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+mod cups;
 pub mod heights;
 mod hollow;
 pub mod stack;
+pub use cups::Cup;
 pub use heights::Slab;
 use hollow::Field;
 
@@ -130,6 +132,9 @@ pub struct Slice {
     pub cavity_ml: f32,
     /// Layers that closed over an interior pocket.
     pub sealed_layers: u32,
+    /// Pockets open toward the film and closed below, which pull on every
+    /// lift until vented.
+    pub cups: Vec<Cup>,
 }
 
 pub struct Request<'a> {
@@ -357,7 +362,14 @@ pub fn slice(req: Request<'_>) -> Result<Slice, String> {
     // Enclosed pixels times their layer's thickness.
     let mut cavity_px_mm = 0.0f64;
     let mut sealed_layers = 0u32;
-    for product in &mut products {
+    let mut carry_map = cups::DarkMap::bed();
+    for (range, product) in products.iter_mut().enumerate() {
+        if range > 0
+            && let Some(first) = product.links.first_mut()
+        {
+            *first = cups::link(&carry_map, &product.head_map);
+        }
+        carry_map = std::mem::replace(&mut product.tail_map, cups::DarkMap::empty());
         if let Some(layer) = product.layers.first_mut()
             && layer.boundary
         {
@@ -383,6 +395,10 @@ pub fn slice(req: Request<'_>) -> Result<Slice, String> {
         cavity_px_mm += product.cavity_px_mm;
         sealed_layers += product.sealed;
     }
+    let links: Vec<cups::Links> = products
+        .iter_mut()
+        .flat_map(|product| std::mem::take(&mut product.links))
+        .collect();
     let mut last_solid = 0u32;
     let mut raw: Vec<Option<Layer>> = Vec::with_capacity(layer_count as usize);
     for product in products {
@@ -430,6 +446,13 @@ pub fn slice(req: Request<'_>) -> Result<Slice, String> {
     }
     let cured_ml = (cured_mm3 / 1000.0) as f32;
     let cavity_ml = (cavity_px_mm * pixel_area / 1000.0) as f32;
+    let cups = cups::find(
+        &links[..layers.len().min(links.len())],
+        |k| (slabs[k].top - slabs[k].thickness, slabs[k].top),
+        pixel_area as f32,
+        machine,
+    );
+    warnings.extend(cups::warning(&cups));
     if sealed_layers > 0 {
         let which = if sealed_layers == 1 {
             "1 layer seals".to_string()
@@ -451,6 +474,7 @@ pub fn slice(req: Request<'_>) -> Result<Slice, String> {
         thumbnail: crate::thumbs::render(solids),
         cavity_ml,
         sealed_layers,
+        cups,
     })
 }
 
@@ -493,6 +517,11 @@ struct RangeProduct {
     sealed: u32,
     tail_bits: Bits,
     tail_enclosed: Vec<(i32, i32, u32)>,
+    /// How each layer's pockets meet the layer below. The first layer of a
+    /// later range is linked once the range before it is done.
+    links: Vec<cups::Links>,
+    head_map: cups::DarkMap,
+    tail_map: cups::DarkMap,
 }
 
 /// The distance field of each hollowed solid, less the negatives stored
@@ -551,6 +580,11 @@ fn raster_range(
     let mut cavity_px_mm = 0.0f64;
     let mut sealed = 0u32;
     let mut spare = Vec::new();
+    // The bed closes the first layer's pockets. A later range's first
+    // layer is linked to the range before it afterwards.
+    let mut prev_map = cups::DarkMap::bed();
+    let mut head_map = cups::DarkMap::empty();
+    let mut links = Vec::with_capacity((end - start) as usize);
     for index in start..end {
         if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err("Slice cancelled".into());
@@ -607,7 +641,7 @@ fn raster_range(
         let boundary = index == start && start > 0 && image.width > 0;
         let mut islands = Vec::new();
         let mut seals = 0u32;
-        if image.width > 0 {
+        let here = if image.width > 0 {
             let spans = lit_spans(&image);
             if !boundary && index > 0 {
                 islands = find_islands(&image, &spans, &prev_solid, machine, z);
@@ -620,14 +654,24 @@ fn raster_range(
                     sealed += 1;
                 }
             }
-            prev_enclosed = enclosed_centroids(&image, &spans);
+            let pockets = cups::pockets(&image, &spans);
+            prev_enclosed = enclosed_of(&pockets);
             cavity_px_mm +=
                 prev_enclosed.iter().map(|p| p.2 as f64).sum::<f64>() * slab.thickness as f64;
             paint_bits(&mut prev_solid, &image, &spans);
-        } else if index > 0 {
-            prev_enclosed.clear();
-            prev_solid.clear();
+            cups::DarkMap::layer(&image, spans, pockets)
+        } else {
+            if index > 0 {
+                prev_enclosed.clear();
+                prev_solid.clear();
+            }
+            cups::DarkMap::empty()
+        };
+        links.push(cups::link(&prev_map, &here));
+        if index == start && start > 0 {
+            head_map = here.clone();
         }
+        prev_map = here;
         let (rle, nonzero, coverage) =
             encode_rle(&image, machine.res_x as i32, machine.res_y as i32);
         layers.push(LayerJob {
@@ -653,6 +697,9 @@ fn raster_range(
         sealed,
         tail_bits: prev_solid,
         tail_enclosed: prev_enclosed,
+        links,
+        head_map,
+        tail_map: prev_map,
     })
 }
 
@@ -2053,6 +2100,7 @@ fn paint_bits(bits: &mut Bits, img: &Image, spans: &RowSpans) {
 }
 
 /// The lit runs of each row of an image, `x0..x1` in image columns.
+#[derive(Clone)]
 struct RowSpans {
     runs: Vec<(u32, u32)>,
     /// Row `y` holds `runs[starts[y]..starts[y + 1]]`.
@@ -2465,9 +2513,23 @@ fn fill_pinholes(img: &mut Image, max_area: u32) {
     }
 }
 
+/// Each pocket's centre and size in pixels, for pockets of 20 pixels or
+/// more.
+fn enclosed_of(pockets: &[cups::Pocket]) -> Vec<(i32, i32, u32)> {
+    pockets
+        .iter()
+        .filter(|p| p.area >= 20)
+        .map(|p| {
+            let (x, y) = p.centre();
+            (x, y, p.area)
+        })
+        .collect()
+}
+
 /// Dark pockets the layer closes all round: each one's centre and size in
 /// pixels, for pockets of 20 pixels or more. Dark that reaches the edge of
 /// the layer's box is open to the outside.
+#[cfg(test)]
 fn enclosed_centroids(img: &Image, spans: &RowSpans) -> Vec<(i32, i32, u32)> {
     if img.width <= 0 || img.height <= 0 {
         return Vec::new();
@@ -3738,6 +3800,123 @@ mod tests {
         assert!(img.get(90, 25) > 0, "second shape missing");
         assert_eq!(img.get(42, 25), 0, "filled the gap up to the stray edge");
         assert_eq!(img.get(68, 25), 0, "filled the gap past the stray edge");
+    }
+
+    fn solid_of(mesh: crate::mesh::Mesh) -> Solid {
+        Solid {
+            vertices: mesh.vertices,
+            indices: mesh.indices,
+            hollow: None,
+            negative: false,
+            watertight: true,
+            support: false,
+        }
+    }
+
+    /// The suction cups of meshes on the Photon M3 Max, at 0.25 mm layers.
+    fn cups_of(meshes: Vec<crate::mesh::Mesh>, drains: &[Drain]) -> Vec<Cup> {
+        cups_on(machine_no_flip(), meshes, drains)
+    }
+
+    fn cups_on(machine: Machine, meshes: Vec<crate::mesh::Mesh>, drains: &[Drain]) -> Vec<Cup> {
+        let settings = PrintSettings {
+            layer_mm: 0.25,
+            ..Default::default()
+        };
+        let solids: Vec<Solid> = meshes.into_iter().map(solid_of).collect();
+        let sliced = slice(Request {
+            solids: &solids,
+            drains,
+            machine,
+            settings: &settings,
+            cancel: None,
+            progress: None,
+        })
+        .unwrap();
+        if !sliced.cups.is_empty() {
+            assert!(
+                sliced.warnings.iter().any(|w| w.contains("uction cup")),
+                "{:?}",
+                sliced.warnings
+            );
+        }
+        sliced.cups
+    }
+
+    /// The drain cup: 24 mm across, 18 mm tall, a 1.6 mm floor and a
+    /// 19 mm opening at the top.
+    fn cup_at(x: f32, y: f32, z: f32) -> crate::mesh::Mesh {
+        let mut cup = crate::shapes::drain_cup();
+        cup.translate([x, y, z]);
+        cup
+    }
+
+    #[test]
+    fn a_cup_standing_on_its_floor_is_a_suction_cup() {
+        let cups = cups_of(vec![cup_at(60.0, 40.0, 0.0)], &[]);
+        assert_eq!(cups.len(), 1, "{cups:?}");
+        let cup = &cups[0];
+        assert!((cup.z_mm - 1.6).abs() < 0.3, "floor {cup:?}");
+        assert!((cup.top_mm - 18.0).abs() < 0.3, "top {cup:?}");
+        // The opening: a 32-sided 9.5 mm circle, about 282 mm².
+        assert!((cup.area_mm2 - 282.0).abs() < 12.0, "area {cup:?}");
+        assert!((cup.x_mm - 60.0).abs() < 0.5 && (cup.y_mm - 40.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn the_bed_closes_a_tube_and_raising_it_opens_it() {
+        let tube = |z: f32| {
+            let mut tube = crate::shapes::tube(10.0, 7.0, 20.0, 32);
+            tube.translate([60.0, 40.0, z]);
+            tube
+        };
+        let on_bed = cups_of(vec![tube(0.0)], &[]);
+        assert_eq!(on_bed.len(), 1, "{on_bed:?}");
+        assert!(on_bed[0].z_mm < 0.3, "{on_bed:?}");
+        assert!(cups_of(vec![tube(3.0)], &[]).is_empty());
+    }
+
+    #[test]
+    fn a_cup_turned_over_above_the_bed_is_open() {
+        // Upside down with its rim 2 mm up: its inside opens to the resin
+        // below.
+        let flipped = cup_at(0.0, 0.0, 0.0).transformed(|[x, y, z]| [x + 60.0, 40.0 - y, 20.0 - z]);
+        assert!(cups_of(vec![flipped], &[]).is_empty());
+    }
+
+    #[test]
+    fn a_vent_through_the_floor_lets_resin_in() {
+        let raised = || vec![cup_at(60.0, 40.0, 3.0)];
+        assert_eq!(cups_of(raised(), &[]).len(), 1, "raised, still closed");
+        let vent = Drain {
+            origin: [60.0, 40.0, 3.0],
+            axis: [0.0, 0.0, 1.0],
+            radius_mm: 1.5,
+            inner_radius_mm: 0.0,
+            extend_mm: 1.0,
+            depth_mm: 3.0,
+        };
+        let vented = cups_of(raised(), &[vent]);
+        assert!(vented.is_empty(), "{vented:?}");
+    }
+
+    #[test]
+    fn two_cups_side_by_side_are_two() {
+        let cups = cups_of(vec![cup_at(40.0, 40.0, 0.0), cup_at(90.0, 40.0, 0.0)], &[]);
+        assert_eq!(cups.len(), 2, "{cups:?}");
+    }
+
+    #[test]
+    fn a_cup_reads_back_where_it_stands_on_a_turned_screen() {
+        // The M3 Max turns its image 180°: the floor still reads in plate
+        // millimetres, where the vent goes.
+        let cups = cups_on(Machine::photon_m3_max(), vec![cup_at(60.0, 40.0, 0.0)], &[]);
+        assert_eq!(cups.len(), 1, "{cups:?}");
+        let cup = &cups[0];
+        assert!(
+            (cup.x_mm - 60.0).abs() < 0.5 && (cup.y_mm - 40.0).abs() < 0.5,
+            "{cup:?}"
+        );
     }
 
     #[test]

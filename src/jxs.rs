@@ -262,6 +262,7 @@ mod tests {
             thumbnail: crate::thumbs::Picture::default(),
             cavity_ml: 0.0,
             sealed_layers: 0,
+            cups: Vec::new(),
         }
     }
 

@@ -90,6 +90,19 @@ struct Caches {
     textured: HashMap<u64, (u64, Option<Arc<texture::Textured>>)>,
     /// Face neighbours for smart fill, keyed by `mesh_rev`.
     links: HashMap<u64, (u64, Arc<paint::Links>)>,
+    /// Each model's exact box on the plate, keyed by [`placed_key`].
+    placed: HashMap<u64, (PlacedKey, Vec3, Vec3)>,
+}
+
+/// The mesh and the placement a model's box on the plate depends on.
+type PlacedKey = (u64, [u32; 9]);
+
+fn placed_key(obj: &Object) -> PlacedKey {
+    let (p, r, s) = (obj.position, obj.rotation_deg, obj.scale);
+    (
+        obj.mesh_rev,
+        [p.x, p.y, p.z, r.x, r.y, r.z, s.x, s.y, s.z].map(f32::to_bits),
+    )
 }
 
 /// Everything the textured mesh depends on.
@@ -892,10 +905,44 @@ impl Document {
         closed
     }
 
+    /// The box around the model's points where it sits on the plate.
     pub fn world_bounds(obj: &Object) -> Option<(Vec3, Vec3)> {
-        let mesh = Self::world_mesh(obj);
-        let (min, max) = mesh.bounds()?;
-        Some((Vec3::from_array(min), Vec3::from_array(max)))
+        use rayon::prelude::*;
+        if obj.mesh.vertices.is_empty() {
+            return None;
+        }
+        let mat = Self::matrix(obj);
+        let empty = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        let grow = |(lo, hi): (Vec3, Vec3), p: &[f32; 3]| {
+            let w = mat.transform_point3(Vec3::from_array(*p));
+            (lo.min(w), hi.max(w))
+        };
+        let both = |a: (Vec3, Vec3), b: (Vec3, Vec3)| (a.0.min(b.0), a.1.max(b.1));
+        Some(if obj.mesh.vertices.len() > 50_000 {
+            obj.mesh
+                .vertices
+                .par_iter()
+                .fold(|| empty, grow)
+                .reduce(|| empty, both)
+        } else {
+            obj.mesh.vertices.iter().fold(empty, grow)
+        })
+    }
+
+    /// [`Self::world_bounds`], kept until the model moves or changes. Once
+    /// a model is turned off its axes this is much tighter than
+    /// [`Self::display_bounds`], whose turned corners reach past the model:
+    /// a tilted model on the bed would seem to sink below it.
+    pub fn placed_bounds(&self, obj: &Object) -> Option<(Vec3, Vec3)> {
+        let key = placed_key(obj);
+        if let Some(&(made, lo, hi)) = self.cache.borrow().placed.get(&obj.id)
+            && made == key
+        {
+            return Some((lo, hi));
+        }
+        let (lo, hi) = Self::world_bounds(obj)?;
+        self.cache.borrow_mut().placed.insert(obj.id, (key, lo, hi));
+        Some((lo, hi))
     }
 
     /// Height of the model's lowest point on the plate. Reads the corners
@@ -1732,36 +1779,27 @@ impl Document {
         Ok(added)
     }
 
-    pub fn auto_orient(&mut self, id: u64) {
+    /// Turns a model the way up that needs the fewest supports at its
+    /// support style, and drops it to the bed. Says what changed; `None`
+    /// for a model that is gone or has no faces.
+    pub fn auto_orient(&mut self, id: u64) -> Option<crate::orient::Orientation> {
+        let obj = self.object(id)?;
+        let style = obj.support.style;
+        let found =
+            crate::orient::best_down(&Self::world_mesh(obj), style.overhang_deg, style.spacing_mm)?;
         self.push_xform_undo(id);
-        let Some(obj) = self.object(id) else {
-            return;
-        };
-        let world = Self::world_mesh(obj);
-        let mut faces = face_areas(&world);
-        faces.sort_by(|a, b| b.1.total_cmp(&a.1));
-        faces.truncate(10);
-        let mut best: Option<(Vec3, f32)> = None;
-        for (normal, _) in faces {
-            if normal.z > 0.2 {
-                continue;
-            }
-            let q = Quat::from_rotation_arc(normal, Vec3::NEG_Z);
-            let score = overhang_score(&world, q, 45.0);
-            if best.map(|(_, s)| score < s).unwrap_or(true) {
-                best = Some((normal, score));
-            }
+        if found.turned {
+            self.rotate_world_normal_down(id, found.down);
         }
-        if let Some((normal, _)) = best {
-            self.rotate_world_normal_down(id, normal);
-            self.drop_object(id);
-        }
+        self.drop_object(id);
+        Some(found)
     }
 
     fn rotate_world_normal_down(&mut self, id: u64, normal: Vec3) {
         let Some(obj) = self.object(id) else {
             return;
         };
+        let before = Self::world_bounds(obj);
         let current = Quat::from_euler(
             EulerRot::XYZ,
             obj.rotation_deg.x.to_radians(),
@@ -1772,6 +1810,16 @@ impl Document {
         let (x, y, z) = q.to_euler(EulerRot::XYZ);
         if let Some(obj) = self.object_mut(id) {
             obj.rotation_deg = Vec3::new(x.to_degrees(), y.to_degrees(), z.to_degrees());
+        }
+        // Turned about its own origin, a model swings aside, even off the
+        // plate. The middle of its footprint stays where it was.
+        let after = self.object(id).and_then(Self::world_bounds);
+        if let (Some((min0, max0)), Some((min1, max1))) = (before, after)
+            && let Some(obj) = self.object_mut(id)
+        {
+            let shift = (min0 + max0 - min1 - max1) * 0.5;
+            obj.position.x += shift.x;
+            obj.position.y += shift.y;
         }
         self.touch_xform();
     }
@@ -1853,7 +1901,7 @@ impl Document {
     pub fn outside_plate(&self, plate: Vec3) -> bool {
         self.objects.iter().any(|obj| {
             obj.kind != VolumeKind::Negative
-                && Self::display_bounds(obj).is_some_and(|(min, max)| {
+                && self.placed_bounds(obj).is_some_and(|(min, max)| {
                     min.x < -0.05
                         || min.y < -0.05
                         || max.x > plate.x + 0.05
@@ -3824,25 +3872,6 @@ fn face_areas(mesh: &Mesh) -> Vec<(Vec3, f32)> {
     out
 }
 
-fn overhang_score(mesh: &Mesh, rotation: Quat, angle: f32) -> f32 {
-    let mut score = 0.0f32;
-    for tri in mesh.indices.chunks_exact(3) {
-        let a = mesh.vertices[tri[0] as usize];
-        let b = mesh.vertices[tri[1] as usize];
-        let c = mesh.vertices[tri[2] as usize];
-        let n = Vec3::from_array(face_normal(a, b, c));
-        let n = rotation * n;
-        if supports::needs_support(n.to_array(), angle) {
-            let area = (Vec3::from_array(b) - Vec3::from_array(a))
-                .cross(Vec3::from_array(c) - Vec3::from_array(a))
-                .length()
-                * 0.5;
-            score += area;
-        }
-    }
-    score
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4839,6 +4868,25 @@ mod tests {
         assert_eq!(doc.supports.len(), count);
         assert!(doc.delete_support(sid));
         assert!(!doc.delete_support(sid), "a tip was deleted twice");
+    }
+
+    #[test]
+    fn auto_orient_stands_a_cube_on_a_corner_where_it_was() {
+        let mut doc = Document::new();
+        let id = doc.add_mesh("cube".into(), box_mesh([0.0, 0.0, 0.0], [20.0, 20.0, 20.0]));
+        doc.center_on_plate(id, 120.0, 80.0);
+        doc.drop_object(id);
+        let found = doc.auto_orient(id).unwrap();
+        assert!(found.turned);
+        let (min, max) = Document::world_bounds(doc.object(id).unwrap()).unwrap();
+        assert!(min.z.abs() < 1e-3, "{min}");
+        assert!(max.z > 30.0, "standing on a corner: {max}");
+        // Still in the middle of the plate.
+        assert!(((min.x + max.x) * 0.5 - 60.0).abs() < 0.01, "{min} {max}");
+        assert!(((min.y + max.y) * 0.5 - 40.0).abs() < 0.01, "{min} {max}");
+        assert!(doc.undo());
+        let (_, max) = Document::world_bounds(doc.object(id).unwrap()).unwrap();
+        assert!((max.z - 20.0).abs() < 1e-3);
     }
 
     #[test]

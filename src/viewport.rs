@@ -98,6 +98,10 @@ pub struct PlateFrame {
     pub world: Arc<Vec<f32>>,
     pub bed: Arc<Vec<f32>>,
     pub lines: Vec<f32>,
+    /// Marks that matter wherever they are, such as islands and suction
+    /// cups: drawn wide, and faintly through any model in front. Lines, as
+    /// two ends of position and colour each, uploaded with `lines`.
+    pub pins: Vec<f32>,
     pub line_gen: u64,
     pub objects: Vec<ObjectFrame>,
     /// One per supported model: its forest, raft, and failed tips.
@@ -371,7 +375,7 @@ impl ViewCache {
                 continue;
             }
             let selected = selection == Selection::Object(obj.id);
-            let outside = Document::display_bounds(obj).is_some_and(|(min, max)| {
+            let outside = doc.placed_bounds(obj).is_some_and(|(min, max)| {
                 min.x < -0.2
                     || min.y < -0.2
                     || max.x > plate.x + 0.2
@@ -494,6 +498,7 @@ impl ViewCache {
             world: self.world.clone(),
             bed: self.bed.clone(),
             lines,
+            pins: Vec::new(),
             line_gen: doc.changed,
             objects,
             supports: support_frames,
@@ -655,6 +660,11 @@ fn model_span(doc: &Document, hidden: &HashSet<u64>) -> Option<(f32, f32)> {
 impl PlateFrame {
     pub fn add_line(&mut self, a: Vec3, b: Vec3, color: [f32; 3]) {
         push_line(&mut self.lines, a.to_array(), b.to_array(), color);
+    }
+
+    /// A line of a mark that shows through models: see [`Self::pins`].
+    pub fn add_pin(&mut self, a: Vec3, b: Vec3, color: [f32; 3]) {
+        push_line(&mut self.pins, a.to_array(), b.to_array(), color);
     }
 }
 
@@ -1154,6 +1164,12 @@ pub struct Renderer {
     line_vbo: glow::Buffer,
     line_verts: i32,
     line_gen: u64,
+    /// The frame's pins, as wide strips, uploaded with the lines.
+    pin_vao: glow::VertexArray,
+    pin_vbo: glow::Buffer,
+    pin_verts: i32,
+    /// How wide pins are drawn, in screen pixels.
+    pub pin_px: f32,
     sheet_vao: glow::VertexArray,
     sheet_vbo: glow::Buffer,
     sheet_tex: glow::Texture,
@@ -1205,6 +1221,8 @@ impl Renderer {
             let sheet_mvp = gl.get_uniform_location(sheet_program, "u_mvp");
             let line_vao = gl.create_vertex_array().map_err(|e| e.to_string())?;
             let line_vbo = gl.create_buffer().map_err(|e| e.to_string())?;
+            let pin_vao = gl.create_vertex_array().map_err(|e| e.to_string())?;
+            let pin_vbo = gl.create_buffer().map_err(|e| e.to_string())?;
             let sheet_vao = gl.create_vertex_array().map_err(|e| e.to_string())?;
             let sheet_vbo = gl.create_buffer().map_err(|e| e.to_string())?;
             let sheet_tex = gl.create_texture().map_err(|e| e.to_string())?;
@@ -1238,6 +1256,10 @@ impl Renderer {
                 line_vbo,
                 line_verts: 0,
                 line_gen: u64::MAX,
+                pin_vao,
+                pin_vbo,
+                pin_verts: 0,
+                pin_px: 2.5,
                 sheet_vao,
                 sheet_vbo,
                 sheet_tex,
@@ -1275,6 +1297,18 @@ impl Renderer {
                 );
             }
             self.line_verts = (frame.lines.len() / 6) as i32;
+            let strips = wide_lines(&frame.pins);
+            unsafe {
+                upload_attrib(
+                    gl,
+                    self.pin_vao,
+                    self.pin_vbo,
+                    &strips,
+                    WIDE_FLOATS,
+                    &[(0, 3, 0), (1, 3, 3), (2, 2, 6), (3, 3, 8)],
+                );
+            }
+            self.pin_verts = (strips.len() / WIDE_FLOATS as usize) as i32;
             self.line_gen = frame.line_gen;
         }
         self.sync_objects(gl, frame);
@@ -1571,6 +1605,31 @@ impl Renderer {
             gl.uniform_1_f32(self.line_bias.as_ref(), 0.0);
             gl.bind_vertex_array(Some(self.line_vao));
             gl.draw_arrays(glow::LINES, 0, self.line_verts);
+            if self.pin_verts > 0 {
+                let mut view = [0i32; 4];
+                gl.get_parameter_i32_slice(glow::VIEWPORT, &mut view);
+                gl.use_program(Some(self.wide_program));
+                gl.uniform_matrix_4_f32_slice(self.wide_mvp.as_ref(), false, vp.as_ref());
+                gl.uniform_1_f32(self.wide_bias.as_ref(), 4e-5);
+                gl.uniform_2_f32(
+                    self.wide_px.as_ref(),
+                    view[2].max(1) as f32,
+                    view[3].max(1) as f32,
+                );
+                gl.uniform_1_f32(self.wide_width.as_ref(), self.pin_px.max(1.0));
+                gl.bind_vertex_array(Some(self.pin_vao));
+                gl.draw_arrays(glow::TRIANGLES, 0, self.pin_verts);
+                // Behind a model a pin still shows, at a half.
+                gl.enable(glow::BLEND);
+                gl.blend_color(0.0, 0.0, 0.0, 0.5);
+                gl.blend_func(glow::CONSTANT_ALPHA, glow::ONE_MINUS_CONSTANT_ALPHA);
+                gl.depth_mask(false);
+                gl.depth_func(glow::GREATER);
+                gl.draw_arrays(glow::TRIANGLES, 0, self.pin_verts);
+                gl.depth_func(glow::LEQUAL);
+                gl.depth_mask(true);
+                gl.disable(glow::BLEND);
+            }
             if let Some(marks) = marks
                 && self.mark_verts > 0
             {
@@ -1852,6 +1911,8 @@ impl Renderer {
             gl.delete_buffer(self.sheet_vbo);
             gl.delete_vertex_array(self.mark_vao);
             gl.delete_buffer(self.mark_vbo);
+            gl.delete_vertex_array(self.pin_vao);
+            gl.delete_buffer(self.pin_vbo);
             drop_batches(gl, &self.marks.batches);
             drop_batches(gl, &self.world.batches);
             drop_batches(gl, &self.bed.batches);

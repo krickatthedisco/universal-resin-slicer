@@ -240,6 +240,10 @@ fn run(mesh: &Mesh, preset: usize) -> Row {
     doc.center_on_plate(id, 100.0, 100.0);
     doc.drop_object(id);
     doc.set_preset(preset);
+    // REPORT_ORIENT=1 turns each shape the way auto orient does first.
+    if std::env::var_os("REPORT_ORIENT").is_some() {
+        doc.auto_orient(id);
+    }
     let start = std::time::Instant::now();
     doc.add_auto_supports();
     let forests = doc.routed_forests();

@@ -429,6 +429,7 @@ fn files_name_their_printer_or_get_one() {
         thumbnail: crate::thumbs::Picture::filled(1, 1, [0; 4]),
         cavity_ml: 0.0,
         sealed_layers: 0,
+        cups: Vec::new(),
     };
     let file = |printer: &str, format, ext: &str, w: u32, h: u32| PrintFile {
         format,

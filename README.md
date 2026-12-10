@@ -76,9 +76,10 @@ Help → How to print (F1) repeats the steps.
 - Import STL (binary or ASCII), OBJ, 3MF and PLY (text or binary). Several
   models per plate, each with its own supports, holes and paint.
 - Move, rotate, scale to a size in millimetres, mirror, lay a face flat,
-  auto-orient, drop to the bed, arrange the plate, fill it with copies, or
-  make a set number of copies with a gap. Arrow keys nudge by 1 mm (0.1 mm
-  with Shift). Undo and redo cover every edit.
+  auto-orient (the way up that needs the fewest supports, with flat faces
+  tilted off the bed), drop to the bed, arrange the plate, fill it with
+  copies, or make a set number of copies with a gap. Arrow keys nudge by
+  1 mm (0.1 mm with Shift). Undo and redo cover every edit.
 - Split a model into parts, assemble several into one, mark a part as a
   negative volume that cuts its siblings, and combine models exactly
   (union, subtract, intersect).
@@ -180,6 +181,10 @@ Amber shows this warning wherever they can be turned on.
   the files that keep them.
 - Layer preview with zoom to single printer pixels, islands tinted, and a
   print time split into light and lifting. Volume, weight and cost.
+- **Suction cups:** slicing finds hollows closed toward the plate and open
+  toward the film, which each lift pulls on like a plunger, and marks the
+  floor of each with a blue ring where a vent lets resin in. Islands and
+  cups show through the model, so none hides under an overhang.
 - **Pixel editing** on any layer, sliced here or opened from a file: a
   brush, straight strokes, boxes and fills light or darken printer pixels,
   on one layer or on a run of layers at once, in any of 16 grays, with
