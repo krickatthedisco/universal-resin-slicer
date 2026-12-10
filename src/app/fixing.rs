@@ -24,7 +24,8 @@ const LINE_POINTS: f32 = 2.5;
 struct Running<T> {
     key: u64,
     cancel: CancelToken,
-    done: Arc<Mutex<Option<T>>>,
+    /// Its answer once it ends: none when the work failed.
+    done: Arc<Mutex<Option<Option<T>>>>,
 }
 
 impl<T: Send + 'static> Running<T> {
@@ -34,17 +35,17 @@ impl<T: Send + 'static> Running<T> {
         let done = Arc::new(Mutex::new(None));
         let slot = Arc::clone(&done);
         std::thread::spawn(move || {
-            if let Ok(answer) =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&token)))
-                && let Ok(mut slot) = slot.lock()
-            {
+            let answer =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&token))).ok();
+            if let Ok(mut slot) = slot.lock() {
                 *slot = Some(answer);
             }
         });
         Running { key, cancel, done }
     }
 
-    fn take(&self) -> Option<T> {
+    /// The answer once the work has ended, none inside when it failed.
+    fn take(&self) -> Option<Option<T>> {
         self.done.lock().ok().and_then(|mut slot| slot.take())
     }
 }
@@ -155,7 +156,7 @@ impl AmberApp {
         ctx.request_repaint_after(std::time::Duration::from_millis(120));
         let mut finished = Vec::new();
         check.quick.retain(|job| match job.take() {
-            Some((report, marks)) => {
+            Some(Some((report, marks))) => {
                 finished.push(Checked {
                     key: job.key,
                     report,
@@ -163,6 +164,7 @@ impl AmberApp {
                 });
                 false
             }
+            Some(None) => false,
             None => true,
         });
         for checked in finished {
@@ -171,7 +173,8 @@ impl AmberApp {
         let mut notes = Vec::new();
         let mut opened = std::mem::take(&mut check.opened);
         opened.retain(|(id, mesh_rev, job)| match job.take() {
-            Some((report, marks)) => {
+            Some(None) => false,
+            Some(Some((report, marks))) => {
                 let key = quick_key(*id, *mesh_rev, &check.settings);
                 if !report.sound() {
                     notes.push((*id, *mesh_rev, report.clone()));
@@ -191,7 +194,7 @@ impl AmberApp {
         {
             let key = job.key;
             check.deep_job = None;
-            if let Some((deep, marks)) = answer {
+            if let Some((deep, marks)) = answer.flatten() {
                 check.deep = Some((key, deep, Arc::new(marks)));
             }
         }

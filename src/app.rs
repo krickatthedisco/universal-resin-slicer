@@ -1302,20 +1302,25 @@ impl AmberApp {
         let done_thread = Arc::clone(&done);
         let total_thread = Arc::clone(&total);
         std::thread::spawn(move || {
-            if settings.variable_layers && passes == 1 {
-                let solids: Vec<slice::Solid> =
-                    groups.iter().flat_map(|g| g.solids.clone()).collect();
-                let planned = slice::heights::plan(&solids, &settings.sanitized(), max_z);
-                total_thread.store(planned.len().max(1) as u32, Ordering::Relaxed);
-            }
-            let result = slice::stack::slice_groups(
-                groups,
-                &drains,
-                machine,
-                &settings,
-                Some(cancel_thread),
-                Some(progress_thread),
-            );
+            // A fault inside the slicer still ends the job, so the window
+            // does not wait on it for ever.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if settings.variable_layers && passes == 1 {
+                    let solids: Vec<slice::Solid> =
+                        groups.iter().flat_map(|g| g.solids.clone()).collect();
+                    let planned = slice::heights::plan(&solids, &settings.sanitized(), max_z);
+                    total_thread.store(planned.len().max(1) as u32, Ordering::Relaxed);
+                }
+                slice::stack::slice_groups(
+                    groups,
+                    &drains,
+                    machine,
+                    &settings,
+                    Some(cancel_thread),
+                    Some(progress_thread),
+                )
+            }))
+            .unwrap_or_else(|_| Err("Slicing failed · plate unchanged · try again".into()));
             if let Ok(mut guard) = done_thread.lock() {
                 *guard = Some(result);
             }
