@@ -445,6 +445,37 @@ impl Bvh {
         }
         votes >= 2
     }
+
+    /// Inside the solid by winding number, for shells wound outward: a point
+    /// inside two overlapping bodies of one file (an arm through a torso) is
+    /// inside, where [`Bvh::inside`]'s parity would call it outside. All
+    /// three rays must agree, so a crack in the mesh, or a ray grazing an
+    /// edge, leaves the point outside. A mesh wound inside out has no
+    /// inside at all.
+    pub fn inside_wound(&self, p: Vec3) -> bool {
+        let dirs = [
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(0.5773, 0.5774, -0.5773).normalize(),
+            Vec3::new(-0.7, 0.1, 0.71).normalize(),
+        ];
+        let mut hits = Vec::new();
+        dirs.iter().all(|&dir| {
+            self.ray_all(p, dir, f32::MAX, &mut hits);
+            let mut winding = 0i32;
+            let mut last = (f32::NEG_INFINITY, 0i32);
+            for h in &hits {
+                // Leaving through a face that looks along the ray, entering
+                // through one that looks back.
+                let sign = if h.normal.dot(dir) > 0.0 { 1 } else { -1 };
+                // A ray through an edge meets both faces at once: count it once.
+                if h.t - last.0 > 1e-5 || sign != last.1 {
+                    winding += sign;
+                }
+                last = (h.t, sign);
+            }
+            winding > 0
+        })
+    }
 }
 
 const PLACEHOLDER: Node = Node {

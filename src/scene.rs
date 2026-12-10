@@ -3,6 +3,8 @@
 use crate::bvh::Bvh;
 
 mod modeling;
+#[cfg(test)]
+mod support_report;
 use crate::label::{self, Label};
 use crate::mesh::{BooleanOp, Mesh, face_normal, load_mesh};
 use crate::paint::{self, Paint};

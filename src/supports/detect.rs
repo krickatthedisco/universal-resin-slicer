@@ -361,6 +361,8 @@ pub fn candidates(topo: &Topology, style: &SupportStyle, bed_z: f32) -> Vec<Spot
     let mut comp = vec![NONE; topo.tris.len()];
     let mut next_comp = 0u32;
     let mut queue = Vec::new();
+    let mut held = HeldRims::new(held_reach(&style));
+    let mut rims = Vec::new();
     for f0 in 0..topo.tris.len() {
         if !needs[f0] || comp[f0] != NONE {
             continue;
@@ -368,6 +370,7 @@ pub fn candidates(topo: &Topology, style: &SupportStyle, bed_z: f32) -> Vec<Spot
         comp[f0] = next_comp;
         queue.clear();
         queue.push(f0 as u32);
+        rims.clear();
         let mut lowest: Option<(f32, Vec3, Vec3)> = None;
         let mut qi = 0;
         while qi < queue.len() {
@@ -389,9 +392,13 @@ pub fn candidates(topo: &Topology, style: &SupportStyle, bed_z: f32) -> Vec<Spot
                     // Rim edge of this overhang.
                     let u = topo.verts[t[k] as usize];
                     let v = topo.verts[t[(k + 1) % 3] as usize];
+                    if g != NONE && carries_on_below(topo, g as usize, u, v) {
+                        held.insert(next_comp, u, v);
+                        continue;
+                    }
                     let gap = face_spacing(topo.normals[f], &style) * 0.8;
                     push_along(
-                        &mut out,
+                        &mut rims,
                         u,
                         v,
                         gap * 0.35,
@@ -404,13 +411,14 @@ pub fn candidates(topo: &Topology, style: &SupportStyle, bed_z: f32) -> Vec<Spot
         }
         // Every overhang, however small, gets its lowest point offered.
         if let Some((_, p, n)) = lowest {
-            out.push(Spot {
+            rims.push(Spot {
                 pos: p,
                 normal: n,
                 reason: Reason::Rim,
                 radius: spacing * 0.5,
             });
         }
+        out.extend(rims.iter().filter(|s| !held.holds(next_comp, s.pos)));
         next_comp += 1;
     }
     // Area samples: stratified on each face, enough that the disk pass can
@@ -433,8 +441,12 @@ pub fn candidates(topo: &Topology, style: &SupportStyle, bed_z: f32) -> Vec<Spot
                 u = 1.0 - u;
                 v = 1.0 - v;
             }
+            let pos = a + (b - a) * u + (c - a) * v;
+            if held.holds(comp[f], pos) {
+                continue;
+            }
             out.push(Spot {
-                pos: a + (b - a) * u + (c - a) * v,
+                pos,
                 normal: topo.normals[f],
                 reason: Reason::Surface,
                 radius: s,
@@ -442,6 +454,99 @@ pub fn candidates(topo: &Topology, style: &SupportStyle, bed_z: f32) -> Vec<Spot
         }
     }
     out
+}
+
+/// How far from a rim that sits on material an overhang needs no tips: half
+/// the tip spacing, as a tip would hold, and never under 1.5 mm, which resin
+/// bridges whatever the tips (a 3 mm hole prints round without any).
+pub fn held_reach(style: &SupportStyle) -> f32 {
+    (style.spacing_mm * 0.5).max(1.5)
+}
+
+/// Whether the face across a rim edge `u`–`v` carries on below the edge:
+/// the wall under a ledge, the sides of a slot or of a level hole. The
+/// layers below then reach right up to the rim, and resin bridges from it.
+fn carries_on_below(topo: &Topology, g: usize, u: Vec3, v: Vec3) -> bool {
+    let low = u.z.min(v.z);
+    topo.tris[g].iter().any(|&i| {
+        let p = topo.verts[i as usize];
+        (p - u).length_squared() > 1e-12 && (p - v).length_squared() > 1e-12 && p.z < low - 1e-3
+    })
+}
+
+/// Rims of each overhang that sit on material, in a grid of cells. Resin cured against such a rim holds the overhang within
+/// `reach` of it the way a tip would, so a slot's roof, the top of a level
+/// hole or a short ledge needs no tips of its own.
+struct HeldRims {
+    reach: f32,
+    /// Each cell's rims: the overhang they belong to and their two ends.
+    cells: HashMap<Cell, Vec<(u32, Vec3, Vec3)>>,
+}
+
+type Cell = (i32, i32, i32);
+
+impl HeldRims {
+    fn new(reach: f32) -> Self {
+        Self {
+            reach: reach.max(0.05),
+            cells: HashMap::new(),
+        }
+    }
+
+    /// Cells are twice the reach: a point within reach of an edge is then
+    /// in the cell of, or a cell next to, a point marked along it.
+    fn cell(&self, p: Vec3) -> Cell {
+        let size = self.reach * 2.0;
+        (
+            (p.x / size).floor() as i32,
+            (p.y / size).floor() as i32,
+            (p.z / size).floor() as i32,
+        )
+    }
+
+    fn insert(&mut self, overhang: u32, u: Vec3, v: Vec3) {
+        let pad = Vec3::splat(self.reach);
+        let lo = self.cell(u.min(v) - pad);
+        let hi = self.cell(u.max(v) + pad);
+        // A long edge runs through many cells; mark the ones it passes.
+        let steps = ((v - u).length() / self.reach).ceil().max(1.0) as usize;
+        let mut marked = std::collections::HashSet::new();
+        for i in 0..=steps {
+            let c = self.cell(u + (v - u) * (i as f32 / steps as f32));
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        let k = (c.0 + dx, c.1 + dy, c.2 + dz);
+                        if k.0 >= lo.0
+                            && k.0 <= hi.0
+                            && k.1 >= lo.1
+                            && k.1 <= hi.1
+                            && k.2 >= lo.2
+                            && k.2 <= hi.2
+                            && marked.insert(k)
+                        {
+                            self.cells.entry(k).or_default().push((overhang, u, v));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether a held rim of this overhang is within reach of `p`.
+    fn holds(&self, overhang: u32, p: Vec3) -> bool {
+        let Some(list) = self.cells.get(&self.cell(p)) else {
+            return false;
+        };
+        list.iter().any(|&(o, u, v)| {
+            if o != overhang {
+                return false;
+            }
+            let e = v - u;
+            let t = ((p - u).dot(e) / e.length_squared().max(1e-12)).clamp(0.0, 1.0);
+            (u + e * t - p).length() < self.reach
+        })
+    }
 }
 
 /// Candidates every `step` along `u`–`v`, each asking for `radius` of room.
@@ -480,7 +585,9 @@ fn rand01(seed: &mut u32) -> f32 {
 /// each other, most important first. Returns the spots to add.
 /// Drops spots on faces that the mesh itself covers from below: the inside
 /// faces where two bodies of one file touch (a post under a beam, a part
-/// resting on a base), and slots thinner than `gap`. Nothing can be printed
+/// resting on a base), slots thinner than `gap`, and faces buried inside
+/// another body of the same file (the part of an arm inside the torso it
+/// passes through, a sword's grip inside a fist). Nothing can be printed
 /// there and nothing needs to be.
 pub fn drop_buried(spots: Vec<Spot>, bvh: &Bvh, gap: f32) -> Vec<Spot> {
     use rayon::prelude::*;
@@ -495,7 +602,11 @@ pub fn drop_buried(spots: Vec<Spot>, bvh: &Bvh, gap: f32) -> Vec<Spot> {
             let back = 0.01;
             let mut hits = Vec::new();
             bvh.ray_all(s.pos - n * back, n, back + gap, &mut hits);
-            !hits.iter().any(|h| h.normal.dot(n) < -0.2)
+            if hits.iter().any(|h| h.normal.dot(n) < -0.2) {
+                return false;
+            }
+            // Just outside this face, but inside the solid: buried.
+            !bvh.inside_wound(s.pos + n * gap.max(0.05))
         })
         .collect()
 }
@@ -554,6 +665,7 @@ mod tests {
     use super::*;
     use crate::mesh::box_mesh;
     use crate::supports::PRESETS;
+    use glam::Vec2;
 
     fn sphere(center: Vec3, r: f32, n: usize) -> Mesh {
         let mut v = Vec::new();
@@ -675,6 +787,71 @@ mod tests {
             xs.windows(2).map(|w| w[1] - w[0]).fold(0.0, f32::max)
         };
         assert!(max_gap <= style.spacing_mm * 1.1, "{max_gap}");
+    }
+
+    /// A 30 × 20 × 20 block lifted 5 mm, with a level hole along Y.
+    fn block_with_hole(radius: f32) -> Mesh {
+        let block = box_mesh([0.0, 0.0, 5.0], [30.0, 20.0, 25.0]);
+        let mut drill = crate::shapes::cylinder(radius, 22.0).transformed(|[x, y, z]| [x, z, -y]);
+        drill.translate([15.0, -1.0, 15.0]);
+        crate::csg::boolean(&block, &drill, crate::mesh::BooleanOp::Difference, None).unwrap()
+    }
+
+    fn picked(mesh: &Mesh) -> Vec<Spot> {
+        picked_with(mesh, 1)
+    }
+
+    fn picked_with(mesh: &Mesh, preset: usize) -> Vec<Spot> {
+        let style = PRESETS[preset].style;
+        let topo = Topology::build(mesh);
+        select(&candidates(&topo, &style, 0.0), &[])
+    }
+
+    #[test]
+    fn a_narrow_level_hole_needs_no_tips_inside() {
+        let inside = |s: &Spot, r: f32| {
+            (s.pos.x - 15.0).abs() < r + 0.05 && (s.pos.z - 15.0).abs() < r + 0.05
+        };
+        // A 3 mm hole: its roof is within reach of its sides everywhere,
+        // with every preset.
+        let hole = block_with_hole(1.5);
+        for preset in 0..PRESETS.len() {
+            let small = picked_with(&hole, preset);
+            assert!(!small.is_empty(), "the floor still needs tips");
+            assert!(!small.iter().any(|s| inside(s, 1.5)), "{preset}: {small:?}");
+        }
+        // A 12 mm hole keeps tips along the middle of its roof only.
+        let style = PRESETS[1].style;
+        let big = picked(&block_with_hole(6.0));
+        let roof: Vec<&Spot> = big.iter().filter(|s| inside(s, 6.0)).collect();
+        assert!(!roof.is_empty());
+        for s in roof {
+            assert!(s.pos.z > 15.0 + 4.0, "{s:?}");
+            // Clear of where the roof turns into the hole's steep sides.
+            let from_axis = Vec2::new(s.pos.x - 15.0, s.pos.z - 15.0);
+            let side = from_axis.angle_to(Vec2::Y).abs();
+            assert!(side < style.overhang_deg.to_radians(), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn a_shelf_is_held_near_its_wall_and_tipped_beyond() {
+        // A post with a 12 mm shelf: the shelf's underside next to the post
+        // is held by it, the rest needs tips as before.
+        let post = box_mesh([0.0, 0.0, 0.0], [10.0, 10.0, 30.0]);
+        let shelf = box_mesh([10.0 - 0.5, 0.0, 20.0], [22.0, 10.0, 23.0]);
+        let mesh = crate::csg::boolean(&post, &shelf, crate::mesh::BooleanOp::Union, None).unwrap();
+        let style = PRESETS[1].style;
+        let under: Vec<Spot> = picked(&mesh)
+            .into_iter()
+            .filter(|s| (s.pos.z - 20.0).abs() < 1e-3)
+            .collect();
+        assert!(under.iter().any(|s| s.pos.x > 20.0), "{under:?}");
+        let reach = held_reach(&style);
+        assert!(
+            under.iter().all(|s| s.pos.x >= 10.0 + reach - 1e-3),
+            "{under:?}"
+        );
     }
 
     #[test]

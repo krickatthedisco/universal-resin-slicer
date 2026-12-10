@@ -39,6 +39,14 @@ one's firmware reads.
   their position, erase in a radius, draw a line of tips or fill an area,
   and press N to visit tips that need attention.
 - Paint support enforcers and blockers onto the model.
+- An overhang that rests against a wall below it needs no tips there: the
+  roof of a slot, the top of a level hole up to 3 mm across, the part of a
+  ledge next to its wall. Holes and slots keep clean insides, and fewer
+  supports stand on the model. On a #3DBenchy at Medium, 139 tips instead
+  of 216, and 18 standing on the boat instead of 63, with no islands.
+- Tips are no longer placed on faces buried inside the model, where one
+  body of a file passes through another (an arm through a torso, steps
+  round a post). They had no way down and showed red.
 - Overlapping supports slice as one solid, and skate rafts are always
   closed.
 
