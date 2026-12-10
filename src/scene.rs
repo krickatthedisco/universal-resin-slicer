@@ -808,6 +808,7 @@ impl Document {
         self.objects = objects;
         self.supports = converted;
         self.drains = drains;
+        self.adopt_plate_drains();
         self.selection = if self.objects.len() == 1 {
             Selection::Object(self.objects[0].id)
         } else {

@@ -44,6 +44,8 @@ enum Run {
 pub(super) const TIP_CLEARANCE_MM: f32 = 0.6;
 /// A floor this close to the plate opens onto it.
 const ON_PLATE_MM: f32 = 0.05;
+/// A hole whose mouth is this close to a model's surface is in it.
+const MOUTH_ON_MM: f32 = 1.0;
 
 /// Spots to try around a hole's place when a tip is in the way: the place
 /// itself, then rings half a millimetre apart out to 3 mm.
@@ -191,6 +193,33 @@ impl Document {
             self.selection = Selection::Drain(drain_id);
             self.touch();
             false
+        }
+    }
+
+    /// Puts each hole that is in no model, as plates saved before 0.3
+    /// keep them, into the model whose surface its mouth is on, so it
+    /// moves and lifts with it from now on. A hole on no model's surface
+    /// stays where it is on the plate.
+    pub(super) fn adopt_plate_drains(&mut self) {
+        for i in 0..self.drains.len() {
+            let drain = self.drains[i];
+            if drain.object_id.is_some() {
+                continue;
+            }
+            let mut best: Option<(f32, u64)> = None;
+            for obj in &self.objects {
+                if obj.kind == VolumeKind::Negative {
+                    continue;
+                }
+                if let Some((gap, ..)) = self.shape(obj).1.closest_point(drain.origin, MOUTH_ON_MM)
+                    && best.is_none_or(|(near, _)| gap < near)
+                {
+                    best = Some((gap, obj.id));
+                }
+            }
+            if let Some((_, id)) = best {
+                self.drains[i] = self.on_model(drain, id);
+            }
         }
     }
 

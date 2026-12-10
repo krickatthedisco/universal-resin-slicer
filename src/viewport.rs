@@ -331,6 +331,10 @@ impl ViewCache {
         } else {
             doc.structure
         };
+        // A hidden model's holes hide with it.
+        let stamp = hidden.iter().fold(stamp, |h, id| {
+            h ^ id.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        });
         let world_gen = world_stamp(stamp, plate, selection, view);
         if world_gen != self.world_gen {
             let mut tris = Vec::new();
@@ -357,6 +361,9 @@ impl ViewCache {
                 );
             }
             for drain in &doc.drains {
+                if drain.object_id.is_some_and(|id| hidden.contains(&id)) {
+                    continue;
+                }
                 let (origin, axis) = doc.drain_world(drain);
                 let mesh = supports::hole_mesh(
                     origin,

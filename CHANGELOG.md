@@ -96,9 +96,11 @@ one's firmware reads.
   Set it back with a drop of resin once the inside is clean.
 - Holes belong to their model. Moving, turning, mirroring or lifting a
   model onto supports takes its holes along, as do a cut, a split or a
-  boolean, and deleting a model takes its holes with it. They used to stay
-  where they were on the plate, so a model lifted for supports printed
-  with its drain short of it and its hollow sealed.
+  boolean. Deleting a model takes its holes with it, hiding it hides them,
+  and holes in a plate saved by an earlier version join the model they
+  are on when it opens. They used to stay where they were on the plate,
+  so a model lifted for supports printed with its drain short of it and
+  its hollow sealed.
 - A hole punched into a hollow runs through the wall whatever depth is
   set, and a thicker wall or cap deepens the model's holes to match.
   Automatic supports keep their tips off a hole's mouth.

@@ -450,6 +450,40 @@ mod tests {
     }
 
     #[test]
+    fn an_old_plates_holes_join_their_model() {
+        let mut doc = Document::new();
+        let id = doc.add_mesh("cup".into(), box_mesh([0.0, 0.0, 0.0], [10.0, 12.0, 8.0]));
+        doc.object_mut(id).unwrap().position = Vec3::new(30.0, 4.0, 5.0);
+        // Before 0.3 a hole was kept in plate coordinates.
+        let on_floor = crate::scene::DrainHole {
+            id: 90,
+            object_id: None,
+            origin: Vec3::new(35.0, 10.0, 5.0),
+            axis: Vec3::Z,
+            radius_mm: 0.75,
+            depth_mm: 2.0,
+            inner_radius_mm: 0.75,
+            extend_mm: 1.0,
+        };
+        let astray = crate::scene::DrainHole {
+            id: 91,
+            origin: Vec3::new(80.0, 60.0, 0.0),
+            ..on_floor
+        };
+        let mut loaded = Document::new();
+        loaded.load_plate(doc.objects.clone(), Vec::new(), vec![on_floor, astray]);
+        let hole = loaded.drains[0];
+        assert_eq!(hole.object_id, Some(id));
+        assert!((loaded.drain_world(&hole).0 - on_floor.origin).length() < 1e-4);
+        assert_eq!(loaded.drains[1].object_id, None);
+        assert_eq!(loaded.drains[1].origin, astray.origin);
+        // From now on it lifts with the model.
+        loaded.object_mut(id).unwrap().position.z += 3.0;
+        let lifted = loaded.drain_world(&loaded.drains[0]).0;
+        assert!((lifted - on_floor.origin - Vec3::Z * 3.0).length() < 1e-4);
+    }
+
+    #[test]
     fn a_copy_notes_its_file_and_reads_back_without_meshes() {
         let mut doc = Document::new();
         let id = doc.add_mesh("cup".into(), box_mesh([0.0, 0.0, 0.0], [10.0, 12.0, 8.0]));
