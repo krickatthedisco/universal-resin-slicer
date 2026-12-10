@@ -7,7 +7,7 @@ mod modeling;
 #[cfg(test)]
 mod support_report;
 use crate::label::{self, Label};
-use crate::mesh::{BooleanOp, Mesh, face_normal, load_mesh};
+use crate::mesh::{BooleanOp, Mesh, face_normal, load_meshes};
 use crate::paint::{self, Paint};
 pub use crate::slice::InfillPattern;
 use crate::slice::{Drain, Hollow, Solid};
@@ -755,19 +755,61 @@ impl Document {
         }
     }
 
-    pub fn import(&mut self, path: &Path) -> Result<u64> {
-        let mesh = load_mesh(path)?;
-        let name = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("model")
-            .to_string();
-        let id = self.add_mesh(name, mesh);
-        // Files often keep their origin far from the model: turning and
-        // scaling work about its middle instead.
-        self.centre_pivot(id);
-        self.drop_object(id);
-        Ok(id)
+    /// Adds a file's models: one for each object a 3MF file builds, placed
+    /// as the file places them, or the one model any other file holds.
+    /// Each is set down on the plate, and one undo takes them all back.
+    pub fn import(&mut self, path: &Path) -> Result<Vec<u64>> {
+        let mut parts = load_meshes(path)?;
+        if parts.len() == 1 {
+            let (name, mesh) = parts.remove(0);
+            let id = self.add_mesh(name, mesh);
+            // Files often keep their origin far from the model: turning and
+            // scaling work about its middle instead.
+            self.centre_pivot(id);
+            self.drop_object(id);
+            return Ok(vec![id]);
+        }
+        let models = parts
+            .into_iter()
+            .map(|(name, mesh)| {
+                let centre = box_centre(&mesh);
+                NewModel {
+                    name,
+                    mesh: mesh.transformed(|p| (Vec3::from_array(p) - centre).to_array()),
+                    at: centre,
+                    turn_deg: 0.0,
+                    exposure_s: None,
+                }
+            })
+            .collect();
+        let ids = self.add_models(models, false);
+        for &id in &ids {
+            self.drop_object(id);
+        }
+        Ok(ids)
+    }
+
+    /// Moves models `ids` together, as they stand to one another, until the
+    /// middle of the box around them all is the middle of the plate. Whether
+    /// that box fits on the plate.
+    pub fn center_group_on_plate(&mut self, ids: &[u64], plate_x: f32, plate_y: f32) -> bool {
+        let Some((min, max)) = ids
+            .iter()
+            .filter_map(|&id| self.object(id).and_then(Self::world_bounds))
+            .reduce(|(a, b), (c, d)| (a.min(c), b.max(d)))
+        else {
+            return true;
+        };
+        let dx = plate_x * 0.5 - (min.x + max.x) * 0.5;
+        let dy = plate_y * 0.5 - (min.y + max.y) * 0.5;
+        for &id in ids {
+            if let Some(obj) = self.object_mut(id) {
+                obj.position.x += dx;
+                obj.position.y += dy;
+            }
+        }
+        self.touch_xform();
+        max.x - min.x <= plate_x && max.y - min.y <= plate_y
     }
 
     /// Replace the plate with a saved one. Undo history starts over.
@@ -3967,6 +4009,46 @@ fn face_areas(mesh: &Mesh) -> Vec<(Vec3, f32)> {
 mod tests {
     use super::*;
     use crate::mesh::box_mesh;
+
+    #[test]
+    fn each_object_of_a_3mf_file_comes_in_as_a_model() {
+        let dir = std::env::temp_dir().join(format!("amber-import-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kit.3mf");
+        let lid = box_mesh([0.0, 0.0, 5.0], [20.0, 20.0, 8.0]);
+        let tray = box_mesh([30.0, 0.0, 0.0], [60.0, 20.0, 10.0]);
+        crate::mesh::save_parts(&[("Lid".into(), lid), ("Tray".into(), tray)], &path).unwrap();
+        let mut doc = Document::new();
+        let ids = doc.import(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let names: Vec<&str> = ids
+            .iter()
+            .map(|&id| doc.object(id).unwrap().name.as_str())
+            .collect();
+        assert_eq!(names, ["Lid", "Tray"]);
+        let boxes = |doc: &Document| -> Vec<(Vec3, Vec3)> {
+            ids.iter()
+                .map(|&id| Document::world_bounds(doc.object(id).unwrap()).unwrap())
+                .collect()
+        };
+        // Each on the plate, 10 mm apart as in the file.
+        let [lid, tray] = boxes(&doc)[..] else {
+            panic!("two models")
+        };
+        assert!(lid.0.z.abs() < 1e-4 && tray.0.z.abs() < 1e-4);
+        assert!((tray.0.x - lid.1.x - 10.0).abs() < 1e-3);
+        // Moved together into the middle of the plate.
+        assert!(doc.center_group_on_plate(&ids, 120.0, 80.0));
+        let [lid, tray] = boxes(&doc)[..] else {
+            panic!("two models")
+        };
+        assert!((lid.0.x + tray.1.x - 120.0).abs() < 1e-3);
+        assert!((tray.0.x - lid.1.x - 10.0).abs() < 1e-3);
+        assert!(!doc.center_group_on_plate(&ids, 50.0, 80.0));
+        // One undo takes the file back off the plate.
+        assert!(doc.undo());
+        assert!(doc.objects.is_empty());
+    }
 
     /// Supports for `mesh` with a preset, then a real slice. Returns the
     /// number of tips, the tips that could not be routed, and the islands

@@ -1,12 +1,13 @@
 //! Triangle meshes, STL/OBJ import, and a few built-in calibration shapes.
 
 mod ply;
+mod three_mf;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 /// What [`Mesh::orient`] found and fixed.
@@ -742,6 +743,28 @@ impl Mesh {
     /// changes its shape: corners in one place joined, broken and repeated
     /// faces taken out, parts that touch pulled apart, and faces turned to
     /// agree and face out.
+    /// Refuses what a damaged file can give: a triangle short of its
+    /// corners, a corner the mesh does not have, or a position that is not
+    /// a number.
+    pub fn ensure_sound(&self) -> Result<()> {
+        ensure!(
+            self.indices.len().is_multiple_of(3),
+            "the file ends partway through a triangle"
+        );
+        let n = self.vertices.len();
+        if let Some(&bad) = self.indices.iter().find(|&&i| i as usize >= n) {
+            bail!(
+                "a triangle uses corner {}, and the file has {n}",
+                u64::from(bad) + 1
+            );
+        }
+        ensure!(
+            self.vertices.iter().flatten().all(|c| c.is_finite()),
+            "a corner's position is not a number"
+        );
+        Ok(())
+    }
+
     pub fn tidy_import(&mut self) {
         self.weld(1e-4);
         self.drop_bad_faces();
@@ -1192,7 +1215,7 @@ pub fn load_meshes(path: &Path) -> Result<Vec<(String, Mesh)>> {
     let mut meshes = match ext.as_str() {
         "stl" => vec![("model".into(), load_stl(path)?)],
         "obj" => vec![("model".into(), load_obj(path)?)],
-        "3mf" => load_3mf(path)?,
+        "3mf" => three_mf::load(path)?,
         "ply" => vec![("model".into(), ply::parse_ply(&std::fs::read(path)?)?)],
         _ => bail!("Unsupported file type `{ext}` · Amber imports STL, OBJ, 3MF and PLY"),
     };
@@ -1201,6 +1224,7 @@ pub fn load_meshes(path: &Path) -> Result<Vec<(String, Mesh)>> {
         bail!("File has no triangles");
     }
     for (_, mesh) in &mut meshes {
+        mesh.ensure_sound()?;
         mesh.tidy_import();
     }
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
@@ -1358,35 +1382,53 @@ fn load_obj(path: &Path) -> Result<Mesh> {
     let reader = BufReader::new(file);
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
-    for line in reader.lines() {
+    for (number, line) in reader.lines().enumerate() {
         let line = line?;
-        let line = line.trim();
-        if let Some(rest) = line.strip_prefix("v ") {
-            let mut nums = rest.split_whitespace();
-            let x: f32 = nums.next().ok_or_else(|| anyhow!("short v"))?.parse()?;
-            let y: f32 = nums.next().ok_or_else(|| anyhow!("short v"))?.parse()?;
-            let z: f32 = nums.next().ok_or_else(|| anyhow!("short v"))?.parse()?;
-            vertices.push([x, y, z]);
-        } else if let Some(rest) = line.strip_prefix("f ") {
-            let corners: Vec<u32> = rest
-                .split_whitespace()
-                .filter_map(|tok| tok.split('/').next())
-                .map(|s| s.parse::<i64>())
-                .collect::<std::result::Result<Vec<_>, _>>()?
-                .into_iter()
-                .map(|i| {
-                    if i > 0 {
-                        (i as u32) - 1
+        let mut words = line.split_whitespace();
+        match words.next() {
+            Some("v") => {
+                let mut p = [0.0f32; 3];
+                for c in &mut p {
+                    *c = words
+                        .next()
+                        .and_then(|w| w.parse::<f32>().ok())
+                        .filter(|v| v.is_finite())
+                        .with_context(|| {
+                            format!("line {}: a corner needs three numbers", number + 1)
+                        })?;
+                }
+                vertices.push(p);
+            }
+            Some("f") => {
+                let mut corners = Vec::new();
+                for word in words {
+                    // Counted from 1, or back from the last corner so far
+                    // when below 0. Texture and normal numbers follow a `/`.
+                    let i = word
+                        .split('/')
+                        .next()
+                        .and_then(|w| w.parse::<i64>().ok())
+                        .with_context(|| {
+                            format!("line {}: a face corner reads {word:?}", number + 1)
+                        })?;
+                    let at = if i > 0 {
+                        i - 1
                     } else {
-                        (vertices.len() as i64 + i) as u32
-                    }
-                })
-                .collect();
-            if corners.len() >= 3 {
-                for k in 1..corners.len() - 1 {
+                        vertices.len() as i64 + i
+                    };
+                    ensure!(
+                        i != 0 && (0..i64::from(u32::MAX)).contains(&at),
+                        "line {}: a face uses corner {i}, and the file has {} so far",
+                        number + 1,
+                        vertices.len()
+                    );
+                    corners.push(at as u32);
+                }
+                for k in 1..corners.len().saturating_sub(1) {
                     indices.extend_from_slice(&[corners[0], corners[k], corners[k + 1]]);
                 }
             }
+            _ => {}
         }
     }
     if indices.is_empty() {
@@ -1476,136 +1518,6 @@ pub fn save_parts(parts: &[(String, Mesh)], path: &Path) -> Result<()> {
         .map_err(|err| anyhow!("3MF: {err}"))?
         .into_inner();
     write_atomic(path, &bytes)
-}
-
-fn load_3mf(path: &Path) -> Result<Vec<(String, Mesh)>> {
-    let file = File::open(path)?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|err| anyhow!("3MF zip: {err}"))?;
-    let mut xml = String::new();
-    let mut found = false;
-    for i in 0..archive.len() {
-        let mut entry = archive
-            .by_index(i)
-            .map_err(|err| anyhow!("3MF entry: {err}"))?;
-        let name = entry.name().map(|n| n.to_string()).unwrap_or_default();
-        if name.ends_with(".model") {
-            entry
-                .read_to_string(&mut xml)
-                .map_err(|err| anyhow!("3MF read: {err}"))?;
-            found = true;
-            break;
-        }
-    }
-    if !found {
-        bail!("3MF archive has no model part");
-    }
-    let scale = unit_scale(&xml);
-    let mut meshes = Vec::new();
-    for (index, object) in xml.split("<object").skip(1).enumerate() {
-        let body = object.split("</object").next().unwrap_or(object);
-        let name = attr_str(body, "name").unwrap_or_else(|| format!("part {}", index + 1));
-        let mut vertices = Vec::new();
-        for tag in body.split("<vertex").skip(1) {
-            let tag = tag.split('>').next().unwrap_or(tag);
-            let Some(x) = attr_f32(tag, "x") else {
-                continue;
-            };
-            let Some(y) = attr_f32(tag, "y") else {
-                continue;
-            };
-            let Some(z) = attr_f32(tag, "z") else {
-                continue;
-            };
-            vertices.push([x * scale, y * scale, z * scale]);
-        }
-        let mut indices = Vec::new();
-        for tag in body.split("<triangle").skip(1) {
-            let tag = tag.split('>').next().unwrap_or(tag);
-            let Some(a) = attr_f32(tag, "v1") else {
-                continue;
-            };
-            let Some(b) = attr_f32(tag, "v2") else {
-                continue;
-            };
-            let Some(c) = attr_f32(tag, "v3") else {
-                continue;
-            };
-            indices.extend_from_slice(&[a as u32, b as u32, c as u32]);
-        }
-        if !indices.is_empty() {
-            meshes.push((name, Mesh { vertices, indices }));
-        }
-    }
-    if meshes.is_empty() {
-        bail!("3MF model has no triangles");
-    }
-    Ok(meshes)
-}
-
-fn unit_scale(xml: &str) -> f32 {
-    let unit = attr_str(xml, "unit").unwrap_or_else(|| "millimeter".into());
-    match unit.to_ascii_lowercase().as_str() {
-        "inch" => 25.4,
-        "foot" => 304.8,
-        "meter" => 1000.0,
-        "micron" => 0.001,
-        "centimeter" => 10.0,
-        _ => 1.0,
-    }
-}
-
-fn attr_str(tag: &str, key: &str) -> Option<String> {
-    let needle = format!("{key}=\"");
-    let rest = tag.split(&needle).nth(1)?;
-    let value = rest.split('"').next()?;
-    Some(unescape_xml(value))
-}
-
-/// XML text with its entities turned back into characters.
-fn unescape_xml(text: &str) -> String {
-    if !text.contains('&') {
-        return text.to_string();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find('&') {
-        out.push_str(&rest[..at]);
-        rest = &rest[at..];
-        let Some(end) = rest.find(';').filter(|&e| e <= 10) else {
-            out.push('&');
-            rest = &rest[1..];
-            continue;
-        };
-        let entity = &rest[1..end];
-        let ch = match entity {
-            "amp" => Some('&'),
-            "lt" => Some('<'),
-            "gt" => Some('>'),
-            "quot" => Some('"'),
-            "apos" => Some('\''),
-            _ => entity
-                .strip_prefix("#x")
-                .and_then(|h| u32::from_str_radix(h, 16).ok())
-                .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()))
-                .and_then(char::from_u32),
-        };
-        match ch {
-            Some(c) => {
-                out.push(c);
-                rest = &rest[end + 1..];
-            }
-            None => {
-                out.push('&');
-                rest = &rest[1..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-fn attr_f32(tag: &str, key: &str) -> Option<f32> {
-    attr_str(tag, key)?.parse().ok()
 }
 
 pub fn box_mesh(min: [f32; 3], max: [f32; 3]) -> Mesh {
@@ -2158,6 +2070,50 @@ mod tests {
             load_mesh(&stl).unwrap().triangle_count(),
             2 * cube.triangle_count()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn obj_corners_are_read_or_refused_with_their_line() {
+        let dir = std::env::temp_dir().join(format!("amber-obj-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let load = |name: &str, text: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, text).unwrap();
+            load_meshes(&path).map(|mut parts| parts.remove(0))
+        };
+        // Tabs, texture numbers, corners counted back from the last, and a
+        // face before the corners it uses.
+        let (name, mesh) = load(
+            "tetra.obj",
+            "f 1 3 2\nv\t0 0 0\nv 10 0 0\nv 0 10 0 1.0\nv 0 0 10\nf 1/1/1 2/2/2 4/3/3\nf -3 -2 -1\nf 1 4 3\n",
+        )
+        .unwrap();
+        assert_eq!(name, "tetra");
+        assert_eq!((mesh.vertices.len(), mesh.triangle_count()), (4, 4));
+        for (file, text, says) in [
+            ("zero.obj", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\n", "line 4"),
+            (
+                "back.obj",
+                "v 0 0 0\nv 1 0 0\nv 0 1 0\nf -1 -2 -4\n",
+                "line 4",
+            ),
+            (
+                "nan.obj",
+                "v 0 0 0\nv nan 0 0\nv 0 1 0\nf 1 2 3\n",
+                "line 2",
+            ),
+            ("short.obj", "v 0 0\n", "line 1"),
+            (
+                "word.obj",
+                "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 two 3\n",
+                "line 4",
+            ),
+            ("far.obj", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 9\n", "corner"),
+        ] {
+            let err = load(file, text).unwrap_err();
+            assert!(format!("{err:#}").contains(says), "{file}: {err:#}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -86,12 +86,12 @@ fn layer(coords: &[&str], width: u32, height: u32, mirrored: bool) -> Result<Pix
         }
         let top = match (marks.as_slice(), end) {
             ([(_, y0)], _) if first => *y0,
-            ([(_, gap)], Some(end)) => end + gap,
+            ([(_, gap)], Some(end)) => end.saturating_add(*gap),
             ([.., (_, y0)], _) if marks.len() >= 2 => *y0,
             _ => bail!("a run at {line:?} has no start"),
         };
         first = false;
-        let bottom = top + y;
+        let bottom = top.saturating_add(y);
         end = Some(bottom);
         marks.clear();
         let column = if mirrored {

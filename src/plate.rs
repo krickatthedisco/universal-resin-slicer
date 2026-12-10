@@ -370,10 +370,12 @@ fn decode_mesh(raw: &[u8]) -> Result<Mesh> {
         ));
         cursor += 4;
     }
-    Ok(Mesh {
+    let mesh = Mesh {
         vertices,
         indices: index,
-    })
+    };
+    mesh.ensure_sound()?;
+    Ok(mesh)
 }
 
 #[cfg(test)]
@@ -524,6 +526,26 @@ mod tests {
         left.sort();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(left, ["boat.amber", "copy.amber"]);
+    }
+
+    #[test]
+    fn a_damaged_mesh_is_refused() {
+        let mesh = box_mesh([0.0; 3], [10.0; 3]);
+        let good = encode_mesh(&mesh);
+        assert!(decode_mesh(&good).is_ok());
+        // A triangle on a corner the mesh does not have.
+        let mut bad = good.clone();
+        let last = bad.len() - 4;
+        bad[last..].copy_from_slice(&999u32.to_le_bytes());
+        assert!(decode_mesh(&bad).is_err());
+        // A position that is not a number.
+        let mut bad = good.clone();
+        bad[12..16].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(decode_mesh(&bad).is_err());
+        // Part of a triangle.
+        let mut bad = good.clone();
+        bad[8..12].copy_from_slice(&(mesh.indices.len() as u32 - 1).to_le_bytes());
+        assert!(decode_mesh(&bad).is_err());
     }
 
     #[test]

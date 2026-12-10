@@ -74,8 +74,9 @@ Help → How to print (F1) repeats the steps.
 
 ### Prepare
 
-- Import STL (binary or ASCII), OBJ, 3MF and PLY (text or binary). Several
-  models per plate, each with its own supports, holes and paint.
+- Import STL (binary or ASCII), OBJ, 3MF and PLY (text or binary). Each
+  object in a 3MF file comes in as its own model, where the file puts it.
+  Several models per plate, each with its own supports, holes and paint.
 - Move, rotate, scale to a size in millimetres, mirror, lay a face flat,
   auto-orient (the way up that needs the fewest supports, with flat faces
   tilted off the bed), drop to the bed, arrange the plate, fill it with

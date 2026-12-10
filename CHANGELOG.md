@@ -327,6 +327,12 @@ one's firmware reads.
 - Show overhangs shades each model at its own support style's angle, also
   when nothing is selected.
 - Import PLY. Export the plate as 3MF, STL or OBJ with its supports.
+- 3MF files open with each object as its own model, placed and turned as
+  the file places it, and one undo takes the whole file back. Files from
+  Bambu Studio and Orca Slicer, which keep their meshes in a separate part
+  of the package, now open; some opened as "no triangles" before. Mirrored
+  parts and centimetre, inch and other units come in the right way round
+  and the right size.
 - A command line for everything: `amber slice`, `info`, `convert`,
   `printers`, `resins`, `check`, `repair`, `texture` and `remote`.
 - Slicing is several times faster on plates with many models, and large
@@ -360,6 +366,14 @@ one's firmware reads.
 - On Linux and macOS, a command whose output goes to a program that stops
   reading early (`amber printers | head`) ended with a "Broken pipe"
   panic. It now ends quietly, as command-line tools do.
+- Damaged files no longer close Amber. A plate, OBJ or 3MF file whose
+  triangles name corners it does not have, or whose corners are not
+  numbers, is refused with the line or part at fault. SVGX and Anet print
+  files with damaged headers are refused too. A test now damages every kind
+  of print file Amber writes, cutting it short and overwriting its bytes,
+  and checks that each is opened or refused.
+- An OBJ file whose lines separate their words with tabs lost those
+  corners and opened scrambled.
 
 ## 0.2.8
 

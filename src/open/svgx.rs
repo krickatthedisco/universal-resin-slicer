@@ -47,7 +47,7 @@ pub(super) fn read(data: &[u8]) -> Result<Parts> {
         .filter(|&at| at >= 28 && at < doc_at)
         .find_map(|at| {
             let end = if at == small && large > small {
-                large
+                large.min(doc_at)
             } else {
                 doc_at
             };

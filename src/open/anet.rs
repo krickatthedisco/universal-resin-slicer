@@ -101,10 +101,12 @@ pub(super) fn read(data: &[u8], ext: &str) -> Result<Parts> {
 /// The preview: a 16-bit BMP whose pixels run top row first with blue in
 /// the high bits, whatever its header says.
 fn preview(bmp: &[u8], width: u32, height: u32) -> Option<Picture> {
-    let n = width as usize * height as usize;
+    let bytes = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(2)?;
     let offset = u32::from_le_bytes(bmp.get(10..14)?.try_into().ok()?) as usize;
     let words: Vec<u16> = bmp
-        .get(offset..offset.checked_add(n * 2)?)?
+        .get(offset..offset.checked_add(bytes)?)?
         .chunks_exact(2)
         .map(|w| {
             let v = u16::from_le_bytes([w[0], w[1]]);

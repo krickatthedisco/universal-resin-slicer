@@ -1623,18 +1623,34 @@ impl AmberApp {
         }
         self.close_print_file();
         match self.doc.import(&path) {
-            Ok(id) => {
-                self.doc
-                    .center_on_plate(id, self.machine.size_x, self.machine.size_y);
-                self.doc.drop_object(id);
+            Ok(ids) => {
+                let (x, y) = (self.machine.size_x, self.machine.size_y);
+                // A 3MF file's objects keep their places around each other
+                // when they fit the plate.
+                let fits = self.doc.center_group_on_plate(&ids, x, y);
+                if !fits {
+                    self.doc.auto_layout(x, y);
+                }
+                for &id in &ids {
+                    self.doc.drop_object(id);
+                }
                 self.export_name = default_export_name(&self.doc, self.machine.extension);
                 self.invalidate_slice();
                 self.remember_recent(&path);
-                self.status = format!("Imported {}", path.display());
+                self.status = match ids.len() {
+                    1 => format!("Imported {}", path.display()),
+                    n if fits => format!("Imported {} · {n} models", path.display()),
+                    n => format!(
+                        "Imported {} · {n} models, spread out to fit the plate",
+                        path.display()
+                    ),
+                };
                 self.view = View::Prepare;
-                self.check_opened(id);
+                for &id in &ids {
+                    self.check_opened(id);
+                }
             }
-            Err(err) => self.status = err.to_string(),
+            Err(err) => self.status = format!("Could not import {}: {err:#}", path.display()),
         }
     }
 
@@ -1716,7 +1732,7 @@ impl AmberApp {
         let data = match plate::read_plate(&path) {
             Ok(data) => data,
             Err(err) => {
-                self.status = err.to_string();
+                self.status = format!("Could not open {}: {err:#}", path.display());
                 return;
             }
         };

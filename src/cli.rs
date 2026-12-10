@@ -701,11 +701,11 @@ fn slice_with(opts: Options) -> Result<()> {
 
     let mut added = Vec::new();
     for path in &meshes {
-        let id = doc
+        let ids = doc
             .import(path)
             .with_context(|| format!("could not open {}", path.display()))?;
-        doc.center_on_plate(id, machine.size_x, machine.size_y);
-        added.push(id);
+        doc.center_group_on_plate(&ids, machine.size_x, machine.size_y);
+        added.extend(ids);
     }
     for &id in &added {
         if opts.orient {

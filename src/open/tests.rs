@@ -1105,3 +1105,83 @@ fn drawn_pixels_are_saved_with_the_file() {
     assert_ne!(pixels(&back.slice, 1), pixels(&slice, 1));
     assert_eq!(pixels(&back.slice, 0), pixels(&slice, 0));
 }
+
+/// Every kind of file Amber writes, cut short or with bytes overwritten,
+/// either opens or is refused: none of them crashes the reader.
+#[test]
+fn damaged_files_are_refused_not_crashed_on() {
+    let s = settings(false);
+    let (slice, _) = slice_for(&s);
+    // Some printers pack three pixels into one.
+    let slice = narrowed(&slice, 63);
+    let dir = std::env::temp_dir().join(format!("amber-damaged-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut crashed = Vec::new();
+    for format in PrintFormat::ALL {
+        let profile = catalog::PRINTERS
+            .iter()
+            .find(|p| Machine::from_profile(p).reads_format(format))
+            .unwrap_or_else(|| panic!("a printer that reads {format:?}"));
+        let mut m = Machine::from_profile(profile);
+        (m.res_x, m.res_y) = (slice.width, slice.height);
+        // JXS files drive only the GKone's whole screen.
+        let (slice, m) = if format == PrintFormat::Jxs {
+            gkone_print(&s, [0.05, 0.10, 0.15])
+        } else {
+            (slice.clone(), m)
+        };
+        let ext = m.format_extension(format);
+        let path = dir.join(format!("plate.{ext}"));
+        crate::formats::write_print(&path, &slice, m, &s, format)
+            .unwrap_or_else(|e| panic!(".{ext}: {e}"));
+        let bytes = std::fs::read(&path).unwrap();
+        let n = bytes.len();
+        let mut tries: Vec<(String, Vec<u8>)> = Vec::new();
+        for cut in (0..n.min(512)).chain((512..n).step_by((n / 97).max(1))) {
+            tries.push((format!("cut at {cut} of {n}"), bytes[..cut].to_vec()));
+        }
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        for k in 0..300 {
+            let mut b = bytes.clone();
+            let mut at = Vec::new();
+            for _ in 0..=k % 4 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                // Headers sit near the start: aim half the changes there.
+                let span = if seed & 1 == 0 { n.min(256) } else { n };
+                let i = (seed >> 8) as usize % span;
+                if k % 3 == 0 && i + 4 <= n {
+                    // A count or an offset gone wild.
+                    let wild =
+                        [u32::MAX, 1 << 31, i32::MAX as u32, 1 << 24][(seed >> 20) as usize % 4];
+                    b[i..i + 4].copy_from_slice(&wild.to_le_bytes());
+                } else {
+                    b[i] = (seed >> 40) as u8;
+                }
+                at.push(i);
+            }
+            tries.push((format!("bytes {at:?} changed"), b));
+        }
+        for (what, data) in &tries {
+            let started = std::time::Instant::now();
+            let crash = std::panic::catch_unwind(|| {
+                let _ = open_bytes(data, ext);
+            });
+            if crash.is_err() {
+                crashed.push(format!(".{ext}: {what}"));
+            }
+            assert!(
+                started.elapsed().as_secs() < 5,
+                ".{ext}: {what} took {:?}",
+                started.elapsed()
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        crashed.is_empty(),
+        "{} crashes: {crashed:#?}",
+        crashed.len()
+    );
+}
