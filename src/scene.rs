@@ -428,6 +428,92 @@ enum Undo {
     },
 }
 
+/// The gap a layout leaves between models.
+pub const LAYOUT_GAP_MM: f32 = 3.0;
+/// How far a layout keeps models in from the plate's edges.
+const EDGE_MM: f32 = 2.0;
+/// How far right of the plate the strip of models set aside begins.
+const ASIDE_FROM_MM: f32 = 12.0;
+
+/// Picks spots in the strip right of a `plate_x` by `plate_y` plate where
+/// models wait set aside: as deep as the plate and as wide as needed, so
+/// there is always room, nearest the middle of the plate's right edge.
+fn aside_spot(
+    plate_x: f32,
+    plate_y: f32,
+) -> impl Fn(glam::Vec2, &[(glam::Vec2, glam::Vec2)]) -> Option<glam::Vec2> {
+    let start = plate_x + ASIDE_FROM_MM;
+    move |size, taken| {
+        let reach =
+            taken.iter().map(|t| t.1.x).fold(start, f32::max) - start + size.x + LAYOUT_GAP_MM;
+        let strip = (
+            glam::Vec2::new(start, 0.0),
+            glam::Vec2::new(start + reach, plate_y.max(size.y)),
+        );
+        free_spot(
+            size,
+            strip,
+            taken,
+            LAYOUT_GAP_MM,
+            glam::Vec2::new(start, plate_y * 0.5),
+        )
+    }
+}
+
+/// `area` shrunk by `by` on every side.
+fn inset(area: (glam::Vec2, glam::Vec2), by: f32) -> (glam::Vec2, glam::Vec2) {
+    (
+        area.0 + glam::Vec2::splat(by),
+        area.1 - glam::Vec2::splat(by),
+    )
+}
+
+/// Where the low corner of a footprint `size` goes inside `area`, clear by
+/// `gap` of each footprint in `taken`: of the spots on a 1 mm grid, the
+/// one whose middle is nearest `aim`. `None` when it fits nowhere.
+fn free_spot(
+    size: glam::Vec2,
+    area: (glam::Vec2, glam::Vec2),
+    taken: &[(glam::Vec2, glam::Vec2)],
+    gap: f32,
+    aim: glam::Vec2,
+) -> Option<glam::Vec2> {
+    let room = area.1 - area.0 - size;
+    if room.x < 0.0 || room.y < 0.0 {
+        return None;
+    }
+    // A finer grid where little is taken, a coarser one on a full plate.
+    let step = if taken.len() > 40 { 2.0 } else { 1.0 };
+    let (nx, ny) = (
+        (room.x / step).floor() as usize,
+        (room.y / step).floor() as usize,
+    );
+    let mut best: Option<(f32, glam::Vec2)> = None;
+    for i in 0..=nx + 1 {
+        // The far edge is tried too, so a footprint can sit flush with it.
+        let x = area.0.x + (i as f32 * step).min(room.x);
+        for j in 0..=ny + 1 {
+            let y = area.0.y + (j as f32 * step).min(room.y);
+            let at = glam::Vec2::new(x, y);
+            let far = at + size;
+            let clear = taken.iter().all(|&(lo, hi)| {
+                far.x + gap <= lo.x
+                    || at.x >= hi.x + gap
+                    || far.y + gap <= lo.y
+                    || at.y >= hi.y + gap
+            });
+            if !clear {
+                continue;
+            }
+            let d = (at + size * 0.5).distance_squared(aim);
+            if best.is_none_or(|(b, _)| d < b) {
+                best = Some((d, at));
+            }
+        }
+    }
+    best.map(|(_, at)| at)
+}
+
 pub struct Document {
     pub objects: Vec<Object>,
     pub supports: Vec<Support>,
@@ -1683,7 +1769,12 @@ impl Document {
 
     /// A hollow model with no drain near it. Resin and air need that hole.
     pub fn hollow_without_drain(&self) -> Option<&str> {
-        let id = *self.undrained_hollows().first()?;
+        // A model set aside does not print, so its holes can wait.
+        let aside = self.aside_groups();
+        let id = *self.undrained_hollows().iter().find(|&&id| {
+            self.object(id)
+                .is_some_and(|o| !aside.contains(&o.assembly_id()))
+        })?;
         self.object(id).map(|obj| obj.name.as_str())
     }
 
@@ -1722,8 +1813,13 @@ impl Document {
 
     /// Names of the first two models whose boxes occupy the same space.
     pub fn overlap_warning(&self) -> Option<String> {
+        let aside = self.aside_groups();
         let mut boxes = Vec::new();
-        for obj in &self.objects {
+        for obj in self
+            .objects
+            .iter()
+            .filter(|o| !aside.contains(&o.assembly_id()))
+        {
             if let Some((min, max)) = Self::display_bounds(obj) {
                 boxes.push((obj.name.as_str(), obj.assembly_id(), min, max));
             }
@@ -2033,9 +2129,14 @@ impl Document {
             .map(|obj| (obj.id, [obj.position, obj.rotation_deg, obj.scale]))
             .collect();
         self.push_undo(Undo::Placed(prior));
-        // An assembly (a model with its parts and text) moves as one.
+        // An assembly (a model with its parts and text) moves as one. Models
+        // set aside beside the plate stay there.
+        let aside = self.aside_groups();
         let mut boxes: Vec<(u64, Vec3, Vec3)> = Vec::new();
         for obj in &self.objects {
+            if aside.contains(&obj.assembly_id()) {
+                continue;
+            }
             if let Some((min, max)) = Self::world_bounds(obj) {
                 let group = obj.assembly_id();
                 match boxes.iter_mut().find(|b| b.0 == group) {
@@ -2097,11 +2198,193 @@ impl Document {
         self.touch_xform();
     }
 
+    /// The assemblies set aside beside the plate: every part of each, and
+    /// the text on it, lies wholly past the plate's edges. They stay with
+    /// the plate, but nothing of them prints. None while the plate's size
+    /// is not known.
+    pub fn aside_groups(&self) -> HashSet<u64> {
+        let Some(plate) = self.plate_mm else {
+            return HashSet::new();
+        };
+        self.group_boxes()
+            .into_iter()
+            .filter(|&(_, min, max)| {
+                max.x <= 0.0 || max.y <= 0.0 || min.x >= plate.x || min.y >= plate.y
+            })
+            .map(|(group, _, _)| group)
+            .collect()
+    }
+
+    /// Whether model `id` is set aside beside the plate.
+    pub fn is_aside(&self, id: u64) -> bool {
+        self.object(id)
+            .is_some_and(|obj| self.aside_groups().contains(&obj.assembly_id()))
+    }
+
+    /// Each assembly with the box around all its parts on the plate.
+    fn group_boxes(&self) -> Vec<(u64, Vec3, Vec3)> {
+        let mut boxes: Vec<(u64, Vec3, Vec3)> = Vec::new();
+        for obj in &self.objects {
+            let Some((min, max)) = self.placed_bounds(obj) else {
+                continue;
+            };
+            let group = obj.assembly_id();
+            match boxes.iter_mut().find(|b| b.0 == group) {
+                Some(b) => {
+                    b.1 = b.1.min(min);
+                    b.2 = b.2.max(max);
+                }
+                None => boxes.push((group, min, max)),
+            }
+        }
+        boxes
+    }
+
+    /// Puts the models `ids` belong to where there is room on the plate,
+    /// clear of every other model, as near the middle as they fit, the
+    /// largest first. The other models stay where they are. A model with
+    /// no room left is set aside beside the plate instead. One undo puts
+    /// them all back. Returns how many models went on the plate and how
+    /// many were set aside.
+    pub fn arrange(&mut self, ids: &[u64], plate_x: f32, plate_y: f32) -> (usize, usize) {
+        let groups = self.groups_of(ids);
+        let undo_len = self.undo.len();
+        let plate = (glam::Vec2::ZERO, glam::Vec2::new(plate_x, plate_y));
+        let aim = plate.1 * 0.5;
+        let left = self.place_groups(&groups, |size, taken| {
+            free_spot(size, inset(plate, EDGE_MM), taken, LAYOUT_GAP_MM, aim)
+        });
+        if !left.is_empty() {
+            let still = self.place_groups(&left, aside_spot(plate_x, plate_y));
+            debug_assert!(still.is_empty(), "the strip beside the plate has room");
+            // One undo step: the first puts back every model.
+            self.undo.truncate(undo_len + 1);
+        }
+        (groups.len() - left.len(), left.len())
+    }
+
+    /// Sets the models `ids` belong to aside beside the plate, in a strip
+    /// along its right edge, nearest the plate first. They stay with the
+    /// plate but do not print. One undo puts them back. Returns how many
+    /// models were set aside.
+    pub fn set_aside(&mut self, ids: &[u64], plate_x: f32, plate_y: f32) -> usize {
+        let groups = self.groups_of(ids);
+        let left = self.place_groups(&groups, aside_spot(plate_x, plate_y));
+        groups.len() - left.len()
+    }
+
+    /// The assemblies models `ids` belong to, each once, in order.
+    fn groups_of(&self, ids: &[u64]) -> Vec<u64> {
+        let mut groups = Vec::new();
+        for &id in ids {
+            if let Some(group) = self.object(id).map(Object::assembly_id)
+                && !groups.contains(&group)
+            {
+                groups.push(group);
+            }
+        }
+        groups
+    }
+
+    /// Moves the assemblies `groups`, the largest first, each to the spot
+    /// `spot` picks for its footprint among the footprints already taken.
+    /// With a raft each footprint takes the raft's margin too. One undo
+    /// step covers the moves. Returns the assemblies that found no spot.
+    fn place_groups(
+        &mut self,
+        groups: &[u64],
+        spot: impl Fn(glam::Vec2, &[(glam::Vec2, glam::Vec2)]) -> Option<glam::Vec2>,
+    ) -> Vec<u64> {
+        let margin = if self.raft {
+            self.raft_margin.max(0.0)
+        } else {
+            0.0
+        };
+        let flat = |min: Vec3, max: Vec3| {
+            (
+                min.truncate() - glam::Vec2::splat(margin),
+                max.truncate() + glam::Vec2::splat(margin),
+            )
+        };
+        let boxes = self.group_boxes();
+        let mut taken: Vec<(glam::Vec2, glam::Vec2)> = boxes
+            .iter()
+            .filter(|b| !groups.contains(&b.0))
+            .map(|&(_, min, max)| flat(min, max))
+            .collect();
+        let mut moving: Vec<(u64, Vec3, Vec3)> = boxes
+            .into_iter()
+            .filter(|b| groups.contains(&b.0))
+            .collect();
+        let area = |b: &(u64, Vec3, Vec3)| (b.2.x - b.1.x) * (b.2.y - b.1.y);
+        moving.sort_by(|a, b| area(b).total_cmp(&area(a)));
+        let mut moves = Vec::new();
+        let mut left = Vec::new();
+        for (group, min, max) in moving {
+            let (lo, hi) = flat(min, max);
+            match spot(hi - lo, &taken) {
+                Some(at) => {
+                    moves.push((group, at - lo));
+                    taken.push((at, at + (hi - lo)));
+                }
+                None => left.push(group),
+            }
+        }
+        if moves.is_empty() {
+            return left;
+        }
+        let holes: Vec<(u64, Vec<u64>)> = moves
+            .iter()
+            .map(|&(group, _)| {
+                let mut ids = Vec::new();
+                for obj in self.objects.iter().filter(|o| o.assembly_id() == group) {
+                    ids.extend(self.drain_ids_touching(obj.id));
+                }
+                (group, ids)
+            })
+            .collect();
+        if holes.iter().any(|(_, ids)| !ids.is_empty()) {
+            // Holes placed on the plate move too, so the whole plate goes
+            // back on undo.
+            self.push_undo(self.plate_snapshot());
+        } else {
+            let prior = self
+                .objects
+                .iter()
+                .map(|obj| (obj.id, [obj.position, obj.rotation_deg, obj.scale]))
+                .collect();
+            self.push_undo(Undo::Placed(prior));
+        }
+        for (group, delta) in moves {
+            let delta = delta.extend(0.0);
+            for obj in &mut self.objects {
+                if obj.assembly_id() == group {
+                    obj.position += delta;
+                }
+            }
+            let ids = holes
+                .iter()
+                .find(|(g, _)| *g == group)
+                .map(|(_, ids)| ids.as_slice())
+                .unwrap_or(&[]);
+            for drain in &mut self.drains {
+                if ids.contains(&drain.id) {
+                    drain.origin += delta;
+                }
+            }
+        }
+        self.touch_xform();
+        left
+    }
+
     /// Whether a printed part reaches past the plate or above the build
     /// height. A cut-out only takes material away, so it may poke out.
     pub fn outside_plate(&self, plate: Vec3) -> bool {
+        // A model set aside wholly past the edges waits there on purpose.
+        let aside = self.aside_groups();
         self.objects.iter().any(|obj| {
             obj.kind != VolumeKind::Negative
+                && !aside.contains(&obj.assembly_id())
                 && self.placed_bounds(obj).is_some_and(|(min, max)| {
                     min.x < -0.05
                         || min.y < -0.05
@@ -3150,7 +3433,11 @@ impl Document {
     /// included.
     pub fn solid_groups(&self) -> Vec<crate::slice::stack::Group> {
         let mut times: Vec<Option<f32>> = vec![None];
+        let aside = self.aside_groups();
         for obj in &self.objects {
+            if aside.contains(&obj.assembly_id()) {
+                continue;
+            }
             let time = self.own_time(obj.id);
             if time.is_some() && !times.contains(&time) {
                 times.push(time);
@@ -3174,10 +3461,11 @@ impl Document {
     /// The own exposures on the plate that differ from the plate's
     /// `plate_s`, short to long.
     pub fn own_exposures(&self, plate_s: f32) -> Vec<f32> {
+        let aside = self.aside_groups();
         let mut times: Vec<f32> = self
             .objects
             .iter()
-            .filter(|o| o.kind == VolumeKind::Part)
+            .filter(|o| o.kind == VolumeKind::Part && !aside.contains(&o.assembly_id()))
             .filter_map(|o| self.own_time(o.id))
             .filter(|t| (t - plate_s).abs() > 0.005)
             .collect();
@@ -3229,7 +3517,8 @@ impl Document {
     /// `want` takes.
     fn model_solids(&self, want: impl Fn(Option<f32>) -> bool) -> Vec<Solid> {
         let mut solids = Vec::new();
-        let mut seen = HashSet::new();
+        // Models set aside beside the plate do not print.
+        let mut seen = self.aside_groups();
         for obj in &self.objects {
             let group = obj.assembly_id();
             if !seen.insert(group) {
@@ -3310,7 +3599,7 @@ impl Document {
     /// Every support and raft, baked.
     fn support_solids(&self) -> Vec<Solid> {
         let mut solids = Vec::new();
-        let (rafts, forest) = self.baked_supports();
+        let (rafts, forest) = self.printed_supports();
         for raft in rafts {
             solids.push(Solid {
                 vertices: raft.vertices,
@@ -3345,7 +3634,8 @@ impl Document {
     /// parts and cuts where they sit, and the supports.
     pub fn plate_pieces(&self) -> PlatePieces {
         let mut models = Vec::new();
-        let mut seen = HashSet::new();
+        // Models set aside beside the plate are not part of the print.
+        let mut seen = self.aside_groups();
         for obj in &self.objects {
             let group = obj.assembly_id();
             if !seen.insert(group) {
@@ -3368,7 +3658,7 @@ impl Document {
                 hollow: solid.iter().any(|m| m.hollow),
             });
         }
-        let (rafts, forest) = self.baked_supports();
+        let (rafts, forest) = self.printed_supports();
         let mut supports = forest;
         for raft in &rafts {
             supports.append(raft);
@@ -3571,7 +3861,20 @@ impl Document {
 
     /// Rafts and the support forest, each model with its own settings.
     pub fn baked_supports(&self) -> (Vec<Mesh>, Mesh) {
-        let (rafts, parts) = self.display_supports();
+        Self::bake(self.display_supports())
+    }
+
+    /// [`Self::baked_supports`] of the models that print: those set aside
+    /// beside the plate are left out.
+    pub fn printed_supports(&self) -> (Vec<Mesh>, Mesh) {
+        let aside = self.aside_groups();
+        Self::bake(self.supports_where(|id| {
+            self.object(id)
+                .is_none_or(|obj| !aside.contains(&obj.assembly_id()))
+        }))
+    }
+
+    fn bake((rafts, parts): (Vec<Mesh>, supports::SupportParts)) -> (Vec<Mesh>, Mesh) {
         let mut forest = Mesh {
             vertices: Vec::new(),
             indices: Vec::new(),
@@ -3583,9 +3886,18 @@ impl Document {
     /// Rafts plus each support piece, so the view can hide a piece.
     /// The slice uses [`Self::baked_supports`], which joins these pieces back.
     pub fn display_supports(&self) -> (Vec<Mesh>, supports::SupportParts) {
+        self.supports_where(|_| true)
+    }
+
+    /// The rafts and support pieces of the models `keep` takes.
+    fn supports_where(&self, keep: impl Fn(u64) -> bool) -> (Vec<Mesh>, supports::SupportParts) {
         let mut rafts = Vec::new();
         let mut parts = supports::SupportParts::empty();
-        for (_, routed) in self.routed_forests() {
+        for (_, routed) in self
+            .routed_forests()
+            .into_iter()
+            .filter(|(id, _)| keep(*id))
+        {
             if let Some(raft) = &routed.raft {
                 rafts.push(raft.clone());
             }
@@ -3595,8 +3907,14 @@ impl Document {
     }
 
     pub fn drain_inputs(&self) -> Vec<Drain> {
+        let aside = self.aside_groups();
         self.drains
             .iter()
+            .filter(|d| {
+                d.object_id
+                    .and_then(|id| self.object(id))
+                    .is_none_or(|obj| !aside.contains(&obj.assembly_id()))
+            })
             .map(|d| {
                 let (origin, axis) = self.drain_world(d);
                 Drain {
@@ -5089,6 +5407,120 @@ mod tests {
         assert!(doc.redo());
         let (min, _) = Document::world_bounds(doc.object(b).unwrap()).unwrap();
         assert!((min.x - 73.5).abs() < 1e-3, "{min}");
+    }
+
+    /// The boxes of models `ids` on the plate, as (min, max) footprints.
+    fn footprints(doc: &Document, ids: &[u64]) -> Vec<(Vec3, Vec3)> {
+        ids.iter()
+            .map(|&id| Document::world_bounds(doc.object(id).unwrap()).unwrap())
+            .collect()
+    }
+
+    fn apart(a: (Vec3, Vec3), b: (Vec3, Vec3), gap: f32) -> bool {
+        a.1.x + gap <= b.0.x + 1e-3
+            || b.1.x + gap <= a.0.x + 1e-3
+            || a.1.y + gap <= b.0.y + 1e-3
+            || b.1.y + gap <= a.0.y + 1e-3
+    }
+
+    #[test]
+    fn a_model_wholly_past_the_plate_waits_there_and_does_not_print() {
+        let mut doc = Document::new();
+        doc.plate_mm = Some(Vec3::new(100.0, 60.0, 100.0));
+        let on = doc.add_mesh("on".into(), box_mesh([10.0, 10.0, 0.0], [30.0, 30.0, 10.0]));
+        let off = doc.add_mesh(
+            "off".into(),
+            box_mesh([120.0, 10.0, 0.0], [140.0, 30.0, 30.0]),
+        );
+        let edge = doc.add_mesh(
+            "edge".into(),
+            box_mesh([90.0, 40.0, 0.0], [110.0, 50.0, 10.0]),
+        );
+        doc.object_mut(off).unwrap().exposure_s = Some(4.0);
+        assert!(!doc.is_aside(on) && doc.is_aside(off) && !doc.is_aside(edge));
+        // Half over the edge is a mistake to fix; wholly past it is set aside.
+        assert!(doc.outside_plate(Vec3::new(100.0, 60.0, 100.0)));
+        doc.selection = Selection::Object(edge);
+        doc.delete_selection();
+        assert!(!doc.outside_plate(Vec3::new(100.0, 60.0, 100.0)));
+        // Only the model on the plate slices: 10 mm tall, one exposure.
+        let groups = doc.solid_groups();
+        assert_eq!(groups.len(), 1);
+        let top = groups[0]
+            .solids
+            .iter()
+            .flat_map(|s| s.vertices.iter().map(|v| v[2]))
+            .fold(0.0f32, f32::max);
+        assert!((top - 10.0).abs() < 1e-3, "{top}");
+        assert!(doc.own_exposures(2.0).is_empty());
+        assert_eq!(doc.plate_pieces().models.len(), 1);
+        // Without a plate size nothing is set aside.
+        doc.plate_mm = None;
+        assert!(!doc.is_aside(off));
+    }
+
+    #[test]
+    fn arrange_puts_models_in_the_room_left_and_undoes_in_one_step() {
+        let mut doc = Document::new();
+        doc.plate_mm = Some(Vec3::new(100.0, 60.0, 100.0));
+        // A model that stays in the middle, and two piled on its spot.
+        let fixed = doc.add_mesh(
+            "fixed".into(),
+            box_mesh([35.0, 15.0, 0.0], [65.0, 45.0, 10.0]),
+        );
+        let a = doc.add_mesh("a".into(), box_mesh([40.0, 20.0, 0.0], [60.0, 40.0, 10.0]));
+        let b = doc.add_mesh("b".into(), box_mesh([45.0, 25.0, 0.0], [55.0, 35.0, 10.0]));
+        let before: Vec<Vec3> = doc.objects.iter().map(|o| o.position).collect();
+        assert_eq!(doc.arrange(&[a, b], 100.0, 60.0), (2, 0));
+        let boxes = footprints(&doc, &[fixed, a, b]);
+        assert_eq!(
+            boxes[0],
+            (Vec3::new(35.0, 15.0, 0.0), Vec3::new(65.0, 45.0, 10.0))
+        );
+        for i in 0..3 {
+            let (min, max) = boxes[i];
+            assert!(min.x >= 2.0 - 1e-3 && min.y >= 2.0 - 1e-3, "{min}");
+            assert!(max.x <= 98.0 + 1e-3 && max.y <= 58.0 + 1e-3, "{max}");
+            for j in i + 1..3 {
+                assert!(
+                    apart(boxes[i], boxes[j], LAYOUT_GAP_MM),
+                    "{i} {j} {boxes:?}"
+                );
+            }
+        }
+        assert!(doc.undo());
+        let after: Vec<Vec3> = doc.objects.iter().map(|o| o.position).collect();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn arrange_sets_aside_what_has_no_room_and_set_aside_comes_back() {
+        let mut doc = Document::new();
+        doc.plate_mm = Some(Vec3::new(60.0, 40.0, 100.0));
+        let big = doc.add_mesh("big".into(), box_mesh([2.0, 2.0, 0.0], [50.0, 38.0, 10.0]));
+        let a = doc.add_mesh("a".into(), box_mesh([0.0; 3], [20.0, 20.0, 10.0]));
+        let b = doc.add_mesh("b".into(), box_mesh([0.0; 3], [12.0, 30.0, 10.0]));
+        let before: Vec<Vec3> = doc.objects.iter().map(|o| o.position).collect();
+        // Beside the big one there is room for neither.
+        assert_eq!(doc.arrange(&[a, b], 60.0, 40.0), (0, 2));
+        assert!(doc.is_aside(a) && doc.is_aside(b) && !doc.is_aside(big));
+        let boxes = footprints(&doc, &[a, b]);
+        assert!(apart(boxes[0], boxes[1], LAYOUT_GAP_MM), "{boxes:?}");
+        for (min, _) in &boxes {
+            assert!(min.x >= 60.0 + ASIDE_FROM_MM - 1e-3, "{min}");
+        }
+        assert!(doc.undo());
+        let after: Vec<Vec3> = doc.objects.iter().map(|o| o.position).collect();
+        assert_eq!(before, after);
+        // The big one set aside makes room for both.
+        assert_eq!(doc.set_aside(&[big], 60.0, 40.0), 1);
+        assert!(doc.is_aside(big));
+        assert_eq!(doc.arrange(&[a, b], 60.0, 40.0), (2, 0));
+        assert!(!doc.is_aside(a) && !doc.is_aside(b));
+        // Layout all leaves the model set aside where it waits.
+        let waiting = doc.object(big).unwrap().position;
+        doc.auto_layout(60.0, 40.0);
+        assert_eq!(doc.object(big).unwrap().position, waiting);
     }
 
     #[test]

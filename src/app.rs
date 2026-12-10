@@ -41,6 +41,9 @@ const ORIENT_HINT: &str =
 /// What venting suction cups does, on hover.
 const DRAIN_HINT: &str = "A hole into each closed space inside, at its lowest point · up through the floor from the underside, clear of support tips · in from the side when the floor is on the bed";
 const SOLID_NO_DRAIN: &str = "Solid · nothing inside to drain";
+const ARRANGE_HINT: &str = "Moves the selected models into free space on the plate, as near the middle as they fit · the others stay put · a model with no room is set aside beside the plate";
+const ASIDE_HINT: &str = "Parks the selected models beside the plate · they stay in the project but do not print · drag one onto the plate or arrange it to bring it back";
+const PUT_BACK_HINT: &str = "Arranges every model set aside into free space on the plate · any that still have no room stay aside";
 const VENT_HINT: &str = "A drain at each cup's floor · up through it from the underside, or in through the side when the floor is on the bed · resin flows in on each lift · clear of support tips";
 
 /// Said wherever a model can be hollowed or given infill: the inside of a
@@ -171,6 +174,8 @@ enum Fix {
     Drain,
     /// Vent the suction cups the last slice found.
     Vent,
+    /// Arrange the models set aside back onto the plate.
+    PutBack,
 }
 
 /// A model file being read and tidied away from the window.
@@ -3182,8 +3187,12 @@ impl AmberApp {
         }
         // An assembly (a model with its parts and text) floats when its
         // lowest point is off the bed and none of it has supports.
+        let aside = self.doc.aside_groups();
         let floating = self.doc.objects.iter().any(|obj| {
             let group = obj.assembly_id();
+            if aside.contains(&group) {
+                return false;
+            }
             let members = || {
                 self.doc
                     .objects
@@ -3499,6 +3508,7 @@ impl AmberApp {
             let (label, hint) = match fix {
                 Some(Fix::Drain) => ("Drain at the lowest point", DRAIN_HINT),
                 Some(Fix::Vent) => ("Vent suction cups", VENT_HINT),
+                Some(Fix::PutBack) => ("Put them on the plate", PUT_BACK_HINT),
                 None => continue,
             };
             let clicked = ui
@@ -3511,6 +3521,17 @@ impl AmberApp {
                 match fix {
                     Some(Fix::Drain) => self.drain_models(&self.doc.undrained_hollows()),
                     Some(Fix::Vent) => self.vent_cups(),
+                    Some(Fix::PutBack) => {
+                        let aside = self.doc.aside_groups();
+                        let ids: Vec<u64> = self
+                            .doc
+                            .objects
+                            .iter()
+                            .filter(|o| aside.contains(&o.assembly_id()))
+                            .map(|o| o.id)
+                            .collect();
+                        self.arrange_models(&ids);
+                    }
                     None => {}
                 }
             }
@@ -3619,10 +3640,12 @@ impl AmberApp {
     fn readiness(&self) -> Vec<(String, Option<Fix>)> {
         let warning = |text: String| format!("{}  {text}", egui_phosphor::regular::WARNING);
         let mut lines = Vec::new();
+        let aside = self.doc.aside_groups();
         let tall = self
             .doc
             .objects
             .iter()
+            .filter(|obj| !aside.contains(&obj.assembly_id()))
             .filter_map(|obj| self.doc.placed_bounds(obj))
             .map(|(_, max)| max.z)
             .fold(0.0f32, f32::max);
@@ -3660,8 +3683,16 @@ impl AmberApp {
         }
         if self.doc.outside_plate(self.plate()) {
             lines.push((warning("Model outside the plate".into()), None));
-        } else {
+        } else if aside.is_empty() {
             lines.push(("All models on the plate".into(), None));
+        }
+        if !aside.is_empty() {
+            let waiting = if aside.len() == 1 {
+                "1 model waits beside the plate · not printed".to_string()
+            } else {
+                format!("{} models wait beside the plate · not printed", aside.len())
+            };
+            lines.push((waiting, Some(Fix::PutBack)));
         }
         if let Some(overlap) = self.doc.overlap_warning() {
             lines.push((warning(overlap), None));
@@ -4580,6 +4611,7 @@ impl AmberApp {
                 }
             }
         }
+        let aside = self.doc.aside_groups();
         let rows: Vec<(u64, String, usize, bool)> = order
             .into_iter()
             .map(|obj| {
@@ -4606,6 +4638,9 @@ impl AmberApp {
                     name = format!("{name}  ·  negative");
                 } else if grouped {
                     name = format!("{name}  ·  part");
+                }
+                if obj.label_host().is_none() && aside.contains(&obj.assembly_id()) {
+                    name = format!("{name}  ·  set aside");
                 }
                 (obj.id, name, n, negative)
             })
@@ -5573,10 +5608,31 @@ impl AmberApp {
     fn arrange_ui(&mut self, ui: &mut egui::Ui) {
         ui.label("Layout");
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Layout all").clicked() {
+            if ui
+                .button("Layout all")
+                .on_hover_text("Lays out every model on the plate · models set aside stay aside")
+                .clicked()
+            {
                 self.doc
                     .auto_layout(self.machine.size_x, self.machine.size_y);
                 self.invalidate_slice();
+            }
+            let picked = self.picked_ids();
+            if ui
+                .add_enabled(!picked.is_empty(), egui::Button::new("Arrange selected"))
+                .on_hover_text(ARRANGE_HINT)
+                .on_disabled_hover_text("Select models first · shift-click for several")
+                .clicked()
+            {
+                self.arrange_models(&picked);
+            }
+            if ui
+                .add_enabled(!picked.is_empty(), egui::Button::new("Set aside"))
+                .on_hover_text(ASIDE_HINT)
+                .on_disabled_hover_text("Select models first · shift-click for several")
+                .clicked()
+            {
+                self.set_models_aside(&picked);
             }
             if ui.button("Fill bed").clicked() {
                 let Selection::Object(id) = self.doc.selection else {
@@ -5621,6 +5677,39 @@ impl AmberApp {
                 Err(err) => self.status = err.into(),
             }
         }
+    }
+
+    /// Puts models `ids` where there is room on the plate around the others,
+    /// setting aside any with no room, and says what happened.
+    fn arrange_models(&mut self, ids: &[u64]) {
+        if ids.is_empty() {
+            self.status = "No model selected".into();
+            return;
+        }
+        let (x, y) = (self.machine.size_x, self.machine.size_y);
+        let models = |n| plural(n, "model", "models");
+        self.status = match self.doc.arrange(ids, x, y) {
+            (on, 0) => format!("Arranged {} on the plate", models(on)),
+            (0, off) => format!("No room on the plate · {} set aside beside it", models(off)),
+            (on, off) => format!(
+                "Arranged {} · no room for {}, set aside beside the plate",
+                models(on),
+                models(off)
+            ),
+        };
+        self.invalidate_slice();
+    }
+
+    /// Moves models `ids` to the strip beside the plate, where they wait
+    /// unprinted.
+    fn set_models_aside(&mut self, ids: &[u64]) {
+        let (x, y) = (self.machine.size_x, self.machine.size_y);
+        let n = self.doc.set_aside(ids, x, y);
+        self.status = format!(
+            "Set {} aside beside the plate · not printed",
+            plural(n, "model", "models")
+        );
+        self.invalidate_slice();
     }
 
     fn hollow_ui(&mut self, ui: &mut egui::Ui) {
@@ -8663,6 +8752,28 @@ impl AmberApp {
             self.doc
                 .center_on_plate(id, self.machine.size_x, self.machine.size_y);
             self.invalidate_slice();
+            close = true;
+        }
+        // The models picked with this one, or just this one.
+        let mut picked = self.picked_ids();
+        if !picked.contains(&id) {
+            picked = vec![id];
+        }
+        let arrange = if picked.len() > 1 {
+            "Arrange selected"
+        } else if self.doc.is_aside(id) {
+            "Put on the plate"
+        } else {
+            "Move to free space"
+        };
+        if ui.button(arrange).on_hover_text(ARRANGE_HINT).clicked() {
+            self.arrange_models(&picked);
+            close = true;
+        }
+        if !picked.iter().all(|&p| self.doc.is_aside(p))
+            && ui.button("Set aside").on_hover_text(ASIDE_HINT).clicked()
+        {
+            self.set_models_aside(&picked);
             close = true;
         }
         if ui

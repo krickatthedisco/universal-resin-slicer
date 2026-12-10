@@ -793,8 +793,8 @@ fn slice_with(opts: Options) -> Result<()> {
     apply_raft(&opts, &mut doc)?;
     // Drilled after the supports, so a hole goes up through a floor they
     // lift off the plate and steps aside from their tips.
+    doc.plate_mm = Some(machine_plate(machine));
     if opts.hollow.is_some_and(|wall| wall > 0.0) {
-        doc.plate_mm = Some(machine_plate(machine));
         for id in doc.undrained_hollows() {
             let name = doc
                 .object(id)
@@ -833,6 +833,11 @@ fn slice_with(opts: Options) -> Result<()> {
             "Some of the plate is outside {}'s build area and is cut off.",
             machine.name
         );
+    }
+    match doc.aside_groups().len() {
+        0 => {}
+        1 => eprintln!("1 model is set aside beside the plate and is not printed."),
+        n => eprintln!("{n} models are set aside beside the plate and are not printed."),
     }
     if doc.objects.iter().any(|obj| obj.hollow) {
         eprintln!("{HOLLOW_RISK}");
