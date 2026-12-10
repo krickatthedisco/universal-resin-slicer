@@ -87,6 +87,9 @@ Help → How to print (F1) repeats the steps.
 - Save the plate as an `.amber` file with everything on it, or export it as
   3MF (each model and the supports kept apart), STL or OBJ for another
   program.
+- Amber keeps a copy of the plate as you work. If the window closes before
+  the plate is saved, or Amber stops unexpectedly, the next start offers
+  the plate back with **Restore** (also under File → Restore last plate).
 
 ### Supports
 

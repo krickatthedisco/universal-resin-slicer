@@ -268,6 +268,12 @@ one's firmware reads.
 
 ### More
 
+- Amber keeps a copy of the plate a moment after each change. If the window
+  closes before the plate is saved, or Amber stops unexpectedly, the next
+  start offers it back. Each open window keeps its own copy, so two windows
+  never write over each other's.
+- Saving a plate writes the new file beside the old one and swaps it in
+  once it is whole, so a crash or a full disk no longer leaves half a plate.
 - Import PLY. Export the plate as 3MF, STL or OBJ with its supports.
 - A command line for everything: `amber slice`, `info`, `convert`,
   `printers`, `resins`, `check`, `repair`, `texture` and `remote`.

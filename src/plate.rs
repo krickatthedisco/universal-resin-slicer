@@ -14,7 +14,7 @@ use crate::texture::Texture;
 use anyhow::{Context, Result, anyhow};
 use glam::Vec3;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -92,7 +92,52 @@ pub struct PlateData {
     pub drains: Vec<DrainHole>,
 }
 
+/// Where a plate's copy recalls it came from, when it was opened from or
+/// saved to a file.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct Note {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    from: Option<PathBuf>,
+}
+
+/// What a plate holds, read without its meshes.
+#[derive(Clone, Debug)]
+pub struct Summary {
+    pub names: Vec<String>,
+    pub supports: usize,
+    /// For a copy kept while Amber ran: the file the plate was opened from
+    /// or last saved to.
+    pub from: Option<PathBuf>,
+}
+
 pub fn write_plate(path: &Path, plate: &PlateData) -> Result<()> {
+    write_whole(path, plate, None)
+}
+
+/// Writes a copy of the plate that also notes the file it came from.
+pub fn write_copy(path: &Path, plate: &PlateData, from: Option<&Path>) -> Result<()> {
+    let note = Note {
+        from: from.map(Path::to_path_buf),
+    };
+    write_whole(path, plate, Some(&note))
+}
+
+/// The plate is written beside the file and moved over it once whole, so a
+/// crash or a full disk never leaves half a plate where the old one was.
+fn write_whole(path: &Path, plate: &PlateData, note: Option<&Note>) -> Result<()> {
+    let mut part = path.as_os_str().to_owned();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    let written = write_zip(&part, plate, note).and_then(|()| {
+        std::fs::rename(&part, path).with_context(|| format!("could not write {}", path.display()))
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    written
+}
+
+fn write_zip(path: &Path, plate: &PlateData, note: Option<&Note>) -> Result<()> {
     let file = std::fs::File::create(path)
         .with_context(|| format!("could not create {}", path.display()))?;
     let mut zip = ZipWriter::new(file);
@@ -159,11 +204,15 @@ pub fn write_plate(path: &Path, plate: &PlateData) -> Result<()> {
     };
     zip.start_file("plate.json", opts)?;
     zip.write_all(&serde_json::to_vec_pretty(&json)?)?;
+    if let Some(note) = note {
+        zip.start_file("note.json", opts)?;
+        zip.write_all(&serde_json::to_vec_pretty(note)?)?;
+    }
     zip.finish()?;
     Ok(())
 }
 
-pub fn read_plate(path: &Path) -> Result<PlateData> {
+fn open_zip(path: &Path) -> Result<(ZipArchive<std::fs::File>, PlateJson)> {
     let file =
         std::fs::File::open(path).with_context(|| format!("could not open {}", path.display()))?;
     let mut zip = ZipArchive::new(file).context("that file is not an Amber plate")?;
@@ -181,6 +230,30 @@ pub fn read_plate(path: &Path) -> Result<PlateData> {
             json.version
         ));
     }
+    Ok((zip, json))
+}
+
+/// The models' names and the number of tips, without reading the meshes.
+pub fn summary(path: &Path) -> Result<Summary> {
+    let (mut zip, json) = open_zip(path)?;
+    let note: Note = zip
+        .by_name("note.json")
+        .ok()
+        .and_then(|mut entry| {
+            let mut raw = String::new();
+            entry.read_to_string(&mut raw).ok()?;
+            serde_json::from_str(&raw).ok()
+        })
+        .unwrap_or_default();
+    Ok(Summary {
+        names: json.objects.into_iter().map(|obj| obj.name).collect(),
+        supports: json.supports.len(),
+        from: note.from,
+    })
+}
+
+pub fn read_plate(path: &Path) -> Result<PlateData> {
+    let (mut zip, json) = open_zip(path)?;
     // Pictures the textures use. One that cannot be read leaves its texture
     // flat rather than failing the plate.
     let names: Vec<String> = zip
@@ -372,6 +445,49 @@ mod tests {
         assert_ne!(fresh, id);
         assert_ne!(fresh, support.id);
         assert_ne!(fresh, drain.id);
+    }
+
+    #[test]
+    fn a_copy_notes_its_file_and_reads_back_without_meshes() {
+        let mut doc = Document::new();
+        let id = doc.add_mesh("cup".into(), box_mesh([0.0, 0.0, 0.0], [10.0, 12.0, 8.0]));
+        doc.add_mesh("lid".into(), box_mesh([0.0, 0.0, 0.0], [10.0, 12.0, 2.0]));
+        assert!(matches!(
+            doc.add_support_at(Vec3::new(2.0, 2.0, 0.0), id),
+            crate::scene::AddTip::Added(_)
+        ));
+        let data = PlateData {
+            machine_id: "anycubic-photon-m3-max".into(),
+            rotate_180: false,
+            mirror_x: false,
+            mirror_y: false,
+            settings: PrintSettings::default(),
+            objects: doc.objects.clone(),
+            supports: doc.supports.clone(),
+            drains: Vec::new(),
+        };
+        let dir = std::env::temp_dir().join(format!("amber-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let copy = dir.join("copy.amber");
+        let from = dir.join("boat.amber");
+        // Written twice: the second replaces the first whole.
+        write_copy(&copy, &data, Some(&from)).unwrap();
+        write_copy(&copy, &data, Some(&from)).unwrap();
+        let summary = summary(&copy).unwrap();
+        assert_eq!(summary.names, ["cup", "lid"]);
+        assert_eq!(summary.supports, doc.supports.len());
+        assert_eq!(summary.from.as_deref(), Some(from.as_path()));
+        assert_eq!(read_plate(&copy).unwrap().objects.len(), 2);
+        // A plain save notes nothing, and leaves nothing half-written beside it.
+        write_plate(&from, &data).unwrap();
+        assert!(super::summary(&from).unwrap().from.is_none());
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(left, ["boat.amber", "copy.amber"]);
     }
 
     #[test]

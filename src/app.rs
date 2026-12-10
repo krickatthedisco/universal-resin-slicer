@@ -8,6 +8,7 @@ mod lithophane;
 mod modeling;
 mod pixels;
 mod printers;
+mod recovery;
 mod yours;
 
 use crate::catalog;
@@ -439,6 +440,11 @@ pub struct AmberApp {
     recent: Vec<String>,
     /// Last `.amber` plate, so Save can overwrite it.
     plate_path: Option<PathBuf>,
+    /// `doc.changed` when the plate was last opened from or saved to a file.
+    plate_saved: Option<u64>,
+    /// The copy of the plate kept while the window runs, and one a closed
+    /// window left behind.
+    recovery: recovery::Recovery,
     /// 0 home, 1 printer, 2 resin. Only the Simple view uses it.
     simple_page: u8,
     help_open: bool,
@@ -726,6 +732,8 @@ impl AmberApp {
             workshop,
             recent,
             plate_path: None,
+            plate_saved: None,
+            recovery: recovery::Recovery::start(),
             simple_page: 0,
             help_open: false,
             licenses_open: false,
@@ -1624,12 +1632,18 @@ impl AmberApp {
     }
 
     fn plate_data(&self) -> PlateData {
+        // A print file shown in Preview brings its own printer and
+        // settings. The plate keeps the window's.
+        let (machine, settings) = match &self.opened {
+            Some(opened) => (&opened.before.0, &opened.before.1),
+            None => (&self.machine, &self.settings),
+        };
         PlateData {
-            machine_id: self.machine.id.to_string(),
-            rotate_180: self.machine.rotate_180,
-            mirror_x: self.machine.mirror_x,
-            mirror_y: self.machine.mirror_y,
-            settings: self.settings.clone(),
+            machine_id: machine.id.to_string(),
+            rotate_180: machine.rotate_180,
+            mirror_x: machine.mirror_x,
+            mirror_y: machine.mirror_y,
+            settings: settings.clone(),
             objects: self.doc.objects.clone(),
             supports: self.doc.supports.clone(),
             drains: self.doc.drains.clone(),
@@ -1661,6 +1675,7 @@ impl AmberApp {
         match plate::write_plate(&path, &self.plate_data()) {
             Ok(()) => {
                 self.plate_path = Some(path.clone());
+                self.plate_saved = Some(self.doc.changed);
                 self.remember_recent(&path);
                 self.status = format!("Saved plate to {}", path.display());
             }
@@ -1685,23 +1700,34 @@ impl AmberApp {
                 return;
             }
         };
+        let what = plate_contents(&data);
+        let machine_id = data.machine_id.clone();
+        self.status = if self.apply_plate(data) {
+            format!("Opened {} · {what}", path.display())
+        } else {
+            format!(
+                "Opened {} · printer {machine_id} not found, kept {}",
+                path.display(),
+                self.machine.name
+            )
+        };
+        self.plate_path = Some(path.clone());
+        self.plate_saved = Some(self.doc.changed);
+        self.remember_recent(&path);
+    }
+
+    /// Puts a plate on the bed in place of the one there, with its printer
+    /// and settings. False when its printer is not in the catalog, and the
+    /// window's printer was kept.
+    fn apply_plate(&mut self, data: PlateData) -> bool {
         self.close_print_file();
-        let count = data.objects.len();
-        let supports = data.supports.len();
-        if let Some(profile) = catalog::find(&data.machine_id) {
-            let rotate = data.rotate_180;
-            let mirror_x = data.mirror_x;
-            let mirror_y = data.mirror_y;
+        let found = catalog::find(&data.machine_id);
+        if let Some(profile) = found {
             self.machine = Machine::from_profile(profile);
             self.export_as = None;
-            self.machine.rotate_180 = rotate;
-            self.machine.mirror_x = mirror_x;
-            self.machine.mirror_y = mirror_y;
-        } else {
-            self.status = format!(
-                "Opened models · printer {} not found, kept {}",
-                data.machine_id, self.machine.name
-            );
+            self.machine.rotate_180 = data.rotate_180;
+            self.machine.mirror_x = data.mirror_x;
+            self.machine.mirror_y = data.mirror_y;
         }
         self.settings = data.settings;
         self.doc
@@ -1709,15 +1735,96 @@ impl AmberApp {
         self.export_name = default_export_name(&self.doc, self.machine.extension);
         self.camera = Camera::looking_at_plate(self.plate());
         self.invalidate_slice();
-        self.plate_path = Some(path.clone());
-        self.remember_recent(&path);
         self.view = View::Prepare;
         self.simple_page = 0;
-        if catalog::find(&data.machine_id).is_some() {
-            self.status = format!(
-                "Opened {} · {count} models · {supports} supports",
-                path.display()
+        found.is_some()
+    }
+
+    /// The change count the plate's copy should hold, or `None` when
+    /// nothing is worth keeping: an empty plate, or one saved and unchanged
+    /// since.
+    fn recovery_wanted(&self) -> Option<u64> {
+        let saved = self.plate_saved == Some(self.doc.changed);
+        (!self.doc.objects.is_empty() && !saved).then_some(self.doc.changed)
+    }
+
+    /// Keeps the plate's copy up to date a moment after each change.
+    fn poll_recovery(&mut self, ctx: &egui::Context) {
+        let wanted = self.recovery_wanted();
+        match self.recovery.due(wanted, std::time::Instant::now()) {
+            recovery::Due::Nothing => {}
+            recovery::Due::Later(wait) => ctx.request_repaint_after(wait),
+            recovery::Due::Write(generation) => {
+                let data = self.plate_data();
+                self.recovery
+                    .write(generation, data, self.plate_path.clone());
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            }
+            recovery::Due::Remove => self.recovery.remove(),
+        }
+    }
+
+    /// Puts back the plate a closed window left.
+    fn restore_plate(&mut self) {
+        let Some(offer) = &self.recovery.offer else {
+            return;
+        };
+        let from = offer.summary.from.clone();
+        let Some(copy) = self.recovery.offered_copy() else {
+            return;
+        };
+        let data = match plate::read_plate(&copy) {
+            Ok(data) => data,
+            Err(err) => {
+                // Left where it is rather than deleted.
+                self.recovery.offer = None;
+                self.status = format!("Last plate could not be read · {err}");
+                return;
+            }
+        };
+        let what = plate_contents(&data);
+        let machine_id = data.machine_id.clone();
+        self.status = if self.apply_plate(data) {
+            format!("Restored the last plate · {what}")
+        } else {
+            format!(
+                "Restored the last plate · printer {machine_id} not found, kept {}",
+                self.machine.name
+            )
+        };
+        // Save goes back to the file the plate came from, if it had one.
+        self.plate_path = from;
+        self.plate_saved = None;
+        self.recovery.adopt(self.doc.changed);
+    }
+
+    /// The plate's copy offered at the top of the window while the bed is empty.
+    fn recovery_banner(&mut self, ui: &mut egui::Ui) {
+        let Some(offer) = &self.recovery.offer else {
+            return;
+        };
+        let text = offer.describe();
+        let (mut restore, mut discard) = (false, false);
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(egui_phosphor::regular::CLOCK_COUNTER_CLOCKWISE)
+                    .color(ui.visuals().selection.bg_fill),
             );
+            ui.label(format!("Last plate · {text}"));
+            restore = ui
+                .button("Restore")
+                .on_hover_text("Put it back on the bed")
+                .clicked();
+            discard = ui
+                .button("Discard")
+                .on_hover_text("Delete the copy")
+                .clicked();
+        });
+        if restore {
+            self.restore_plate();
+        } else if discard {
+            self.recovery.discard();
+            self.status = "Last plate discarded".into();
         }
     }
 
@@ -2234,6 +2341,12 @@ impl eframe::App for AmberApp {
     }
 
     fn on_exit(&mut self, gl: Option<&glow::Context>) {
+        // The plate is kept for the next start unless it is empty or saved.
+        let wanted = self.recovery_wanted();
+        let plate = wanted
+            .filter(|&generation| !self.recovery.holds(generation))
+            .map(|_| (self.plate_data(), self.plate_path.clone()));
+        self.recovery.finish(wanted, plate);
         // Let a file that is being written finish, so the stick is not left
         // with a staging folder instead of the print.
         if let Some(export) = self.export.take() {
@@ -2261,6 +2374,7 @@ impl eframe::App for AmberApp {
         self.poll_shape_job(&ctx);
         self.poll_mesh_check(&ctx);
         self.poll_lithophane(&ctx);
+        self.poll_recovery(&ctx);
         self.handle_keys(&ctx);
         self.fit_paint_action();
         if !ctx.input(|i| i.pointer.primary_down() || i.pointer.secondary_down()) {
@@ -2347,6 +2461,9 @@ impl eframe::App for AmberApp {
         }
 
         egui::Panel::top("menu").show(ui, |ui| self.menu(ui));
+        if self.recovery.offer.is_some() && self.doc.objects.is_empty() && self.opened.is_none() {
+            egui::Panel::top("recovery").show(ui, |ui| self.recovery_banner(ui));
+        }
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         egui::Panel::left("tools")
             .resizable(false)
@@ -2378,6 +2495,19 @@ impl AmberApp {
                 if ui.button("Open plate…").clicked() {
                     self.open_plate_dialog();
                     ui.close();
+                }
+                if let Some(offer) = &self.recovery.offer {
+                    let about = offer.describe();
+                    let empty = self.doc.objects.is_empty();
+                    if ui
+                        .add_enabled(empty, egui::Button::new("Restore last plate"))
+                        .on_hover_text(about)
+                        .on_disabled_hover_text("Clear the plate first · restoring replaces it")
+                        .clicked()
+                    {
+                        self.restore_plate();
+                        ui.close();
+                    }
                 }
                 if ui
                     .button("Open print file…")
@@ -2414,6 +2544,7 @@ impl AmberApp {
                             ui.close();
                         }
                     }
+                    ui.separator();
                 }
                 ui.menu_button("Add test object", |ui| {
                     if ui
@@ -9230,6 +9361,15 @@ fn with_amber_extension(path: PathBuf) -> PathBuf {
     } else {
         path.with_extension("amber")
     }
+}
+
+/// "2 models · 139 supports"
+fn plate_contents(data: &PlateData) -> String {
+    format!(
+        "{} · {}",
+        plural(data.objects.len(), "model", "models"),
+        plural(data.supports.len(), "support", "supports")
+    )
 }
 
 fn default_export_name(doc: &Document, ext: &str) -> String {
