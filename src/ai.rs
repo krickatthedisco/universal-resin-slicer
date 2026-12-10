@@ -444,13 +444,13 @@ pub fn draw(
     cancel: &CancelToken,
 ) -> Result<Heightmap, String> {
     if words.trim().is_empty() {
-        return Err("Describe the texture first.".into());
+        return Err("No description".into());
     }
     let program = find_program(setup, folder).ok_or_else(|| {
-        "Amber could not find stable-diffusion.cpp's sd-cli. Get it from its releases page and put it in Amber's ai folder, or pick it under AI setup.".to_string()
+        "sd-cli (stable-diffusion.cpp) not found · put it in the ai folder or pick it under AI setup".to_string()
     })?;
     let model = find_model(setup, folder).ok_or_else(|| {
-        "There is no model to draw with. Put one (such as SDXS-512 or SD-Turbo) in Amber's ai folder, or pick it under AI setup.".to_string()
+        "No image model · put one (SDXS-512, SD-Turbo) in the ai folder or pick it under AI setup".to_string()
     })?;
     let seed = setup.seed.unwrap_or_else(|| {
         let nanos = std::time::SystemTime::now()
@@ -513,10 +513,10 @@ pub fn draw(
     let tail = tail.lock().map(|t| t.clone()).unwrap_or_default();
     if !status.success() {
         let _ = std::fs::remove_file(&output);
-        let mut message = format!("The program stopped without a picture.{}", why(&tail));
+        let mut message = format!("sd-cli stopped without a picture{}", why(&tail));
         if tail.iter().any(|l| l.contains("circular")) {
             message.push_str(
-                " This copy may be too old to draw seamless pictures; get the latest release.",
+                " · this sd-cli may be too old for seamless pictures, get the latest release",
             );
         }
         return Err(message);
@@ -615,7 +615,7 @@ pub fn heights_from_picture(
     let grey = picture.to_luma32f();
     let (w, h) = (grey.width() as usize, grey.height() as usize);
     if w < 2 || h < 2 {
-        return Err("The picture is too small to use.".into());
+        return Err("Picture too small to use".into());
     }
     let mut flat: Vec<f32> = grey.into_raw();
     without_broad_light(&mut flat, w, h, 0.9);
@@ -625,7 +625,7 @@ pub fn heights_from_picture(
     let lo = sorted[sorted.len() / 100];
     let hi = sorted[sorted.len() - 1 - sorted.len() / 100];
     if hi - lo < 1e-3 {
-        return Err("The picture came out as one flat shade, so there is no texture in it. Try other words.".into());
+        return Err("Picture came out as one flat shade · try other words".into());
     }
     let stretched: Vec<f32> = flat
         .iter()

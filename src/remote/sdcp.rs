@@ -138,7 +138,7 @@ fn hello(addr: SocketAddr, wait: Duration) -> Result<Value, String> {
 fn print_problem(code: u64, v1: bool) -> Option<String> {
     let text = match (code, v1) {
         (0, _) => return None,
-        (1, false) => "The file did not pass its MD5 check. Send it again.",
+        (1, false) => "The file failed its MD5 check · send it again",
         (2, false) => "The printer could not read the file.",
         (3, false) => "The file was sliced for a different screen resolution.",
         (4, false) => "The printer does not know this file format.",
@@ -161,7 +161,9 @@ fn ack_problem(cmd: u32, ack: u64) -> String {
         (128, 5) => "The file was sliced for a different screen resolution.".into(),
         (128, 6) => "The printer does not know this file format.".into(),
         (128, 7) => "The file was sliced for a different printer model.".into(),
-        (386, 1) => "The printer is already showing its camera to as many viewers as it can. Close the camera in the printer's app or another slicer and try again. If nothing else is watching, the printer may still count an old viewer: restarting the printer frees it.".into(),
+        (386, 1) => {
+            "Camera viewer limit reached · close it in other apps, or restart the printer".into()
+        }
         (386, 2) => "This printer has no camera.".into(),
         _ => format!("The printer turned the request down (code {ack})."),
     }

@@ -203,7 +203,7 @@ pub(super) fn session(
                     .map(|(_, v)| v.as_str())
                     .collect();
                 let Some(login) = &mut login else {
-                    return Err(Trouble::Fatal("The camera wants a user name and password: put them in its address, like http://user:password@camera/stream.".into()));
+                    return Err(Trouble::Fatal("Camera needs a user name and password · put them in the address: http://user:password@camera/stream".into()));
                 };
                 if tried || !login.challenge(&offered) {
                     return Err(Trouble::Fatal(
@@ -267,7 +267,7 @@ pub(super) fn session(
             continue;
         }
         if kind.contains("html") {
-            return Err(Trouble::Fatal("That address gives a web page, not pictures. Use the camera's stream or snapshot address, which often ends in /stream or /snapshot.jpg.".into()));
+            return Err(Trouble::Fatal("Address gives a web page, not pictures · use the stream or snapshot address, often ending in /stream or /snapshot.jpg".into()));
         }
         return Err(Trouble::Fatal(format!(
             "The camera sends {kind}, not pictures Amber can show."

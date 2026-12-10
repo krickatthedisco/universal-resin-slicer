@@ -719,7 +719,7 @@ fn previews_know_how_big_it_prints_and_what_to_watch() {
     };
     let seen = preview(&[ramp(60, 40)], &tight, 120).unwrap();
     assert!(
-        seen.notes.iter().any(|n| n.contains("light is wider")),
+        seen.notes.iter().any(|n| n.contains("Light wider")),
         "{:?}",
         seen.notes
     );

@@ -244,10 +244,7 @@ fn port_pair(value: &str) -> Option<(u16, u16)> {
 fn refusal(what: &str, response: &Response) -> String {
     match response.status {
         404 => "The camera has no stream at that address.".into(),
-        453 | 503 => {
-            "The camera is busy: it may already be streaming to as many viewers as it allows."
-                .into()
-        }
+        453 | 503 => "Camera busy · it may be streaming to as many viewers as it allows".into(),
         status => format!(
             "The camera turned down {what} ({status} {}).",
             response.reason.trim()
@@ -461,7 +458,7 @@ impl Rtsp {
             }
             let challenges = response.all("WWW-Authenticate");
             let Some(login) = &mut self.login else {
-                return Err("The camera wants a user name and password: put them in its address, like rtsp://user:password@camera/stream.".into());
+                return Err("Camera needs a user name and password · put them in the address: rtsp://user:password@camera/stream".into());
             };
             if tried || !login.challenge(&challenges) {
                 return Err("The camera turned down the user name and password.".into());

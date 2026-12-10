@@ -272,7 +272,7 @@ fn describe(url: &str, err: ureq::Error) -> String {
     match err {
         ureq::Error::Io(io) => super::unreachable(url, &io),
         ureq::Error::Timeout(_) => {
-            format!("Cannot reach {url}: no answer. Is it on, and on this network?")
+            format!("Cannot reach {url}: no answer")
         }
         ureq::Error::HostNotFound => format!("Cannot find the printer at {url}."),
         ureq::Error::ConnectionFailed => format!("Cannot reach the printer at {url}."),

@@ -45,10 +45,7 @@ fn check(reply: &Reply) -> Result<(), String> {
     };
     match reply.status {
         200..=299 => Ok(()),
-        401 => Err(
-            "The printer turned down the login: check the user name and password (or the API key)."
-                .into(),
-        ),
+        401 => Err("Login refused · check the user name and password, or the API key".into()),
         403 => Err(format!("The printer does not allow that{}", words())),
         404 => Err(format!("The printer does not know that request{}", words())),
         409 => Err(format!(
@@ -226,7 +223,7 @@ impl PrusaLink {
             ..Snapshot::default()
         };
         if word == "ATTENTION" {
-            s.doing = Some("Waiting for you at the printer".into());
+            s.doing = Some("Needs attention at the printer".into());
         }
         if let Some(p) = job["progress"].as_f64() {
             s.progress = Some((p as f32 / 100.0).clamp(0.0, 1.0));

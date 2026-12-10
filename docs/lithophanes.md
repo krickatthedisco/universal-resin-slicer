@@ -42,7 +42,7 @@ A lamp holds its light at the end it stands on:
   measure yours.
 - **Hangs from the socket:** a pendant. It prints upside down, socket end on
   the plate, and its pictures are turned to match.
-- **Cord notch:** a notch at the back of the fitting end for a cable or a
+- **Notch for a cord:** a notch at the back of the fitting end for a cable or a
   switch.
 
 A globe takes the same fittings under its opening, and a vent hole, a closed

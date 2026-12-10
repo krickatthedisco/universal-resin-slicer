@@ -128,12 +128,12 @@ pub enum TextError {
 impl std::fmt::Display for TextError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            TextError::Empty => write!(f, "Type some text first."),
-            TextError::FontNotFound(name) => write!(f, "The font {name} is not on this computer."),
-            TextError::BadFont(name) => write!(f, "The font {name} could not be read."),
+            TextError::Empty => write!(f, "No text"),
+            TextError::FontNotFound(name) => write!(f, "Font {name} not installed"),
+            TextError::BadFont(name) => write!(f, "Could not read font {name}"),
             TextError::NoGlyphs(chars) => {
                 let list: String = chars.iter().take(8).collect();
-                write!(f, "This font has no letters for {list}. Pick another font.")
+                write!(f, "Font has no letters for {list} · pick another font")
             }
         }
     }

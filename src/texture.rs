@@ -269,161 +269,151 @@ impl Pattern {
             Pattern::Knurl => (
                 "Diamond knurl",
                 Grip,
-                "Crossed diagonal grooves that leave small pyramids, like a knurled knob.",
+                "Crossed diagonal grooves that leave small pyramids, like a knurled knob",
                 6.0,
             ),
             Pattern::StraightKnurl => (
                 "Straight knurl",
                 Grip,
-                "Sharp parallel ridges, like the edge of a coin.",
+                "Sharp parallel ridges, like the edge of a coin",
                 8.0,
             ),
-            Pattern::CrossHatch => ("Cross-hatch", Grip, "Square pyramids in a grid.", 6.0),
-            Pattern::Bumps => ("Bumps", Grip, "Round domes in a grid.", 6.0),
-            Pattern::Dots => ("Dots", Grip, "Small domes packed in staggered rows.", 7.0),
+            Pattern::CrossHatch => ("Cross-hatch", Grip, "Square pyramids in a grid", 6.0),
+            Pattern::Bumps => ("Bumps", Grip, "Round domes in a grid", 6.0),
+            Pattern::Dots => ("Dots", Grip, "Small domes packed in staggered rows", 7.0),
             Pattern::TreadPlate => (
                 "Tread plate",
                 Grip,
-                "Raised bars that alternate direction, like a steel step.",
+                "Raised bars that alternate direction, like a steel step",
                 9.0,
             ),
             Pattern::Serrated => (
                 "Serrated",
                 Grip,
-                "Sloped teeth that grip one way, like a file.",
+                "Sloped teeth that grip one way, like a file",
                 10.0,
             ),
-            Pattern::Ribs => ("Ribs", Lines, "Smooth parallel ridges.", 6.0),
-            Pattern::Pinstripe => (
-                "Pinstripe",
-                Lines,
-                "Thin raised lines with flat gaps.",
-                12.0,
-            ),
-            Pattern::Waves => ("Waves", Lines, "Ridges that wander from side to side.", 8.0),
-            Pattern::Chevron => ("Chevron", Lines, "Zigzag bands.", 9.0),
+            Pattern::Ribs => ("Ribs", Lines, "Smooth parallel ridges", 6.0),
+            Pattern::Pinstripe => ("Pinstripe", Lines, "Thin raised lines with flat gaps", 12.0),
+            Pattern::Waves => ("Waves", Lines, "Ridges that wander from side to side", 8.0),
+            Pattern::Chevron => ("Chevron", Lines, "Zigzag bands", 9.0),
             Pattern::Honeycomb => (
                 "Honeycomb",
                 Tiles,
-                "Hexagon tiles with grooves between them.",
+                "Hexagon tiles with grooves between them",
                 9.0,
             ),
             Pattern::Squares => (
                 "Squares",
                 Tiles,
-                "Square tiles with grooves between them.",
+                "Square tiles with grooves between them",
                 9.0,
             ),
-            Pattern::Bricks => ("Bricks", Tiles, "Staggered bricks with mortar lines.", 10.0),
+            Pattern::Bricks => ("Bricks", Tiles, "Staggered bricks with mortar lines", 10.0),
             Pattern::Triangles => (
                 "Triangles",
                 Tiles,
-                "Triangle tiles with grooves between them.",
+                "Triangle tiles with grooves between them",
                 10.0,
             ),
-            Pattern::Diamonds => ("Diamonds", Tiles, "Diamond tiles, like argyle.", 9.0),
-            Pattern::Studs => ("Studs", Tiles, "Flat round studs in a grid.", 9.0),
+            Pattern::Diamonds => ("Diamonds", Tiles, "Diamond tiles, like argyle", 9.0),
+            Pattern::Studs => ("Studs", Tiles, "Flat round studs in a grid", 9.0),
             Pattern::Scales => (
                 "Scales",
                 Tiles,
-                "Overlapping round scales, like a fish or a dragon.",
+                "Overlapping round scales, like a fish or a dragon",
                 9.0,
             ),
             Pattern::Quilted => (
                 "Quilted",
                 Tiles,
-                "Padded diamonds, like a quilted jacket.",
+                "Padded diamonds, like a quilted jacket",
                 6.0,
             ),
             Pattern::EggCrate => (
                 "Egg crate",
                 Tiles,
-                "Smooth bumps and hollows in a grid.",
+                "Smooth bumps and hollows in a grid",
                 6.0,
             ),
             Pattern::Cubes => (
                 "Cubes",
                 Tiles,
-                "Tumbling blocks: cube corners in a honeycomb.",
+                "Tumbling blocks: cube corners in a honeycomb",
                 9.0,
             ),
             Pattern::WoodGrain => (
                 "Wood grain",
                 Nature,
-                "Growth rings and fibres, running along the model's X axis.",
+                "Growth rings and fibres, running along the model's X axis",
                 9.0,
             ),
             Pattern::Stone => (
                 "Stone",
                 Nature,
-                "Rounded cobbles with gaps between them.",
+                "Rounded cobbles with gaps between them",
                 9.0,
             ),
-            Pattern::Leather => ("Leather", Nature, "Pebbled grain with soft creases.", 10.0),
+            Pattern::Leather => ("Leather", Nature, "Pebbled grain with soft creases", 10.0),
             Pattern::Hammered => (
                 "Hammered",
                 Nature,
-                "Shallow dents, like hammered metal.",
+                "Shallow dents, like hammered metal",
                 8.0,
             ),
             Pattern::Crackle => (
                 "Crackle",
                 Nature,
-                "Thin cracks, like dried mud or old glaze.",
+                "Thin cracks, like dried mud or old glaze",
                 14.0,
             ),
-            Pattern::Bark => (
-                "Bark",
-                Nature,
-                "Deep furrows along the model's Z axis.",
-                9.0,
-            ),
-            Pattern::Sand => ("Sand", Nature, "Fine even grain.", 10.0),
+            Pattern::Bark => ("Bark", Nature, "Deep furrows along the model's Z axis", 9.0),
+            Pattern::Sand => ("Sand", Nature, "Fine even grain", 10.0),
             Pattern::Weave => (
                 "Basket weave",
                 Fabric,
-                "Bands of strands that go over and under.",
+                "Bands of strands that go over and under",
                 12.0,
             ),
             Pattern::Twill => (
                 "Twill",
                 Fabric,
-                "Diagonal ribs of a woven twill, like denim.",
+                "Diagonal ribs of a woven twill, like denim",
                 16.0,
             ),
             Pattern::CarbonFibre => (
                 "Carbon fibre",
                 Fabric,
-                "Two-by-two twill of flat tows.",
+                "Two-by-two twill of flat tows",
                 12.0,
             ),
-            Pattern::Canvas => ("Canvas", Fabric, "A fine plain weave.", 14.0),
-            Pattern::Knit => ("Knit", Fabric, "Rows of V stitches, like a jumper.", 12.0),
-            Pattern::Net => ("Net", Fabric, "Raised lines in a diamond mesh.", 14.0),
+            Pattern::Canvas => ("Canvas", Fabric, "A fine plain weave", 14.0),
+            Pattern::Knit => ("Knit", Fabric, "Rows of V stitches, like a jumper", 12.0),
+            Pattern::Net => ("Net", Fabric, "Raised lines in a diamond mesh", 14.0),
             Pattern::Fuzzy => (
                 "Classic",
                 Noise,
-                "A random height at every point, the fuzzy skin of FDM slicers. Repeat sets how far apart the points are.",
+                "Random height at every point, like FDM fuzzy skin",
                 1.5,
             ),
-            Pattern::Perlin => ("Perlin", Noise, "Smooth rolling noise.", 8.0),
+            Pattern::Perlin => ("Perlin", Noise, "Smooth rolling noise", 8.0),
             Pattern::Billow => (
                 "Billow",
                 Noise,
-                "Puffy rounded lumps with creases between them.",
+                "Puffy rounded lumps with creases between them",
                 8.0,
             ),
-            Pattern::Ridged => ("Ridged", Noise, "Sharp crests, like a mountain range.", 8.0),
+            Pattern::Ridged => ("Ridged", Noise, "Sharp crests, like a mountain range", 8.0),
             Pattern::Voronoi => (
                 "Voronoi",
                 Noise,
-                "Flat facets at random heights, like a cut crystal.",
+                "Flat facets at random heights, like a cut crystal",
                 8.0,
             ),
             Pattern::Custom(_) => (
                 "Picture",
                 Mine,
-                "Your picture: white stands highest, black lowest.",
+                "Custom picture: white highest, black lowest",
                 12.0,
             ),
         }
@@ -506,31 +496,25 @@ impl Mapping {
     pub fn about(self) -> &'static str {
         match self {
             Mapping::Box => {
-                "Laid on from three sides and blended by which way the surface faces. Suits almost any shape."
+                "Projected from three sides, blended by facing · suits almost any shape"
             }
             Mapping::Cube => {
-                "Each face takes the side it faces most, so flat sides get a clean pattern and only the corners blend. Suits boxy parts."
+                "Each face takes its main side · clean flat sides, blended corners · for boxy parts"
             }
             Mapping::WrapZ | Mapping::WrapX | Mapping::WrapY => {
-                "Wrapped round the axis like a label on a can, even all the way round. Suits knobs, handles, bottles and grips."
+                "Wrapped round the axis like a can label · for knobs, handles, bottles and grips"
             }
             Mapping::Outline => {
-                "Follows the outline seen from above, so repeats stay the same size along flat walls and round the corners. Suits boxes with rounded corners, trays and walls."
+                "Follows the outline from above, even round corners · for rounded boxes, trays and walls"
             }
-            Mapping::Sphere => {
-                "Wrapped round the middle like a globe. Suits balls and domes; it bunches up at the poles, which can point any way."
-            }
+            Mapping::Sphere => "Wrapped like a globe, gathered at the poles · for balls and domes",
             Mapping::FlatZ | Mapping::FlatY | Mapping::FlatX => {
-                "Pressed straight through from one direction. Suits a flat face; walls running along that direction get streaks."
+                "Projected from one direction · for flat faces; parallel walls streak"
             }
-            Mapping::Aimed => {
-                "Pressed straight through along the aim, which can point any way: set it with the sliders or from the view. Suits a sloping face or a decal on one side."
-            }
-            Mapping::WrapAimed => {
-                "Wrapped round an axis that can point any way, like a label on a tilted bottle. Suits handles, arms and grips that are not upright."
-            }
+            Mapping::Aimed => "Projected along any aim · for sloped faces and one-sided decals",
+            Mapping::WrapAimed => "Wrapped round any axis · for tilted handles, arms and grips",
             Mapping::Unwrap => {
-                "Unrolled onto the surface the way Blender's Unwrap does, so the pattern follows curves with its squares kept square. Where the surface turns too far it is cut into pieces, lined up so the pattern runs on across the seams; going all the way round, one seam is left to jump, round the back. Suits figures, organic shapes and curved panels."
+                "Unrolled onto the surface, squares kept square, seams lined up · for figures, organic shapes and curved panels"
             }
         }
     }
@@ -838,11 +822,11 @@ impl Heightmap {
     /// to grey, and see-through parts count as black.
     pub fn from_picture(bytes: &[u8], name: &str) -> Result<Heightmap, String> {
         let picture =
-            open_picture(bytes).map_err(|e| format!("That picture could not be read ({e})."))?;
+            open_picture(bytes).map_err(|e| format!("Could not read the picture ({e})"))?;
         let grey = picture.into_luma_alpha16();
         let (w, h) = grey.dimensions();
         if w < 2 || h < 2 {
-            return Err("That picture is too small to make a texture from.".into());
+            return Err("Picture too small for a texture".into());
         }
         let mut flat = image::ImageBuffer::<image::Luma<u16>, Vec<u16>>::from_fn(w, h, |x, y| {
             let p = grey.get_pixel(x, y);
@@ -860,7 +844,7 @@ impl Heightmap {
         let lo = raw.iter().copied().min().unwrap_or(0);
         let hi = raw.iter().copied().max().unwrap_or(0);
         if hi - lo < 256 {
-            return Err("That picture is one flat shade, so there is no texture in it.".into());
+            return Err("Picture is one flat shade · no texture in it".into());
         }
         let span = f32::from(hi - lo);
         let data = raw
@@ -885,7 +869,7 @@ impl Heightmap {
         heights: &[f32],
     ) -> Result<Heightmap, String> {
         if width < 2 || height < 2 || heights.len() != width as usize * height as usize {
-            return Err("A texture needs at least two by two heights.".into());
+            return Err("A texture needs at least 2 × 2 heights".into());
         }
         let (lo, hi) = heights
             .iter()
@@ -893,7 +877,7 @@ impl Heightmap {
             .fold((f32::MAX, f32::MIN), |(lo, hi), &h| (lo.min(h), hi.max(h)));
         // Also catches no finite heights at all, where lo > hi.
         if hi - lo <= 1e-4 || lo > hi {
-            return Err("That came out as one flat shade, so there is no texture in it.".into());
+            return Err("Came out as one flat shade · no texture in it".into());
         }
         let data = heights
             .iter()

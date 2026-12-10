@@ -34,13 +34,13 @@ const TIP_REACH_MM: f32 = 0.3;
 impl Document {
     /// A model's printed shape on the plate, for the solid kernel.
     pub fn solid_input(&self, id: u64) -> Result<Mesh, &'static str> {
-        let obj = self.object(id).ok_or("Select a model first.")?;
+        let obj = self.object(id).ok_or("No model selected")?;
         if obj.label_host().is_some() {
-            return Err("Pick the model, not the lettering on it.");
+            return Err("Pick the model, not its lettering");
         }
         let mesh = self.printed_mesh(obj);
         if mesh.triangle_count() == 0 {
-            return Err("That model has no triangles.");
+            return Err("Model has no triangles");
         }
         Ok(mesh)
     }
@@ -48,7 +48,7 @@ impl Document {
     /// The parts and cut-outs of the model `id` belongs to, lettering
     /// included, in plate coordinates.
     pub fn assembly_shapes(&self, id: u64) -> Result<AssemblyShapes, &'static str> {
-        let obj = self.object(self.owner(id)).ok_or("Select a model first.")?;
+        let obj = self.object(self.owner(id)).ok_or("No model selected")?;
         let group = obj.assembly_id();
         let members: Vec<&Object> = self
             .objects
@@ -56,9 +56,7 @@ impl Document {
             .filter(|o| o.assembly_id() == group)
             .collect();
         if members.len() < 2 {
-            return Err(
-                "This model is all one piece already. Add a shape, text, or a cut-out to it first.",
-            );
+            return Err("Already one piece · add a shape, text or cut-out first");
         }
         let root = members
             .iter()
@@ -70,7 +68,7 @@ impl Document {
             })
             .or_else(|| members.iter().find(|o| o.kind == VolumeKind::Part))
             .map(|o| o.id)
-            .ok_or("There is nothing solid to keep: every piece of this model is a cut-out.")?;
+            .ok_or("Nothing solid to keep · every piece is a cut-out")?;
         let mut parts = Vec::new();
         let mut cuts = Vec::new();
         for member in &members {

@@ -401,42 +401,42 @@ impl Report {
             row(
                 ("Loose corners", "loose corner"),
                 self.loose_corners,
-                "Faces that meet but do not share the corner there, so the edges between them read as open.",
+                "Faces that meet without sharing a corner · edges read as open",
                 Some(Fix::Tidy),
                 None,
             ),
             row(
                 ("Broken faces", "broken face"),
                 self.broken_faces,
-                "Faces with no area: two corners in one place, or all three in a line.",
+                "Faces with no area",
                 Some(Fix::Tidy),
                 None,
             ),
             row(
                 ("Repeated faces", "repeated face"),
                 self.repeated_faces,
-                "The same face more than once.",
+                "The same face more than once",
                 Some(Fix::Tidy),
                 None,
             ),
             row(
                 ("Inside walls", "inside wall"),
                 self.internal_walls,
-                "Faces back to back: a wall inside the model that cancels the solid on both sides of it.",
+                "Back-to-back faces inside the model",
                 Some(Fix::Tidy),
                 None,
             ),
             row(
                 ("Doubled edges", "doubled edge"),
                 self.doubled_edges,
-                "Edges shared by three or more faces: a fin, or two parts touching along a line. Untangling pairs the faces so each part closes on its own.",
+                "Edges shared by three or more faces · fins, or parts touching along a line",
                 Some(Fix::Tidy),
                 Some(Mark::Doubled),
             ),
             row(
                 ("Pinched corners", "pinched corner"),
                 self.pinched_corners,
-                "Two pieces of surface touching at one corner only. Untangling gives each its own corner.",
+                "Surfaces touching at a single corner",
                 Some(Fix::Tidy),
                 Some(Mark::Pinched),
             ),
@@ -444,7 +444,7 @@ impl Report {
         let mut turned = row(
             ("Faces turned the wrong way", "face turned the wrong way"),
             self.turned_faces,
-            "Faces whose outside looks in. Layers are filled by which way faces look, so these print as holes or stripes.",
+            "Inward-facing faces · print as holes or stripes",
             Some(Fix::Turn),
             Some(Mark::Turned),
         );
@@ -459,7 +459,7 @@ impl Report {
         let mut holes = row(
             ("Holes", "hole"),
             self.holes.max(usize::from(self.open_edges > 0)),
-            "Gaps in the surface. A layer through a hole has no inside, so it prints with streaks or missing walls.",
+            "Gaps in the surface · cause streaks or missing walls",
             Some(Fix::Holes),
             Some(Mark::Open),
         );
@@ -475,21 +475,21 @@ impl Report {
         rows.push(row(
             ("Tiny loose parts", "tiny loose part"),
             self.tiny_parts,
-            "Specks far smaller than the model, or parts with no inside: scan noise and leftovers that would fall into the vat.",
+            "Specks and scan noise that would fall into the vat",
             Some(Fix::Tiny),
             Some(Mark::Tiny),
         ));
         rows.push(row(
             ("Parts hidden inside others", "part hidden inside another"),
             self.hidden_parts,
-            "Parts wholly inside another part, facing the same way. They add nothing to the print.",
+            "Parts wholly inside another · add nothing to the print",
             Some(Fix::Hidden),
             Some(Mark::Hidden),
         ));
         let mut hollows = row(
             ("Hollows", "hollow"),
             self.hollows,
-            "Spaces sealed inside parts, faced inward. Fix all keeps them, as a model made hollow on purpose has them. Fill makes the part solid: for a model that should not be hollow, or one whose hollow would trap resin. Amber's own Hollow, with drain holes, can hollow it again.",
+            "Sealed spaces inside parts · Fix all keeps them · Fill makes the part solid",
             Some(Fix::Cavities),
             Some(Mark::Hollow),
         );
@@ -2006,15 +2006,14 @@ pub fn join_overlaps(
         drop_unused_corners(&mut piece);
         if !piece.health().closed() {
             return Err(
-                "A part still has holes. Fix all closes them first, or Rebuild as one solid takes it as it is."
-                    .into(),
+                "A part still has holes · run Fix all first, or Rebuild as one solid".into(),
             );
         }
         solids.push(csg::Solid::from_mesh(&piece).map_err(|e| e.to_string())?);
     }
     let joined = csg::Solid::union_all(solids, cancel)
         .map_err(|e| e.to_string())?
-        .ok_or("Nothing would be left.")?;
+        .ok_or("Nothing would be left")?;
     Ok(joined.to_mesh())
 }
 
@@ -2144,12 +2143,12 @@ pub fn rebuild_solid(
     // Faces turned one way first, so winding means inside.
     let (mut work, _) = fix(mesh, Fix::Turn, &Settings::default());
     drop_unused_corners(&mut work);
-    let (lo, hi) = work.bounds().ok_or("That model has no triangles.")?;
+    let (lo, hi) = work.bounds().ok_or("Model has no triangles")?;
     let lo = DVec3::new(f64::from(lo[0]), f64::from(lo[1]), f64::from(lo[2]));
     let hi = DVec3::new(f64::from(hi[0]), f64::from(hi[1]), f64::from(hi[2]));
     let step = (hi - lo).max_element() / f64::from(detail.clamp(8, 768));
     if step <= 0.0 || !step.is_finite() {
-        return Err("That model is too small to rebuild.".into());
+        return Err("Model too small to rebuild".into());
     }
     let origin = lo - DVec3::splat(step * 1.5);
     let dims: [usize; 3] =
@@ -2286,7 +2285,7 @@ pub fn rebuild_solid(
         std::mem::swap(&mut below_edges, &mut above_edges);
     }
     if out.indices.is_empty() {
-        return Err("No inside was found to rebuild.".into());
+        return Err("No inside found to rebuild".into());
     }
     out.drop_bad_faces();
     drop_unused_corners(&mut out);

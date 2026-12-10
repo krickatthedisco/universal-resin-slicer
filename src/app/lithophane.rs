@@ -50,7 +50,7 @@ impl<T: Send + 'static> Job<T> {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("something went wrong in the making")))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("lithophane builder stopped")))
                 .map_err(|err| format!("{err:#}"));
             if let Ok(mut slot) = slot.lock() {
                 *slot = Some(answer);
@@ -289,9 +289,7 @@ fn height_field(ui: &mut egui::Ui, height: &mut f32, now: Option<f32>, tip: &str
     let mut follow = *height <= 0.0;
     if ui
         .checkbox(&mut follow, "Height follows the picture")
-        .on_hover_text(
-            "Keeps the picture's own shape: the height comes from the width and the picture.",
-        )
+        .on_hover_text("Height from the width and the picture's proportions")
         .changed()
     {
         *height = if follow {
@@ -323,9 +321,6 @@ impl AmberApp {
     pub(super) fn lithophane_ui(&mut self, ui: &mut egui::Ui) {
         use egui_phosphor::regular as icon;
         ui.heading(format!("{}  Lithophane", icon::IMAGE));
-        ui.label(
-            "A picture that shows when lit from behind: thick resin where it is dark, thin where it is light.",
-        );
         self.litho_presets(ui);
         self.litho_shapes(ui);
         ui.separator();
@@ -354,9 +349,9 @@ impl AmberApp {
     fn litho_presets(&mut self, ui: &mut egui::Ui) {
         let mut picked = None;
         ui.horizontal(|ui| {
-            ui.label("Start from");
+            ui.label("Preset");
             egui::ComboBox::from_id_salt("litho-preset")
-                .selected_text("a ready-made design…")
+                .selected_text("Choose…")
                 .show_ui(ui, |ui| {
                     for (name, label) in Litho::PRESETS {
                         if ui.selectable_label(false, label).clicked() {
@@ -366,7 +361,7 @@ impl AmberApp {
                 })
                 .response
                 .on_hover_text(
-                    "Sets the shape, size and light fitting for a common design. Your thickness and picture settings stay.",
+                    "Sets shape, size and fitting · keeps thickness and picture settings",
                 );
         });
         if let Some(name) = picked
@@ -403,9 +398,7 @@ impl AmberApp {
         let mut clear = None;
         let any = self.litho.sides.iter().flatten().next().is_some();
         if !any {
-            ui.label(
-                "Choose a photo or a drawing, or drop one on the window. Strong light and shade work best.",
-            );
+            ui.label("Open or drop a picture · high contrast works best");
         }
         let mut rows: Vec<(Slot, String)> = names
             .into_iter()
@@ -413,7 +406,7 @@ impl AmberApp {
             .map(|(j, name)| (Slot::Side(j), name))
             .collect();
         if self.litho.settings.has_lid() {
-            rows.push((Slot::Lid, "Lid, if you like".to_string()));
+            rows.push((Slot::Lid, "Lid (optional)".to_string()));
         }
         let ctx = ui.ctx().clone();
         for (slot, label) in rows {
@@ -453,10 +446,10 @@ impl AmberApp {
                             );
                         }
                         None if matches!(slot, Slot::Lid) => {
-                            ui.label(egui::RichText::new("Plain, without a picture").weak());
+                            ui.label(egui::RichText::new("Plain").weak());
                         }
                         None if any && !first => {
-                            ui.label(egui::RichText::new("The first picture again").weak());
+                            ui.label(egui::RichText::new("Same as the first").weak());
                         }
                         None => {}
                     }
@@ -468,16 +461,13 @@ impl AmberApp {
                         };
                         if ui
                             .button(text)
-                            .on_hover_text("PNG, JPEG, BMP, WebP, TGA, TIFF or GIF.")
+                            .on_hover_text("PNG, JPEG, BMP, WebP, TGA, TIFF, GIF")
                             .clicked()
                         {
                             pick = Some(slot);
                         }
                         if chosen.is_some()
-                            && ui
-                                .button(icon::X)
-                                .on_hover_text("Take this picture away.")
-                                .clicked()
+                            && ui.button(icon::X).on_hover_text("Remove picture").clicked()
                         {
                             clear = Some(slot);
                         }
@@ -487,10 +477,8 @@ impl AmberApp {
         }
         if several
             && ui
-                .button(format!("{}  Choose a picture for each side…", icon::IMAGES))
-                .on_hover_text(
-                    "Pick several pictures at once. They go round the sides in the order of their names.",
-                )
+                .button(format!("{}  Pictures for each side…", icon::IMAGES))
+                .on_hover_text("Pick several · placed round the sides in name order")
                 .clicked()
         {
             pick_many = true;
@@ -547,7 +535,7 @@ impl AmberApp {
                     format!("{name} is ready. Set the shape and size, then add the lithophane.");
                 self.litho.put(slot, name, picture);
             }
-            Err(err) => self.status = format!("That picture could not be read: {err:#}"),
+            Err(err) => self.status = format!("Could not read the picture: {err:#}"),
         }
     }
 
@@ -613,7 +601,7 @@ impl AmberApp {
         let Some(shown) = &self.litho.shown else {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Lighting it up…");
+                ui.label("Rendering…");
             });
             return;
         };
@@ -633,19 +621,18 @@ impl AmberApp {
             egui::Image::new((shown.texture.id(), image.size())).paint_at(ui, image);
         }
         let about = if self.litho.settings.shape.lamp() {
-            "How it looks lit from inside, unrolled flat and seen from outside."
+            "Backlit, unrolled flat, seen from outside"
         } else {
-            "How it looks with a light behind it."
+            "Backlit preview"
         };
         response.on_hover_text(about);
         let [x, y, z] = shown.extent;
-        let mut size_line = format!("About {x:.0} × {y:.0} × {z:.0} mm as it prints");
+        let mut size_line = format!("{x:.0} × {y:.0} × {z:.0} mm as printed");
         if self.litho.settings.has_lid() {
             size_line.push_str(", and a lid");
         }
-        ui.label(size_line).on_hover_text(
-            "Across and front to back on the plate, and tall, with its stand, base or loop.",
-        );
+        ui.label(size_line)
+            .on_hover_text("Width × depth × height on the plate, with stand, base or loop");
         let plate = self.plate();
         if !fits(shown.extent, plate) {
             ui.colored_label(
@@ -709,9 +696,9 @@ impl AmberApp {
                 ui.spinner();
                 let seconds = making.started.elapsed().as_secs();
                 let what = if making.replace.is_some() {
-                    "Making the plate's lithophane again"
+                    "Updating lithophane"
                 } else {
-                    "Making the lithophane"
+                    "Making lithophane"
                 };
                 if seconds >= 2 {
                     ui.label(format!("{what}… {seconds} s"));
@@ -728,21 +715,19 @@ impl AmberApp {
                     if ui
                         .add(
                             egui::Button::new(format!(
-                                "{}  Update the lithophane on the plate",
+                                "{}  Update lithophane",
                                 icon::ARROWS_CLOCKWISE
                             ))
                             .fill(primary),
                         )
-                        .on_hover_text("Makes it again with these settings, where it stands.")
+                        .on_hover_text("Rebuild in place with these settings")
                         .clicked()
                     {
                         update = Some(ids.clone());
                     }
                 }
                 Some(_) => {
-                    ui.label(
-                        egui::RichText::new("The lithophane on the plate is up to date.").weak(),
-                    );
+                    ui.label(egui::RichText::new("Up to date").weak());
                 }
                 None => {
                     if ui
@@ -759,7 +744,7 @@ impl AmberApp {
             if link.is_some()
                 && ui
                     .button(format!("{}  Add another", icon::PLUS))
-                    .on_hover_text("A new one beside it, leaving the one on the plate as it is.")
+                    .on_hover_text("Add a new one beside it")
                     .clicked()
             {
                 add = true;
@@ -785,10 +770,10 @@ impl AmberApp {
         }
         ui.checkbox(
             &mut self.litho.follow,
-            "Update it on the plate as I change things",
+            "Live update on the plate",
         )
         .on_hover_text(
-            "While the lithophane this tool made last is on the plate, changes here make it again in place, so the plate shows it in the round. Models you change by hand are left alone.",
+            "Rebuild the last lithophane in place on each change · hand-edited models are left alone",
         );
     }
 
@@ -834,7 +819,7 @@ impl AmberApp {
         };
         match answer {
             Ok(made) => self.place_lithophane(made, making),
-            Err(err) => self.status = format!("The lithophane could not be made: {err}"),
+            Err(err) => self.status = format!("Lithophane failed: {err}"),
         }
         ctx.request_repaint();
     }
@@ -900,17 +885,17 @@ impl AmberApp {
         let [x, y, z] = first_size;
         let mut status = if updating {
             format!(
-                "Updated the lithophane on the plate: {x:.0} × {y:.0} × {z:.0} mm, {} triangles.",
+                "Lithophane updated · {x:.0} × {y:.0} × {z:.0} mm · {} triangles",
                 crate::cli::grouped(triangles)
             )
         } else {
             format!(
-                "Added the lithophane: {x:.0} × {y:.0} × {z:.0} mm, {} triangles. It stands the way it prints best and needs no supports.",
+                "Lithophane added · {x:.0} × {y:.0} × {z:.0} mm · {} triangles · no supports needed",
                 crate::cli::grouped(triangles)
             )
         };
         if count > 1 && !updating {
-            status.push_str(" The lid prints beside it, top down.");
+            status.push_str(" · lid beside it, top down");
         }
         for note in made.notes {
             status.push(' ');
@@ -936,7 +921,7 @@ impl AmberApp {
             .show(ui, |ui| litho_tone(ui, s));
         let frame = match s.shape {
             Shape::Flat | Shape::Curved => "Frame",
-            Shape::Globe => "Rim round the opening",
+            Shape::Globe => "Rim",
             _ => "Rims and corners",
         };
         egui::CollapsingHeader::new(frame)
@@ -953,10 +938,7 @@ impl AmberApp {
                 .show(ui, |ui| litho_stand(ui, s));
         }
         ui.label(
-            egui::RichText::new(
-                "Print it in white or natural resin. A plate stands on its edge and a lamp on its end, so neither needs supports. Light it from the side with the relief.",
-            )
-            .weak(),
+            egui::RichText::new("White or natural resin · prints upright without supports").weak(),
         );
     }
 }
@@ -974,19 +956,19 @@ fn litho_size(ui: &mut egui::Ui, s: &mut Litho, tall: Option<f32>) {
                 &mut s.width_mm,
                 10.0..=600.0,
                 if curved {
-                    "Measured round the outside of the curve, frame included."
+                    "Along the outside of the curve, frame included"
                 } else {
-                    "Frame included."
+                    "Frame included"
                 },
             );
-            height_field(ui, &mut s.height_mm, tall, "Frame included.");
+            height_field(ui, &mut s.height_mm, tall, "Frame included");
             choice(
                 ui,
                 "outline",
                 &mut s.outline,
                 &Outline::ALL,
                 Outline::label,
-                "The plate's shape. The picture fills it, and the frame follows its edge.",
+                "Plate outline · the picture fills it, the frame follows it",
             );
             if s.outline == Outline::Rectangle {
                 let most = s.width_mm * 0.5;
@@ -995,7 +977,7 @@ fn litho_size(ui: &mut egui::Ui, s: &mut Litho, tall: Option<f32>) {
                     "round corners",
                     &mut s.corner_mm,
                     0.0..=most,
-                    "Rounds the plate's four corners.",
+                    "Corner radius",
                 );
             }
             if curved {
@@ -1005,7 +987,7 @@ fn litho_size(ui: &mut egui::Ui, s: &mut Litho, tall: Option<f32>) {
                         .suffix("°")
                         .text("bend")
                         .max_decimals(0),
-                    "How far the plate bends round, picture outside. 120° stands on its own; more wraps it round a light.",
+                    "Bend angle, picture outside · 120° stands alone, more wraps round a light",
                 );
             }
         }
@@ -1015,9 +997,9 @@ fn litho_size(ui: &mut egui::Ui, s: &mut Litho, tall: Option<f32>) {
                 "diameter",
                 &mut s.diameter_mm,
                 20.0..=600.0,
-                "Across the outside.",
+                "Outside diameter",
             );
-            height_field(ui, &mut s.height_mm, tall, "Rims included.");
+            height_field(ui, &mut s.height_mm, tall, "Rims included");
         }
         Shape::Lampshade => {
             mm_field(
@@ -1025,16 +1007,16 @@ fn litho_size(ui: &mut egui::Ui, s: &mut Litho, tall: Option<f32>) {
                 "bottom across",
                 &mut s.bottom_mm,
                 20.0..=600.0,
-                "Across the outside at the bottom, as it stands in use.",
+                "Outside diameter at the bottom, as used",
             );
             mm_field(
                 ui,
                 "top across",
                 &mut s.top_mm,
                 10.0..=600.0,
-                "Across the outside at the top, as it stands in use.",
+                "Outside diameter at the top, as used",
             );
-            height_field(ui, &mut s.height_mm, tall, "Upright, rims included.");
+            height_field(ui, &mut s.height_mm, tall, "Upright, rims included");
         }
         Shape::Prism => {
             ui.add(
@@ -1047,20 +1029,20 @@ fn litho_size(ui: &mut egui::Ui, s: &mut Litho, tall: Option<f32>) {
                 "side width",
                 &mut s.side_mm,
                 10.0..=400.0,
-                "Each flat side, corner to corner on the outside.",
+                "Each side, corner to corner, outside",
             );
             let n = s.sides.clamp(3, 12) as f32;
             let corners = s.side_mm / (std::f32::consts::PI / n).sin();
             let flats = s.side_mm / (std::f32::consts::PI / n).tan();
             ui.label(
                 egui::RichText::new(format!(
-                    "{corners:.0} mm across the corners, {flats:.0} mm across the sides"
+                    "{corners:.0} mm across corners · {flats:.0} mm across sides"
                 ))
                 .weak(),
             );
-            height_field(ui, &mut s.height_mm, tall, "Rims included.");
+            height_field(ui, &mut s.height_mm, tall, "Rims included");
             ui.checkbox(&mut s.panorama, "One picture all the way round")
-                .on_hover_text("A wide picture across every side, instead of one picture a side.");
+                .on_hover_text("One wide picture across all sides");
         }
         Shape::Cube => {
             mm_field(
@@ -1068,23 +1050,20 @@ fn litho_size(ui: &mut egui::Ui, s: &mut Litho, tall: Option<f32>) {
                 "width",
                 &mut s.cube_mm[0],
                 20.0..=400.0,
-                "Front and back, outside.",
+                "Front and back, outside",
             );
             mm_field(
                 ui,
                 "depth",
                 &mut s.cube_mm[1],
                 20.0..=400.0,
-                "The sides, outside.",
+                "Sides, outside",
             );
-            height_field(ui, &mut s.height_mm, tall, "Rims included, lid not.");
+            height_field(ui, &mut s.height_mm, tall, "Rims included, lid not");
             ui.checkbox(&mut s.panorama, "One picture all the way round")
-                .on_hover_text(
-                    "A wide picture across the four sides, instead of one picture a side.",
-                );
-            ui.checkbox(&mut s.lid, "Make a lid").on_hover_text(
-                "A lid that sits in the top, with a picture of its own if you like. It prints as a piece of its own.",
-            );
+                .on_hover_text("One wide picture across all four sides");
+            ui.checkbox(&mut s.lid, "Make a lid")
+                .on_hover_text("Separate lid for the top, with its own picture");
         }
         Shape::Globe => {
             mm_field(
@@ -1092,7 +1071,7 @@ fn litho_size(ui: &mut egui::Ui, s: &mut Litho, tall: Option<f32>) {
                 "diameter",
                 &mut s.globe_mm,
                 30.0..=400.0,
-                "Across the ball, outside.",
+                "Outside diameter",
             );
             let most = s.globe_mm * 0.95;
             mm_field(
@@ -1100,7 +1079,7 @@ fn litho_size(ui: &mut egui::Ui, s: &mut Litho, tall: Option<f32>) {
                 "opening",
                 &mut s.opening_mm,
                 10.0..=most,
-                "The hole underneath for the light. It stands on this.",
+                "Hole underneath for the light · it stands on this",
             );
             choice(
                 ui,
@@ -1108,18 +1087,12 @@ fn litho_size(ui: &mut egui::Ui, s: &mut Litho, tall: Option<f32>) {
                 &mut s.top,
                 Top::ALL,
                 Top::label,
-                "A small hole at the top lets resin drain and air in while it prints.",
+                "A top hole lets resin drain and air in while printing",
             );
             match s.top {
                 Top::Vent => {
                     let most = s.globe_mm * 0.5;
-                    mm_field(
-                        ui,
-                        "vent",
-                        &mut s.vent_mm,
-                        2.0..=most,
-                        "The hole at the top.",
-                    );
+                    mm_field(ui, "vent", &mut s.vent_mm, 2.0..=most, "Top hole diameter");
                 }
                 Top::Loop => {
                     mm_field(
@@ -1127,14 +1100,14 @@ fn litho_size(ui: &mut egui::Ui, s: &mut Litho, tall: Option<f32>) {
                         "loop",
                         &mut s.hanger_mm,
                         1.0..=50.0,
-                        "Inside the loop, for a cord or a hook.",
+                        "Inside of the loop, for a cord or hook",
                     );
                 }
                 Top::Closed => {}
             }
             ui.checkbox(&mut s.whole_sphere, "The picture covers the whole ball")
                 .on_hover_text(
-                    "For a moon or a world map: a picture twice as wide as it is tall, stretched pole to pole. Otherwise the picture is a band round the middle.",
+                    "For moons and world maps: a 2:1 picture stretched pole to pole · off: a band round the middle",
                 );
         }
     }
@@ -1147,14 +1120,14 @@ fn litho_thickness(ui: &mut egui::Ui, s: &mut Litho) {
         "thinnest",
         &mut s.thinnest_mm,
         0.2..=10.0,
-        "Where the picture is white. Thinner lets more light through; under 0.6 mm breaks easily.",
+        "At white · thinner passes more light · under 0.6 mm breaks easily",
     );
     mm_field(
         ui,
         "thickest",
         &mut s.thickest_mm,
         0.3..=20.0,
-        "Where the picture is black. About 3 mm suits white resin; less for gray or tinted resin.",
+        "At black · about 3 mm for white resin, less for gray or tinted",
     );
     slider(
         ui,
@@ -1163,14 +1136,12 @@ fn litho_thickness(ui: &mut egui::Ui, s: &mut Litho) {
             .suffix(" mm")
             .text("detail")
             .max_decimals(2),
-        "The distance between samples of the picture. Smaller keeps finer detail and makes more triangles; big lithophanes use a little more so they stay quick to slice.",
+        "Sample spacing · smaller: finer detail, more triangles",
     );
     ui.checkbox(&mut s.negative, "Negative")
-        .on_hover_text("Thick where the picture is light.");
+        .on_hover_text("Thick where the picture is light");
     ui.checkbox(&mut s.relief_outside, "Relief on the outside")
-        .on_hover_text(
-            "The relief faces out and the smooth side faces the light. Usually the relief faces the light and the outside is smooth.",
-        );
+        .on_hover_text("Relief out, smooth side to the light · usually the reverse");
 }
 
 /// The picture's tone and how it sits.
@@ -1182,14 +1153,14 @@ fn litho_tone(ui: &mut egui::Ui, s: &mut Litho) {
         egui::Slider::new(&mut t.brightness, -1.0..=1.0)
             .text("brightness")
             .max_decimals(2),
-        "Lighter makes it thinner all over.",
+        "Lighter is thinner overall",
     );
     slider(
         ui,
         egui::Slider::new(&mut t.contrast, -0.95..=0.95)
             .text("contrast")
             .max_decimals(2),
-        "More spreads the grays toward black and white.",
+        "Spreads grays toward black and white",
     );
     slider(
         ui,
@@ -1197,30 +1168,28 @@ fn litho_tone(ui: &mut egui::Ui, s: &mut Litho) {
             .logarithmic(true)
             .text("gamma")
             .max_decimals(2),
-        "Above 1 lightens the middle grays, below 1 darkens them.",
+        "Above 1 lightens mid-grays, below 1 darkens them",
     );
     ui.checkbox(&mut t.auto_levels, "Stretch to black and white")
-        .on_hover_text(
-            "Makes the picture's own darkest part black and its lightest white, for a dull photo.",
-        );
+        .on_hover_text("Darkest part to black, lightest to white · for dull photos");
     ui.horizontal(|ui| {
         if ui
             .button(icon::ARROW_COUNTER_CLOCKWISE)
-            .on_hover_text("Turn a quarter to the left.")
+            .on_hover_text("Rotate left 90°")
             .clicked()
         {
             t.turn = (t.turn + 3) % 4;
         }
         if ui
             .button(icon::ARROW_CLOCKWISE)
-            .on_hover_text("Turn a quarter to the right.")
+            .on_hover_text("Rotate right 90°")
             .clicked()
         {
             t.turn = (t.turn + 1) % 4;
         }
         ui.label(format!("turned {}°", u32::from(t.turn % 4) * 90));
         ui.checkbox(&mut t.mirror, "Mirror")
-            .on_hover_text("Flip left for right.");
+            .on_hover_text("Flip horizontally");
     });
     let stretched = s.shape == Shape::Globe && s.whole_sphere;
     if !stretched {
@@ -1230,7 +1199,7 @@ fn litho_tone(ui: &mut egui::Ui, s: &mut Litho) {
             }
         })
         .response
-        .on_hover_text("When the picture is another shape than its space.");
+        .on_hover_text("When the picture's shape differs from its space");
     }
     let goes_round = matches!(s.shape, Shape::Cylinder | Shape::Lampshade | Shape::Globe)
         || (matches!(s.shape, Shape::Prism | Shape::Cube) && s.panorama);
@@ -1238,7 +1207,7 @@ fn litho_tone(ui: &mut egui::Ui, s: &mut Litho) {
         slider(
             ui,
             egui::Slider::new(&mut s.repeat, 1..=12).text("times round"),
-            "How many times the picture goes round.",
+            "Repeats round the shape",
         );
     }
 }
@@ -1252,9 +1221,9 @@ fn litho_frame(ui: &mut egui::Ui, s: &mut Litho) {
         &mut s.frame_mm,
         0.0..=60.0,
         if plate {
-            "The border round the picture. 0 for none."
+            "Border round the picture · 0 for none"
         } else {
-            "The plain band at each end, and between the pictures of a prism or cube. 0 for none."
+            "Plain band at each end and between sides · 0 for none"
         },
     );
     mm_field(
@@ -1262,7 +1231,7 @@ fn litho_frame(ui: &mut egui::Ui, s: &mut Litho) {
         "thickness",
         &mut s.frame_thick_mm,
         0.5..=30.0,
-        "Thicker than the picture makes it stiff and frames it in shadow.",
+        "Thicker than the picture stiffens it and frames it in shadow",
     );
     choice(
         ui,
@@ -1270,7 +1239,7 @@ fn litho_frame(ui: &mut egui::Ui, s: &mut Litho) {
         &mut s.frame_style,
         FrameStyle::ALL,
         FrameStyle::label,
-        "How the frame's front looks: flat, standing out, rounded or sloped.",
+        "Frame front: flat, raised, rounded or sloped",
     );
     if s.frame_style == FrameStyle::Raised {
         mm_field(
@@ -1278,7 +1247,7 @@ fn litho_frame(ui: &mut egui::Ui, s: &mut Litho) {
             "stands out",
             &mut s.raise_mm,
             0.1..=10.0,
-            "How far the frame stands out in front of the picture.",
+            "Height in front of the picture",
         );
     }
 }
@@ -1297,14 +1266,14 @@ fn litho_stand(ui: &mut egui::Ui, s: &mut Litho) {
             "foot depth",
             &mut s.stand_mm[0],
             5.0..=200.0,
-            "Front to back. A third of the height stands steady.",
+            "Front to back · a third of the height stands steady",
         );
         mm_field(
             ui,
             "foot height",
             &mut s.stand_mm[1],
             1.0..=50.0,
-            "How tall the foot is.",
+            "Foot height",
         );
     }
     ui.horizontal(|ui| {
@@ -1324,7 +1293,7 @@ fn litho_stand(ui: &mut egui::Ui, s: &mut Litho) {
             what,
             &mut s.hanger_mm,
             1.0..=50.0,
-            "Across the inside, for a cord, a ribbon or a hook.",
+            "Inside diameter, for a cord, ribbon or hook",
         );
     }
 }
@@ -1338,7 +1307,7 @@ fn litho_fitting(ui: &mut egui::Ui, s: &mut Litho) {
     })
     .response
     .on_hover_text(
-        "Open stands over a light. A light base holds a tea light or a puck light. A socket ring goes over a lamp holder.",
+        "Open: stands over a light · light base: holds a tea or puck light · socket ring: fits a lamp holder",
     );
     match s.fitting {
         Fitting::Open => {}
@@ -1349,7 +1318,7 @@ fn litho_fitting(ui: &mut egui::Ui, s: &mut Litho) {
                 &mut s.light,
                 Light::ALL,
                 Light::label,
-                "A tea light is 38 mm across and 16 tall; a puck light about 70 by 20.",
+                "Tea light: 38 × 16 mm · puck light: about 70 × 20 mm",
             );
             if s.light == Light::Custom {
                 mm_field(
@@ -1357,14 +1326,14 @@ fn litho_fitting(ui: &mut egui::Ui, s: &mut Litho) {
                     "light across",
                     &mut s.light_mm[0],
                     5.0..=400.0,
-                    "Measure your light.",
+                    "Measured light diameter",
                 );
                 mm_field(
                     ui,
                     "light tall",
                     &mut s.light_mm[1],
                     1.0..=200.0,
-                    "Measure your light.",
+                    "Measured light height",
                 );
             }
             mm_field(
@@ -1372,21 +1341,21 @@ fn litho_fitting(ui: &mut egui::Ui, s: &mut Litho) {
                 "room round it",
                 &mut s.clearance_mm,
                 0.0..=10.0,
-                "Added to the light's width, so it drops in easily.",
+                "Clearance added to the light's width",
             );
             mm_field(
                 ui,
                 "base height",
                 &mut s.base_mm,
                 0.0..=200.0,
-                "0 makes it as tall as the light, so the light hides inside it.",
+                "0: as tall as the light, hiding it",
             );
             mm_field(
                 ui,
                 "base rim",
                 &mut s.rim_mm,
                 0.0..=50.0,
-                "How far the base reaches out past the lamp.",
+                "Base overhang past the lamp",
             );
         }
         Fitting::Socket => {
@@ -1396,7 +1365,7 @@ fn litho_fitting(ui: &mut egui::Ui, s: &mut Litho) {
                 &mut s.socket,
                 Socket::ALL,
                 Socket::label,
-                "The lamp holder the ring goes over. Its shade ring holds the lamp on.",
+                "Lamp holder size · its shade ring holds the lamp on",
             );
             match s.socket.hole_mm() {
                 Some(hole) => {
@@ -1408,63 +1377,55 @@ fn litho_fitting(ui: &mut egui::Ui, s: &mut Litho) {
                         "hole",
                         &mut s.hole_mm,
                         2.0..=300.0,
-                        "Measure the holder's thread, and add a little.",
+                        "Holder thread diameter plus a little",
                     );
                 }
             }
             ui.checkbox(&mut s.at_top, "Hangs from the socket")
                 .on_hover_text(
-                    "The socket is at the top: a pendant. It prints upside down, with its pictures turned to match.",
+                    "Pendant with the socket at the top · prints upside down, pictures turned to match",
                 );
             mm_field(
                 ui,
                 "ring width",
                 &mut s.ring_mm,
                 1.0..=100.0,
-                "The ring round the hole.",
+                "Ring round the hole",
             );
             mm_field(
                 ui,
                 "ring thickness",
                 &mut s.ring_thick_mm,
                 0.8..=30.0,
-                "Thick enough to carry the lamp.",
+                "Thick enough to carry the lamp",
             );
             ui.add(
                 egui::Slider::new(&mut s.spokes, 0..=12)
                     .update_while_editing(false)
                     .text("spokes"),
             )
-            .on_hover_text(
-                "Spokes from the ring to the wall let the heat out. 0 makes a solid plate.",
-            );
+            .on_hover_text("Spokes to the wall let heat out · 0 for a solid plate");
             if s.spokes > 0 {
                 mm_field(
                     ui,
                     "spoke width",
                     &mut s.spoke_mm,
                     1.0..=50.0,
-                    "Each spoke's width.",
+                    "Spoke width",
                 );
             }
         }
     }
     ui.checkbox(&mut s.notch, "Notch for a cord")
-        .on_hover_text("A notch at the back of the fitting end, for a cable or a switch.");
+        .on_hover_text("Notch at the back of the fitting end, for a cable or switch");
     if s.notch {
-        mm_field(
-            ui,
-            "notch width",
-            &mut s.notch_mm[0],
-            2.0..=100.0,
-            "Across.",
-        );
+        mm_field(ui, "notch width", &mut s.notch_mm[0], 2.0..=100.0, "Width");
         mm_field(
             ui,
             "notch height",
             &mut s.notch_mm[1],
             2.0..=200.0,
-            "Up from the end.",
+            "Height from the end",
         );
     }
 }

@@ -49,7 +49,7 @@ or Wayland.
 ## A first print
 
 1. **Open a model** (Ctrl+O, or drop STL, OBJ, 3MF or PLY files on the
-   window). File → Add a useful object has #3DBenchy, a 20 mm cube and other
+   window). File → Add test object has #3DBenchy, a 20 mm cube and other
    test parts.
 2. **Pick your printer and resin.** Picking a printer sets the plate, the
    pixel grid, the image orientation and the file it reads. Picking a resin

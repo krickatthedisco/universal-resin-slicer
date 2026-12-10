@@ -110,7 +110,7 @@ impl Pictures {
                     self.failed_keys += 1;
                     if self.failed_keys >= 3 {
                         return Err(format!(
-                            "The camera's video does not decode ({err:?}). Amber reads H.264 in the Baseline, Main and High profiles."
+                            "Camera video does not decode ({err:?}) · Amber reads H.264 Baseline, Main and High"
                         ));
                     }
                 }

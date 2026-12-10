@@ -48,13 +48,11 @@ impl PixelTool {
 
     fn hint(self) -> &'static str {
         match self {
-            PixelTool::Brush => "Drag to draw freehand; a click lays one dab.",
-            PixelTool::Line => {
-                "Drag from one end to the other for a straight stroke as wide as the brush."
-            }
-            PixelTool::Box => "Drag from corner to corner to set every pixel in between.",
+            PixelTool::Brush => "Drag: draw · click: one dab",
+            PixelTool::Line => "Drag: straight stroke, brush wide",
+            PixelTool::Box => "Drag corner to corner: fill the box",
             PixelTool::Fill => {
-                "Click an area to set everything joined to that pixel that is lit, or dark, as it is. Click an island with Dark to take it away, or a hole with Light to close it."
+                "Click: fill the joined area · Dark on an island removes it · Light on a hole closes it"
             }
         }
     }
@@ -266,7 +264,7 @@ impl AmberApp {
             let was = p.on;
             ui.toggle_value(&mut p.on, format!("{}  Edit pixels", icon::PENCIL_SIMPLE))
                 .on_hover_text(
-                    "Light or darken printer pixels on this layer, or on the layers round it too. Export saves the layers as drawn.",
+                    "Light or darken pixels on this layer and the ones around it · export saves them as drawn",
                 );
             if was && !p.on {
                 p.stroke = None;
@@ -283,9 +281,13 @@ impl AmberApp {
                 ui.spinner();
                 ui.label(egui::RichText::new("Looking for islands…").weak());
             } else if islands > 0 {
-                ui.label(format!("{} Islands on {islands} layers", icon::ISLAND))
+                ui.label(format!(
+                    "{} Islands on {}",
+                    icon::ISLAND,
+                    super::plural(islands, "layer", "layers")
+                ))
                     .on_hover_text(
-                        "Lit areas with nothing lit under them on the layer below, shown red. Support them, or take them away with Fill and Dark.",
+                        "Lit areas with nothing lit below them, in red · support them or remove them with Fill and Dark",
                     );
                 if ui
                     .add_enabled(down.is_some(), egui::Button::new(icon::CARET_DOWN))
@@ -314,20 +316,20 @@ impl AmberApp {
             }
             ui.separator();
             ui.selectable_value(&mut p.light, true, format!("{} Light", icon::SUN))
-                .on_hover_text("Cure these pixels.");
+                .on_hover_text("Cure");
             ui.selectable_value(&mut p.light, false, format!("{} Dark", icon::MOON))
-                .on_hover_text("Leave these pixels uncured.");
+                .on_hover_text("Leave uncured");
             ui.separator();
             undo = ui
                 .add_enabled(
                     !p.undo.is_empty(),
                     egui::Button::new(icon::ARROW_COUNTER_CLOCKWISE),
                 )
-                .on_hover_text(super::keys("Undo the last pixel edit (Ctrl+Z)"))
+                .on_hover_text(super::keys("Undo pixel edit (Ctrl+Z)"))
                 .clicked();
             redo = ui
                 .add_enabled(!p.redo.is_empty(), egui::Button::new(icon::ARROW_CLOCKWISE))
-                .on_hover_text(super::keys("Redo it (Ctrl+Y)"))
+                .on_hover_text(super::keys("Redo pixel edit (Ctrl+Y)"))
                 .clicked();
         });
         if p.on {
@@ -341,7 +343,7 @@ impl AmberApp {
                             .suffix(" px"),
                     )
                     .on_hover_text(format!(
-                        "{:.3} mm across. [ and ] change it.",
+                        "{:.3} mm across · [ and ] to resize",
                         p.size as f32 * pixel_mm
                     ));
                     ui.selectable_value(&mut p.square, false, icon::CIRCLE)
@@ -353,20 +355,26 @@ impl AmberApp {
                 if p.light {
                     ui.label("Gray");
                     ui.add(egui::Slider::new(&mut p.gray, 17..=255).step_by(17.0))
-                        .on_hover_text(
-                            "How strongly a lit pixel cures; 255 is full light. Layers keep 16 levels.",
-                        );
+                        .on_hover_text("Cure strength · 255 is full light · layers keep 16 levels");
                     ui.separator();
                 }
                 ui.label(format!("{} Also", icon::STACK))
-                    .on_hover_text("Draw the same on this many layers below the one shown, and above it.");
+                    .on_hover_text("Draw the same on this many layers below and above");
                 let most = count.saturating_sub(1) as u32;
-                ui.add(egui::DragValue::new(&mut p.below).range(0..=most).suffix(" below"));
-                ui.add(egui::DragValue::new(&mut p.above).range(0..=most).suffix(" above"));
+                ui.add(
+                    egui::DragValue::new(&mut p.below)
+                        .range(0..=most)
+                        .suffix(" below"),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut p.above)
+                        .range(0..=most)
+                        .suffix(" above"),
+                );
             });
             ui.label(
                 egui::RichText::new(format!(
-                    "{} Right-drag pans, scroll zooms, Esc drops a stroke.",
+                    "{} · right-drag: pan · scroll: zoom · Esc: cancel stroke",
                     p.tool.hint()
                 ))
                 .weak()
@@ -599,7 +607,7 @@ impl AmberApp {
         let redrawn = match result {
             Ok(Some(redrawn)) => redrawn,
             Ok(None) => {
-                self.status = "No pixel changed.".into();
+                self.status = "No pixels changed".into();
                 return;
             }
             Err(err) => {
@@ -612,16 +620,15 @@ impl AmberApp {
             return;
         };
         let edit = layer_edit::apply(Arc::make_mut(shared), machine, redrawn);
-        let count = crate::cli::grouped(edit.lit.unsigned_abs() as usize);
+        let lit = edit.lit.unsigned_abs() as usize;
+        let count = crate::cli::grouped(lit);
+        let noun = if lit == 1 { "pixel" } else { "pixels" };
         let what = match edit.lit.signum() {
-            1 => format!("Lit {count} pixels"),
-            -1 => format!("Darkened {count} pixels"),
+            1 => format!("Lit {count} {noun}"),
+            -1 => format!("Darkened {count} {noun}"),
             _ => "Changed pixels".to_string(),
         };
-        self.status = format!(
-            "{what} on {}. Undo puts them back; Export saves the file with them.",
-            layers_text(&edit.drawn)
-        );
+        self.status = format!("{what} on {}", layers_text(&edit.drawn));
         self.pixels.remember(edit);
         self.after_pixel_change();
     }
@@ -652,7 +659,7 @@ impl AmberApp {
 
     fn swap_pixels(&mut self, undo: bool) -> bool {
         if self.pixels.drawing.is_some() {
-            self.status = "Still drawing on the layers; try again in a moment.".into();
+            self.status = "Still drawing · try again in a moment".into();
             return true;
         }
         self.pixels.stroke = None;
@@ -671,7 +678,7 @@ impl AmberApp {
         edit.swap(Arc::make_mut(shared));
         self.pixels.changes += 1;
         self.status = format!(
-            "{} the pixel edit on {}.",
+            "{} pixel edit on {}",
             if undo { "Undid" } else { "Redid" },
             layers_text(&edit.drawn)
         );

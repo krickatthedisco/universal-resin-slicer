@@ -128,14 +128,6 @@ fn listed(items: &[String]) -> String {
     }
 }
 
-fn plural(n: usize, one: &str, many: &str) -> String {
-    if n == 1 {
-        format!("1 {one}")
-    } else {
-        format!("{n} {many}")
-    }
-}
-
 impl MeshCheck {
     fn find(&self, key: u64) -> Option<&Checked> {
         self.done.iter().find(|c| c.key == key)
@@ -343,7 +335,7 @@ impl AmberApp {
             let (out, done) = repair::fix(&mesh, which, &settings);
             Ok(Box::new(move |app: &mut AmberApp| {
                 if !done.changed() {
-                    app.status = "Nothing needed fixing.".into();
+                    app.status = "Nothing to fix".into();
                     return;
                 }
                 let gone = app.doc.finish_local_edit(id, out);
@@ -365,7 +357,7 @@ impl AmberApp {
             Ok(Box::new(move |app: &mut AmberApp| {
                 let gone = app.doc.finish_local_edit(id, out);
                 app.status = format!(
-                    "Joined the parts into one solid: {} triangles. Undo puts them back.",
+                    "Joined into one solid · {} triangles",
                     crate::cli::grouped(after)
                 );
                 app.note_lost_tips(gone);
@@ -385,7 +377,7 @@ impl AmberApp {
             Ok(Box::new(move |app: &mut AmberApp| {
                 let gone = app.doc.finish_local_edit(id, out);
                 app.status = format!(
-                    "Rebuilt as one closed solid: {} triangles. Undo puts the old mesh back.",
+                    "Rebuilt as one closed solid · {} triangles",
                     crate::cli::grouped(after)
                 );
                 app.note_lost_tips(gone);
@@ -425,7 +417,7 @@ impl AmberApp {
         let mesh = Document::world_mesh(obj);
         self.status = match crate::mesh::save_mesh(&mesh, &path) {
             Ok(()) => format!(
-                "Saved {} as it sits on the plate: {} triangles.",
+                "Saved {} · {} triangles",
                 path.display(),
                 mesh.triangle_count()
             ),
@@ -459,12 +451,12 @@ impl AmberApp {
                     && ui
                         .add_enabled(!busy, egui::Button::new(fix.label()).small())
                         .on_hover_text(match fix {
-                            Fix::Tidy => "Joins loose corners, mends or removes broken faces and untangles doubled edges and pinched corners. The shape does not change.",
-                            Fix::Turn => "Turns every face to agree with its neighbours and every part to face out. Hollows stay hollow.",
-                            Fix::Holes => "Closes every hole with faces that follow its rim.",
-                            Fix::Tiny => "Removes the tiny loose parts. The biggest part is never removed.",
-                            Fix::Hidden => "Removes the parts hidden inside others.",
-                            Fix::Cavities => "Fills every hollow sealed inside the model, so it prints solid: the hollow's walls go, and anything inside it. Holes are closed first. Amber's own Hollow, with drain holes, can hollow it again.",
+                            Fix::Tidy => "Join loose corners, mend broken faces, untangle edges · shape unchanged",
+                            Fix::Turn => "Turn all faces outward · hollows stay hollow",
+                            Fix::Holes => "Close every hole along its rim",
+                            Fix::Tiny => "Remove tiny loose parts · the biggest stays",
+                            Fix::Hidden => "Remove parts hidden inside others",
+                            Fix::Cavities => "Fill sealed hollows so the model prints solid · holes are closed first",
                             Fix::All => "",
                         })
                         .clicked()
@@ -487,7 +479,7 @@ impl AmberApp {
         use egui_phosphor::regular as icon;
         ui.heading(format!("{}  Mesh", icon::WRENCH));
         let Some(id) = self.design_target() else {
-            ui.label("Click a model to check it for holes and other problems, fix them, or simplify and smooth its mesh.");
+            ui.weak("No model selected");
             return;
         };
         let check = self.current_check(id);
@@ -516,16 +508,13 @@ impl AmberApp {
             None => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Checking the mesh…");
+                    ui.label("Checking…");
                 });
             }
             Some((report, _)) if report.sound() => {
                 ui.colored_label(
                     egui::Color32::from_rgb(110, 190, 120),
-                    format!(
-                        "{}  Nothing needs fixing: closed all round, every face out.",
-                        icon::CHECK_CIRCLE
-                    ),
+                    format!("{}  No problems found", icon::CHECK_CIRCLE),
                 );
                 for row in report.rows() {
                     self.report_row(ui, id, &row, busy);
@@ -541,11 +530,14 @@ impl AmberApp {
                     .add_enabled(
                         !busy,
                         egui::Button::new(
-                            egui::RichText::new(format!("{}  Fix all", icon::FIRST_AID_KIT)).strong(),
+                            egui::RichText::new(format!("{}  Fix all", icon::FIRST_AID_KIT))
+                                .strong(),
                         )
                         .min_size(egui::vec2(ui.available_width(), 26.0)),
                     )
-                    .on_hover_text("Fixes everything above in order: joins and cleans, untangles, turns faces outward, closes holes, then removes tiny and hidden parts. One undo step.")
+                    .on_hover_text(
+                        "Tidy, turn, close holes, remove tiny and hidden parts · one undo step",
+                    )
                     .clicked()
                 {
                     self.run_fix(id, Fix::All);
@@ -553,8 +545,8 @@ impl AmberApp {
             }
         }
         if ui
-            .checkbox(&mut self.fixing.show, "Show problems on the model")
-            .on_hover_text("Colours each problem where it is, in the colour of its row. Marks on the far side show through faintly.")
+            .checkbox(&mut self.fixing.show, "Show problems")
+            .on_hover_text("Colour problems on the model by row")
             .changed()
         {
             self.fixing.frame = None;
@@ -586,8 +578,8 @@ impl AmberApp {
                     label: "Faces passing through others",
                     one: "face passing through another",
                     count: deep.crossing,
-                    detail: Some("prints as it is; exact tools need one solid".into()),
-                    help: "Where parts overlap, or the surface folds through itself. The slicer fills layers by winding, so it prints; cut, combine and hollow need the parts joined.",
+                    detail: Some("prints as is · exact tools need one solid".into()),
+                    help: "Overlapping parts or self-folding surfaces · prints fine, but cut, combine and hollow need them joined",
                     fix: None,
                     mark: Some(Mark::Crossing),
                 };
@@ -597,15 +589,15 @@ impl AmberApp {
                     count: deep.thin,
                     detail: deep
                         .thinnest_mm
-                        .map(|t| format!("under {} mm; thinnest {t:.2} mm", deep.thin_mm)),
-                    help: "Walls thinner than the limit, measured straight in from each face at the size the model prints. They may break or not form. Thickening them changes the design, so that is left to you.",
+                        .map(|t| format!("under {} mm · thinnest {t:.2} mm", deep.thin_mm)),
+                    help: "Walls under the limit at print size · may break or not form",
                     fix: None,
                     mark: Some(Mark::Thin),
                 };
                 if deep.crossing == 0 && deep.thin == 0 {
                     ui.label(
                         egui::RichText::new(format!(
-                            "No faces pass through others, and no wall is under {} mm.",
+                            "No overlaps · no walls under {} mm",
                             deep.thin_mm
                         ))
                         .weak(),
@@ -620,14 +612,14 @@ impl AmberApp {
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .add_enabled(!busy, egui::Button::new(format!("{}  Join parts", icon::UNITE)))
-                            .on_hover_text("Joins the parts that pass through each other into one exact solid. Each part must be closed: Fix all first.")
+                            .on_hover_text("Join overlapping parts into one exact solid · needs closed parts, run Fix all first")
                             .clicked()
                         {
                             self.run_join(id);
                         }
                         if ui
                             .add_enabled(!busy, egui::Button::new(format!("{}  Rebuild as one solid", icon::CUBE)))
-                            .on_hover_text("Rebuilds the whole model as one closed solid through a grid: mends anything, at the cost of rounding edges to about one grid step.")
+                            .on_hover_text("Rebuild as one closed solid on a grid · mends anything, rounds edges to about one step")
                             .clicked()
                         {
                             self.run_rebuild(id);
@@ -637,8 +629,14 @@ impl AmberApp {
             }
             _ => {
                 if ui
-                    .add_enabled(!busy, egui::Button::new(format!("{}  Find overlaps and thin walls", icon::MAGNIFYING_GLASS)))
-                    .on_hover_text("Tests faces against each other and measures every wall. Takes a few seconds on a big model.")
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new(format!(
+                            "{}  Find overlaps and thin walls",
+                            icon::MAGNIFYING_GLASS
+                        )),
+                    )
+                    .on_hover_text("Test faces and measure walls · a few seconds on big models")
                     .clicked()
                 {
                     self.start_deep_check(id);
@@ -654,7 +652,9 @@ impl AmberApp {
                     .object(id)
                     .and_then(|obj| obj.mesh.bounds())
                     .map_or(0.0, |(lo, hi)| {
-                        (0..3).map(|a| (hi[a] - lo[a]) * scale[a].abs()).fold(0.0, f32::max)
+                        (0..3)
+                            .map(|a| (hi[a] - lo[a]) * scale[a].abs())
+                            .fold(0.0, f32::max)
                     });
                 ui.add(
                     egui::Slider::new(&mut s.detail, 32..=512)
@@ -662,10 +662,10 @@ impl AmberApp {
                         .logarithmic(true)
                         .text("rebuild steps"),
                 )
-                .on_hover_text("Grid steps along the longest side for Rebuild as one solid. More keeps finer detail and takes longer.");
+                .on_hover_text("Grid steps along the longest side · more is finer and slower");
                 ui.label(
                     egui::RichText::new(format!(
-                        "One step is {:.3} mm on this model.",
+                        "{:.3} mm per step on this model",
                         longest / s.detail as f32
                     ))
                     .weak(),
@@ -682,7 +682,7 @@ impl AmberApp {
                     );
                 })
                 .response
-                .on_hover_text("Only corners on open edges are joined, so fine detail is never pinched.");
+                .on_hover_text("Only corners on open edges are joined");
                 ui.horizontal(|ui| {
                     ui.label("Tiny parts: under");
                     let mut percent = s.tiny_share * 100.0;
@@ -713,14 +713,16 @@ impl AmberApp {
                     );
                 })
                 .response
-                .on_hover_text("0.4 mm suits most resin printers; walls under about 0.2 mm rarely form.");
+                .on_hover_text("0.4 mm suits most printers · under 0.2 mm rarely forms");
                 ui.checkbox(&mut s.smooth_fill, "Patch holes smoothly")
-                    .on_hover_text("Fills each hole with a surface that carries on the curve round it, for scans and sculpts. Holes in flat faces close best without it.");
+                    .on_hover_text(
+                        "Curved patches for scans and sculpts · off is best for flat faces",
+                    );
             });
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(!busy, egui::Button::new("Turn inside out"))
-                .on_hover_text("Flips every face: for a model that reads as a hole.")
+                .on_hover_text("Flip every face")
                 .clicked()
             {
                 self.doc.flip_normals(id);
@@ -728,9 +730,7 @@ impl AmberApp {
             }
             if ui
                 .button(format!("{}  Export STL…", icon::EXPORT))
-                .on_hover_text(
-                    "Saves the model as it sits on the plate, as STL or OBJ, without supports.",
-                )
+                .on_hover_text("STL or OBJ as placed, without supports")
                 .clicked()
             {
                 self.export_model(id);
@@ -746,15 +746,15 @@ impl AmberApp {
                 .suffix(" mm")
                 .max_decimals(3),
         )
-        .on_hover_text("Every point of the surface stays this close to where it was. 0.02 mm is finer than a layer; 0.2 mm loses small detail.");
+        .on_hover_text(
+            "Max surface deviation · 0.02 mm is finer than a layer, 0.2 mm loses detail",
+        );
         if ui
             .add_enabled(
                 !busy,
                 egui::Button::new(format!("{}  Simplify", icon::ARROWS_IN)),
             )
-            .on_hover_text(
-                "Fewer triangles where they add nothing: a lighter file and a quicker slice.",
-            )
+            .on_hover_text("Fewer triangles, lighter file, faster slicing")
             .clicked()
         {
             self.run_local_edit(id, MeshEdit::Simplify(self.cad.simplify_mm));
@@ -776,16 +776,25 @@ impl AmberApp {
                 .max_decimals(0),
         );
         if ui
-            .add_enabled(!busy, egui::Button::new(format!("{}  Smooth", icon::WAVE_SINE)))
-            .on_hover_text("Rounds a faceted model into smooth curves. The surface still passes through every corner.")
+            .add_enabled(
+                !busy,
+                egui::Button::new(format!("{}  Smooth", icon::WAVE_SINE)),
+            )
+            .on_hover_text("Round facets into smooth curves through every corner")
             .clicked()
         {
-            self.run_local_edit(id, MeshEdit::Smooth(self.cad.smooth_steps, self.cad.sharp_deg));
+            self.run_local_edit(
+                id,
+                MeshEdit::Smooth(self.cad.smooth_steps, self.cad.sharp_deg),
+            );
         }
         ui.separator();
         if ui
-            .add_enabled(!busy, egui::Button::new(format!("{}  Wrap in a hull", icon::CUBE_TRANSPARENT)))
-            .on_hover_text("The tightest convex shape round the model: a quick solid stand-in, or a base to cut from.")
+            .add_enabled(
+                !busy,
+                egui::Button::new(format!("{}  Wrap in a hull", icon::CUBE_TRANSPARENT)),
+            )
+            .on_hover_text("Tightest convex shape round the model")
             .clicked()
         {
             self.run_local_edit(id, MeshEdit::Hull);

@@ -95,7 +95,7 @@ impl AmberApp {
         work: impl FnOnce(&CancelToken) -> Result<Finish, String> + Send + 'static,
     ) {
         if self.cad.job.is_some() {
-            self.status = "Still working on the last change. Wait for it, or press Stop.".into();
+            self.status = "Busy with the last change · wait or press Stop".into();
             return;
         }
         let cancel = CancelToken::new();
@@ -104,9 +104,7 @@ impl AmberApp {
         let slot = Arc::clone(&done);
         std::thread::spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&token)))
-                .unwrap_or_else(|_| {
-                    Err("The geometry could not be worked out. Nothing was changed.".into())
-                });
+                .unwrap_or_else(|_| Err("Geometry failed · nothing changed".into()));
             if let Ok(mut slot) = slot.lock() {
                 *slot = Some(result);
             }
@@ -140,14 +138,14 @@ impl AmberApp {
         let stopped = job.cancel.is_cancelled();
         self.cad.job = None;
         match result {
-            _ if stopped => self.status = "Stopped. Nothing was changed.".into(),
+            _ if stopped => self.status = "Stopped · nothing changed".into(),
             Ok(finish) if changed == self.doc.changed => {
                 finish(self);
                 self.invalidate_slice();
                 self.cad.drawn = 0;
             }
             Ok(_) => {
-                self.status = "The plate changed while that was worked out, so it was not applied. Run it again.".into();
+                self.status = "Plate changed meanwhile · not applied".into();
             }
             Err(err) => self.status = err,
         }
@@ -245,17 +243,17 @@ impl AmberApp {
         use egui_phosphor::regular as icon;
         ui.heading(format!("{}  Cut", icon::KNIFE));
         let Some(id) = self.design_target() else {
-            ui.label("Click a model to cut it. The plane shows where the cut goes; tilt it to cut at an angle.");
+            ui.weak("No model selected");
             return;
         };
         let before = (self.cad.tilt, self.cad.through, self.cad.connectors);
         let Some((frame, lo, hi)) = self.cut_frame(id) else {
-            ui.label("That model has nothing to cut.");
+            ui.weak("Nothing to cut");
             return;
         };
         let span = hi - lo;
         let at = self.cad.through * span;
-        ui.label("Drag the slider, or click the model where the cut should go.");
+        ui.weak("Drag the slider or click the model");
         ui.scope(|ui| {
             ui.spacing_mut().slider_width = (ui.available_width() - 120.0).clamp(100.0, 400.0);
             ui.add(
@@ -264,9 +262,7 @@ impl AmberApp {
                     .show_value(false)
                     .text(format!("{at:.1} of {span:.1} mm")),
             )
-            .on_hover_text(
-                "How far up the model the plane is, from the side the plane faces away from.",
-            );
+            .on_hover_text("Plane position through the model");
         });
         ui.horizontal(|ui| {
             ui.label("Tilt");
@@ -277,7 +273,7 @@ impl AmberApp {
                     .speed(0.5)
                     .suffix("° X"),
             )
-            .on_hover_text("Tips the plane forward or back, about the plate's X axis.");
+            .on_hover_text("Tilt about the X axis");
             ui.add(
                 egui::DragValue::new(&mut self.cad.tilt[1])
                     .update_while_editing(false)
@@ -285,14 +281,10 @@ impl AmberApp {
                     .speed(0.5)
                     .suffix("° Y"),
             )
-            .on_hover_text("Tips the plane left or right, about the plate's Y axis.");
+            .on_hover_text("Tilt about the Y axis");
         });
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .button("Level")
-                .on_hover_text("A flat, horizontal cut.")
-                .clicked()
-            {
+            if ui.button("Level").on_hover_text("Horizontal cut").clicked() {
                 self.cad.tilt = [0.0, 0.0];
             }
             if ui.button("Upright, across X").clicked() {
@@ -307,9 +299,7 @@ impl AmberApp {
         ui.horizontal_wrapped(|ui| {
             ui.label("Keep");
             ui.radio_value(&mut self.cad.keep, CutKeep::Both, "both pieces")
-                .on_hover_text(
-                    "The new piece is set beside the other, 5 mm clear, so they print apart.",
-                );
+                .on_hover_text("New piece placed 5 mm beside the other");
             ui.radio_value(
                 &mut self.cad.keep,
                 CutKeep::Ahead,
@@ -321,8 +311,8 @@ impl AmberApp {
                 format!("the {behind} piece"),
             );
         });
-        ui.checkbox(&mut self.cad.lay_flat, "Lay the pieces on their cut faces")
-            .on_hover_text("Each piece turns so its flat cut face rests on the plate, and they are set side by side. A piece with pegs stays as it is.");
+        ui.checkbox(&mut self.cad.lay_flat, "Lay pieces on their cut faces")
+            .on_hover_text("Cut faces down, side by side · pieces with pegs stay as they are");
         ui.separator();
         self.connector_ui(ui);
         ui.separator();
@@ -348,21 +338,15 @@ impl AmberApp {
         });
         match c.kind {
             ConnectorKind::None => {
-                ui.label(
-                    egui::RichText::new("Pegs or pins line the pieces up when you glue them.")
-                        .weak(),
-                );
+                ui.label(egui::RichText::new("Pegs or pins align the pieces for gluing").weak());
                 return;
             }
             ConnectorKind::Plug => {
-                ui.label(
-                    egui::RichText::new("Pegs grow out of one piece and fit sockets in the other.")
-                        .weak(),
-                );
+                ui.label(egui::RichText::new("Pegs on one piece, sockets in the other").weak());
             }
             ConnectorKind::Dowel => {
                 ui.label(
-                    egui::RichText::new("Both pieces get sockets; the pins print beside them as models of their own.")
+                    egui::RichText::new("Sockets in both pieces · pins print as separate models")
                         .weak(),
                 );
             }
@@ -400,9 +384,7 @@ impl AmberApp {
                 .suffix(" mm")
                 .max_decimals(2),
         )
-        .on_hover_text(
-            "Added all round each socket. 0.1 to 0.2 mm suits most resins; more for a looser fit.",
-        );
+        .on_hover_text("Clearance round each socket · 0.1 to 0.2 mm suits most resins");
     }
 
     fn run_cut(&mut self, id: u64, frame: Frame) {
@@ -417,24 +399,27 @@ impl AmberApp {
         let keep = self.cad.keep;
         let lay_flat = self.cad.lay_flat;
         self.start_shape_job("Cutting", move |cancel| {
-            let pieces = csg::cut(&world, &frame, &connectors, Some(cancel)).map_err(|err| match err {
-                csg::CsgError::Empty => "The plane misses the model. Move it so it crosses the model.".to_string(),
-                other => other.to_string(),
-            })?;
+            let pieces =
+                csg::cut(&world, &frame, &connectors, Some(cancel)).map_err(|err| match err {
+                    csg::CsgError::Empty => "The plane misses the model".to_string(),
+                    other => other.to_string(),
+                })?;
             Ok(Box::new(move |app: &mut AmberApp| {
                 let (made, wanted) = (pieces.made, pieces.wanted);
                 let plate = app.plate();
-                let out = app.doc.finish_cut(id, &frame, pieces, keep, lay_flat, Some(plate));
+                let out = app
+                    .doc
+                    .finish_cut(id, &frame, pieces, keep, lay_flat, Some(plate));
                 app.picked.clear();
                 // Like closing the cut: the pieces show as they are.
                 app.tool = Tool::Select;
                 app.status = match (out.len(), wanted) {
-                    (2, 0) => "Cut in two. Undo puts it back together.".into(),
-                    (2, _) if made == wanted => format!("Cut in two with {made} connectors. Undo puts it back together."),
+                    (2, 0) => "Cut in two".into(),
+                    (2, _) if made == wanted => format!("Cut in two with {made} connectors"),
                     (2, _) => format!(
-                        "Cut in two. Only {made} of {wanted} connectors fit the cut; make them smaller for more."
+                        "Cut in two · {made} of {wanted} connectors fit · smaller ones fit more"
                     ),
-                    _ => "Cut, keeping one piece. Undo brings the other back.".into(),
+                    _ => "Cut · one piece kept".into(),
                 };
             }) as Finish)
         });
@@ -541,7 +526,7 @@ impl AmberApp {
                     .object(first)
                     .map_or("the model", |o| o.name.as_str())
                     .to_string();
-                ui.label("Keep the name, settings and supports of:");
+                ui.label("Keep name, settings and supports of");
                 for &id in &picked {
                     let label = self
                         .doc
@@ -551,20 +536,20 @@ impl AmberApp {
                         self.cad.base = Some(id);
                     }
                 }
-                ui.label(egui::RichText::new("Drag a model to set it into the others.").weak());
+                ui.label(egui::RichText::new("Drag a model to position it").weak());
                 let op = if ui
-                    .button(format!("{}  Join them into one", icon::UNITE))
-                    .on_hover_text("One model of everything picked, with no walls left inside.")
+                    .button(format!("{}  Join into one", icon::UNITE))
+                    .on_hover_text("One model, no inner walls")
                     .clicked()
                 {
                     Some(BooleanOp::Union)
                 } else if ui
-                    .button(format!("{}  Cut the others out of {name}", icon::SUBTRACT))
+                    .button(format!("{}  Subtract from {name}", icon::SUBTRACT))
                     .clicked()
                 {
                     Some(BooleanOp::Difference)
                 } else if ui
-                    .button(format!("{}  Keep only where they overlap", icon::INTERSECT))
+                    .button(format!("{}  Keep overlap", icon::INTERSECT))
                     .clicked()
                 {
                     Some(BooleanOp::Intersection)
@@ -576,7 +561,7 @@ impl AmberApp {
                 }
             }
             _ => {
-                ui.label("Click a model, then Shift-click the ones to join to it, cut out of it, or overlap with it.");
+                ui.weak("Shift-click to pick two or more models");
             }
         }
         ui.separator();
@@ -604,21 +589,16 @@ impl AmberApp {
                 }
                 if ui
                     .button(format!("{}  Bake into one mesh", icon::STACK))
-                    .on_hover_text("Joins the parts, takes the cut-outs away and presses the lettering in for good. Undo takes it back.")
+                    .on_hover_text("Merge parts, cut-outs and lettering into one mesh")
                     .clicked()
                 {
                     self.run_combine(id);
                 }
             } else {
-                ui.label(
-                    egui::RichText::new(
-                        "This model is one piece. Shapes and lettering joined to it, or cut out of it, can be baked in here.",
-                    )
-                    .weak(),
-                );
+                ui.label(egui::RichText::new("Single piece · nothing to bake").weak());
             }
         } else {
-            ui.label(egui::RichText::new("Click a model to see its parts.").weak());
+            ui.label(egui::RichText::new("No model selected").weak());
         }
         ui.separator();
         ui.strong("Pieces");
@@ -626,26 +606,26 @@ impl AmberApp {
             if let Some(id) = first {
                 if ui
                     .button("Split into models")
-                    .on_hover_text("Each loose piece becomes a model of its own.")
+                    .on_hover_text("Each loose piece becomes a model")
                     .clicked()
                 {
                     match self.doc.split_shells(id, false) {
                         Ok(n) => {
                             self.invalidate_slice();
-                            self.status = format!("Split into {n} models.");
+                            self.status = format!("Split into {n} models");
                         }
                         Err(err) => self.status = err.into(),
                     }
                 }
                 if ui
                     .button("Split into parts")
-                    .on_hover_text("Each loose piece becomes a part of the same model.")
+                    .on_hover_text("Each loose piece becomes a part")
                     .clicked()
                 {
                     match self.doc.split_shells(id, true) {
                         Ok(n) => {
                             self.invalidate_slice();
-                            self.status = format!("Split into {n} parts of one model.");
+                            self.status = format!("Split into {n} parts");
                         }
                         Err(err) => self.status = err.into(),
                     }
@@ -653,17 +633,15 @@ impl AmberApp {
             }
             if self.picked_ids().len() >= 2
                 && ui
-                    .button("Make the picked models parts of one")
-                    .on_hover_text(
-                        "They move and print together; a cut-out among them cuts the rest.",
-                    )
+                    .button("Assemble picked models")
+                    .on_hover_text("Move and print together · cut-outs cut the rest")
                     .clicked()
             {
                 let ids = self.picked_ids();
                 match self.doc.assemble(&ids) {
                     Ok(()) => {
                         self.invalidate_slice();
-                        self.status = "Those are parts of one model now.".into();
+                        self.status = "Assembled into one model".into();
                     }
                     Err(err) => self.status = err.into(),
                 }
@@ -698,13 +676,16 @@ impl AmberApp {
             let mut result = base;
             let mut rough = false;
             for mesh in &meshes {
-                let (next, voxel) = csg::boolean_or_voxel(&result, mesh, op, Some(cancel)).map_err(|err| match err {
-                    csg::CsgError::Empty => match op {
-                        BooleanOp::Intersection => "Those models do not overlap, so nothing would be left.".to_string(),
-                        _ => "Nothing would be left of the model.".to_string(),
-                    },
-                    other => other.to_string(),
-                })?;
+                let (next, voxel) = csg::boolean_or_voxel(&result, mesh, op, Some(cancel))
+                    .map_err(|err| match err {
+                        csg::CsgError::Empty => match op {
+                            BooleanOp::Intersection => {
+                                "No overlap · nothing would be left".to_string()
+                            }
+                            _ => "Nothing would be left".to_string(),
+                        },
+                        other => other.to_string(),
+                    })?;
                 result = next;
                 rough |= voxel;
             }
@@ -712,13 +693,15 @@ impl AmberApp {
                 let gone = app.doc.finish_boolean(keep, &tools, result);
                 app.picked.clear();
                 app.picked.insert(keep);
-                let name = app.doc.object(keep).map_or(String::new(), |o| o.name.clone());
+                let name = app
+                    .doc
+                    .object(keep)
+                    .map_or(String::new(), |o| o.name.clone());
                 app.status = match op {
-                    _ if rough => "Done, on a fine grid: one of the models has holes, so the exact way could not be used. Undo puts them back."
-                        .into(),
-                    BooleanOp::Union => format!("Joined into {name}. Undo puts the models back."),
-                    BooleanOp::Difference => format!("Cut out of {name}. Undo puts the models back."),
-                    BooleanOp::Intersection => format!("Kept only where they overlap, as {name}. Undo puts the models back."),
+                    _ if rough => "Done on a fine grid · a model has holes".into(),
+                    BooleanOp::Union => format!("Joined into {name}"),
+                    BooleanOp::Difference => format!("Subtracted from {name}"),
+                    BooleanOp::Intersection => format!("Overlap kept as {name}"),
                 };
                 app.note_lost_tips(gone);
             }) as Finish)
@@ -739,7 +722,7 @@ impl AmberApp {
             Ok(Box::new(move |app: &mut AmberApp| {
                 let gone = app.doc.finish_combine(&shapes, mesh);
                 app.picked.clear();
-                app.status = "Baked into one mesh. Undo takes the parts apart again.".into();
+                app.status = "Baked into one mesh".into();
                 app.note_lost_tips(gone);
             }) as Finish)
         });
@@ -751,7 +734,7 @@ impl AmberApp {
     pub(super) fn drill_ui(&mut self, ui: &mut egui::Ui) {
         use egui_phosphor::regular as icon;
         ui.heading(format!("{}  Drill", icon::CROSSHAIR));
-        ui.label("Click a model to drill a hole there: for a magnet, a screw or a nut. The ghost shows the hole before you click.");
+        ui.weak("Click a model to drill");
         let hole = &mut self.cad.hole;
         let preset = HOLE_PRESETS
             .iter()
@@ -761,7 +744,7 @@ impl AmberApp {
                     && (p.3 - hole.depth_mm).abs() < 1e-3
                     && p.4 == hole.through
             })
-            .map_or("Your own size", |p| p.0);
+            .map_or("Custom", |p| p.0);
         egui::ComboBox::from_label("hole")
             .selected_text(preset)
             .height(400.0)
@@ -783,13 +766,16 @@ impl AmberApp {
             }
         });
         ui.add(
-            egui::Slider::new(&mut hole.size_mm, 0.5..=40.0).update_while_editing(false)
+            egui::Slider::new(&mut hole.size_mm, 0.5..=40.0)
+                .update_while_editing(false)
                 .logarithmic(true)
                 .text("across")
                 .suffix(" mm")
                 .max_decimals(2),
         )
-        .on_hover_text("Across the hole; across the flats for square and hex. Magnet holes carry 0.2 mm of room.");
+        .on_hover_text(
+            "Diameter, or across flats for square and hex · magnet holes include 0.2 mm clearance",
+        );
         ui.add_enabled(
             !hole.through,
             egui::Slider::new(&mut hole.depth_mm, 0.2..=60.0)
@@ -800,8 +786,8 @@ impl AmberApp {
                 .max_decimals(2),
         );
         ui.checkbox(&mut hole.through, "Right through");
-        ui.checkbox(&mut self.cad.plumb, "Straight up or down")
-            .on_hover_text("Off, the hole goes square into the surface you click. On, it goes straight up or down, as for a magnet in a base.");
+        ui.checkbox(&mut self.cad.plumb, "Vertical")
+            .on_hover_text("On: vertical, as for a magnet in a base · off: square to the surface");
     }
 
     /// The way a hole goes into the model at a surface with this normal.
@@ -854,9 +840,9 @@ impl AmberApp {
             Ok(Box::new(move |app: &mut AmberApp| {
                 let gone = app.doc.finish_reshape(id, mesh);
                 app.status = format!(
-                    "Drilled a hole {:.1} mm across{}. Undo fills it in.",
+                    "Drilled a {:.1} mm hole{}",
                     hole.size_mm,
-                    if hole.through { " right through" } else { "" }
+                    if hole.through { " · through" } else { "" }
                 );
                 app.note_lost_tips(gone);
             }) as Finish)
@@ -894,10 +880,10 @@ impl AmberApp {
                 let gone = app.doc.finish_local_edit(id, out);
                 app.status = match edit {
                     MeshEdit::Simplify(mm) => {
-                        format!("Simplified from {before} to {after} triangles, all within {mm} mm. Undo puts them back.")
+                        format!("Simplified {before} → {after} triangles within {mm} mm")
                     }
-                    MeshEdit::Smooth(..) => format!("Smoothed: {after} triangles. Undo puts the old surface back."),
-                    MeshEdit::Hull => "Wrapped in a hull. Undo puts the model back.".into(),
+                    MeshEdit::Smooth(..) => format!("Smoothed · {after} triangles"),
+                    MeshEdit::Hull => "Wrapped in a hull".into(),
                 };
                 app.note_lost_tips(gone);
             }) as Finish)
@@ -910,7 +896,7 @@ impl AmberApp {
     pub(super) fn lay_flat_ui(&mut self, ui: &mut egui::Ui) {
         use egui_phosphor::regular as icon;
         ui.heading(format!("{}  Lay flat", icon::ALIGN_BOTTOM));
-        ui.label("Click a flat face of a model. The model turns so that face rests on the plate.");
+        ui.weak("Click a flat face to lay it on the plate");
         if let Some(id) = self.design_target()
             && ui.button("Largest face down").clicked()
         {
@@ -983,7 +969,7 @@ impl AmberApp {
         self.doc.selection = Selection::Object(id);
         self.doc.lay_on_face(id, normal);
         self.invalidate_slice();
-        self.status = "Turned that face down onto the plate. Undo turns it back.".into();
+        self.status = "Face laid on the plate".into();
     }
 }
 

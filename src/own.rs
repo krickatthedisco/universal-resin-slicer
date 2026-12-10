@@ -101,47 +101,47 @@ impl OwnPrinter {
     pub fn problem(&self, others: &[OwnPrinter]) -> Option<String> {
         let name = self.name.trim();
         if name.is_empty() {
-            return Some("Give it a name.".into());
+            return Some("Name required".into());
         }
         if others
             .iter()
             .any(|o| o.id != self.id && o.name.trim().eq_ignore_ascii_case(name))
         {
-            return Some(format!("You already have a printer called {name}."));
+            return Some(format!("{name} is already a custom printer"));
         }
         if catalog::PRINTERS
             .iter()
             .any(|p| p.name.eq_ignore_ascii_case(name))
         {
             return Some(format!(
-                "{name} is already in the list. Pick it there, or give yours another name."
+                "{name} is already in the list · pick it there or rename this one"
             ));
         }
         if !(16..=65_536).contains(&self.res_x) || !(16..=65_536).contains(&self.res_y) {
-            return Some("The screen should be between 16 and 65 536 pixels each way.".into());
+            return Some("Screen: 16 to 65 536 pixels each way".into());
         }
         let ok = |v: f32, lo: f32, hi: f32| v.is_finite() && (lo..=hi).contains(&v);
         if !ok(self.size_x, 5.0, 2000.0) || !ok(self.size_y, 5.0, 2000.0) {
-            return Some("The screen should be between 5 and 2000 mm each way.".into());
+            return Some("Screen: 5 to 2000 mm each way".into());
         }
         if !ok(self.size_z, 5.0, 2000.0) {
-            return Some("The build height should be between 5 and 2000 mm.".into());
+            return Some("Build height: 5 to 2000 mm".into());
         }
         let (px, py) = self.pixel_um();
         if !(5.0..=500.0).contains(&px) || !(5.0..=500.0).contains(&py) {
             return Some(format!(
-                "That makes pixels {px:.1} × {py:.1} µm. Check the pixel count and the screen size."
+                "{px:.1} × {py:.1} µm pixels · check the pixel count and screen size"
             ));
         }
         if self.format_name.is_empty() {
-            return Some("Pick the file it reads.".into());
+            return Some("Choose a file format".into());
         }
         if !ok(self.lift_mm, 0.5, 50.0)
             || !ok(self.lift_speed, 0.05, 50.0)
             || !ok(self.retract_speed, 0.05, 50.0)
             || !ok(self.light_off_s, 0.0, 60.0)
         {
-            return Some("Check the lift: 0.5 to 50 mm, at 0.05 to 50 mm/s.".into());
+            return Some("Lift: 0.5 to 50 mm at 0.05 to 50 mm/s · light off up to 60 s".into());
         }
         None
     }
@@ -266,7 +266,7 @@ fn read_list<T: for<'de> Deserialize<'de>>(path: Option<PathBuf>) -> Vec<T> {
 }
 
 fn write_list<T: Serialize>(path: Option<PathBuf>, list: &[T]) -> Result<(), String> {
-    let path = path.ok_or("There is no folder to keep settings in.")?;
+    let path = path.ok_or("No folder to keep settings in")?;
     write_json(&path, list)
 }
 
@@ -408,7 +408,7 @@ mod tests {
         assert!(
             twin.problem(std::slice::from_ref(&good))
                 .unwrap()
-                .contains("already have")
+                .contains("already a custom printer")
         );
     }
 

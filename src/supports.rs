@@ -166,7 +166,7 @@ pub struct SupportPreset {
 pub const PRESETS: &[SupportPreset] = &[
     SupportPreset {
         name: "Light",
-        blurb: "Small figures and fine detail. Thin tips that snap off cleanly.",
+        blurb: "Small figures and fine detail · thin tips that snap off cleanly",
         style: SupportStyle {
             overhang_deg: 35.0,
             spacing_mm: 2.0,
@@ -191,7 +191,7 @@ pub const PRESETS: &[SupportPreset] = &[
     },
     SupportPreset {
         name: "Medium",
-        blurb: "The everyday choice for figures, props and parts.",
+        blurb: "Everyday figures, props and parts",
         style: SupportStyle {
             overhang_deg: 45.0,
             spacing_mm: 3.0,
@@ -216,7 +216,7 @@ pub const PRESETS: &[SupportPreset] = &[
     },
     SupportPreset {
         name: "Heavy",
-        blurb: "Large, heavy or hollow parts and fast, strong peels.",
+        blurb: "Large, heavy or hollow parts · fast, strong peels",
         style: SupportStyle {
             overhang_deg: 55.0,
             spacing_mm: 4.2,
@@ -241,7 +241,7 @@ pub const PRESETS: &[SupportPreset] = &[
     },
     SupportPreset {
         name: "Hairpin",
-        blurb: "Miniatures and jewelry masters: many tiny, dense tips.",
+        blurb: "Miniatures and jewelry masters · many tiny, dense tips",
         style: SupportStyle {
             overhang_deg: 30.0,
             spacing_mm: 1.2,

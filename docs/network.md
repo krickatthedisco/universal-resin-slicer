@@ -22,7 +22,7 @@ slices if needed, writes the file the printer reads and sends it.
 | PrusaLink | Prusa SL1 and SL1S Speed | 80 (HTTP) | no | yes | yes | list, delete | one you set | user `maker` and the password from the printer, or an API key |
 | NanoDLP | Any printer run by NanoDLP (often a Raspberry Pi) | 80 (HTTP) | no | yes, as a plate | yes | list, delete | one you set | an API token, only if you set one |
 
-What "Send a file" means differs: an SDCP 3, PrusaLink or NanoDLP printer
+What sending a file means differs: an SDCP 3, PrusaLink or NanoDLP printer
 takes the upload, an SDCP 1 printer fetches the file from a small web
 server Amber runs while it sends, and an early Chitu board takes it over
 UDP a piece at a time with a check on each piece.
@@ -39,7 +39,7 @@ services.
   address.
 - **Add by address** takes an IP address or name (`192.168.1.40`,
   `printer.local`, or `192.168.1.40:8080` for a port that is not the
-  usual one). **Find out** works out what kind it is: it tries SDCP, then
+  usual one). **Identify** works out what kind it is: it tries SDCP, then
   PrusaLink and NanoDLP over HTTP, then Anycubic and HALOT on their own
   ports.
 - **Slices for** ties the printer to one of Amber's printer profiles. When
@@ -85,7 +85,7 @@ The card shows the state, the file, layer *n* of *m*, how much is done,
 how long it has run and how long is left, and anything the printer says
 went wrong. When a print finishes or fails, Amber's window asks for your
 attention (the taskbar icon flashes or bounces) and the event is noted
-under **Lately**.
+under **Activity**.
 
 ## Cameras
 
@@ -122,7 +122,7 @@ Things to know:
   printer.
 - During the first layers of a print the window waits, and starts the
   camera from layer 3: printers asked to stream then can stop streaming
-  until they are restarted. **Start it now** starts it anyway.
+  until they are restarted. **Start now** starts it anyway.
 - A camera that does not answer, or stops, is tried again after 5 and then
   20 seconds, then left alone until you press **Try again**, so it is not
   pestered.
@@ -198,4 +198,4 @@ login, losing packets, refusing, going quiet and closing. These are not
 real printers or cameras.
 Firmware differs between models and versions, so if your printer does
 something the stand-ins do not, please open an issue with what the
-**Lately** list or `amber remote status` says.
+**Activity** list or `amber remote status` says.

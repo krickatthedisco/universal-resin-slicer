@@ -266,7 +266,7 @@ pub fn slice(req: Request<'_>) -> Result<Slice, String> {
     let scaled = shrink_solids(req.solids, &settings);
     let solids: &[Solid] = scaled.as_deref().unwrap_or(req.solids);
     if solids.is_empty() {
-        return Err("Nothing on the plate to slice.".into());
+        return Err("Nothing to slice".into());
     }
     let mut max_z = 0.0f32;
     let mut min_z = f32::MAX;
@@ -277,12 +277,12 @@ pub fn slice(req: Request<'_>) -> Result<Slice, String> {
         }
     }
     if max_z <= 0.0 {
-        return Err("The parts sit entirely below the bed.".into());
+        return Err("Everything is below the bed".into());
     }
     let mut warnings = Vec::new();
     if max_z > machine.size_z + 0.05 {
         warnings.push(format!(
-            "The scene is {max_z:.1} mm tall and {} stops at {:.0} mm. The slice is clipped.",
+            "Plate is {max_z:.1} mm tall · {} stops at {:.0} mm · slice clipped",
             machine.name, machine.size_z
         ));
         max_z = machine.size_z;
@@ -302,7 +302,7 @@ pub fn slice(req: Request<'_>) -> Result<Slice, String> {
     }
     if outside {
         warnings.push(format!(
-            "Part of a model hangs off the {:.2} × {:.2} mm plate. Those pixels are clipped.",
+            "Part of a model hangs off the {:.2} × {:.2} mm plate · clipped",
             machine.size_x, machine.size_y
         ));
     }
@@ -330,7 +330,7 @@ pub fn slice(req: Request<'_>) -> Result<Slice, String> {
     let drains = req.drains;
     let fields = hollow_fields(solids, machine);
     if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
-        return Err("Slice cancelled.".into());
+        return Err("Slice cancelled".into());
     }
     let band = Band {
         solids,
@@ -410,7 +410,9 @@ pub fn slice(req: Request<'_>) -> Result<Slice, String> {
     }
     let _ = min_z;
     if layers.is_empty() {
-        return Err("The slice produced no exposed pixels. The mesh may be below the bed or inside out. Try Flip normals.".into());
+        return Err(
+            "No lit pixels · the mesh may be below the bed or inside out · try Flip normals".into(),
+        );
     }
 
     if settings.dynamic_lift {
@@ -551,7 +553,7 @@ fn raster_range(
     let mut spare = Vec::new();
     for index in start..end {
         if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return Err("Slice cancelled.".into());
+            return Err("Slice cancelled".into());
         }
         let slab = slabs[index as usize];
         let z = slab.sample;

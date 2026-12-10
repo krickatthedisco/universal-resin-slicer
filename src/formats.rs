@@ -107,13 +107,13 @@ pub fn no_steps(machine: Machine, format: PrintFormat) -> String {
         .collect();
     if can.is_empty() {
         return format!(
-            "{} cannot cure a layer in steps, which models with their own exposure need, and {} reads no file that can. Give every model the plate's exposure.",
+            "{} cannot cure a layer in steps, so models cannot have their own exposure, and {} reads no file that can · give every model the plate's exposure",
             format.label(),
             machine.name
         );
     }
     format!(
-        "{} cannot cure a layer in steps, which models with their own exposure need. Save as {} instead, or give every model the plate's exposure.",
+        "{} cannot cure a layer in steps, so models cannot have their own exposure · save as {} or give every model the plate's exposure",
         format.label(),
         can.join(" or ")
     )
@@ -216,24 +216,24 @@ pub fn describe(machine: Machine, format: PrintFormat) -> String {
             _ => String::new(),
         };
         format!(
-            "{} reads .{ext}{flavour} directly. Copy it to a USB stick and print from the machine.",
+            "{} reads .{ext}{flavour} directly · copy it to a USB stick",
             machine.name
         )
     } else if let Some(native) = machine.native_format() {
         format!(
-            "Wrote .{ext}. {} itself reads .{} ({}): export that to print from the machine.",
+            "{} itself reads .{} ({}) · export that to print on it",
             machine.name,
             machine.format_extension(native),
             native.label()
         )
     } else if format == PrintFormat::Sl1 {
         format!(
-            "{} reads .{} ({}), which Amber does not encode. This .{ext} is an open layer stack.",
+            "{} reads .{} ({}), which Amber does not encode · this .{ext} is an open layer stack",
             machine.name, machine.printer_extension, machine.format_name
         )
     } else {
         format!(
-            "Wrote .{ext}. {} itself reads .{} ({}).",
+            "{} itself reads .{} ({})",
             machine.name, machine.printer_extension, machine.format_name
         )
     }
@@ -317,7 +317,7 @@ mod tests {
         assert!(describe(galaxy, PrintFormat::Qdt).contains("reads .qdt directly"));
         assert_eq!(
             describe(galaxy, PrintFormat::Sl1),
-            "Wrote .sl1. Emake3D Galaxy 1 itself reads .qdt (Emake3D QDT): export that to print from the machine."
+            "Emake3D Galaxy 1 itself reads .qdt (Emake3D QDT) · export that to print on it"
         );
         let mut custom = galaxy;
         custom.format_name = "SOMETHING";

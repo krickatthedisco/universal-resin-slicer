@@ -62,10 +62,8 @@ impl AmberApp {
         self.yours.load();
         ui.horizontal_wrapped(|ui| {
             if ui
-                .button(format!("{}  Add your own printer…", icon::PLUS))
-                .on_hover_text(
-                    "For a printer that is not in the list: its screen, its build height and the file it reads.",
-                )
+                .button(format!("{}  Add custom printer…", icon::PLUS))
+                .on_hover_text("Screen, build height and file format of a printer not in the list")
                 .clicked()
             {
                 let like = catalog::find(self.machine.id).unwrap_or(&catalog::PRINTERS[0]);
@@ -79,7 +77,9 @@ impl AmberApp {
             }
             if catalog::is_own(self.machine.id) {
                 let id = self.machine.id;
-                if ui.button(format!("{}  Change it…", icon::PENCIL_SIMPLE)).clicked()
+                if ui
+                    .button(format!("{}  Edit…", icon::PENCIL_SIMPLE))
+                    .clicked()
                     && let Some(printer) = self.yours.printers.iter().find(|p| p.id == id)
                 {
                     self.yours.form = Some(PrinterForm {
@@ -89,8 +89,8 @@ impl AmberApp {
                     });
                 }
                 if ui
-                    .button(format!("{}  Remove it", icon::TRASH))
-                    .on_hover_text("Forget this printer. Your models and plates stay.")
+                    .button(format!("{}  Remove", icon::TRASH))
+                    .on_hover_text("Delete this printer · models and plates stay")
                     .clicked()
                 {
                     self.remove_own_printer(id);
@@ -116,7 +116,7 @@ impl AmberApp {
             })
             .unwrap_or("anycubic-photon-m3-max");
         self.select_printer(fallback);
-        self.status = "Removed your printer.".into();
+        self.status = "Printer removed".into();
     }
 
     /// The window with the printer form, while it is open.
@@ -127,9 +127,9 @@ impl AmberApp {
         let mut open = true;
         let mut done = None;
         let title = if form.editing.is_some() {
-            "Change your printer"
+            "Edit custom printer"
         } else {
-            "Add your own printer"
+            "Add custom printer"
         };
         egui::Window::new(format!("{}  {title}", icon::PRINTER))
             .open(&mut open)
@@ -158,7 +158,7 @@ impl AmberApp {
                 ui.label("Name");
                 ui.add(
                     egui::TextEdit::singleline(&mut p.name)
-                        .hint_text("What to call it")
+                        .hint_text("Printer name")
                         .desired_width(260.0),
                 );
                 ui.end_row();
@@ -166,12 +166,12 @@ impl AmberApp {
                 ui.label("Maker");
                 ui.add(
                     egui::TextEdit::singleline(&mut p.vendor)
-                        .hint_text("Who made it")
+                        .hint_text("Brand")
                         .desired_width(260.0),
                 );
                 ui.end_row();
 
-                ui.label("Reads");
+                ui.label("File format");
                 let current = form
                     .kinds
                     .iter()
@@ -189,7 +189,7 @@ impl AmberApp {
                             let chosen = kind.fits(p);
                             if ui
                                 .selectable_label(chosen, &kind.label)
-                                .on_hover_text(format!("As the {} reads it.", kind.example.name))
+                                .on_hover_text(format!("As the {} reads it", kind.example.name))
                                 .clicked()
                             {
                                 picked = Some(i);
@@ -197,7 +197,7 @@ impl AmberApp {
                         }
                     })
                     .response
-                    .on_hover_text("The file your printer's own slicer saves. Look at the end of its name: .ctb, .goo, .pwmx…");
+                    .on_hover_text("The file its own slicer saves: .ctb, .goo, .pwmx…");
                 if let Some(i) = picked {
                     p.reads_like(form.kinds[i].example);
                 }
@@ -231,15 +231,15 @@ impl AmberApp {
                     );
                 })
                 .response
-                .on_hover_text("The part of the screen that lights up, from the maker's figures.");
+                .on_hover_text("Lit part of the screen, from the maker's specs");
                 ui.end_row();
 
                 ui.label("");
                 let (px, py) = p.pixel_um();
                 if (px - py).abs() < 0.05 {
-                    ui.weak(format!("Each pixel is {px:.1} µm."));
+                    ui.weak(format!("{px:.1} µm pixels"));
                 } else {
-                    ui.weak(format!("Each pixel is {px:.1} × {py:.1} µm."));
+                    ui.weak(format!("{px:.1} × {py:.1} µm pixels"));
                 }
                 ui.end_row();
 
@@ -259,7 +259,7 @@ impl AmberApp {
                     ui.checkbox(&mut p.rotate_180, "Rotate 180°");
                 })
                 .response
-                .on_hover_text("Set from the file it reads. Change them only if a test print comes out mirrored or turned.");
+                .on_hover_text("Set by the file format · change only if test prints come out mirrored or turned");
                 ui.end_row();
 
                 ui.label("Lift");
@@ -283,7 +283,7 @@ impl AmberApp {
                             .speed(0.05)
                             .suffix(" mm/s"),
                     );
-                    ui.label("then light off for");
+                    ui.label("· light off");
                     ui.add(
                         egui::DragValue::new(&mut p.light_off_s)
                             .range(0.0..=60.0)
@@ -305,7 +305,7 @@ impl AmberApp {
         if let Some(problem) = &problem {
             ui.colored_label(egui::Color32::from_rgb(214, 154, 62), problem.as_str());
         } else {
-            ui.weak("Times come from your resin's sheet or a calibration print: no maker has published them for a printer of your own.");
+            ui.weak("No published times for custom printers · use the resin's sheet or a RERF");
         }
         ui.horizontal(|ui| {
             if ui
@@ -360,7 +360,7 @@ impl AmberApp {
             .filter(|&i| self.yours.settings[i].suits(machine_id))
             .collect();
         if !suits.is_empty() {
-            ui.strong("Your settings");
+            ui.strong("Saved settings");
             for i in suits {
                 let saved = &self.yours.settings[i];
                 ui.horizontal(|ui| {
@@ -375,9 +375,9 @@ impl AmberApp {
                     if ui
                         .selectable_label(same, label)
                         .on_hover_text(if saved.machine_id.is_empty() {
-                            "Saved for any printer.".to_string()
+                            "Any printer".to_string()
                         } else {
-                            "Saved for this printer.".to_string()
+                            "This printer only".to_string()
                         })
                         .clicked()
                     {
@@ -385,7 +385,7 @@ impl AmberApp {
                     }
                     if ui
                         .small_button(icon::TRASH)
-                        .on_hover_text("Forget these settings")
+                        .on_hover_text("Delete")
                         .clicked()
                     {
                         delete = Some(i);
@@ -396,10 +396,8 @@ impl AmberApp {
         match &mut self.yours.naming {
             None => {
                 if ui
-                    .button(format!("{}  Save these settings…", icon::PLUS))
-                    .on_hover_text(
-                        "Keep the times, lift and the rest under a name, to pick again later.",
-                    )
+                    .button(format!("{}  Save settings…", icon::PLUS))
+                    .on_hover_text("Times, lift and the rest under a name")
                     .clicked()
                 {
                     let name = format!("{} (mine)", self.settings.resin);
@@ -443,7 +441,7 @@ impl AmberApp {
                             None => self.yours.settings.push(saved),
                         }
                         self.yours.note = own::save_settings(&self.yours.settings).err();
-                        self.status = format!("Saved these settings as {name}.");
+                        self.status = format!("Saved as {name}");
                     }
                     Some(false) => self.yours.naming = None,
                     None => {}
@@ -453,9 +451,9 @@ impl AmberApp {
         if let Some(i) = apply {
             let saved = self.yours.settings[i].clone();
             self.settings = saved.settings;
-            self.profile_note = format!("Your settings, saved as {}.", saved.name);
+            self.profile_note = format!("Saved settings: {}", saved.name);
             self.status = format!(
-                "{}: {:.2} s normal, {:.0} s bottom, {:.3} mm layers.",
+                "{} · {:.2} s · {:.0} s bottom · {:.3} mm layers",
                 saved.name,
                 self.settings.exposure_s,
                 self.settings.bottom_exposure_s,
@@ -466,7 +464,7 @@ impl AmberApp {
         if let Some(i) = delete {
             let gone = self.yours.settings.remove(i);
             self.yours.note = own::save_settings(&self.yours.settings).err();
-            self.status = format!("Forgot {}.", gone.name);
+            self.status = format!("Deleted {}", gone.name);
         }
     }
 }

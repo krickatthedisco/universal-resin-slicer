@@ -130,7 +130,7 @@ choices! {
         #[default]
         Tealight = "tealight", "Tea light";
         Puck = "puck", "Puck light";
-        Custom = "custom", "Your own size";
+        Custom = "custom", "Custom size";
     }
 }
 
@@ -144,7 +144,7 @@ choices! {
         E27 = "e27", "E27 screw";
         B22 = "b22", "B22 bayonet";
         Harp = "harp", "Harp and finial";
-        Custom = "custom", "Your own size";
+        Custom = "custom", "Custom size";
     }
 }
 
@@ -162,15 +162,13 @@ impl Shape {
     /// What the shape is, for a hover.
     pub fn about(self) -> &'static str {
         match self {
-            Shape::Flat => {
-                "A plate, in any outline, that stands on its frame or hangs in a window."
-            }
-            Shape::Curved => "A plate bent round, picture outside, so it stands on its own.",
-            Shape::Cylinder => "A round lamp with the picture all the way round.",
-            Shape::Lampshade => "A cone, wider at one end, for a lamp socket or over a light.",
-            Shape::Prism => "A lamp of flat sides, three to twelve, a picture on each.",
-            Shape::Cube => "A box of four pictures, with a lid if you like.",
-            Shape::Globe => "A ball lit from inside: a moon or a world map, or any picture.",
+            Shape::Flat => "Plate in any outline · stands on its frame or hangs in a window",
+            Shape::Curved => "Bent plate, picture outside · stands on its own",
+            Shape::Cylinder => "Round lamp, picture all the way round",
+            Shape::Lampshade => "Cone for a lamp socket or over a light",
+            Shape::Prism => "Lamp with 3 to 12 flat sides, a picture on each",
+            Shape::Cube => "Box of four pictures, optional lid",
+            Shape::Globe => "Ball lit from inside · moon, world map or any picture",
         }
     }
 

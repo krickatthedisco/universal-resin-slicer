@@ -142,7 +142,7 @@ impl AmberApp {
             make |= ui
                 .add_enabled(!drawing, egui::Button::new(format!("{} Make it", icon::MAGIC_WAND)))
                 .on_hover_text(
-                    "Amber draws it from your words at once: layouts such as hexagons, bricks or diamond plate; letters in quotes; more than a thousand pictures; every other, every third or here and there; sizes in mm, depth, raised or cut in, rounded, rough.",
+                    "Built from the words, instantly\nLayouts: hexagons, bricks, diamond plate · \"letters\" in quotes · 1,000+ pictures\nEvery other, every third, here and there · sizes in mm, depth, raised or cut in, rounded, rough",
                 )
                 .clicked();
             if !drawing {
@@ -150,10 +150,10 @@ impl AmberApp {
                 draw = ui
                     .add_enabled(ready, egui::Button::new(format!("{} Draw with AI", icon::SPARKLE)))
                     .on_hover_text(
-                        "The image model on this computer draws it: for bark, feathers, Celtic knots or anything else the pattern maker has no words for. It takes a few seconds with a small model. Nothing leaves the computer.",
+                        "Local image model for bark, feathers, knots and other free-form textures · a few seconds · nothing leaves this computer",
                     )
                     .on_disabled_hover_text(
-                        "Needs stable-diffusion.cpp and a model on this computer. See AI setup below.",
+                        "Needs stable-diffusion.cpp and a model · see AI setup",
                     )
                     .clicked();
             }
@@ -212,7 +212,7 @@ impl AmberApp {
         if !self.describe.unknown.is_empty() {
             ui.label(
                 egui::RichText::new(format!(
-                    "Left out: {}. Try Draw with AI for words like these.",
+                    "Not understood: {} · try Draw with AI",
                     self.describe.unknown.join(", ")
                 ))
                 .color(ui.visuals().warn_fg_color),
@@ -241,10 +241,7 @@ impl AmberApp {
                 }
                 *texture = next;
                 self.texture_shelf = texture.pattern.category();
-                self.status = format!(
-                    "Made {}. Paint it on a model, or click a model to give it the texture.",
-                    made.name
-                );
+                self.status = format!("Made {}", made.name);
             }
             Err(err) => {
                 self.describe.read.clear();
@@ -267,7 +264,7 @@ impl AmberApp {
                 && std::fs::write(texture::picture_file(&dir, id), &png).is_ok()
         });
         if !kept {
-            self.status = "Made it for now, but it could not be saved for next time.".into();
+            self.status = "Made for this session · could not save it".into();
         }
         Some(id)
     }
@@ -290,7 +287,7 @@ impl AmberApp {
             let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 ai::draw(&setup, folder.as_deref(), &w, &name, &p, &c)
             }))
-            .unwrap_or_else(|_| Err("The drawing failed inside Amber.".into()));
+            .unwrap_or_else(|_| Err("Drawing failed".into()));
             if let Ok(mut slot) = d.lock() {
                 *slot = Some(answer);
             }
@@ -331,14 +328,12 @@ impl AmberApp {
                     }
                     texture.invert = false;
                     self.texture_shelf = Category::Mine;
-                    self.describe.drawn = Some(format!(
-                        "Drawn by the image model in {took:.0} s from “{words}”."
-                    ));
-                    self.status = format!("Drew {name}. It is in your textures under Mine.");
+                    self.describe.drawn = Some(format!("Drawn in {took:.0} s from “{words}”"));
+                    self.status = format!("Drew {name} · saved under Mine");
                 }
             }
             Err(err) if err == "Stopped." => {
-                self.status = "Stopped drawing.".into();
+                self.status = "Drawing stopped".into();
             }
             Err(err) => self.describe.error = Some(err),
         }
@@ -350,15 +345,15 @@ impl AmberApp {
         use egui_phosphor::regular as icon;
         ui.label(
             egui::RichText::new(
-                "Draw with AI runs stable-diffusion.cpp with a small model, here on this computer; nothing is sent anywhere. Amber does not download them: get both from their official pages and put them in Amber's ai folder.",
+                "Runs stable-diffusion.cpp locally · nothing is sent anywhere · download both from their official pages into Amber's ai folder",
             )
             .weak(),
         );
         ui.horizontal_wrapped(|ui| {
             ui.hyperlink_to(format!("{} The program", icon::DOWNLOAD_SIMPLE), ai::PROGRAM_PAGE)
-                .on_hover_text("stable-diffusion.cpp's releases: pick the build for your system and graphics card, and unpack it into the ai folder.");
+                .on_hover_text("Pick the build for your system and graphics card · unpack into the ai folder");
             ui.hyperlink_to(format!("{} Small, fast models", icon::DOWNLOAD_SIMPLE), ai::MODELS_PAGE)
-                .on_hover_text("SDXS-512 draws in one step, a second or two even without a graphics card. SD-Turbo takes four. Any Stable Diffusion 1.5 model works, more slowly.");
+                .on_hover_text("SDXS-512: one step, fast even without a GPU · SD-Turbo: four steps · any SD 1.5 model works, slower");
         });
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -371,10 +366,7 @@ impl AmberApp {
                             self.status = err;
                         }
                     }
-                    None => {
-                        self.status =
-                            "There is no folder for Amber's own files on this system.".into()
-                    }
+                    None => self.status = "No folder for Amber's files on this system".into(),
                 }
             }
             if ui
@@ -397,10 +389,7 @@ impl AmberApp {
                 ui.label("Program");
                 ui.label(program_text)
                     .on_hover_text(found.program.as_ref().map_or_else(
-                        || {
-                            "sd-cli in the ai folder, beside Amber or on the search path"
-                                .to_string()
-                        },
+                        || "sd-cli: ai folder, beside Amber, or on the search path".to_string(),
                         |p| p.display().to_string(),
                     ));
             },
@@ -408,7 +397,7 @@ impl AmberApp {
                 if self.describe.setup.program.is_some()
                     && ui
                         .small_button("Find it")
-                        .on_hover_text("Look for it again instead of using the one picked")
+                        .on_hover_text("Search again instead of the picked one")
                         .clicked()
                 {
                     clear_program = true;
@@ -456,7 +445,7 @@ impl AmberApp {
                             }
                         }
                         if found.models.is_empty() {
-                            ui.label("No models in the ai folder yet.");
+                            ui.weak("No models in the ai folder");
                         }
                     });
             },
@@ -483,25 +472,35 @@ impl AmberApp {
             ui.add(
                 egui::DragValue::new(&mut self.describe.setup.steps)
                     .range(0..=60)
-                    .custom_formatter(|v, _| if v == 0.0 { "as the model needs".into() } else { format!("{v:.0}") }),
+                    .custom_formatter(|v, _| {
+                        if v == 0.0 {
+                            "as the model needs".into()
+                        } else {
+                            format!("{v:.0}")
+                        }
+                    }),
             )
-            .on_hover_text("0 takes what the model's name says it needs: one for SDXS, four for Turbo, twenty for a full model.");
+            .on_hover_text("0: by model name · 1 for SDXS, 4 for Turbo, 20 for full models");
             ui.label("Size");
             egui::ComboBox::from_id_salt("ai-side")
                 .selected_text(format!("{} px", self.describe.setup.side))
                 .show_ui(ui, |ui| {
                     for side in [384, 512, 640, 768, 1024] {
-                        ui.selectable_value(&mut self.describe.setup.side, side, format!("{side} px"));
+                        ui.selectable_value(
+                            &mut self.describe.setup.side,
+                            side,
+                            format!("{side} px"),
+                        );
                     }
                 })
                 .response
-                .on_hover_text("Small models are made for 512. Bigger takes longer and can repeat itself.");
+                .on_hover_text("Small models are made for 512 · bigger is slower and may repeat");
         });
         let mut same = self.describe.setup.seed.is_some();
         ui.horizontal_wrapped(|ui| {
             if ui
                 .checkbox(&mut same, "Same picture each time")
-                .on_hover_text("Draws the same picture from the same words, so a good one can be drawn again. Off draws a new one each time.")
+                .on_hover_text("Same words give the same picture · off: a new one each time")
                 .changed()
             {
                 self.describe.setup.seed = same.then_some(42);

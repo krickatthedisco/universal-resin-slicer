@@ -662,11 +662,7 @@ impl AmberApp {
         doc.platform_only = platform_only;
         let plate = Vec3::new(machine.size_x, machine.size_y, machine.size_z);
         let mut gpu_note = None;
-        let startup = format!(
-            "{} · {} printers in the list · drop an STL, OBJ, or 3MF",
-            machine.name,
-            catalog::all().len()
-        );
+        let startup = format!("Ready · {}", machine.name);
         let renderer = cc
             .gl
             .as_ref()
@@ -851,11 +847,11 @@ impl AmberApp {
     /// cutting engraving into a model can take a while.
     fn export_plate_mesh(&mut self) {
         if self.mesh_export.is_some() {
-            self.status = "Still writing the plate mesh.".into();
+            self.status = "Plate mesh export in progress".into();
             return;
         }
         if self.doc.objects.is_empty() {
-            self.status = "Put a model on the plate first.".into();
+            self.status = "No models on the plate".into();
             return;
         }
         let stem = self
@@ -879,9 +875,9 @@ impl AmberApp {
             crate::mesh::save_parts(&parts, &target).map_err(|err| err.to_string())?;
             let triangles: usize = parts.iter().map(|(_, m)| m.triangle_count()).sum();
             let mut line = format!(
-                "Wrote {} · {} parts · {triangles} triangles.",
+                "Wrote {} · {} · {triangles} triangles",
                 target.display(),
-                parts.len()
+                plural(parts.len(), "part", "parts")
             );
             for note in notes {
                 line = format!("{line} {note}");
@@ -906,7 +902,7 @@ impl AmberApp {
         self.status = match worker.join() {
             Ok(Ok(line)) => line,
             Ok(Err(err)) => format!("Could not write {}: {err}", path.display()),
-            Err(_) => "Writing the plate mesh stopped unexpectedly.".into(),
+            Err(_) => "Plate mesh export failed".into(),
         };
     }
 
@@ -923,7 +919,7 @@ impl AmberApp {
     /// Read a print file in the background; Preview shows it when read.
     fn open_print_file(&mut self, path: PathBuf) {
         if let Some((reading, _)) = &self.opening {
-            self.status = format!("Still opening {}.", reading.display());
+            self.status = format!("Opening {}…", reading.display());
             return;
         }
         let target = path.clone();
@@ -946,7 +942,7 @@ impl AmberApp {
         match worker.join() {
             Ok(Ok(file)) => self.show_print_file(path, file),
             Ok(Err(err)) => self.status = format!("{err:#}"),
-            Err(_) => self.status = "Reading the file stopped unexpectedly.".into(),
+            Err(_) => self.status = "Reading the file failed".into(),
         }
     }
 
@@ -985,19 +981,19 @@ impl AmberApp {
         let slice = file.slice;
         let layers = slice.layers.len();
         let named = if machine.id == "opened-print-file" {
-            "a printer Amber does not list".to_string()
+            "an unlisted printer".to_string()
         } else {
             machine.name.to_string()
         };
         self.status = format!(
-            "Opened {} · {} for {named} · {layers} layers · {:.2} ml · {} min. Change its times and lifts under Slice; Export saves it again.",
+            "Opened {} · {} for {named} · {layers} layers · {:.2} ml · {} min",
             path.display(),
             file.kind,
             slice.cured_ml,
             slice.seconds / 60
         );
         for warning in &slice.warnings {
-            self.status = format!("{} {warning}", self.status);
+            self.status = format!("{} · {warning}", self.status);
         }
         self.remember_recent(&path);
         self.opened = Some(OpenedPrint {
@@ -1046,7 +1042,7 @@ impl AmberApp {
         self.preview_plate = None;
         self.preview_stamp = None;
         self.status = format!(
-            "Closed {}. Back to {} and your settings.",
+            "Closed {} · back to {}",
             opened.path.display(),
             self.machine.name
         );
@@ -1081,7 +1077,7 @@ impl AmberApp {
         slice.seconds = crate::open::estimate_seconds(slice, &self.settings);
         slice.weight_g = slice.cured_ml * self.settings.density_g_ml;
         self.status = format!(
-            "{} · {} layers · {:.2} ml · {} min with these settings.",
+            "{} · {} layers · {:.2} ml · {} min",
             opened.path.display(),
             n,
             slice.cured_ml,
@@ -1109,19 +1105,18 @@ impl AmberApp {
         let mut close = false;
         ui.group(|ui| {
             ui.strong(format!("{name} · {}", opened.kind));
-            ui.label(format!("Layers drawn for {drawn}. The times, lifts and waits below apply to them; their height and anti-aliasing are drawn in. Export saves the file again in any format."));
+            ui.label(format!(
+                "Drawn for {drawn} · layer height and anti-aliasing fixed"
+            ));
             if refit {
                 ui.colored_label(
                     ui.visuals().warn_fg_color,
-                    format!(
-                        "Export redraws the layers for {}'s screen, at the same size.",
-                        self.machine.name
-                    ),
+                    format!("Redrawn for {} on export", self.machine.name),
                 );
             }
             close = ui
-                .button("Close the print file")
-                .on_hover_text("Back to the plate, with the printer and settings you had before.")
+                .button("Close print file")
+                .on_hover_text("Return to the plate with the previous printer and settings")
                 .clicked();
         });
         if close {
@@ -1200,7 +1195,7 @@ impl AmberApp {
             }
             Ok(_) => {
                 self.send_after = None;
-                self.status = "The plate changed while slicing. Slice it again.".into();
+                self.status = "Plate changed while slicing · slice again".into();
             }
             Err(err) => {
                 self.send_after = None;
@@ -1215,10 +1210,9 @@ impl AmberApp {
         }
         if self.doc.objects.is_empty() && self.doc.supports.is_empty() {
             self.status = if self.opened.is_some() {
-                "These layers come from a print file. Put a model on the plate to slice it instead."
-                    .into()
+                "Showing a print file · add a model to slice".into()
             } else {
-                "Put a model on the plate first.".into()
+                "No models on the plate".into()
             };
             return;
         }
@@ -1345,7 +1339,7 @@ impl AmberApp {
                 }
             })
             .response
-            .on_hover_text("If the printer does not list the file, update its firmware or try v2.");
+            .on_hover_text("Older firmware may need v2");
         if pick != current {
             self.machine.cxdlp_version = pick;
         }
@@ -1372,9 +1366,7 @@ impl AmberApp {
                 }
             })
             .response
-            .on_hover_text(
-                "Newer printer firmware reads the newest version. Pick an older one if the printer does not list the file.",
-            );
+            .on_hover_text("Older firmware may need an older version");
         if pick != current {
             self.machine.photon_version = pick;
         }
@@ -1409,9 +1401,7 @@ impl AmberApp {
                 }
             })
             .response
-            .on_hover_text(
-                "If the printer does not list the file, try the version its own slicer writes.",
-            );
+            .on_hover_text("Match the version the printer's own slicer writes");
         if pick != current.version() {
             self.machine.ctb_version = pick;
         }
@@ -1419,10 +1409,7 @@ impl AmberApp {
 
     fn export_print(&mut self, force: Option<PrintFormat>) {
         if let Some(export) = &self.export {
-            self.status = format!(
-                "Still writing {}. Export again when it is done.",
-                export.path.display()
-            );
+            self.status = format!("Already exporting {}", export.path.display());
             return;
         }
         let Some(slice) = &self.slice else {
@@ -1438,7 +1425,7 @@ impl AmberApp {
         let name = sanitize_filename(&self.export_name, ext);
         if chosen == PrintFormat::Photon && name.len() > 24 {
             self.status = format!(
-                "Keep the file name short. {} skips very long names on the USB stick.",
+                "File name too long for {} (24 characters at most)",
                 self.machine.name
             );
         }
@@ -1498,7 +1485,7 @@ impl AmberApp {
             .unwrap_or_else(|_| Err(std::io::Error::other("the writer stopped unexpectedly")));
         self.status = match result {
             Ok(()) => format!(
-                "Wrote {} · {:.1} MB in {:.1} s. {}",
+                "Wrote {} · {:.1} MB in {:.1} s · {}",
                 export.path.display(),
                 export.bytes as f64 / 1_048_576.0,
                 export.started.elapsed().as_secs_f32(),
@@ -1541,14 +1528,14 @@ impl AmberApp {
 
     fn export_layer_png(&mut self) {
         let Some(slice) = &self.slice else {
-            self.status = "Slice first, then export a layer.".into();
+            self.status = "Slice before exporting a layer".into();
             return;
         };
         let layer = &slice.layers[self.preview_index.min(slice.layers.len().saturating_sub(1))];
         let Ok((w, h, mut rgba)) =
             slice::preview_rgba(&layer.rle, slice.width, slice.height, 1600, &layer.islands)
         else {
-            self.status = "Could not decode that layer.".into();
+            self.status = "Could not decode the layer".into();
             return;
         };
         let (flip_x, flip_y) = slice::plate_axis_flips(self.layer_machine());
@@ -1664,10 +1651,7 @@ impl AmberApp {
             Ok(()) => {
                 self.plate_path = Some(path.clone());
                 self.remember_recent(&path);
-                self.status = format!(
-                    "Saved the plate to {}. Open it later with File > Open plate.",
-                    path.display()
-                );
+                self.status = format!("Saved plate to {}", path.display());
             }
             Err(err) => self.status = err.to_string(),
         }
@@ -1704,7 +1688,7 @@ impl AmberApp {
             self.machine.mirror_y = mirror_y;
         } else {
             self.status = format!(
-                "Opened the models. Printer {} is not in this list, so the printer stays {}.",
+                "Opened models · printer {} not found, kept {}",
                 data.machine_id, self.machine.name
             );
         }
@@ -1720,7 +1704,7 @@ impl AmberApp {
         self.simple_page = 0;
         if catalog::find(&data.machine_id).is_some() {
             self.status = format!(
-                "Opened {} · {count} models · {supports} supports. Slice again before you print.",
+                "Opened {} · {count} models · {supports} supports",
                 path.display()
             );
         }
@@ -1732,10 +1716,7 @@ impl AmberApp {
                 "Meshes",
                 &["stl", "obj", "3mf", "ply", "STL", "OBJ", "3MF", "PLY"],
             )
-            .add_filter(
-                "SVG drawings to raise on a model",
-                &["svg", "svgz", "SVG", "SVGZ"],
-            )
+            .add_filter("SVG drawings", &["svg", "svgz", "SVG", "SVGZ"])
             .pick_file()
         {
             self.import_path(path);
@@ -1753,6 +1734,7 @@ impl AmberApp {
                 overhang_bridge(plate.x, plate.y),
             )
         };
+        self.status = format!("Added {name}");
         let id = self.doc.add_mesh(name, mesh);
         self.doc.centre_pivot(id);
         self.picked.clear();
@@ -1773,6 +1755,7 @@ impl AmberApp {
         self.doc.centre_pivot(id);
         self.picked.clear();
         self.picked.insert(id);
+        self.status = format!("Added {name}");
         self.note_added();
     }
 
@@ -1810,7 +1793,6 @@ impl AmberApp {
         self.scheme_row(ui, true);
         ui.label("Light scheme");
         self.scheme_row(ui, false);
-        ui.label("Each mode keeps the scheme you pick for it.");
     }
 
     fn scheme_row(&mut self, ui: &mut egui::Ui, dark: bool) {
@@ -1884,22 +1866,19 @@ impl AmberApp {
                     self.export_name = format!("R_E_R_F.{}", self.machine.extension);
                 }
                 let scale = if spread.scale < 0.99 {
-                    format!(
-                        " Each copy was scaled to {:.0}% so it fits a zone.",
-                        spread.scale * 100.0
-                    )
+                    format!(" · scaled to {:.0}% to fit", spread.scale * 100.0)
                 } else {
                     String::new()
                 };
                 let exposure = self.settings.exposure_s;
                 self.status = if anycubic {
                     format!(
-                        "Placed {} copies in a 4 by 2 grid, each one centered in its box. Zone 1 is the front-left box and uses the normal exposure ({exposure:.2} s). Save as R_E_R_F so the printer steps the time, often by 0.25 s. Rotate 180° can swap which corner that is. Check this machine's manual.{scale}",
+                        "Placed {} copies on the 4 × 2 RERF grid · zone 1 front left at {exposure:.2} s · saves as R_E_R_F{scale}",
                         spread.count
                     )
                 } else {
                     format!(
-                        "Placed {} copies in a 4 by 2 grid, each one centered in its box. {} exposes every zone the same ({exposure:.2} s).{scale}",
+                        "Placed {} copies on the 4 × 2 RERF grid · {} exposes every zone at {exposure:.2} s{scale}",
                         spread.count, self.machine.name
                     )
                 };
@@ -1972,7 +1951,7 @@ impl AmberApp {
             if escape && self.pixels.cancel() {
                 self.preview_plate = None;
                 self.preview_stamp = None;
-                self.status = "Dropped that stroke.".into();
+                self.status = "Stroke cancelled".into();
             }
         }
         if delete {
@@ -2028,11 +2007,9 @@ impl AmberApp {
                                 self.tip_field_for = None;
                                 let _ = self.doc.reseat_support(id, x, y);
                                 self.invalidate_slice();
-                                self.status =
-                                    "Moved that tip along the model. Undo puts it back.".into();
+                                self.status = "Tip moved".into();
                             } else {
-                                self.status =
-                                    "That nudge leaves the model, so the tip stayed put.".into();
+                                self.status = "Tip not moved · off the model".into();
                             }
                         }
                     }
@@ -2097,9 +2074,9 @@ impl AmberApp {
         if pressed(egui::Key::E) {
             self.erase_supports = !self.erase_supports;
             self.status = if self.erase_supports {
-                "Eraser on. Click or drag across tips to remove them. E turns it off.".into()
+                "Eraser on · click or drag across tips · E to turn off".into()
             } else {
-                "Eraser off. Click an underside to place a tip.".into()
+                "Eraser off".into()
             };
         }
         if pressed(egui::Key::N)
@@ -2109,7 +2086,7 @@ impl AmberApp {
         }
         if pressed(egui::Key::Escape) {
             if self.support_anchor.take().is_some() {
-                self.status = "Started over. Click to begin again.".into();
+                self.status = "Start point cleared".into();
             } else if self.erase_supports {
                 self.erase_supports = false;
             } else if let Selection::Support(sid) = self.doc.selection {
@@ -2138,11 +2115,11 @@ impl AmberApp {
                 self.doc.remember_supports();
                 self.doc.set_tip_size(id, size);
                 self.invalidate_slice();
-                self.status = format!("That tip is {} now. Undo puts it back.", size.label());
+                self.status = format!("Tip set to {}", size.label());
                 return;
             }
         }
-        self.status = format!("New tips will be {}.", size.label());
+        self.status = format!("New tips: {}", size.label());
     }
 
     /// Aim the camera at a point on the model from outside it, along the
@@ -2167,9 +2144,9 @@ impl AmberApp {
         let failed = self.doc.failed_tips_of(id);
         if failed.is_empty() {
             self.status = if self.doc.supports.iter().any(|s| s.object_id == id) {
-                "Every tip on this model reaches the plate or the model.".into()
+                "No problem tips on this model".into()
             } else {
-                "This model has no tips yet.".into()
+                "No tips on this model".into()
             };
             return;
         }
@@ -2181,7 +2158,7 @@ impl AmberApp {
             self.doc.selection = Selection::Support(pick);
             self.doc.touch_xform();
             self.status = format!(
-                "Problem tip {} of {}. Slide it to a spot with room below, or press Delete.",
+                "Problem tip {} of {} · move it or press Delete",
                 (self.failed_cursor + failed.len() - 1) % failed.len() + 1,
                 failed.len()
             );
@@ -2383,7 +2360,7 @@ impl AmberApp {
     fn menu(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.menu_button("File", |ui| {
-                if ui.button("Open STL, OBJ, or 3MF…").clicked() {
+                if ui.button("Open model…").clicked() {
                     self.open_dialog();
                     ui.close();
                 }
@@ -2393,7 +2370,7 @@ impl AmberApp {
                 }
                 if ui
                     .button("Open print file…")
-                    .on_hover_text("A sliced file from Amber or another slicer: look through its layers, change its times and lifts, and save it again in any format or for another printer.")
+                    .on_hover_text("Sliced file from any slicer · view layers, edit times and lifts, re-export for any printer")
                     .clicked()
                 {
                     self.open_print_dialog();
@@ -2405,7 +2382,7 @@ impl AmberApp {
                 }
                 if ui
                     .button("Export plate as 3MF or STL…")
-                    .on_hover_text("The models with their supports as a mesh, to share a pre-supported model or open it in another slicer. A 3MF keeps each model and the supports apart.")
+                    .on_hover_text("Models and supports as a mesh · 3MF keeps each part separate")
                     .clicked()
                 {
                     self.export_plate_mesh();
@@ -2427,10 +2404,10 @@ impl AmberApp {
                         }
                     }
                 }
-                ui.menu_button("Add a useful object", |ui| {
+                ui.menu_button("Add test object", |ui| {
                     if ui
                         .button("#3DBenchy")
-                        .on_hover_text("The public-domain boat from 3dbenchy.com. CC0.")
+                        .on_hover_text("Public-domain test boat from 3dbenchy.com (CC0)")
                         .clicked()
                     {
                         self.add_shape("3DBenchy", shapes::benchy());
@@ -2446,14 +2423,14 @@ impl AmberApp {
                     }
                     if ui
                         .button("Drain cup")
-                        .on_hover_text("A cup with a floor, for a hollow and a drain hole.")
+                        .on_hover_text("Cup with a floor, for hollowing and drain hole tests")
                         .clicked()
                     {
                         self.add_shape("Drain cup", shapes::drain_cup());
                         ui.close();
                     }
                 });
-                ui.menu_button("Add a primitive", |ui| {
+                ui.menu_button("Add primitive", |ui| {
                     let shapes: [Primitive; 12] = [
                         ("Cube", || shapes::cube(20.0)),
                         ("Sphere", || shapes::sphere(10.0)),
@@ -2478,17 +2455,17 @@ impl AmberApp {
                 ui.menu_button("Calibration models", |ui| {
                     if ui
                         .button("Exposure test…")
-                        .on_hover_text("Cards of pins, fins, slits and holes, each cured for its own time, in one print.")
+                        .on_hover_text("Pins, fins, slits and holes at several exposure times in one print")
                         .clicked()
                     {
                         self.open_exposure_test();
                         ui.close();
                     }
                     ui.separator();
-                    ui.label("These pages have other exposure tests. Amber does not ship their files.");
+                    ui.label("Web downloads");
                     if ui
                         .button("AmeraLabs Town…")
-                        .on_hover_text("Download the town, then right-click it and choose Arrange on the RERF grid.")
+                        .on_hover_text("Download page · then right-click the model → Arrange on the RERF grid")
                         .clicked()
                     {
                         ui.ctx().open_url(egui::OpenUrl::new_tab(
@@ -2498,7 +2475,7 @@ impl AmberApp {
                     }
                     if ui
                         .button("Cones of Calibration…")
-                        .on_hover_text("Tableflip Foundry. The download page is the license.")
+                        .on_hover_text("Tableflip Foundry download page")
                         .clicked()
                     {
                         ui.ctx().open_url(egui::OpenUrl::new_tab(
@@ -2508,7 +2485,7 @@ impl AmberApp {
                     }
                     if ui
                         .button("Photonsters XP2 matrix…")
-                        .on_hover_text("The Validation Matrix STL is on the GitHub release. That repository has no license that lets Amber ship the file.")
+                        .on_hover_text("Validation Matrix STL on the GitHub releases page")
                         .clicked()
                     {
                         ui.ctx().open_url(egui::OpenUrl::new_tab(
@@ -2579,7 +2556,7 @@ impl AmberApp {
                 ui.separator();
                 self.theme_menu(ui);
             });
-            ui.menu_button("Setting", |ui| {
+            ui.menu_button("Settings", |ui| {
                 let mut changed = false;
                 changed |= ui
                     .checkbox(&mut self.machine.rotate_180, "Rotate exposure 180°")
@@ -2655,14 +2632,14 @@ impl AmberApp {
                 (
                     View::Design,
                     "Design",
-                    "Change the models themselves: shapes, text, drawings, textures, cuts and booleans.",
+                    "Edit models: shapes, text, drawings, textures, cuts, booleans",
                 ),
                 (
                     View::Prepare,
                     "Prepare",
-                    "Lay the models out on the plate and support them.",
+                    "Arrange and support models on the plate",
                 ),
-                (View::Preview, "Preview", "Step through the sliced layers."),
+                (View::Preview, "Preview", "Sliced layers"),
             ] {
                 if ui
                     .selectable_label(self.view == view, label)
@@ -2704,31 +2681,31 @@ impl AmberApp {
             Tool::Select,
             icon::CURSOR,
             "Select",
-            "Click a model. Left-drag moves it in X and Y. Right-drag orbits, including under the bed. A right-click opens the model menu. Shift-drag or middle-drag pans.",
+            "Click: select\nDrag: move in X and Y\nRight-drag: orbit, also under the bed\nShift-drag or middle-drag: pan\nRight-click: model menu",
         );
         let moving = (
             Tool::Move,
             icon::ARROWS_OUT_CARDINAL,
             "Move",
-            "Drag a model on the plate. Hold Shift to lift it.",
+            "Drag: move on the plate\nShift-drag: lift",
         );
         let rotate = (
             Tool::Rotate,
             icon::ARROW_CLOCKWISE,
             "Rotate",
-            "Drag to turn the selected model.",
+            "Drag: rotate the selection",
         );
         let scale = (
             Tool::Scale,
             icon::CORNERS_OUT,
             "Scale",
-            "Drag to scale the selected model.",
+            "Drag: scale the selection",
         );
         let measure = (
             Tool::Measure,
             icon::RULER,
             "Measure",
-            "Click two points. Amber shows the distance in millimetres.",
+            "Click two points: distance in mm",
         );
         match view {
             View::Design => vec![
@@ -2740,55 +2717,55 @@ impl AmberApp {
                     Tool::Shapes,
                     icon::SHAPES,
                     "Shapes",
-                    "Add a box, cylinder, sphere and more, as a model of its own, joined to a model, or cut out of it.",
+                    "Boxes, cylinders, spheres and more · as models, joined parts or cut-outs",
                 ),
                 (
                     Tool::Text,
                     icon::TEXT_T,
                     "Text",
-                    "Click a model to put raised or sunken lettering on it. Click text to edit it, drag it to slide it over the model.",
+                    "Raised or sunken lettering\nClick a model: add text\nClick text: edit\nDrag text: slide over the model",
                 ),
                 (
                     Tool::Svg,
                     icon::FILE_SVG,
                     "SVG",
-                    "Raise or sink an SVG drawing on a model: a logo, a symbol, a signature. Open a drawing, then click a model.",
+                    "Raised or sunken SVG logos, symbols and signatures\nClick a model: place the drawing",
                 ),
                 (
                     Tool::Texture,
                     icon::PAINT_ROLLER,
                     "Texture",
-                    "Pick a texture from the library, or add your own picture, and paint it onto a model.",
+                    "Paint library textures or pictures onto a model",
                 ),
                 (
                     Tool::Lithophane,
                     icon::IMAGE,
                     "Lithophane",
-                    "Turn pictures into lithophanes that show them when lit from behind: plates in any outline, curved photos, lamps and lampshades, picture boxes and moon globes, with stands, hangers and light fittings.",
+                    "Flat and curved photos, lamps, lampshades, picture boxes and moon globes · stands, hangers and light fittings",
                 ),
                 (
                     Tool::Cut,
                     icon::KNIFE,
                     "Cut",
-                    "Cut a model on a plane at any angle, with pegs or pins so the pieces line up again.",
+                    "Cut on a plane at any angle · pegs or pins to realign the pieces",
                 ),
                 (
                     Tool::Combine,
                     icon::UNITE,
                     "Combine",
-                    "Join models into one, cut one out of another, keep their overlap, or bake a model's parts into one mesh.",
+                    "Join, subtract, intersect, or bake parts into one mesh",
                 ),
                 (
                     Tool::Drill,
                     icon::CROSSHAIR,
                     "Drill",
-                    "Click a model to drill a hole: for a magnet, a screw or a nut.",
+                    "Click a model: drill a hole for a magnet, screw or nut",
                 ),
                 (
                     Tool::Mesh,
                     icon::WRENCH,
                     "Mesh",
-                    "Repair, simplify or smooth a model's mesh, wrap it in a hull, or mirror it.",
+                    "Repair, simplify, smooth, hull or mirror a mesh",
                 ),
                 measure,
             ],
@@ -2801,37 +2778,37 @@ impl AmberApp {
                     Tool::LayFlat,
                     icon::ALIGN_BOTTOM,
                     "Lay flat",
-                    "Click a flat face of a model to turn it down onto the plate.",
+                    "Click a flat face: lay it on the plate",
                 ),
                 (
                     Tool::Mirror,
                     icon::FLIP_HORIZONTAL,
                     "Mirror",
-                    "Mirror the selected model. Turn on Keep original to leave a copy.",
+                    "Mirror the selection · Keep original leaves a copy",
                 ),
                 (
                     Tool::Hollow,
                     icon::CUBE_TRANSPARENT,
                     "Hollow",
-                    "Hollow the selected model. The inside stays empty so resin can drain.",
+                    "Hollow the selection",
                 ),
                 (
                     Tool::Drain,
                     icon::DROP,
                     "Hole",
-                    "Click the outside of a hollow to punch a drain.",
+                    "Click a hollow model: punch a drain hole",
                 ),
                 (
                     Tool::Support,
                     icon::TREE_STRUCTURE,
                     "Support",
-                    "Generate supports, or click an underside to place a tip. Drag a tip to slide it, right-click it to remove it. 1 2 3 pick the tip size, E is the eraser. Orbit under the bed and the plate turns clear.",
+                    "Generate or place supports\nClick an underside: add a tip\nDrag a tip: slide it\nRight-click a tip: remove it\n1 2 3: tip size · E: eraser\nPlate turns clear when seen from below",
                 ),
                 (
                     Tool::Paint,
                     icon::PAINT_BRUSH,
                     "Paint",
-                    "Paint where supports must go or must stay off. Drag on a model to paint, Shift-drag to erase.",
+                    "Paint where supports must or must not go\nDrag: paint\nShift-drag: erase",
                 ),
                 measure,
             ],
@@ -2876,22 +2853,19 @@ impl AmberApp {
 
     fn next_step(&self) -> String {
         if self.job.is_some() {
-            return "Slicing. The bar shows how far along it is.".into();
+            return "Slicing…".into();
         }
         if self.opened.is_some() {
-            return format!(
-                "Next: check the times, then Export saves the file for {}.",
-                self.machine.name
-            );
+            return format!("Print file · exports for {}", self.machine.name);
         }
         if self.doc.objects.is_empty() {
-            return "Next: open a model, or drop an STL, OBJ, or 3MF on the plate.".into();
+            return "Empty plate · open or drop a model".into();
         }
         if self.doc.outside_plate(self.plate()) {
-            return "Next: move the model back onto the plate.".into();
+            return "Model outside the plate".into();
         }
         if let Some(name) = self.doc.hollow_without_drain() {
-            return format!("Next: punch a hole in {name} so resin can drain.");
+            return format!("{name} is hollow with no drain hole");
         }
         // An assembly (a model with its parts and text) floats when its
         // lowest point is off the bed and none of it has supports.
@@ -2917,33 +2891,30 @@ impl AmberApp {
                 })
         });
         if floating {
-            return "Next: add supports, or put the model on the bed.".into();
+            return "Model floating · add supports or drop it to the bed".into();
         }
         if self.slice.is_none() {
-            return "Next: slice, then save the file the printer reads.".into();
+            return "Not sliced".into();
         }
         if self.slice_gen != self.doc.changed {
-            return "Next: slice again. The plate changed after the last slice.".into();
+            return "Plate changed since the last slice".into();
         }
         if !self.island_marks.is_empty() && self.model_stamp() == self.island_stamp {
-            return "Next: the red marks are islands. Click one with Support, then slice again."
-                .into();
+            return "Islands marked in red · support them and slice again".into();
         }
         if let Some(name) = self.printers.can_take_files() {
-            return format!(
-                "Next: Send it to {name} from the top bar, or save the file for a USB stick."
-            );
+            return format!("Sliced · ready to send to {name} or export");
         }
-        "Next: save the file, copy it to a USB stick, and print it from the printer.".into()
+        "Sliced · ready to export".into()
     }
 
     fn undo_edit(&mut self) {
         self.tip_field_for = None;
         if self.doc.undo() {
             self.invalidate_slice();
-            self.status = "Undid the last edit.".into();
+            self.status = "Undone".into();
         } else {
-            self.status = "Nothing to undo.".into();
+            self.status = "Nothing to undo".into();
         }
     }
 
@@ -2951,9 +2922,9 @@ impl AmberApp {
         self.tip_field_for = None;
         if self.doc.redo() {
             self.invalidate_slice();
-            self.status = "Redid that edit.".into();
+            self.status = "Redone".into();
         } else {
-            self.status = "Nothing to redo.".into();
+            self.status = "Nothing to redo".into();
         }
     }
 
@@ -2982,13 +2953,6 @@ impl AmberApp {
                 .collect::<std::collections::BTreeSet<_>>()
                 .len();
             let cutouts = solids().filter(|o| o.kind == VolumeKind::Negative).count();
-            let count = |n: usize, one: &str, many: &str| {
-                if n == 1 {
-                    format!("1 {one}")
-                } else {
-                    format!("{n} {many}")
-                }
-            };
             let mut extra = String::new();
             for (n, one, many) in [
                 (cutouts, "cut-out", "cut-outs"),
@@ -2997,14 +2961,14 @@ impl AmberApp {
             ] {
                 if n > 0 {
                     extra.push_str(" · ");
-                    extra.push_str(&count(n, one, many));
+                    extra.push_str(&plural(n, one, many));
                 }
             }
             ui.label(format!(
                 "{}{extra} · {tris} triangles · {} · {}",
-                count(models, "model", "models"),
-                count(self.doc.supports.len(), "support", "supports"),
-                count(self.doc.drains.len(), "drain", "drains"),
+                plural(models, "model", "models"),
+                plural(self.doc.supports.len(), "support", "supports"),
+                plural(self.doc.drains.len(), "drain", "drains"),
             ));
             if self.doc.outside_plate(self.plate()) {
                 ui.colored_label(egui::Color32::from_rgb(220, 120, 90), "Outside the plate");
@@ -3026,9 +2990,8 @@ impl AmberApp {
     }
 
     fn simple_panel(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Let's print");
+        ui.heading("Print");
         ui.label(egui::RichText::new(self.next_step()).strong());
-        ui.label("Simple keeps the path short. Workshop, in the top bar, has every control.");
         if self.simple_page == 1 {
             if ui.button("Back").clicked() {
                 self.simple_page = 0;
@@ -3079,7 +3042,7 @@ impl AmberApp {
             // filter would hide every bottle.
             let yours = catalog::is_own(self.machine.id);
             if yours {
-                ui.label("Pick your resin. Set its times from the bottle's sheet or a calibration print.");
+                ui.label("No published times for custom printers");
             } else {
                 ui.checkbox(
                     &mut self.only_profiled,
@@ -3129,14 +3092,22 @@ impl AmberApp {
             self.saved_settings_ui(ui);
             return;
         }
-        ui.label(format!("Printer: {}", self.machine.name));
-        if ui.button("Change printer").clicked() {
-            self.simple_page = 1;
-        }
-        ui.label(format!("Resin: {}", self.settings.resin));
-        if ui.button("Change resin").clicked() {
-            self.simple_page = 2;
-        }
+        egui::Grid::new("simple-setup")
+            .num_columns(3)
+            .show(ui, |ui| {
+                ui.label("Printer");
+                ui.strong(self.machine.name);
+                if ui.small_button("Change").clicked() {
+                    self.simple_page = 1;
+                }
+                ui.end_row();
+                ui.label("Resin");
+                ui.strong(&self.settings.resin);
+                if ui.small_button("Change").clicked() {
+                    self.simple_page = 2;
+                }
+                ui.end_row();
+            });
         ui.separator();
         if self.opened.is_some() {
             self.print_file_note(ui);
@@ -3157,7 +3128,7 @@ impl AmberApp {
             if changed {
                 self.invalidate_slice();
             }
-            ui.label("Workshop, in the top bar, has the lifts and every other setting.");
+            ui.weak("Lifts and other settings: Workshop");
             let ext = self.machine.format_extension(self.chosen_format());
             if ui
                 .add_enabled(
@@ -3171,16 +3142,15 @@ impl AmberApp {
             return;
         }
         if self.doc.objects.is_empty() {
-            ui.label("Start with a model. Drop an STL, OBJ, or 3MF on the window, or open one.");
-            if ui.button("Open a model…").clicked() {
+            if ui.button("Open model…").clicked() {
                 self.open_dialog();
             }
-            if ui.button("Add a 20 mm test cube").clicked() {
+            if ui.button("Add 20 mm test cube").clicked() {
                 self.add_builtin("cube");
             }
             if ui
-                .button("Open a print file…")
-                .on_hover_text("A sliced file from Amber or another slicer, to look through, change and save again.")
+                .button("Open print file…")
+                .on_hover_text("Sliced file from any slicer · view, edit and re-export")
                 .clicked()
             {
                 self.open_print_dialog();
@@ -3191,7 +3161,7 @@ impl AmberApp {
         ui.separator();
         self.section_controls(ui);
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Show only the contact points").clicked() {
+            if ui.button("Tips only").clicked() {
                 self.plate_view.tips_only();
                 self.touch_view();
             }
@@ -3201,7 +3171,7 @@ impl AmberApp {
             }
         });
         ui.separator();
-        ui.strong("Before you print");
+        ui.strong("Checks");
         for line in self.readiness() {
             ui.label(line);
         }
@@ -3210,7 +3180,7 @@ impl AmberApp {
         if let Some(id) = id {
             self.simple_supports(ui, id);
             ui.separator();
-            if ui.button("Put it on the bed").clicked() {
+            if ui.button("Drop to bed").clicked() {
                 self.doc.push_xform_undo(id);
                 self.doc.drop_object(id);
                 self.invalidate_slice();
@@ -3229,13 +3199,16 @@ impl AmberApp {
         }
         ui.add_space(8.0);
         self.format_combo(ui);
-        ui.label("File name on the USB stick");
-        ui.text_edit_singleline(&mut self.export_name);
-        ui.label("Keep it short. Some printers skip a file with a very long name.");
-        if ui.button("Save this plate…").clicked() {
+        ui.label("File name");
+        ui.text_edit_singleline(&mut self.export_name)
+            .on_hover_text("Some printers skip files with long names");
+        if ui
+            .button("Save plate…")
+            .on_hover_text("Models and supports as an Amber plate · not a print file")
+            .clicked()
+        {
             self.save_plate(true);
         }
-        ui.label("That keeps the models and supports. It is not the file the printer reads.");
         let busy = self.job.is_some() || self.export.is_some();
         let save = egui::Button::new("Slice and save…").fill(egui::Color32::from_rgb(224, 122, 47));
         ui.horizontal(|ui| {
@@ -3288,9 +3261,7 @@ impl AmberApp {
             if changed {
                 self.invalidate_slice();
             }
-            ui.label(
-                "These come from the resin you picked. Change them only if a test print says so.",
-            );
+            ui.label("From the resin profile");
         });
     }
 
@@ -3311,48 +3282,46 @@ impl AmberApp {
             let (thin, thick) = slice.thickness_range();
             let even = (tall / self.settings.layer_mm.max(0.01)).ceil() as u32;
             lines.push(format!(
-                "{} layers of {thin:.3} to {thick:.3} mm, {tall:.0} mm tall, on {}. Even {:.3} mm layers would take {even}.",
+                "{} layers of {thin:.3}–{thick:.3} mm · {tall:.0} mm tall on {} · {even} at a fixed {:.3} mm",
                 slice.layers.len(),
                 self.machine.name,
                 self.settings.layer_mm
             ));
         } else if tall > 0.0 && self.settings.variable_layers {
             lines.push(format!(
-                "{tall:.0} mm tall on {}, in layers of {:.3} to {:.3} mm. Slice to see how many.",
+                "{tall:.0} mm tall on {} · layers of {:.3}–{:.3} mm",
                 self.machine.name, self.settings.min_layer_mm, self.settings.max_layer_mm
             ));
         } else if tall > 0.0 {
             let layers = ((tall / self.settings.layer_mm.max(0.01)).ceil() as u32).max(1);
             lines.push(format!(
-                "About {layers} layers, {tall:.0} mm tall, on {}.",
+                "About {layers} layers · {tall:.0} mm tall on {}",
                 self.machine.name
             ));
         }
         if self.doc.outside_plate(self.plate()) {
-            lines.push("A model hangs off the plate. Drag it back on.".into());
+            lines.push("Model outside the plate".into());
         } else {
-            lines.push("Everything sits on the plate.".into());
+            lines.push("All models on the plate".into());
         }
         if let Some(overlap) = self.doc.overlap_warning() {
-            lines.push(format!("{overlap}. Separate them before you slice."));
+            lines.push(overlap);
         }
         if let Some(name) = self.doc.hollow_without_drain() {
-            lines.push(format!(
-                "{name} is hollow and has no hole. Punch one at the bottom so resin can drain."
-            ));
+            lines.push(format!("{name} is hollow with no drain hole"));
         }
         if self.slice.is_none() {
-            lines.push("Not sliced yet. Slice and save writes the file the printer reads.".into());
+            lines.push("Not sliced".into());
         } else if self.slice_gen != self.doc.changed {
-            lines.push("The plate changed after the last slice. Slice it again.".into());
+            lines.push("Plate changed since the last slice".into());
         } else if let Some(slice) = &self.slice {
             let minutes = slice.seconds / 60;
             let then = match self.printers.can_take_files() {
-                Some(name) => format!("Send it to {name}, or save it for a USB stick."),
-                None => "Save it, then copy the file to a USB stick.".into(),
+                Some(name) => format!("ready to send to {name}"),
+                None => "ready to export".into(),
             };
             lines.push(format!(
-                "Last slice is {minutes} min and {:.1} ml. {then}",
+                "Sliced · {minutes} min · {:.1} ml · {then}",
                 slice.cured_ml
             ));
         }
@@ -3377,9 +3346,9 @@ impl AmberApp {
         match editing {
             Some((id, mut label, mut engrave, host)) => {
                 ui.label(if host.is_some() {
-                    "Editing text on a model. Drag it in the view to slide it over the model."
+                    "Text on a model · drag to slide it"
                 } else {
-                    "Editing a text model. Move, turn and scale it like any model."
+                    "Text model"
                 });
                 if self.label_fields(ui, &mut label, &mut engrave, host.is_some()) {
                     let undo = !self.text_armed;
@@ -3398,7 +3367,7 @@ impl AmberApp {
                         && depth >= host.wall_mm
                     {
                         self.text_note = format!(
-                            "The text cuts {depth:.1} mm deep and the hollow wall is {:.1} mm, so it opens into the inside.",
+                            "Cuts {depth:.1} mm into a {:.1} mm hollow wall · breaks through",
                             host.wall_mm
                         );
                     }
@@ -3407,7 +3376,7 @@ impl AmberApp {
                 ui.horizontal(|ui| {
                     if ui
                         .button("Use for new text")
-                        .on_hover_text("The next click on a model puts text with these settings.")
+                        .on_hover_text("Make these the settings for new text")
                         .clicked()
                         && let Some(obj) = self.doc.object(id)
                         && let Some(label) = obj.label.as_deref()
@@ -3417,27 +3386,23 @@ impl AmberApp {
                             ..label.clone()
                         };
                         self.text_engrave = obj.kind == VolumeKind::Negative;
-                        self.status = "New text will use these settings.".into();
+                        self.status = "Settings kept for new text".into();
                     }
                     if ui.button(format!("{}  Delete", icon::TRASH)).clicked() {
                         self.doc.selection = Selection::Object(id);
                         self.doc.delete_selection();
                         self.invalidate_slice();
                         self.text_note.clear();
-                        self.status = "Deleted the text. Undo puts it back.".into();
+                        self.status = "Text deleted".into();
                     }
-                    if ui
-                        .button("Done")
-                        .on_hover_text("Let go of this text.")
-                        .clicked()
-                    {
+                    if ui.button("Done").on_hover_text("Deselect").clicked() {
                         self.doc.selection = Selection::None;
                         self.doc.touch_xform();
                     }
                 });
             }
             None => {
-                ui.label("Click a model to put this text on it. Click text that is already on a model to edit it.");
+                ui.label("Click a model to place · click text to edit");
                 let mut label = self.text_template.clone();
                 let mut engrave = self.text_engrave;
                 if self.label_fields(ui, &mut label, &mut engrave, true) {
@@ -3454,7 +3419,7 @@ impl AmberApp {
                 ui.add_space(6.0);
                 if ui
                     .button(format!("{}  Add as its own model", icon::PLUS))
-                    .on_hover_text("A flat text plaque on the plate, letters facing up.")
+                    .on_hover_text("Flat text plaque on the plate")
                     .clicked()
                 {
                     let template = self.text_template.clone();
@@ -3465,7 +3430,7 @@ impl AmberApp {
                                 .center_on_plate(id, self.machine.size_x, self.machine.size_y);
                             self.invalidate_slice();
                             self.text_note.clear();
-                            self.status = "Added the text as its own model.".into();
+                            self.status = "Text added as a model".into();
                         }
                         Err(err) => self.text_note = err,
                     }
@@ -3491,7 +3456,7 @@ impl AmberApp {
             egui::TextEdit::multiline(&mut label.text)
                 .desired_rows(2)
                 .desired_width(f32::INFINITY)
-                .hint_text("Type the text. Enter starts a new line."),
+                .hint_text("Text · Enter for a new line"),
         );
         self.text_typing = edit.has_focus();
         changed |= edit.changed();
@@ -3502,11 +3467,11 @@ impl AmberApp {
         ui.horizontal(|ui| {
             changed |= ui
                 .selectable_value(engrave, false, "Raised")
-                .on_hover_text("The letters stand out of the surface.")
+                .on_hover_text("Letters stand out of the surface")
                 .changed();
             changed |= ui
                 .selectable_value(engrave, true, "Sunken")
-                .on_hover_text("The letters are cut into the surface.")
+                .on_hover_text("Letters cut into the surface")
                 .changed();
         });
         egui::Grid::new("text-fields")
@@ -3516,23 +3481,25 @@ impl AmberApp {
                 ui.label("Letter height");
                 changed |= ui
                     .add(
-                        egui::DragValue::new(&mut label.style.height_mm).update_while_editing(false)
+                        egui::DragValue::new(&mut label.style.height_mm)
+                            .update_while_editing(false)
                             .range(0.5..=300.0)
                             .speed(0.05)
                             .suffix(" mm"),
                     )
-                    .on_hover_text("Height of a capital letter.")
+                    .on_hover_text("Capital letter height")
                     .changed();
                 ui.end_row();
                 ui.label(if *engrave { "Depth" } else { "Raised by" });
                 changed |= ui
                     .add(
-                        egui::DragValue::new(&mut label.depth_mm).update_while_editing(false)
+                        egui::DragValue::new(&mut label.depth_mm)
+                            .update_while_editing(false)
                             .range(0.1..=30.0)
                             .speed(0.02)
                             .suffix(" mm"),
                     )
-                    .on_hover_text("How far the letters stand out, or how deep they cut. 0.6 mm or more reads well on most resin prints.")
+                    .on_hover_text("Raise or cut depth · 0.6 mm or more reads well")
                     .changed();
                 ui.end_row();
                 if let Some((lo, default, hi)) = crate::text::weight_range(&label.style.font) {
@@ -3543,8 +3510,12 @@ impl AmberApp {
                         default
                     };
                     if ui
-                        .add(egui::Slider::new(&mut weight, lo..=hi).update_while_editing(false).step_by(10.0))
-                        .on_hover_text("Thin to heavy. This font can take any weight in between.")
+                        .add(
+                            egui::Slider::new(&mut weight, lo..=hi)
+                                .update_while_editing(false)
+                                .step_by(10.0),
+                        )
+                        .on_hover_text("Variable font · any weight from thin to heavy")
                         .changed()
                     {
                         label.style.weight = weight;
@@ -3555,7 +3526,8 @@ impl AmberApp {
                 ui.label("Letter spacing");
                 changed |= ui
                     .add(
-                        egui::DragValue::new(&mut label.style.spacing_mm).update_while_editing(false)
+                        egui::DragValue::new(&mut label.style.spacing_mm)
+                            .update_while_editing(false)
                             .range(-5.0..=20.0)
                             .speed(0.02)
                             .suffix(" mm"),
@@ -3566,7 +3538,8 @@ impl AmberApp {
                     ui.label("Line spacing");
                     changed |= ui
                         .add(
-                            egui::DragValue::new(&mut label.style.line_gap).update_while_editing(false)
+                            egui::DragValue::new(&mut label.style.line_gap)
+                                .update_while_editing(false)
                                 .range(0.5..=3.0)
                                 .speed(0.01)
                                 .suffix(" ×"),
@@ -3577,23 +3550,25 @@ impl AmberApp {
                 ui.label("Slant");
                 changed |= ui
                     .add(
-                        egui::DragValue::new(&mut label.style.skew_deg).update_while_editing(false)
+                        egui::DragValue::new(&mut label.style.skew_deg)
+                            .update_while_editing(false)
                             .range(-30.0..=30.0)
                             .speed(0.2)
                             .suffix("°"),
                     )
-                    .on_hover_text("Lean the letters like italics.")
+                    .on_hover_text("Lean the letters")
                     .changed();
                 ui.end_row();
                 if on_model {
                     ui.label("Turn");
                     changed |= ui
                         .add(
-                            egui::Slider::new(&mut label.angle_deg, -180.0..=180.0).update_while_editing(false)
+                            egui::Slider::new(&mut label.angle_deg, -180.0..=180.0)
+                                .update_while_editing(false)
                                 .step_by(1.0)
                                 .suffix("°"),
                         )
-                        .on_hover_text("Turn the text on the surface.")
+                        .on_hover_text("Turn the text on the surface")
                         .changed();
                     ui.end_row();
                 }
@@ -3613,7 +3588,7 @@ impl AmberApp {
         if on_model {
             changed |= ui
                 .checkbox(&mut label.follow_surface, "Follow the surface")
-                .on_hover_text("Bend the letters over a curved surface. Off keeps their tops flat, like a stamp.")
+                .on_hover_text("Bend the letters over curves · off keeps tops flat")
                 .changed();
         }
         changed
@@ -3635,17 +3610,17 @@ impl AmberApp {
                 ui.separator();
                 match crate::text::system_fonts() {
                     None => {
-                        ui.label("Looking for this computer's fonts…");
+                        ui.label("Finding system fonts…");
                         ui.ctx()
                             .request_repaint_after(std::time::Duration::from_millis(200));
                     }
                     Some(list) if list.is_empty() => {
-                        ui.label("No other fonts found. Use the folder button for a font file.");
+                        ui.label("No system fonts found");
                     }
                     Some(list) => {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.font_filter)
-                                .hint_text(format!("Find among {} fonts", list.len())),
+                                .hint_text(format!("Search {} fonts", list.len())),
                         );
                         let filter = self.font_filter.to_lowercase();
                         egui::ScrollArea::vertical()
@@ -3671,7 +3646,7 @@ impl AmberApp {
             });
         if ui
             .button(icon::FOLDER_OPEN)
-            .on_hover_text("Use a font file (TTF, OTF or TTC).")
+            .on_hover_text("Font file (TTF, OTF, TTC)")
             .clicked()
             && let Some(path) = rfd::FileDialog::new()
                 .add_filter("Fonts", &["ttf", "otf", "ttc", "otc"])
@@ -3708,9 +3683,9 @@ impl AmberApp {
         match editing {
             Some((id, mut label, mut engrave, host)) => {
                 ui.label(if host.is_some() {
-                    "Editing a drawing on a model. Drag it in the view to slide it over the model."
+                    "Drawing on a model · drag to slide it"
                 } else {
-                    "Editing a drawing model. Move, turn and scale it like any model."
+                    "Drawing model"
                 });
                 let mut changed = self.art_fields(ui, &mut label, &mut engrave, host.is_some());
                 ui.add_space(6.0);
@@ -3718,7 +3693,7 @@ impl AmberApp {
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .button(format!("{}  Replace…", icon::FOLDER_OPEN))
-                        .on_hover_text("Use another SVG in the same place, at the same width.")
+                        .on_hover_text("Swap in another SVG at the same place and width")
                         .clicked()
                         && let Some(art) = self.pick_svg(label.art.as_ref())
                     {
@@ -3729,7 +3704,7 @@ impl AmberApp {
                     }
                     if ui
                         .button("Use for new drawings")
-                        .on_hover_text("The next click on a model puts this drawing there with these settings.")
+                        .on_hover_text("Make these the settings for new drawings")
                         .clicked()
                     {
                         self.art_template = Some(Label {
@@ -3737,17 +3712,17 @@ impl AmberApp {
                             ..label.clone()
                         });
                         self.art_engrave = engrave;
-                        self.status = "New drawings will use these settings.".into();
+                        self.status = "Settings kept for new drawings".into();
                     }
                     if ui.button(format!("{}  Delete", icon::TRASH)).clicked() {
                         self.doc.selection = Selection::Object(id);
                         self.doc.delete_selection();
                         self.invalidate_slice();
                         self.text_note.clear();
-                        self.status = "Deleted the drawing. Undo puts it back.".into();
+                        self.status = "Drawing deleted".into();
                         gone = true;
                     }
-                    if ui.button("Done").on_hover_text("Let go of this drawing.").clicked() {
+                    if ui.button("Done").on_hover_text("Deselect").clicked() {
                         self.doc.selection = Selection::None;
                         self.doc.touch_xform();
                         gone = true;
@@ -3770,17 +3745,17 @@ impl AmberApp {
                         && depth >= host.wall_mm
                     {
                         self.text_note = format!(
-                            "The drawing cuts {depth:.1} mm deep and the hollow wall is {:.1} mm, so it opens into the inside.",
+                            "Cuts {depth:.1} mm into a {:.1} mm hollow wall · breaks through",
                             host.wall_mm
                         );
                     }
                 }
             }
             None => {
-                ui.label("Open an SVG drawing, then click a model to raise or sink it there. Click a drawing on a model to change it.");
+                ui.label("Open an SVG, then click a model to place it · click a drawing to edit");
                 if ui
-                    .button(format!("{}  Open an SVG…", icon::FOLDER_OPEN))
-                    .on_hover_text("Filled shapes and lines are raised; colours do not matter. You can also drop an SVG file on the window.")
+                    .button(format!("{}  Open SVG…", icon::FOLDER_OPEN))
+                    .on_hover_text("Uses filled shapes and lines, ignores colours · SVGs can also be dropped on the window")
                     .clicked()
                 {
                     let keep = self.art_template.as_ref().and_then(|t| t.art.clone());
@@ -3797,7 +3772,7 @@ impl AmberApp {
                     ui.add_space(6.0);
                     if ui
                         .button(format!("{}  Add as its own model", icon::PLUS))
-                        .on_hover_text("A flat plaque of the drawing on the plate.")
+                        .on_hover_text("Flat drawing plaque on the plate")
                         .clicked()
                     {
                         match self.doc.add_text_model(&template, engrave) {
@@ -3809,7 +3784,7 @@ impl AmberApp {
                                     self.machine.size_y,
                                 );
                                 self.invalidate_slice();
-                                self.status = "Added the drawing as its own model.".into();
+                                self.status = "Drawing added as a model".into();
                             }
                             Err(err) => self.text_note = err,
                         }
@@ -3829,7 +3804,7 @@ impl AmberApp {
         template.host = 0;
         template.art = Some(art);
         self.art_template = Some(template);
-        self.status = "Drawing ready. Click a model to put it there.".into();
+        self.status = "Drawing ready · click a model to place it".into();
     }
 
     /// Asks for an SVG file. `keep` is the drawing it replaces, whose width
@@ -3899,11 +3874,11 @@ impl AmberApp {
         ui.horizontal(|ui| {
             changed |= ui
                 .selectable_value(engrave, false, "Raised")
-                .on_hover_text("The drawing stands out of the surface.")
+                .on_hover_text("Drawing stands out of the surface")
                 .changed();
             changed |= ui
                 .selectable_value(engrave, true, "Sunken")
-                .on_hover_text("The drawing is cut into the surface.")
+                .on_hover_text("Drawing cut into the surface")
                 .changed();
         });
         let aspect = drawing.as_ref().map_or(1.0, |d| d.size[1] / d.size[0]);
@@ -3914,7 +3889,8 @@ impl AmberApp {
                 ui.label("Width");
                 changed |= ui
                     .add(
-                        egui::DragValue::new(&mut art.width_mm).update_while_editing(false)
+                        egui::DragValue::new(&mut art.width_mm)
+                            .update_while_editing(false)
                             .range(1.0..=500.0)
                             .speed(0.1)
                             .max_decimals(2)
@@ -3926,13 +3902,14 @@ impl AmberApp {
                 let mut height = art.width_mm * aspect;
                 if ui
                     .add(
-                        egui::DragValue::new(&mut height).update_while_editing(false)
+                        egui::DragValue::new(&mut height)
+                            .update_while_editing(false)
                             .range(0.5..=500.0)
                             .speed(0.1)
                             .max_decimals(2)
                             .suffix(" mm"),
                     )
-                    .on_hover_text("The width follows, so the drawing keeps its shape.")
+                    .on_hover_text("Width follows to keep the shape")
                     .changed()
                     && aspect > 0.0
                 {
@@ -3943,33 +3920,37 @@ impl AmberApp {
                 ui.label(if *engrave { "Depth" } else { "Raised by" });
                 changed |= ui
                     .add(
-                        egui::DragValue::new(depth_mm).update_while_editing(false)
+                        egui::DragValue::new(depth_mm)
+                            .update_while_editing(false)
                             .range(0.1..=30.0)
                             .speed(0.02)
                             .suffix(" mm"),
                     )
-                    .on_hover_text("How far the drawing stands out, or how deep it cuts. 0.6 mm or more reads well on most resin prints.")
+                    .on_hover_text("Raise or cut depth · 0.6 mm or more reads well")
                     .changed();
                 ui.end_row();
                 if on_model {
                     ui.label("Turn");
                     changed |= ui
-                        .add(egui::Slider::new(angle_deg, -180.0..=180.0).update_while_editing(false).step_by(1.0).suffix("°"))
-                        .on_hover_text("Turn the drawing on the surface.")
+                        .add(
+                            egui::Slider::new(angle_deg, -180.0..=180.0)
+                                .update_while_editing(false)
+                                .step_by(1.0)
+                                .suffix("°"),
+                        )
+                        .on_hover_text("Turn the drawing on the surface")
                         .changed();
                     ui.end_row();
                 }
             });
         changed |= ui
             .checkbox(&mut art.mirror, "Mirror")
-            .on_hover_text("Flip the drawing left to right, for a stamp or a mould.")
+            .on_hover_text("Flip left to right, for stamps and moulds")
             .changed();
         if on_model {
             changed |= ui
                 .checkbox(follow_surface, "Follow the surface")
-                .on_hover_text(
-                    "Bend the drawing over a curved surface. Off keeps its top flat, like a stamp.",
-                )
+                .on_hover_text("Bend the drawing over curves · off keeps the top flat")
                 .changed();
         }
         changed
@@ -3977,7 +3958,6 @@ impl AmberApp {
 
     fn measure_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Measure");
-        ui.label("Click a point on a model, or on the bed, then click a second point.");
         match (self.measure_a, self.measure_b) {
             (Some(a), Some(b)) => {
                 let d = b - a;
@@ -3996,10 +3976,10 @@ impl AmberApp {
                 ui.label(format!("To {:.1}, {:.1}, {:.1}", b.x, b.y, b.z));
             }
             (Some(_), None) => {
-                ui.label("Click the second point.");
+                ui.label("Click the second point");
             }
             _ => {
-                ui.label("Click the first point.");
+                ui.label("Click a point on a model or the bed");
             }
         }
         if ui.button("Clear").clicked() {
@@ -4075,7 +4055,7 @@ impl AmberApp {
             self.cuts_custom = true;
             self.touch_view();
         }
-        ui.label("Hides the model outside the two cuts and fills each cut with a solid face. Supports stay drawn. A hidden model still prints.");
+        ui.weak("View only · supports stay drawn");
     }
 
     fn model_z_span(&self) -> Option<(f32, f32)> {
@@ -4172,7 +4152,7 @@ impl AmberApp {
                 self.touch_view();
             }
         });
-        ui.label("Tips only draws the contact points. Hiding a piece only changes the view. The slice still includes it.");
+        ui.weak("Hidden pieces still print");
     }
 
     fn model_list(&mut self, ui: &mut egui::Ui) {
@@ -4182,7 +4162,7 @@ impl AmberApp {
             self.machine.name, self.machine.size_x, self.machine.size_y, self.machine.size_z
         ));
         if self.doc.objects.is_empty() {
-            ui.label("Open an STL, OBJ, or 3MF, or drop it on the plate.");
+            ui.weak("No models");
         }
         // Each model, then the text on it, indented.
         let mut order: Vec<&crate::scene::Object> = Vec::with_capacity(self.doc.objects.len());
@@ -4244,21 +4224,21 @@ impl AmberApp {
                 let mut shown = !self.hidden_models.contains(&id);
                 if ui
                     .checkbox(&mut shown, "")
-                    .on_hover_text("Show or hide this model in the view. It still prints.")
+                    .on_hover_text("Show in view · hidden models still print")
                     .changed()
                 {
                     toggle = Some((id, shown));
                 }
                 if ui
                     .selectable_label(selected, label)
-                    .on_hover_text("Shift-click to add it to the assemble and boolean set.")
+                    .on_hover_text("Shift-click to multi-select")
                     .clicked()
                 {
                     select = Some((id, shift));
                 }
             });
         }
-        if !self.hidden_models.is_empty() && ui.button("Show every model").clicked() {
+        if !self.hidden_models.is_empty() && ui.button("Show all models").clicked() {
             self.hidden_models.clear();
             self.touch_view();
         }
@@ -4285,7 +4265,7 @@ impl AmberApp {
         let picked_n = self.picked_ids().len();
         if picked_n > 1 {
             ui.label(format!(
-                "{picked_n} models selected. Right-click one for assemble, boolean, or the RERF grid."
+                "{picked_n} models selected · right-click one: assemble, boolean, RERF grid"
             ));
         }
         if let Selection::Object(id) = self.doc.selection
@@ -4319,7 +4299,7 @@ impl AmberApp {
         let mut started = false;
         ui.horizontal(|ui| {
             let check = ui.checkbox(&mut own, "Own exposure").on_hover_text(
-                "Cures this model for its own time instead of the plate's. Amber cures each layer in steps: every model for the shortest time, then the models that need longer for the rest. Text on the model and its other parts take the same time.",
+                "Cure time for this model only · layers cure in steps, shortest time first · its text and parts share it",
             );
             changed |= check.changed();
             started |= check.changed();
@@ -4351,7 +4331,7 @@ impl AmberApp {
 
     fn model_actions(&mut self, ui: &mut egui::Ui) {
         let Some(id) = self.doc.edit_target() else {
-            ui.label("Select a model. Hollow, holes, supports, and size changes apply only to it. Right-click a model for the full menu.");
+            ui.weak("No model selected · right-click a model for its menu");
             return;
         };
         let hollow = self.doc.object(id).is_some_and(|obj| obj.hollow);
@@ -4380,9 +4360,9 @@ impl AmberApp {
         self.doc.touch_xform();
         self.invalidate_slice();
         self.status = if on {
-            "The cut shows the wall and the empty inside. Punch a hole so resin can drain.".into()
+            "Hollowed · punch a drain hole".into()
         } else {
-            "This model will print solid.".into()
+            "Set to solid".into()
         };
     }
 
@@ -4392,15 +4372,15 @@ impl AmberApp {
         self.view = View::Prepare;
         self.invalidate_slice();
         self.status = if kept {
-            "Punched a hole and set the plug beside the model. Print that piece and glue it back in.".into()
+            "Hole punched · plug placed beside the model".into()
         } else {
-            "Punched a hole at the bottom of this model. Click the shell to place another.".into()
+            "Hole punched at the bottom · click the shell for more".into()
         };
     }
 
     fn grow_supports(&mut self, platform_only: bool) {
         let Some(id) = self.doc.edit_target() else {
-            self.status = "Select a model first. Supports are added only to that model.".into();
+            self.status = "No model selected".into();
             return;
         };
         if let Some(obj) = self.doc.object_mut(id) {
@@ -4409,9 +4389,9 @@ impl AmberApp {
         self.doc.sync_defaults_from(id);
         if self.doc.add_auto_supports() {
             self.invalidate_slice();
-            self.status = "Supports added to the selected model.".into();
+            self.status = "Supports added".into();
         } else {
-            self.status = "No overhangs on the selected model needed a support.".into();
+            self.status = "No overhangs need supports".into();
         }
     }
 
@@ -4437,7 +4417,7 @@ impl AmberApp {
                     return;
                 }
                 // A tool picked on the left shows its own controls, even in Simple.
-                if ui.button("Back to the steps").clicked() {
+                if ui.button("Back").clicked() {
                     self.tool = Tool::Select;
                 }
                 ui.separator();
@@ -4548,23 +4528,23 @@ impl AmberApp {
             }
             if ui
                 .button("Edit by hand")
-                .on_hover_text("Opens the Support tool: click to place tips, drag to slide them, right-click to remove them.")
+                .on_hover_text("Support tool: click to place, drag to slide, right-click to remove")
                 .clicked()
             {
                 self.tool = Tool::Support;
             }
             if stats.tips > 0 && ui.button("Remove").clicked() && self.doc.clear_supports() {
                 self.invalidate_slice();
-                self.status = "Removed the supports. Undo puts them back.".into();
+                self.status = "Supports removed".into();
             }
         });
         if stats.tips > 0 {
-            let mut line = format!("{} tips.", stats.tips);
+            let mut line = plural(stats.tips, "tip", "tips");
             if stats.failed > 0 {
-                line += &format!(" {} have no way down and show red.", stats.failed);
+                line += &format!(" · {} with no way down (red)", stats.failed);
             }
             if gaps > 0 {
-                line += &format!(" {gaps} spots still need one.");
+                line += &format!(" · {} unsupported", plural(gaps, "spot", "spots"));
             }
             ui.label(line);
         }
@@ -4629,7 +4609,7 @@ impl AmberApp {
             ui.horizontal(|ui| {
                 ui.strong("Selected tip");
                 ui.label(if support.manual {
-                    "placed by hand"
+                    "manual"
                 } else {
                     "automatic"
                 });
@@ -4637,7 +4617,7 @@ impl AmberApp {
             if failed {
                 ui.colored_label(
                     egui::Color32::from_rgb(232, 96, 80),
-                    "No way down from here. Slide it to a spot with room below it, or delete it.",
+                    "No way down · move or delete it",
                 );
             }
             let mut x = at.x;
@@ -4646,15 +4626,25 @@ impl AmberApp {
             let mut changed = false;
             ui.horizontal(|ui| {
                 ui.label("X");
-                let rx = ui.add(egui::DragValue::new(&mut x).update_while_editing(false).speed(0.05).suffix(" mm"));
+                let rx = ui.add(
+                    egui::DragValue::new(&mut x)
+                        .update_while_editing(false)
+                        .speed(0.05)
+                        .suffix(" mm"),
+                );
                 ui.label("Y");
-                let ry = ui.add(egui::DragValue::new(&mut y).update_while_editing(false).speed(0.05).suffix(" mm"));
+                let ry = ui.add(
+                    egui::DragValue::new(&mut y)
+                        .update_while_editing(false)
+                        .speed(0.05)
+                        .suffix(" mm"),
+                );
                 started = rx.drag_started() || ry.drag_started();
                 changed = rx.changed() || ry.changed();
             });
             let lean = normal.dot(-Vec3::Z).clamp(-1.0, 1.0).acos().to_degrees();
             ui.label(format!(
-                "Touches the model {:.2} mm above the bed. The surface there leans {lean:.0}° from facing straight down.",
+                "Contact at {:.2} mm · surface {lean:.0}° from facing down",
                 at.z
             ));
             let moved = (x - at.x).abs() > 1e-4 || (y - at.y).abs() > 1e-4;
@@ -4667,15 +4657,15 @@ impl AmberApp {
                     let _ = self.doc.reseat_support(id, x, y);
                     self.invalidate_slice();
                 } else {
-                    self.status = "That spot is off the model, so the tip stayed put.".into();
+                    self.status = "Tip not moved · off the model".into();
                 }
             }
-            ui.label("X and Y slide the tip along the model's underside. So do the arrow keys: 1 mm, or 0.1 mm with Shift.");
-            if ui.button("Delete this tip").clicked() {
+            ui.weak("Arrow keys: 1 mm · Shift: 0.1 mm");
+            if ui.button("Delete tip").clicked() {
                 self.tip_field_for = None;
                 if self.doc.delete_support(id) {
                     self.invalidate_slice();
-                    self.status = "Removed that tip. Undo puts it back.".into();
+                    self.status = "Tip deleted".into();
                 }
             }
         });
@@ -4683,7 +4673,6 @@ impl AmberApp {
 
     fn select_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Select");
-        ui.label("Left-drag moves the selected model in X and Y. Right-drag orbits, and can swing under the bed. Right-click the model for hollow, holes, supports, and the rest.");
         ui.checkbox(&mut self.snap_mm, "Snap moves to 1 mm");
         if let Selection::Support(_) = self.doc.selection {
             self.tip_fields(ui);
@@ -4692,16 +4681,16 @@ impl AmberApp {
         if let Selection::Drain(id) = self.doc.selection {
             if let Some(drain) = self.doc.drains.iter().find(|d| d.id == id).copied() {
                 ui.label(format!(
-                    "Hole {:.1} mm across, {:.1} mm deep.",
+                    "Hole {:.1} mm across · {:.1} mm deep",
                     drain.radius_mm * 2.0,
                     drain.depth_mm
                 ));
-                ui.label("Switch to Hole to change the size. Delete removes it.");
+                ui.weak("Size: Hole tool · Delete to remove");
             }
             return;
         }
         let Selection::Object(id) = self.doc.selection else {
-            ui.label("Click a model on the plate, or pick one in the list.");
+            ui.weak("No model selected");
             self.arrange_ui(ui);
             return;
         };
@@ -4732,15 +4721,14 @@ impl AmberApp {
 
     fn move_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Move");
-        ui.label("Drag on the plate. Hold Shift and drag to lift.");
         ui.checkbox(&mut self.snap_mm, "Snap moves to 1 mm");
         let Selection::Object(id) = self.doc.selection else {
-            ui.label("Select a model first.");
+            ui.weak("No model selected");
             return;
         };
         self.edit_vec(ui, id, "pos", 0.1, "mm");
         ui.horizontal(|ui| {
-            if ui.button("Put on plate").clicked() {
+            if ui.button("Drop to bed").clicked() {
                 self.doc.push_xform_undo(id);
                 self.doc.drop_object(id);
                 self.invalidate_slice();
@@ -4756,11 +4744,9 @@ impl AmberApp {
 
     fn rotate_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Rotate");
-        ui.label(keys(
-            "Drag to turn. Values are degrees. Hold Ctrl while dragging to snap to 15°.",
-        ));
+        ui.label(keys("Ctrl-drag: snap to 15°"));
         let Selection::Object(id) = self.doc.selection else {
-            ui.label("Select a model first.");
+            ui.weak("No model selected");
             return;
         };
         self.edit_vec(ui, id, "rot", 0.5, "°");
@@ -4768,7 +4754,7 @@ impl AmberApp {
             if ui.button("Auto orient").clicked() {
                 self.doc.auto_orient(id);
                 self.invalidate_slice();
-                self.status = "Oriented to cut overhangs, then dropped to the bed.".into();
+                self.status = "Oriented for fewer overhangs and dropped to the bed".into();
             }
             if ui.button("Largest face down").clicked() {
                 self.doc.place_on_largest_face(id);
@@ -4791,13 +4777,13 @@ impl AmberApp {
             }
         });
         ui.separator();
-        ui.label("Cut on Z keeps both pieces. The upper piece stays selected.");
+        ui.label("Cut on Z");
         drag_f32(ui, "Cut height", &mut self.cut_z, 0.1, 0.0, 400.0, "mm");
         if ui.button("Cut").clicked() {
             match self.doc.cut_at_z(id, self.cut_z, Some(self.plate())) {
                 Ok(_) => {
                     self.invalidate_slice();
-                    self.status = "Cut the model and kept both pieces.".into();
+                    self.status = "Cut in two".into();
                 }
                 Err(err) => self.status = err.into(),
             }
@@ -4817,9 +4803,9 @@ impl AmberApp {
 
     fn scale_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Scale");
-        ui.label("1.00 is the size in the file. Drag up to enlarge. A drag scales all three axes together. The numbers change one axis.");
+        ui.weak("1.00 = original size · dragging in the view scales evenly");
         let Selection::Object(id) = self.doc.selection else {
-            ui.label("Select a model first.");
+            ui.weak("No model selected");
             return;
         };
         self.edit_vec(ui, id, "scale", 0.005, "");
@@ -4898,9 +4884,9 @@ impl AmberApp {
 
     fn mirror_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Mirror");
-        ui.checkbox(&mut self.keep_original, "Keep the original model");
+        ui.checkbox(&mut self.keep_original, "Keep original");
         let Selection::Object(id) = self.doc.selection else {
-            ui.label("Select a model first.");
+            ui.weak("No model selected");
             return;
         };
         ui.horizontal(|ui| {
@@ -4914,7 +4900,6 @@ impl AmberApp {
                 self.apply_mirror(id, 2);
             }
         });
-        ui.label("Mirroring flips a scale axis. The faces are turned back the right way for you.");
     }
 
     fn apply_mirror(&mut self, id: u64, axis: usize) {
@@ -4930,9 +4915,8 @@ impl AmberApp {
 
     fn drain_ui(&mut self, ui: &mut egui::Ui) {
         self.sync_hole_panel();
-        ui.heading("Punch");
-        ui.label("Move over the model to see the hole, then click to punch it. It points into the part so resin can drain and air can enter.");
-        ui.label("Put at least one hole near the lowest point of a cup, or the layer that seals it will suction onto the film.");
+        ui.heading("Hole");
+        ui.weak("One near the lowest point of each cup prevents suction");
         ui.add_space(4.0);
         let along = self.doc.hole_along_view;
         ui.radio_value(
@@ -4952,36 +4936,30 @@ impl AmberApp {
         let mut edited = false;
         edited |= hole_field(
             ui,
-            "Outer Circle Diameter D1(mm)",
+            "Outer diameter D1 (mm)",
             &mut self.doc.drain_diameter_mm,
             0.4,
             16.0,
         );
         edited |= hole_field(
             ui,
-            "Inside Circle Diameter D2(mm)",
+            "Inner diameter D2 (mm)",
             &mut self.doc.drain_inner_mm,
             0.4,
             16.0,
         );
         edited |= hole_field(
             ui,
-            "Extended Length L1(mm)",
+            "Extension L1 (mm)",
             &mut self.doc.drain_extend_mm,
             0.0,
             40.0,
         );
-        edited |= hole_field(
-            ui,
-            "Groove Depth L2(mm)",
-            &mut self.doc.drain_depth_mm,
-            0.2,
-            80.0,
-        );
+        edited |= hole_field(ui, "Depth L2 (mm)", &mut self.doc.drain_depth_mm, 0.2, 80.0);
         ui.add_space(4.0);
-        ui.checkbox(&mut self.doc.hole_keep, "Keep Hole")
+        ui.checkbox(&mut self.doc.hole_keep, "Keep plug")
             .on_hover_text(
-                "Save the resin this hole removes as its own model, set beside the part. Print it and glue it back in.",
+                "Save the removed resin as a plug beside the part, to print and glue back in",
             );
         if edited {
             self.write_selected_hole();
@@ -4991,7 +4969,7 @@ impl AmberApp {
             if let Some(id) = self.doc.edit_target() {
                 self.punch_hole(id);
             } else {
-                self.status = "Select the model you want a hole in.".into();
+                self.status = "No model selected".into();
             }
         }
     }
@@ -5057,7 +5035,7 @@ impl AmberApp {
             }
             if ui.button("Fill bed").clicked() {
                 let Selection::Object(id) = self.doc.selection else {
-                    self.status = "Select the model you want copied across the bed.".into();
+                    self.status = "No model selected".into();
                     return;
                 };
                 match self
@@ -5066,19 +5044,22 @@ impl AmberApp {
                 {
                     Ok(n) => {
                         self.invalidate_slice();
-                        self.status = format!("Placed {n} copies. The bed holds {} in all.", n + 1);
+                        self.status = format!(
+                            "Placed {} · {} on the bed",
+                            plural(n, "copy", "copies"),
+                            n + 1
+                        );
                     }
                     Err(err) => self.status = err.into(),
                 }
             }
         });
         ui.separator();
-        ui.label("Or make a set number of copies, with a gap between them.");
         drag_int(ui, "Copies", &mut self.copy_count, 0.05, 1, 40, "");
         drag_f32(ui, "Gap", &mut self.copy_gap, 0.1, 0.0, 30.0, "mm");
         if ui.button("Make copies").clicked() {
             let Selection::Object(id) = self.doc.selection else {
-                self.status = "Select the model you want to copy.".into();
+                self.status = "No model selected".into();
                 return;
             };
             match self.doc.duplicate_copies(
@@ -5090,7 +5071,7 @@ impl AmberApp {
             ) {
                 Ok(n) => {
                     self.invalidate_slice();
-                    self.status = format!("Added {n} copies.");
+                    self.status = format!("Added {}", plural(n, "copy", "copies"));
                 }
                 Err(err) => self.status = err.into(),
             }
@@ -5099,9 +5080,8 @@ impl AmberApp {
 
     fn hollow_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Hollow");
-        ui.label("The inside stays empty, or keeps a few rods. The cut on the right shows the wall and the cavity.");
         let Some(id) = self.doc.edit_target() else {
-            ui.label("Select a model. Hollowing applies only to it.");
+            ui.weak("No model selected");
             return;
         };
         if ui.button("Punch hole at the bottom").clicked() {
@@ -5112,10 +5092,9 @@ impl AmberApp {
             return;
         };
         let mut changed = false;
-        changed |= ui.checkbox(&mut obj.hollow, "Hollow this model").changed();
+        changed |= ui.checkbox(&mut obj.hollow, "Hollow").changed();
         ui.add_enabled_ui(obj.hollow, |ui| {
             changed |= drag_f32(ui, "Wall", &mut obj.wall_mm, 0.05, 0.4, 8.0, "mm");
-            ui.small("Measured from every face, so sloped roofs and floors get the full wall.");
             changed |= drag_f32(
                 ui,
                 "Bottom cap",
@@ -5126,31 +5105,46 @@ impl AmberApp {
                 "mm",
             );
             changed |= drag_f32(ui, "Top cap", &mut obj.top_cap_mm, 0.05, 0.0, 20.0, "mm");
-            ui.small("A cap cures that much of the bottom or top solid. At 0 a flat bottom or top is left open.");
+            ui.small("0 leaves a flat bottom or top open");
             ui.horizontal(|ui| {
                 ui.label("Inside");
                 for pattern in crate::scene::InfillPattern::ALL {
                     changed |= ui
                         .selectable_value(&mut obj.infill, pattern, pattern.label())
                         .on_hover_text(match pattern {
-                            crate::scene::InfillPattern::None => "Nothing inside the wall.",
+                            crate::scene::InfillPattern::None => "Empty inside",
                             crate::scene::InfillPattern::Pillars => {
-                                "Upright columns that hold up the top cap of a wide hollow."
+                                "Upright columns under the top cap"
                             }
                             crate::scene::InfillPattern::Lattice => {
-                                "Columns tied by level rods both ways: stiffer for big flat walls."
+                                "Columns tied by level rods · stiffer for big flat walls"
                             }
                         })
                         .changed();
                 }
             });
             if obj.infill != crate::scene::InfillPattern::None {
-                changed |= drag_f32(ui, "Rod spacing", &mut obj.infill_spacing_mm, 0.1, 3.0, 30.0, "mm");
-                changed |= drag_f32(ui, "Rod width", &mut obj.infill_thickness_mm, 0.05, 0.4, 4.0, "mm");
-                ui.small("Rods, not walls: the hollow stays one open space, so it still drains through one hole and holds no pocket of resin.");
+                changed |= drag_f32(
+                    ui,
+                    "Rod spacing",
+                    &mut obj.infill_spacing_mm,
+                    0.1,
+                    3.0,
+                    30.0,
+                    "mm",
+                );
+                changed |= drag_f32(
+                    ui,
+                    "Rod width",
+                    &mut obj.infill_thickness_mm,
+                    0.05,
+                    0.4,
+                    4.0,
+                    "mm",
+                );
+                ui.small("Rods keep the hollow one open space that drains");
             }
         });
-        ui.label("Hole, in the tool list, clicks more drains through the shell. Put one near the lowest point of a cup.");
         if changed {
             self.doc.touch_xform();
             self.invalidate_slice();
@@ -5193,14 +5187,12 @@ impl AmberApp {
     fn paint_ui(&mut self, ui: &mut egui::Ui) {
         use egui_phosphor::regular as icon;
         ui.heading(format!("{}  Paint supports", icon::PAINT_BRUSH));
-        ui.label(
-            egui::RichText::new("Textures are painted in Design, with the Texture tool.").weak(),
-        );
+        ui.label(egui::RichText::new("Textures: Design → Texture").weak());
         ui.separator();
         self.brush_ui(ui);
         ui.separator();
         let Some(id) = self.doc.edit_target().map(|id| self.doc.owner(id)) else {
-            ui.label("Click a model to paint it.");
+            ui.weak("No model selected");
             return;
         };
         self.paint_supports_ui(ui, id);
@@ -5216,19 +5208,19 @@ impl AmberApp {
                     PaintAction::Enforce,
                     "Needs support",
                     [56, 133, 245],
-                    "Blue: Amber puts tips here when it generates supports, even where the slope would not ask for them.",
+                    "Blue · always gets tips when generating",
                 ),
                 (
                     PaintAction::Block,
                     "No support",
                     [240, 77, 61],
-                    "Red: no automatic tip touches here. Good for faces that must stay smooth.",
+                    "Red · no automatic tips, for faces that must stay smooth",
                 ),
                 (
                     PaintAction::Erase,
                     "Erase",
                     [150, 150, 150],
-                    "Take support paint off.",
+                    "Remove support paint",
                 ),
             ],
             PaintKind::Texture => &[
@@ -5236,13 +5228,13 @@ impl AmberApp {
                     PaintAction::Texture,
                     "Texture",
                     [77, 204, 163],
-                    "Green: the texture is pressed in here.",
+                    "Green · texture pressed in here",
                 ),
                 (
                     PaintAction::Erase,
                     "Erase",
                     [150, 150, 150],
-                    "Take texture paint off.",
+                    "Remove texture paint",
                 ),
             ],
         };
@@ -5267,14 +5259,17 @@ impl AmberApp {
         ui.horizontal(|ui| {
             if ui
                 .selectable_label(!self.paint_fill, format!("{}  Brush", icon::PAINT_BRUSH))
-                .on_hover_text("A round brush. Drag over the model.")
+                .on_hover_text("Round brush")
                 .clicked()
             {
                 self.paint_fill = false;
             }
             if ui
-                .selectable_label(self.paint_fill, format!("{}  Smart fill", icon::PAINT_BUCKET))
-                .on_hover_text("Paints the whole face you click, and everything smooth with it, up to the next sharp edge.")
+                .selectable_label(
+                    self.paint_fill,
+                    format!("{}  Smart fill", icon::PAINT_BUCKET),
+                )
+                .on_hover_text("Fill the clicked face up to sharp edges")
                 .clicked()
             {
                 self.paint_fill = true;
@@ -5284,13 +5279,11 @@ impl AmberApp {
             ui.add(
                 egui::Slider::new(&mut self.paint_angle, 1.0..=60.0)
                     .update_while_editing(false)
-                    .text("stop at edges sharper than")
+                    .text("edge angle")
                     .suffix("°")
                     .max_decimals(0),
             )
-            .on_hover_text(
-                "A low number fills one flat face. A high number runs over gentle curves too.",
-            );
+            .on_hover_text("Low: one flat face · high: also gentle curves");
         } else {
             let mut size = self.paint_radius * 2.0;
             if ui
@@ -5302,17 +5295,15 @@ impl AmberApp {
                         .suffix(" mm")
                         .max_decimals(1),
                 )
-                .on_hover_text("Across the brush, on the model. [ and ] change it too.")
+                .on_hover_text("Brush diameter · [ and ] to resize")
                 .changed()
             {
                 self.paint_radius = (size * 0.5).clamp(0.2, 20.0);
             }
         }
         ui.label(
-            egui::RichText::new(
-                "Drag on a model to paint. Shift-drag erases. Drag off the model to turn the view.",
-            )
-            .weak(),
+            egui::RichText::new("Drag: paint · Shift-drag: erase · drag off the model: orbit")
+                .weak(),
         );
     }
 
@@ -5329,31 +5320,32 @@ impl AmberApp {
             })
             .unwrap_or((false, false));
         ui.label(match (enforced, blocked) {
-            (false, false) => "Nothing painted on this model yet.",
-            (true, false) => "Blue areas will get tips.",
-            (false, true) => "Red areas will stay clear of tips.",
-            (true, true) => "Blue areas will get tips, red areas stay clear.",
+            (false, false) => "No paint on this model",
+            (true, false) => "Blue: tips",
+            (false, true) => "Red: no tips",
+            (true, true) => "Blue: tips · red: no tips",
         });
         ui.label(
-            egui::RichText::new(
-                "Tips reach up from below, so blue on a face that looks up does nothing. Tips you place by hand go anywhere.",
-            )
-            .weak(),
+            egui::RichText::new("Blue works on faces that look down · manual tips go anywhere")
+                .weak(),
         );
         ui.horizontal_wrapped(|ui| {
             if ui
                 .button(format!("{}  Generate supports", icon::TREE_STRUCTURE))
-                .on_hover_text("Place this model's tips again, following the paint. Tips you placed by hand stay.")
+                .on_hover_text("Regenerate this model's tips from the paint · manual tips stay")
                 .clicked()
             {
                 self.generate_supports();
             }
             if ui
-                .add_enabled(enforced || blocked, egui::Button::new("Clear support paint"))
+                .add_enabled(
+                    enforced || blocked,
+                    egui::Button::new("Clear support paint"),
+                )
                 .clicked()
                 && self.doc.clear_paint(id, paint::SUPPORTS)
             {
-                self.status = "Support paint cleared. Undo puts it back.".into();
+                self.status = "Support paint cleared".into();
             }
         });
     }
@@ -5401,8 +5393,7 @@ impl AmberApp {
             self.doc
                 .raycast_face(origin, dir, &self.hidden_models, self.view_clip())?;
         if self.doc.object(id).is_some_and(|obj| obj.label.is_some()) {
-            self.status =
-                "Paint goes on models. Text and drawings take the Text and SVG tools.".into();
+            self.status = "Text and drawings take no paint".into();
             return None;
         }
         Some((id, point, face))
@@ -5583,7 +5574,7 @@ impl AmberApp {
     /// Generate supports for the selected model with its own settings.
     fn generate_supports(&mut self) {
         let Some(id) = self.doc.edit_target() else {
-            self.status = "Select a model first. Supports are added only to that model.".into();
+            self.status = "No model selected".into();
             return;
         };
         self.doc.sync_defaults_from(id);
@@ -5592,25 +5583,33 @@ impl AmberApp {
             let (stats, gaps) = self.support_numbers(id);
             self.status = if stats.failed > 0 {
                 format!(
-                    "Placed {} tips. {} have no way down and show red. Press N to visit them.",
-                    stats.tips, stats.failed
+                    "Placed {} · {} with no way down (red) · N to visit",
+                    plural(stats.tips, "tip", "tips"),
+                    stats.failed
                 )
             } else if gaps > 0 {
-                format!("Placed {} tips. {gaps} spots still want one.", stats.tips)
+                format!(
+                    "Placed {} · {} unsupported",
+                    plural(stats.tips, "tip", "tips"),
+                    plural(gaps, "spot", "spots")
+                )
             } else if self
                 .doc
                 .object(id)
                 .is_some_and(|obj| obj.painted(paint::BLOCK).is_some())
             {
                 format!(
-                    "Placed {} tips. Red paint keeps them off part of the model.",
-                    stats.tips
+                    "Placed {} · none on red paint",
+                    plural(stats.tips, "tip", "tips")
                 )
             } else {
-                format!("Placed {} tips. Every overhang has one.", stats.tips)
+                format!(
+                    "Placed {} · all overhangs supported",
+                    plural(stats.tips, "tip", "tips")
+                )
             };
         } else {
-            self.status = "Nothing on this model needs a support.".into();
+            self.status = "No supports needed".into();
         }
     }
 
@@ -5618,16 +5617,16 @@ impl AmberApp {
         let n = self.doc.fill_support_gaps();
         if n > 0 {
             self.invalidate_slice();
-            self.status = format!("Added {n} tips where the model still needed them.");
+            self.status = format!("Added {}", plural(n, "tip", "tips"));
         } else {
-            self.status = "No gaps. Every spot that needs a tip has one.".into();
+            self.status = "No gaps".into();
         }
     }
 
     fn support_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Supports");
         let Some(id) = self.doc.edit_target() else {
-            ui.label("Click a model to support it. Each model keeps its own support settings.");
+            ui.weak("No model selected · settings are per model");
             self.support_view_ui(ui);
             return;
         };
@@ -5640,7 +5639,7 @@ impl AmberApp {
         };
         ui.label(egui::RichText::new(name).strong());
         if kind == VolumeKind::Negative {
-            ui.label("This is a negative volume. It cuts resin out of its assembly, so it takes no supports.");
+            ui.weak("Cut-out · takes no supports");
             return;
         }
         let accent = egui::Color32::from_rgb(224, 122, 47);
@@ -5689,7 +5688,7 @@ impl AmberApp {
                 self.doc.add_auto_supports();
             }
             self.invalidate_slice();
-            self.status = format!("{} supports on this model.", PRESETS[i].name);
+            self.status = format!("{} supports", PRESETS[i].name);
         }
 
         ui.add_space(4.0);
@@ -5702,34 +5701,34 @@ impl AmberApp {
             .fill(accent);
             if ui
                 .add(generate)
-                .on_hover_text("Places tips on every island, downward edge and overhang of this model, then grows them into trees. Tips you placed or moved by hand stay.")
+                .on_hover_text("Tips on every island, downward edge and overhang, grown into trees · manual tips stay")
                 .clicked()
             {
                 self.generate_supports();
             }
             if ui
                 .button("Fill gaps")
-                .on_hover_text("Adds tips only where this model still needs them. Every tip already there stays.")
+                .on_hover_text("Add tips only where still needed")
                 .clicked()
             {
                 self.fill_gaps();
             }
             ui.menu_button("Remove", |ui| {
-                if ui.button("Automatic tips").on_hover_text("Keeps the tips you placed or moved by hand.").clicked() {
+                if ui.button("Automatic tips").on_hover_text("Keeps manual tips").clicked() {
                     if self.doc.clear_auto_supports() {
                         self.invalidate_slice();
-                        self.status = "Removed the automatic tips. Yours stay.".into();
+                        self.status = "Automatic tips removed".into();
                     } else {
-                        self.status = "This model has no automatic tips.".into();
+                        self.status = "No automatic tips".into();
                     }
                     ui.close();
                 }
                 if ui.button("Every tip").clicked() {
                     if self.doc.clear_supports() {
                         self.invalidate_slice();
-                        self.status = "Removed every tip on this model. Undo puts them back.".into();
+                        self.status = "All tips removed".into();
                     } else {
-                        self.status = "This model has no supports.".into();
+                        self.status = "No supports on this model".into();
                     }
                     ui.close();
                 }
@@ -5740,8 +5739,8 @@ impl AmberApp {
         let mut placement = false;
         placement |= drag_f32(ui, "Lift above the bed", &mut lift, 0.05, 0.0, 40.0, "mm");
         placement |= ui
-            .checkbox(&mut platform_only, "Only to the bed, never onto the model")
-            .on_hover_text("Trunks that cannot reach the bed are left off instead of standing on the model. Their tips show red.")
+            .checkbox(&mut platform_only, "Bed only, never on the model")
+            .on_hover_text("Trunks that can't reach the bed are left off, not stood on the model · their tips show red")
             .changed();
         if placement {
             profile.lift_mm = lift;
@@ -5754,14 +5753,14 @@ impl AmberApp {
         let (stats, gaps) = self.support_numbers(id);
         ui.add_space(2.0);
         if stats.tips == 0 {
-            ui.label("No tips yet. Generate them, or click an underside to place one.");
+            ui.label("No tips");
         } else {
-            let mut line = format!("{} tips", stats.tips);
+            let mut line = plural(stats.tips, "tip", "tips");
             if stats.manual > 0 {
                 line += &format!(" · {} by hand", stats.manual);
             }
             if stats.on_model > 0 {
-                line += &format!(" · {} stand on the model", stats.on_model);
+                line += &format!(" · {} on the model", stats.on_model);
             }
             ui.label(line);
         }
@@ -5786,11 +5785,12 @@ impl AmberApp {
                     let n = self.doc.remove_failed_supports(id);
                     if n > 0 {
                         self.invalidate_slice();
-                        self.status = format!("Removed {n} tips that had no way down.");
+                        self.status =
+                            format!("Removed {} with no way down", plural(n, "tip", "tips"));
                     }
                 }
             });
-            ui.label(egui::RichText::new("They are red and print nothing. Slide one to a spot with room below, or remove them.").weak());
+            ui.label(egui::RichText::new("Red tips print nothing · move or remove them").weak());
         }
         if gaps > 0 {
             ui.horizontal_wrapped(|ui| {
@@ -5806,16 +5806,28 @@ impl AmberApp {
                 }
             });
         } else if stats.tips > 0 && stats.failed == 0 {
-            ui.colored_label(good, "Every island and overhang has a tip.");
+            ui.colored_label(good, "All islands and overhangs supported");
         }
 
         ui.separator();
         ui.strong("Edit by hand");
         ui.horizontal_wrapped(|ui| {
             for (draw, name, hint) in [
-                (SupportDraw::Single, "Place and slide", "One tip where you click. Drag a tip to slide it."),
-                (SupportDraw::Line, "Line", "Tips along a line: click where it starts, then where it ends. For an edge, a rim or a ridge."),
-                (SupportDraw::Area, "Area", "Tips over every underside in a box: click one corner, then the other."),
+                (
+                    SupportDraw::Single,
+                    "Place and slide",
+                    "Click: place a tip · drag a tip: slide it",
+                ),
+                (
+                    SupportDraw::Line,
+                    "Line",
+                    "Tips along a line, for edges, rims and ridges · click the start, then the end",
+                ),
+                (
+                    SupportDraw::Area,
+                    "Area",
+                    "Tips on every underside in a box · click two corners",
+                ),
             ] {
                 if ui
                     .selectable_label(!self.erase_supports && self.support_draw == draw, name)
@@ -5847,14 +5859,14 @@ impl AmberApp {
                 "mm",
             );
             ui.label(if self.support_draw == SupportDraw::Line {
-                "Click where the line starts, then where it ends. Tips follow the surface under the line, this far apart. Esc starts over."
+                "Click the start, then the end · Esc to restart"
             } else {
-                "Click one corner, then the other. Every underside in the box gets tips this far apart; walls and tops are left alone. Esc starts over."
+                "Click two corners · undersides only · Esc to restart"
             });
         }
         if self.erase_supports {
             let _ = drag_f32(ui, "Eraser size", &mut self.erase_mm, 0.05, 0.4, 20.0, "mm");
-            ui.label("Click or drag across tips to remove them. The red ball shows the reach. Undo puts them back.");
+            ui.label("Click or drag across tips · the red ball shows the reach");
         } else {
             ui.horizontal(|ui| {
                 ui.label("Tip size");
@@ -5868,11 +5880,11 @@ impl AmberApp {
                     }
                 }
             });
-            ui.label("Click an underside to place a tip. The ghost under the pointer shows where it lands. Drag a tip to slide it. Right-click a tip to remove it. Left-drag anywhere else turns the view.");
+            ui.label("Click an underside: place · drag a tip: slide · right-click a tip: remove");
         }
         ui.label(
             egui::RichText::new(
-                "Keys: 1 2 3 tip size · E eraser · N next problem tip · Delete removes the selected tip · Esc lets go",
+                "1 2 3 tip size · E eraser · N next problem tip · Delete remove · Esc deselect",
             )
             .weak(),
         );
@@ -5882,23 +5894,21 @@ impl AmberApp {
         let marks = !self.island_marks.is_empty() && self.model_stamp() == self.island_stamp;
         if marks {
             ui.label(format!(
-                "{} red crosses are islands from the last slice. Click one to plant a tip.",
+                "{} islands from the last slice (red crosses) · click one to add a tip",
                 self.island_marks.len()
             ));
         }
         if self.slice.is_some()
             && ui
-                .button("Support the islands from the last slice")
-                .on_hover_text(
-                    "Plants a tip under every island the last slice found on this model.",
-                )
+                .button("Support sliced islands")
+                .on_hover_text("A tip under every island the last slice found on this model")
                 .clicked()
         {
             self.support_slice_islands();
         }
 
         ui.separator();
-        egui::CollapsingHeader::new("Shape of the supports")
+        egui::CollapsingHeader::new("Tips and trunks")
             .id_salt("support-shape")
             .show(ui, |ui| self.support_shape_ui(ui, id, profile));
         egui::CollapsingHeader::new("Raft and braces")
@@ -5917,7 +5927,7 @@ impl AmberApp {
 
     fn support_slice_islands(&mut self) {
         let Some(slice) = &self.slice else {
-            self.status = "Slice once so Amber can see the islands.".into();
+            self.status = "Slice first to find islands".into();
             return;
         };
         let points: Vec<(f32, f32, f32)> = slice
@@ -5933,9 +5943,12 @@ impl AmberApp {
         let n = self.doc.add_island_supports(&points);
         self.invalidate_slice();
         self.status = if n == 0 {
-            "No islands from the last slice sit under the selected model.".into()
+            "No islands under this model".into()
         } else {
-            format!("Added {n} tips under this model's islands. Slice again to check.")
+            format!(
+                "Added {} under islands · slice again to check",
+                plural(n, "tip", "tips")
+            )
         };
         self.view = View::Prepare;
     }
@@ -5948,7 +5961,7 @@ impl AmberApp {
     ) {
         let mut style = profile.style;
         let mut changed = false;
-        ui.label(egui::RichText::new("Where tips go. Generate again after changing these.").weak());
+        ui.label(egui::RichText::new("Regenerate after changes").weak());
         changed |= drag_f32(
             ui,
             "Overhang angle",
@@ -5967,11 +5980,13 @@ impl AmberApp {
             12.0,
             "mm",
         );
-        ui.label(egui::RichText::new("Faces leaning past the overhang angle from vertical get tips this far apart. Steep walls get them up to 60 % farther apart.").weak());
+        ui.label(egui::RichText::new("Steep walls get up to 60 % wider spacing").weak());
         ui.strong("Tip");
         changed |= ui
             .checkbox(&mut style.ball, "Ball contact")
-            .on_hover_text("A sphere bitten into the surface instead of a cone. Holds better on flat ceilings, leaves a bigger mark.")
+            .on_hover_text(
+                "Sphere contact instead of a cone · holds flat ceilings better, bigger mark",
+            )
             .changed();
         changed |= drag_f32(
             ui,
@@ -6027,7 +6042,12 @@ impl AmberApp {
             75.0,
             "°",
         );
-        ui.label(egui::RichText::new("Tips follow the surface normal, leaning at most this far from vertical. 0 keeps every tip straight up and down.").weak());
+        ui.label(
+            egui::RichText::new(
+                "Max lean from vertical along the surface normal · 0 keeps tips vertical",
+            )
+            .weak(),
+        );
         ui.strong("Trunks and branches");
         let before_mode = style.mode;
         ui.horizontal(|ui| {
@@ -6036,10 +6056,13 @@ impl AmberApp {
             }
         });
         changed |= style.mode != before_mode;
-        ui.label(egui::RichText::new(match style.mode {
-            SupportMode::Tree => "Tree: nearby tips merge into shared trunks. Less resin, fewer marks on the bed.",
-            SupportMode::Pillars => "Pillars: every tip gets its own trunk to the bed. Stiffer, more resin.",
-        }).weak());
+        ui.label(
+            egui::RichText::new(match style.mode {
+                SupportMode::Tree => "Nearby tips share trunks · less resin, fewer marks",
+                SupportMode::Pillars => "One trunk per tip · stiffer, more resin",
+            })
+            .weak(),
+        );
         changed |= drag_f32(
             ui,
             "Trunk diameter",
@@ -6102,7 +6125,7 @@ impl AmberApp {
             5.0,
             "mm",
         );
-        ui.label(egui::RichText::new("Branch angle is the steepest lean off vertical. Merge reach is how far a branch goes sideways to join another. Clearance is the gap kept between the model and every branch and trunk.").weak());
+        ui.label(egui::RichText::new("Branch angle: max lean · merge reach: sideways join distance · clearance: gap to the model").weak());
         ui.strong("Foot");
         changed |= drag_f32(ui, "Foot height", &mut style.foot_mm, 0.02, 0.2, 3.0, "mm");
         let mut foot_diam = if style.foot_diam_mm > 0.05 {
@@ -6169,7 +6192,7 @@ impl AmberApp {
         });
         ui.label(
             egui::RichText::new(format!(
-                "{} It goes under the supports that reach the bed, and its edge leans out at the wall angle so a scraper gets under it.",
+                "{} · the wall angle lets a scraper under the edge",
                 profile.raft_kind.hint()
             ))
             .weak(),
@@ -6201,7 +6224,12 @@ impl AmberApp {
             20.0,
             "mm",
         );
-        ui.label(egui::RichText::new("Braces join nearby trunks and rise at this angle. 45° is the usual lean. Spacing is the gap between brace levels and the farthest two trunks a brace joins.").weak());
+        ui.label(
+            egui::RichText::new(
+                "45° is typical · spacing: gap between brace levels and max trunk distance",
+            )
+            .weak(),
+        );
         if changed {
             self.write_support(id, profile);
             self.invalidate_slice();
@@ -6230,9 +6258,9 @@ impl AmberApp {
         if let Some(saved) = self.yours.saved_for(name, self.machine.id) {
             self.settings = saved.settings;
             self.settings.resin = name.to_string();
-            self.profile_note = format!("Your settings, saved as {}.", saved.name);
+            self.profile_note = format!("Saved settings: {}", saved.name);
             self.status = format!(
-                "{name} on {}: your settings, {:.2} s normal, {:.0} s bottom.",
+                "{name} on {} · saved settings · {:.2} s · {:.0} s bottom",
                 self.machine.name, self.settings.exposure_s, self.settings.bottom_exposure_s
             );
             self.invalidate_slice();
@@ -6247,12 +6275,12 @@ impl AmberApp {
         if let Some(profile) = self.settings.follow_resin(resin, self.machine.id) {
             self.profile_note = profile.source.to_string();
             self.status = format!(
-                "{} on {}: {:.2} s normal, {:.0} s bottom.",
+                "{} on {} · {:.2} s · {:.0} s bottom",
                 resin.name, self.machine.name, profile.exposure_s, profile.bottom_exposure_s
             );
         } else {
             self.profile_note = format!(
-                "No published profile for {} on {}. Times were left as they are. Run a RERF before a long print.",
+                "No published times for {} on {} · times unchanged · run a RERF first",
                 resin.name, self.machine.name
             );
             self.status = self.profile_note.clone();
@@ -6263,7 +6291,6 @@ impl AmberApp {
     fn slice_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Slice");
         self.print_file_note(ui);
-        ui.label("Times are filled from a published table for this printer. With no row, they stay as they are — run a RERF.");
         let px = if (self.machine.pixel_um - self.machine.pixel_um_y).abs() < 0.05 {
             format!("{:.0} µm", self.machine.pixel_um)
         } else {
@@ -6285,17 +6312,17 @@ impl AmberApp {
         let format = self.chosen_format();
         let ext = self.machine.format_extension(format);
         if self.machine.reads_format(format) {
-            ui.label(format!("Saves .{ext}, which {} reads.", self.machine.name));
+            ui.label(format!("Writes .{ext} for {}", self.machine.name));
         } else if let Some(native) = self.machine.native_format() {
             ui.label(format!(
-                "Saves .{ext}. {} reads .{} ({}) instead.",
+                "Writes .{ext} · {} expects .{} ({})",
                 self.machine.name,
                 self.machine.format_extension(native),
                 native.label()
             ));
         } else {
             ui.label(format!(
-                "Saves .{ext}. {} reads .{} ({}), which Amber does not encode.",
+                "Writes .{ext} · {} expects .{} ({}), not supported",
                 self.machine.name, self.machine.printer_extension, self.machine.format_name
             ));
         }
@@ -6346,7 +6373,7 @@ impl AmberApp {
                 &mut self.only_profiled,
                 "Only resins with settings for this printer",
             )
-            .on_hover_text("Hides bottles that have no published time for the printer above. Uncheck it to browse the whole library.");
+            .on_hover_text("Hide resins with no published times for this printer");
         }
         ui.add(
             egui::TextEdit::singleline(&mut self.resin_filter)
@@ -6400,14 +6427,14 @@ impl AmberApp {
         if shown == 0 {
             ui.colored_label(
                 egui::Color32::from_rgb(214, 154, 62),
-                "Nothing published for this printer. Uncheck the filter to pick a resin by name, then run a RERF.",
+                "No published resins for this printer",
             );
         } else if only_profiled
             && !current_resin.is_empty()
             && !listed.iter().any(|r| r.name == current_resin)
         {
             ui.label(format!(
-                "Current resin “{current_resin}” has no profile here, so it is hidden."
+                "“{current_resin}” hidden · no profile for this printer"
             ));
         }
         let mut pick_resin: Option<&'static str> = None;
@@ -6437,7 +6464,7 @@ impl AmberApp {
                 self.profile_note.as_str(),
             );
         } else if !self.profile_note.is_empty() {
-            egui::CollapsingHeader::new("Where these times come from")
+            egui::CollapsingHeader::new("Source of these times")
                 .default_open(false)
                 .id_salt("profile-source")
                 .show(ui, |ui| {
@@ -6460,10 +6487,8 @@ impl AmberApp {
         changed |= variable_layers_ui(ui, s, self.machine, format);
         changed |= drag_f32(ui, "Exposure", &mut s.exposure_s, 0.05, 0.5, 20.0, "s");
         let find_time = ui
-            .small_button("Find it with an exposure test…")
-            .on_hover_text(
-                "Cards of pins, fins, slits and holes cured for several times, in one print.",
-            )
+            .small_button("Exposure test…")
+            .on_hover_text("Pins, fins, slits and holes at several exposure times in one print")
             .clicked();
         changed |= drag_f32(
             ui,
@@ -6503,7 +6528,7 @@ impl AmberApp {
             20.0,
             "s",
         );
-        ui.label("Rest is added to the light-off the Photon file can store, and counted once in the time estimate.");
+        ui.weak("Rest before cure is added to light-off");
         changed |= drag_f32(ui, "Lift distance", &mut s.lift_mm, 0.1, 2.0, 15.0, "mm");
         let two = s.two_stage();
         changed |= drag_f32(
@@ -6535,9 +6560,7 @@ impl AmberApp {
         let mut two_stage = two;
         if ui
             .checkbox(&mut two_stage, "Two-stage lift")
-            .on_hover_text(
-                "Peel each layer off the film slowly, move fast in between, and settle back down slowly. Chitu printers call this TSMC.",
-            )
+            .on_hover_text("Slow peel, fast travel, slow approach · TSMC on Chitu printers")
             .changed()
         {
             s.set_two_stage(two_stage);
@@ -6548,7 +6571,15 @@ impl AmberApp {
                 let lift = s.lift_mm;
                 changed |= drag_f32(ui, "Slow peel", &mut s.peel_mm, 0.1, 0.0, lift, "mm");
                 changed |= drag_f32(ui, "Peel speed", &mut s.peel_speed, 0.05, 0.2, 8.0, "mm/s");
-                changed |= drag_f32(ui, "Slow approach", &mut s.approach_mm, 0.1, 0.0, lift, "mm");
+                changed |= drag_f32(
+                    ui,
+                    "Slow approach",
+                    &mut s.approach_mm,
+                    0.1,
+                    0.0,
+                    lift,
+                    "mm",
+                );
                 changed |= drag_f32(
                     ui,
                     "Approach speed",
@@ -6558,12 +6589,12 @@ impl AmberApp {
                     8.0,
                     "mm/s",
                 );
-                ui.label("The first part of the lift peels the layer off the film; the last part of the way down lets the resin flow out from under the plate. Bottom layers have their own under Bottom lift.");
+                ui.weak("Bottom layers: Bottom lift and image");
             });
         }
         if ui
             .checkbox(&mut s.dynamic_lift, "Dynamic lift")
-            .on_hover_text("Lift each layer by how much area it cures.")
+            .on_hover_text("Lift by each layer's cured area")
             .changed()
         {
             if s.dynamic_lift && s.small_lift_mm <= 0.0 {
@@ -6575,7 +6606,15 @@ impl AmberApp {
         if s.dynamic_lift {
             ui.indent("dynamic_lift", |ui| {
                 let lift = s.lift_mm;
-                changed |= drag_f32(ui, "Smallest layer lift", &mut s.small_lift_mm, 0.1, 0.5, lift, "mm");
+                changed |= drag_f32(
+                    ui,
+                    "Smallest layer lift",
+                    &mut s.small_lift_mm,
+                    0.1,
+                    0.5,
+                    lift,
+                    "mm",
+                );
                 changed |= drag_f32(
                     ui,
                     "Smallest layer speed",
@@ -6585,19 +6624,19 @@ impl AmberApp {
                     10.0,
                     "mm/s",
                 );
-                ui.label("The largest layer of the print gets the full lift; smaller ones lift less and faster, in proportion to their area. Bottom layers keep their lift.");
+                ui.weak("Scaled by layer area · the largest layer gets the full lift");
             });
         }
         if s.two_stage() && !support.two_stage {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
-                format!("A .{ext} file keeps one lift speed, so it gets the whole lift at the slower speed."),
+                format!(".{ext} stores one lift speed · the slower one is used"),
             );
         }
         if s.dynamic_lift && !support.per_layer {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
-                format!("A .{ext} file keeps one lift for every layer, so dynamic lift is left out of it."),
+                format!(".{ext} stores one lift for all layers · dynamic lift not saved"),
             );
         } else if s.dynamic_lift
             && s.two_stage()
@@ -6606,7 +6645,7 @@ impl AmberApp {
         {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
-                format!("A .{ext} file keeps two-stage lifts for the whole print, so dynamic lift is left out of it while two-stage lift is on."),
+                format!(".{ext} stores one two-stage lift per print · dynamic lift not saved"),
             );
         }
         ui.horizontal(|ui| {
@@ -6615,19 +6654,19 @@ impl AmberApp {
                 changed |= ui
                     .selectable_value(&mut s.anti_alias, level, name)
                     .on_hover_text(if level == 1 {
-                        "Every pixel fully on or off."
+                        "Pixels fully on or off"
                     } else {
-                        "Edge pixels get a gray level for a smoother surface."
+                        "Gray edge pixels for smoother surfaces"
                     })
                     .changed();
             }
         });
         changed |= drag_int(ui, "Image blur", &mut s.image_blur, 0.05, 0, 4, "px");
-        ui.label("Blur stays off unless you set it. It softens the anti-aliased edge and adds time to the slice.");
+        ui.weak("Blur softens edges and slows slicing");
         changed |= ui
             .checkbox(&mut s.fill_voids, "Heal hairline gaps")
             .changed();
-        ui.label("Closes a one-pixel crack and a speckle. A hole in the model stays open, including the infinity mark, lettering, and pin holes. A model you hollowed stays empty. Drain holes are cut after this.");
+        ui.weak("Closes one-pixel cracks and specks · real holes stay open");
         ui.collapsing("Compensation and cost", |ui| {
             changed |= drag_f32(ui, "XY offset", &mut s.xy_offset_mm, 0.01, -0.5, 0.5, "mm");
             changed |= drag_f32(
@@ -6642,23 +6681,85 @@ impl AmberApp {
             changed |= drag_f32(ui, "Shrink XY", &mut s.shrink_xy_pct, 0.01, 0.0, 5.0, "%");
             changed |= drag_f32(ui, "Shrink Z", &mut s.shrink_z_pct, 0.01, 0.0, 5.0, "%");
             changed |= drag_f32(ui, "Price", &mut s.price_per_liter, 1.0, 0.0, 200.0, "/L");
-            ui.label("Positive XY offset grows the part. Elephant foot insets the bottom layers. Shrink scales the mesh up so the cured part comes out the drawn size.");
+            ui.weak("XY offset: + grows the part · elephant foot insets bottom layers · shrink scales up for cure shrinkage");
         });
         ui.collapsing("Bottom lift and image", |ui| {
-            changed |= drag_f32(ui, "Bottom lift", &mut s.bottom_lift_mm, 0.1, 2.0, 15.0, "mm");
-            changed |= drag_f32(ui, "Bottom lift speed", &mut s.bottom_lift_speed, 0.05, 0.5, 8.0, "mm/s");
-            changed |= drag_f32(ui, "Bottom retract", &mut s.bottom_retract_speed, 0.05, 0.5, 8.0, "mm/s");
+            changed |= drag_f32(
+                ui,
+                "Bottom lift",
+                &mut s.bottom_lift_mm,
+                0.1,
+                2.0,
+                15.0,
+                "mm",
+            );
+            changed |= drag_f32(
+                ui,
+                "Bottom lift speed",
+                &mut s.bottom_lift_speed,
+                0.05,
+                0.5,
+                8.0,
+                "mm/s",
+            );
+            changed |= drag_f32(
+                ui,
+                "Bottom retract",
+                &mut s.bottom_retract_speed,
+                0.05,
+                0.5,
+                8.0,
+                "mm/s",
+            );
             if s.two_stage() {
                 let lift = s.bottom_lift_mm;
-                changed |= drag_f32(ui, "Bottom slow peel", &mut s.bottom_peel_mm, 0.1, 0.0, lift, "mm");
-                changed |= drag_f32(ui, "Bottom peel speed", &mut s.bottom_peel_speed, 0.05, 0.2, 8.0, "mm/s");
-                changed |= drag_f32(ui, "Bottom slow approach", &mut s.bottom_approach_mm, 0.1, 0.0, lift, "mm");
-                changed |= drag_f32(ui, "Bottom approach speed", &mut s.bottom_approach_speed, 0.05, 0.2, 8.0, "mm/s");
+                changed |= drag_f32(
+                    ui,
+                    "Bottom slow peel",
+                    &mut s.bottom_peel_mm,
+                    0.1,
+                    0.0,
+                    lift,
+                    "mm",
+                );
+                changed |= drag_f32(
+                    ui,
+                    "Bottom peel speed",
+                    &mut s.bottom_peel_speed,
+                    0.05,
+                    0.2,
+                    8.0,
+                    "mm/s",
+                );
+                changed |= drag_f32(
+                    ui,
+                    "Bottom slow approach",
+                    &mut s.bottom_approach_mm,
+                    0.1,
+                    0.0,
+                    lift,
+                    "mm",
+                );
+                changed |= drag_f32(
+                    ui,
+                    "Bottom approach speed",
+                    &mut s.bottom_approach_speed,
+                    0.05,
+                    0.2,
+                    8.0,
+                    "mm/s",
+                );
             }
-            changed |= ui.checkbox(&mut self.machine.rotate_180, "Rotate exposure 180°").changed();
-            changed |= ui.checkbox(&mut self.machine.mirror_x, "Mirror X").changed();
-            changed |= ui.checkbox(&mut self.machine.mirror_y, "Mirror Y").changed();
-            ui.label("These change the file the printer reads. The layer preview stays matched to the plate. The Photon M3 Max file is rotated 180°.");
+            changed |= ui
+                .checkbox(&mut self.machine.rotate_180, "Rotate exposure 180°")
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.machine.mirror_x, "Mirror X")
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.machine.mirror_y, "Mirror Y")
+                .changed();
+            ui.weak("Print file only · the preview matches the plate");
         });
         if changed {
             self.invalidate_slice();
@@ -6667,7 +6768,7 @@ impl AmberApp {
             self.open_exposure_test();
         }
         ui.add_space(6.0);
-        ui.label("File name on the USB stick");
+        ui.label("File name");
         ui.text_edit_singleline(&mut self.export_name);
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -6762,7 +6863,7 @@ impl AmberApp {
         let mut cut = self.plate_view.section;
         if ui
             .checkbox(&mut cut, "Cut")
-            .on_hover_text("Hide the model outside the two handles and fill each cut solid.")
+            .on_hover_text("Hide the model outside the handles · cuts are capped solid")
             .changed()
         {
             self.plate_view.section = cut;
@@ -6909,7 +7010,7 @@ impl AmberApp {
                 self.tip_field_for = None;
                 if self.doc.delete_support(id) {
                     self.invalidate_slice();
-                    self.status = "Removed that tip. Undo puts it back.".into();
+                    self.status = "Tip deleted".into();
                 }
             } else {
                 self.open_part_menu(&response);
@@ -6945,7 +7046,7 @@ impl AmberApp {
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "OpenGL is not available, so the plate view is off. The command line slicer still works.",
+                "OpenGL unavailable · plate view off",
                 egui::FontId::proportional(16.0),
                 egui::Color32::LIGHT_GRAY,
             );
@@ -7249,15 +7350,13 @@ impl AmberApp {
 
     fn plant_mark(&mut self, point: Vec3) {
         let Some(id) = self.model_under(point) else {
-            self.status = "That island mark is not on a model.".into();
+            self.status = "Island mark not on a model".into();
             return;
         };
         let result = self.doc.add_support_at(point, id);
         self.report_tip(result);
         if matches!(result, crate::scene::AddTip::Added(_)) {
-            self.status =
-                "Planted a tip on that island. The other red marks stay until a model moves or you slice again."
-                    .into();
+            self.status = "Tip added on the island".into();
         }
     }
 
@@ -7267,9 +7366,9 @@ impl AmberApp {
         let Some(anchor) = self.support_anchor.take() else {
             self.support_anchor = Some(at);
             self.status = if self.support_draw == SupportDraw::Line {
-                "Now click where the line ends. Esc starts over.".into()
+                "Click the line's end · Esc to restart".into()
             } else {
-                "Now click the opposite corner. Esc starts over.".into()
+                "Click the opposite corner · Esc to restart".into()
             };
             return;
         };
@@ -7338,12 +7437,11 @@ impl AmberApp {
         }
         if chosen.is_empty() {
             self.status = if self.support_draw == SupportDraw::Line {
-                "No underside under that line. Orbit under the model and try again.".into()
+                "No underside under that line".into()
             } else if skipped_walls > 0 {
-                "That box shows only walls and tops. Orbit under the model to see its undersides."
-                    .into()
+                "Only walls and tops in that box · orbit underneath".into()
             } else {
-                "No model in that box.".into()
+                "No model in that box".into()
             };
             return;
         }
@@ -7359,15 +7457,16 @@ impl AmberApp {
                 .sum()
         };
         self.status = format!(
-            "Placed {placed} tips {:.1} mm apart{}{}. Undo takes them all back.",
+            "Placed {} {:.1} mm apart{}{}",
+            plural(placed, "tip", "tips"),
             spacing,
             if skipped > 0 {
-                format!(", skipped {skipped} on surfaces facing up")
+                format!(" · {skipped} skipped on upward faces")
             } else {
                 String::new()
             },
             if failed > 0 {
-                format!("; {failed} red tips on this model have no way down")
+                format!(" · {failed} with no way down (red)")
             } else {
                 String::new()
             }
@@ -7386,19 +7485,16 @@ impl AmberApp {
                     .find(|s| s.id == id)
                     .is_some_and(|s| self.doc.failed_tips_of(s.object_id).contains(&id));
                 self.status = if failed {
-                    "Placed a tip, but it has no way down from there, so it is red. Slide it, or press Delete.".into()
+                    "Tip placed · no way down (red) · move it or press Delete".into()
                 } else {
-                    format!(
-                        "Placed a {} tip. Drag it to slide it. Right-click it to remove it.",
-                        self.doc.tip_size.label().to_lowercase()
-                    )
+                    format!("Placed a {} tip", self.doc.tip_size.label().to_lowercase())
                 };
             }
             AddTip::FacesUp => {
-                self.status = "That surface faces up, so a tip from below cannot reach it. Orbit under the model, or cut the view.".into();
+                self.status = "Surface faces up · tips need an underside".into();
             }
             AddTip::Missed => {
-                self.status = "No model surface there.".into();
+                self.status = "No model surface there".into();
             }
         }
     }
@@ -7434,7 +7530,7 @@ impl AmberApp {
                 self.doc.selection = Selection::Support(id);
                 self.doc.remember_supports();
                 self.gesture = true;
-                self.status = "Sliding the tip. Let go to keep it there. Undo puts it back.".into();
+                self.status = "Sliding tip".into();
             } else {
                 self.support_orbit = true;
             }
@@ -7481,9 +7577,9 @@ impl AmberApp {
             self.picked.clear();
             self.doc.touch_xform();
             self.status = if art {
-                "Drawing selected. Change it in the panel, or drag it over the model.".into()
+                "Drawing selected".into()
             } else {
-                "Text selected. Change it in the panel, or drag it over the model.".into()
+                "Text selected".into()
             };
             return;
         }
@@ -7491,7 +7587,7 @@ impl AmberApp {
             match &self.art_template {
                 Some(template) => (template.clone(), self.art_engrave),
                 None => {
-                    self.status = "Open an SVG drawing first, with the button in the panel.".into();
+                    self.status = "No SVG open".into();
                     return;
                 }
             }
@@ -7512,13 +7608,9 @@ impl AmberApp {
                     "text"
                 };
                 self.status = if engrave {
-                    format!(
-                        "Sunk the {what} into the model. Edit it in the panel, drag it to slide it."
-                    )
+                    format!("Sunk {what} into the model")
                 } else {
-                    format!(
-                        "Raised the {what} on the model. Edit it in the panel, drag it to slide it."
-                    )
+                    format!("Raised {what} on the model")
                 };
             }
             Err(err) => self.status = err,
@@ -7555,8 +7647,7 @@ impl AmberApp {
             if on_text {
                 self.text_dragging = true;
                 self.text_armed = false;
-                self.status =
-                    "Sliding the text. Let go to keep it there. Undo puts it back.".into();
+                self.status = "Sliding text".into();
             } else {
                 self.support_orbit = true;
             }
@@ -7615,7 +7706,7 @@ impl AmberApp {
         let hit = self.visible_hit(origin, dir);
         let object_id = self.doc.edit_target().or_else(|| hit.map(|(id, _, _)| id));
         let Some(object_id) = object_id else {
-            self.status = "Select a model, then erase tips on that model.".into();
+            self.status = "No model selected".into();
             return;
         };
         let point = hit.map(|(_, point, _)| point).or_else(|| {
@@ -7653,7 +7744,7 @@ impl AmberApp {
             .erase_supports_near(object_id, point, self.erase_mm);
         if removed > 0 {
             self.invalidate_slice();
-            self.status = format!("Removed {removed} tips. Undo puts them back.");
+            self.status = format!("Removed {}", plural(removed, "tip", "tips"));
         }
     }
 
@@ -7782,23 +7873,66 @@ impl AmberApp {
             .resizable(true)
             .default_width(460.0)
             .show(ctx, |ui| {
-                ui.label("1. Open a model, or drop it on the window.");
-                ui.label("2. Pick your printer and your resin. The times fill in from a published table.");
-                ui.label("3. If the model is hollow, punch a hole at the bottom so resin can drain.");
-                ui.label("4. If a part floats or has a steep underside, add supports. They lift the model off the bed.");
-                ui.label("5. Slice and save. Copy that file onto a USB stick and print it from the printer.");
-                ui.label(keys("File > Save plate keeps the models, supports, and holes in an .amber file. Ctrl+Shift+S saves it again. That is not the file the printer reads."));
+                ui.strong("Steps");
+                for step in [
+                    "1. Open or drop a model",
+                    "2. Pick the printer and resin · times come from published tables",
+                    "3. Hollow models: punch a drain hole near the bottom",
+                    "4. Floating parts and steep undersides: add supports",
+                    "5. Slice and save, or send to a networked printer",
+                ] {
+                    ui.label(step);
+                }
+                ui.weak("Plates (.amber) keep models, supports and holes · not a print file");
                 ui.separator();
-                ui.label("Simple is the short path. Workshop is every control: rafts, rest times, compensation, and the rest.");
-                ui.label("Right-click a model for the same edits. Right-drag orbits, and you can swing under the bed. The bed turns clear so you can click an underside.");
-                ui.label("The bar on the right of Prepare cuts the model. The top handle starts at the top of the part so you can drag down through it, and the bottom handle cuts up from the base. Each cut is one solid face, the way a model viewer caps a clip, so the opening stays smooth. View > Cut the view is the same pair of heights. The checkbox beside a model hides it in the view. It still prints. Tips only draws the contact points. After a slice, red marks on the plate are islands. Click one with Support to plant a tip there.");
-                ui.label("The Hole tool draws the punch under the pointer. Perpendicular to the model follows the surface. Perpendicular to the screen follows the camera. Keep Hole saves the removed resin as its own model, set beside the part, so you can print it and glue it back.");
-                ui.separator();
-                ui.label(keys("Ctrl+O open    Ctrl+Shift+S save the plate    Ctrl+S save the sliced file"));
-                ui.label(keys("Ctrl+Z undo    Ctrl+Y redo    Ctrl+D duplicate    Delete remove"));
-                ui.label(keys("Ctrl+Enter slice    Ctrl+S save    F1 this page"));
-                ui.label("On the plate, the arrow keys nudge the selected model by 1 mm (Shift is 0.1 mm). A selected tip moves the same way and stays on the model. F fits the camera. In the layer view, the arrows step through layers.");
-                ui.label("With Support: click an underside to place a tip, drag a tip to slide it, right-click a tip to remove it. 1, 2 and 3 pick Fine, Normal or Strong. E toggles the eraser. N jumps to the next tip that has no way down. Esc lets go of a tip.");
+                ui.strong("Plate");
+                help_rows(
+                    ui,
+                    "help-plate",
+                    &[
+                        ("Right-drag", "Orbit, also under the bed"),
+                        ("Shift-drag, middle-drag", "Pan"),
+                        ("Right-click a model", "Model menu"),
+                        ("Arrows", "Nudge 1 mm · Shift: 0.1 mm"),
+                        ("F", "Fit the view"),
+                        ("Section bar", "Top and bottom cuts of the view (Prepare)"),
+                        (
+                            "Red marks",
+                            "Islands from the last slice · click with Support",
+                        ),
+                    ],
+                );
+                ui.strong("Support tool");
+                help_rows(
+                    ui,
+                    "help-support",
+                    &[
+                        ("Click an underside", "Place a tip"),
+                        ("Drag a tip", "Slide it"),
+                        ("Right-click a tip", "Remove it"),
+                        ("1  2  3", "Fine, normal, strong tips"),
+                        ("E", "Eraser"),
+                        ("N", "Next tip with no way down"),
+                        ("Esc", "Deselect"),
+                    ],
+                );
+                ui.strong("Keys");
+                help_rows(
+                    ui,
+                    "help-keys",
+                    &[
+                        ("Ctrl+O", "Open"),
+                        ("Ctrl+S", "Save print file"),
+                        ("Ctrl+Shift+S", "Save plate"),
+                        ("Ctrl+Enter", "Slice"),
+                        ("Ctrl+Z", "Undo"),
+                        ("Ctrl+Shift+Z, Ctrl+Y", "Redo"),
+                        ("Ctrl+D", "Duplicate"),
+                        ("Delete", "Remove"),
+                        ("Arrows", "Step layers (layer view)"),
+                        ("F1", "This page"),
+                    ],
+                );
                 ui.separator();
                 ui.label("Amber is free. If it saves you a print, you can buy Tyler a coffee.");
                 let coffee = egui::Button::new(
@@ -7815,7 +7949,7 @@ impl AmberApp {
                 ui.separator();
                 let makers: HashSet<&str> = catalog::PRINTERS.iter().map(|p| p.vendor).collect();
                 ui.label(format!(
-                    "Amber {}  ·  {} printers from {} makers, {} resins.",
+                    "Amber {}  ·  {} printers from {} makers  ·  {} resins",
                     crate::VERSION,
                     catalog::all().len(),
                     makers.len(),
@@ -7839,11 +7973,7 @@ impl AmberApp {
             .resizable(true)
             .default_size([640.0, 540.0])
             .show(ctx, |ui| {
-                ui.label(
-                    "Amber is free software under the MIT License. It is built with the \
-                     open-source libraries and fonts below, whose licenses ask that these \
-                     notices go with every copy.",
-                );
+                ui.label("Amber: MIT License · notices for the bundled libraries and fonts");
                 if ui.button("Copy all").clicked() {
                     ui.ctx().copy_text(crate::LICENSES.to_string());
                 }
@@ -7924,7 +8054,7 @@ impl AmberApp {
                 close = true;
             }
             let host = self.doc.owner(id);
-            if host != id && click(ui, "Select the model under it") {
+            if host != id && click(ui, "Select host model") {
                 self.doc.selection = Selection::Object(host);
                 self.picked.clear();
                 self.picked.insert(host);
@@ -7935,9 +8065,9 @@ impl AmberApp {
                 self.doc.delete_selection();
                 self.invalidate_slice();
                 self.status = if art {
-                    "Deleted the drawing. Undo puts it back.".into()
+                    "Drawing deleted".into()
                 } else {
-                    "Deleted the text. Undo puts it back.".into()
+                    "Text deleted".into()
                 };
                 close = true;
             }
@@ -7959,7 +8089,7 @@ impl AmberApp {
         if click(ui, "Auto orient") {
             self.doc.auto_orient(id);
             self.invalidate_slice();
-            self.status = "Oriented to cut overhangs, then dropped to the bed.".into();
+            self.status = "Oriented for fewer overhangs and dropped to the bed".into();
             close = true;
         }
         if click(ui, "Largest face down") {
@@ -7986,7 +8116,7 @@ impl AmberApp {
             match self.doc.cut_at_z(id, z, Some(self.plate())) {
                 Ok(_) => {
                     self.invalidate_slice();
-                    self.status = "Cut the model and kept both pieces.".into();
+                    self.status = "Cut in two".into();
                 }
                 Err(err) => self.status = err.into(),
             }
@@ -8031,9 +8161,7 @@ impl AmberApp {
         if click(ui, "Place holes by clicking") {
             self.tool = Tool::Drain;
             self.view = View::Prepare;
-            self.status =
-                "Click the shell to punch a drain. Orbit under the bed if you need the underside."
-                    .into();
+            self.status = "Click the shell to punch a drain".into();
             close = true;
         }
         ui.separator();
@@ -8064,11 +8192,11 @@ impl AmberApp {
                 self.plate_view.section_z = ((min.z + max.z) * 0.5).clamp(0.0, self.machine.size_z);
                 self.cuts_custom = true;
                 self.touch_view();
-                self.status = "The model outside the cut is hidden, and the cut is filled solid. Click the surface you can see to place a support.".into();
+                self.status = "View cut through the model".into();
             }
             close = true;
         }
-        if click(ui, "Show only the contact points") {
+        if click(ui, "Tips only") {
             self.plate_view.tips_only();
             self.touch_view();
             close = true;
@@ -8109,7 +8237,7 @@ impl AmberApp {
                     self.picked.clear();
                     self.picked.insert(id);
                     self.invalidate_slice();
-                    self.status = format!("Split into {n} objects.");
+                    self.status = format!("Split into {n} objects");
                 }
                 Err(err) => self.status = err.into(),
             }
@@ -8121,7 +8249,7 @@ impl AmberApp {
                     self.picked.clear();
                     self.picked.insert(id);
                     self.invalidate_slice();
-                    self.status = format!("Split into {n} parts of one object.");
+                    self.status = format!("Split into {n} parts");
                 }
                 Err(err) => self.status = err.into(),
             }
@@ -8132,9 +8260,7 @@ impl AmberApp {
             match self.doc.assemble(&ids) {
                 Ok(()) => {
                     self.invalidate_slice();
-                    self.status =
-                        "Those models are parts of one object. A negative cuts only its siblings."
-                            .into();
+                    self.status = "Assembled into one object".into();
                 }
                 Err(err) => self.status = err.into(),
             }
@@ -8160,9 +8286,9 @@ impl AmberApp {
             self.doc.set_volume_kind(id, kind);
             self.invalidate_slice();
             self.status = if kind == VolumeKind::Negative {
-                "This volume cuts the other parts of its object. Assemble it onto a model if it is on its own.".into()
+                "Set as a negative volume".into()
             } else {
-                "This volume adds resin again.".into()
+                "Set as a part".into()
             };
             close = true;
         }
@@ -8181,7 +8307,7 @@ impl AmberApp {
                 return false;
             }
             let Some(tool_id) = tool else {
-                app.status = "Shift-click the model to union, subtract, or intersect, then run it from this menu.".into();
+                app.status = "Shift-click a second model first".into();
                 return true;
             };
             app.run_boolean(id, vec![tool_id], op);
@@ -8251,9 +8377,7 @@ impl AmberApp {
                 {
                     self.doc.selection = Selection::Support(id);
                     self.doc.touch_xform();
-                    self.status =
-                        "Tip selected. Drag it to slide it, 1 2 3 change its size, Delete removes it."
-                            .into();
+                    self.status = "Tip selected".into();
                 } else if let Some(point) = self.island_near(origin, dir) {
                     self.plant_mark(point);
                 } else if let Some((id, point, _)) = self.visible_hit(origin, dir) {
@@ -8275,9 +8399,9 @@ impl AmberApp {
                     let kept = self.doc.add_hole(point, normal, dir, id);
                     self.invalidate_slice();
                     self.status = if kept {
-                        "Punched a hole and set the plug beside the model. Print that piece and glue it back in.".into()
+                        "Hole punched · plug placed beside the model".into()
                     } else {
-                        "Punched a hole. Undo removes it.".into()
+                        "Hole punched".into()
                     };
                 }
             }
@@ -8323,7 +8447,7 @@ impl AmberApp {
     fn preview(&mut self, ui: &mut egui::Ui) {
         let mark_note = !self.island_marks.is_empty() && self.model_stamp() == self.island_stamp;
         let Some(slice) = &self.slice else {
-            ui.label("Slice the plate to see layers. Islands show up in red.");
+            ui.weak("Not sliced");
             return;
         };
         let count = slice.layers.len();
@@ -8336,20 +8460,18 @@ impl AmberApp {
             ui.label(egui::RichText::new(&clock).strong());
             if ui.button("Copy").clicked() {
                 ui.ctx().copy_text(clock.clone());
-                self.status = "Copied the print summary.".into();
+                self.status = "Print summary copied".into();
             }
         });
         if mark_note {
-            ui.label(
-                "Red marks on the plate (Prepare) are these islands. Support, then click a mark.",
-            );
+            ui.label("Islands are marked in red on the plate (Prepare)");
         }
         let varies = slice.heights_vary();
         let (caption, seals) = {
             let layer = &slice.layers[self.preview_index];
             let height = if varies {
                 format!(
-                    "z {:.3} mm, {:.3} thick",
+                    "z {:.3} mm · {:.3} thick",
                     layer.z_top_mm, layer.thickness_mm
                 )
             } else {
@@ -8359,9 +8481,9 @@ impl AmberApp {
             // which step this is, and the light it adds.
             let time = match slice.step_of(self.preview_index) {
                 (_, 1) => format!("{:.2} s", layer.exposure_s),
-                (1, steps) => format!("step 1 of {steps}, {:.2} s", layer.exposure_s),
+                (1, steps) => format!("step 1 of {steps} · {:.2} s", layer.exposure_s),
                 (step, steps) => {
-                    format!("step {step} of {steps}, {:.2} s more", layer.exposure_s)
+                    format!("step {step} of {steps} · +{:.2} s", layer.exposure_s)
                 }
             };
             (
@@ -8480,15 +8602,19 @@ impl AmberApp {
             egui::pos2(left, rail.top()),
             egui::pos2(left + width + 2.0, rail.bottom()),
         );
-        ui.interact(strip, egui::Id::unique("amber_thickness_strip"), egui::Sense::hover())
-            .on_hover_text(format!(
-                "Layer heights, bottom to top: {thin:.3} mm at the left edge, {thick:.3} mm at the right."
-            ));
+        ui.interact(
+            strip,
+            egui::Id::unique("amber_thickness_strip"),
+            egui::Sense::hover(),
+        )
+        .on_hover_text(format!(
+            "Layer heights, bottom to top · {thin:.3} mm left to {thick:.3} mm right"
+        ));
     }
 
     fn preview_image(&mut self, ui: &mut egui::Ui) {
         if !self.ensure_preview_plate() {
-            ui.label("Could not decode that layer.");
+            ui.label("Could not decode the layer");
             return;
         }
         let (src_w, src_h) = {
@@ -8547,7 +8673,7 @@ impl AmberApp {
             ui.label(format!("{:.0}%", zoom * 100.0))
                 .on_hover_text("100% is one printer pixel per screen pixel");
             ui.label(
-                egui::RichText::new("Same way up as the top view. Scroll zooms, drag pans.")
+                egui::RichText::new("Top-view orientation · scroll: zoom · drag: pan")
                     .weak()
                     .small(),
             );
@@ -8781,6 +8907,25 @@ fn arrow_button(up: bool, size: egui::Vec2) -> impl egui::Widget {
     }
 }
 
+/// A count and its noun: "1 tip", "3 tips".
+fn plural(n: usize, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
+    }
+}
+
+/// A unit after a number: a space before words and symbols ("3.0 mm",
+/// "2 px"), none before degrees or a rate ("45°", "25/L").
+fn unit(suffix: &str) -> String {
+    if suffix.is_empty() || suffix.starts_with(['°', '/']) {
+        suffix.to_string()
+    } else {
+        format!(" {suffix}")
+    }
+}
+
 fn grid_drag(
     ui: &mut egui::Ui,
     value: &mut Vec3,
@@ -8800,12 +8945,28 @@ fn grid_drag(
                 egui::DragValue::new(slot)
                     .update_while_editing(false)
                     .speed(speed)
-                    .suffix(suffix),
+                    .suffix(unit(suffix)),
             );
             *started |= response.drag_started();
             *changed |= response.changed();
         }
     });
+}
+
+/// A two-column table for the help page: a key or gesture, and what it does.
+fn help_rows(ui: &mut egui::Ui, id: &str, rows: &[(&str, &str)]) {
+    // One first-column width for every table, so they line up.
+    egui::Grid::new(id)
+        .num_columns(2)
+        .spacing([16.0, 2.0])
+        .min_col_width(180.0)
+        .show(ui, |ui| {
+            for (key, what) in rows {
+                ui.label(egui::RichText::new(keys(key)).monospace());
+                ui.label(*what);
+                ui.end_row();
+            }
+        });
 }
 
 fn hole_field(ui: &mut egui::Ui, label: &str, value: &mut f32, min: f32, max: f32) -> bool {
@@ -8837,7 +8998,7 @@ fn drag_f32(
                 .update_while_editing(false)
                 .speed(speed)
                 .range(min..=max)
-                .suffix(suffix),
+                .suffix(unit(suffix)),
         )
         .changed()
     })
@@ -8855,7 +9016,7 @@ fn variable_layers_ui(
     let mut changed = ui
         .checkbox(&mut s.variable_layers, "Variable layer height")
         .on_hover_text(
-            "Thin layers where the surface is shallow, where steps would show, and thick ones on upright walls, where they cannot. Domes and slopes come out smoother, walls print faster. The bottom and transition layers keep the layer height above, and each layer's exposure follows its thickness. Supports and rafts do not count.",
+            "Thin layers on shallow slopes, thick layers on upright walls · exposure follows thickness · bottom and transition layers keep the base height",
         )
         .changed();
     if !s.variable_layers {
@@ -8876,7 +9037,7 @@ fn variable_layers_ui(
                         .update_while_editing(false),
                 )
                 .on_hover_text(format!(
-                    "In the middle, slopes keep the detail of the layer height and upright walls print in thicker layers. Left of it, slopes get coarser too and the print is quicker; right of it, slopes get thinner layers than the layer height. Now a slope may step out by {:.3} mm.",
+                    "Max step on slopes: {:.3} mm · left: faster · right: finer",
                     s.cusp_mm()
                 ))
                 .changed();
@@ -8908,7 +9069,7 @@ fn variable_layers_ui(
             }
         }
         ui.label(format!(
-            "Each layer's exposure follows its thickness: {:.2} s at {thin:.3} mm, {:.2} s at {base:.3} mm, {:.2} s at {thick:.3} mm.",
+            "Exposure by thickness · {:.2} s at {thin:.3} mm · {:.2} s at {base:.3} mm · {:.2} s at {thick:.3} mm",
             s.exposure_s * s.thickness_factor(thin),
             s.exposure_s,
             s.exposure_s * s.thickness_factor(thick),
@@ -8918,7 +9079,7 @@ fn variable_layers_ui(
             ui.colored_label(
                 ui.visuals().warn_fg_color,
                 format!(
-                    "The {} reads .{} files, which keep one layer height for the whole print, so it cannot print variable layers. Turn this off for it.",
+                    "{} reads .{} files, which store one layer height · not supported",
                     machine.name,
                     machine.format_extension(own)
                 ),
@@ -8927,7 +9088,7 @@ fn variable_layers_ui(
             ui.colored_label(
                 ui.visuals().warn_fg_color,
                 format!(
-                    "A .{} file keeps one layer height for the whole print, so it cannot hold variable layers. Export as .{} instead, or turn this off.",
+                    ".{} stores one layer height · use .{} or turn this off",
                     machine.format_extension(format),
                     machine.format_extension(own)
                 ),
@@ -8954,7 +9115,7 @@ fn drag_int<T: egui::emath::Numeric>(
                 .update_while_editing(false)
                 .speed(speed)
                 .range(min..=max)
-                .suffix(suffix),
+                .suffix(unit(suffix)),
         )
         .changed()
     })
@@ -9225,7 +9386,7 @@ pub(crate) fn keys(text: &str) -> String {
 fn mac_keys(text: &str) -> String {
     text.replace("Ctrl+Shift+", "Shift+⌘")
         .replace("Ctrl+", "⌘")
-        .replace("Hold Ctrl", "Hold ⌘")
+        .replace("Ctrl-", "⌘-")
 }
 
 fn apply_theme(ctx: &egui::Context, mode: ThemeMode, scheme: Scheme) {
@@ -9298,15 +9459,12 @@ mod tests {
             mac_keys("Ctrl+O open    Ctrl+Shift+S save the plate    Delete remove"),
             "⌘O open    Shift+⌘S save the plate    Delete remove"
         );
-        assert_eq!(
-            mac_keys("Hold Ctrl while dragging to snap to 15°."),
-            "Hold ⌘ while dragging to snap to 15°."
-        );
-        let undo = keys("Undo the last pixel edit (Ctrl+Z)");
+        assert_eq!(mac_keys("Ctrl-drag: snap to 15°"), "⌘-drag: snap to 15°");
+        let undo = keys("Undo pixel edit (Ctrl+Z)");
         if cfg!(target_os = "macos") {
-            assert_eq!(undo, "Undo the last pixel edit (⌘Z)");
+            assert_eq!(undo, "Undo pixel edit (⌘Z)");
         } else {
-            assert_eq!(undo, "Undo the last pixel edit (Ctrl+Z)");
+            assert_eq!(undo, "Undo pixel edit (Ctrl+Z)");
         }
     }
 }

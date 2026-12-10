@@ -69,13 +69,11 @@ impl RaftKind {
     pub fn hint(self) -> &'static str {
         match self {
             RaftKind::Skate => {
-                "A pad under each foot of this model's supports, and nearby pads joined. The least resin, and the easiest to scrape off."
+                "Pads under each foot, nearby pads joined · least resin, easiest to remove"
             }
-            RaftKind::Solid => {
-                "One plate under all of this model's supports. It holds on best and takes the most resin."
-            }
+            RaftKind::Solid => "One plate under all supports · best hold, most resin",
             RaftKind::Grid => {
-                "A plate of crossed bars round open squares, with a pad under each foot. It holds on nearly as well as a solid plate, takes less resin, and lets resin drain through."
+                "Crossed bars with a pad under each foot · nearly as strong as solid, less resin, drains"
             }
         }
     }

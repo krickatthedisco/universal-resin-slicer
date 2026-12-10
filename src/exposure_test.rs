@@ -286,14 +286,14 @@ pub fn models(
     } = match plan {
         Plan::Steps => {
             if times.is_empty() {
-                return Err("Give the test at least one time.".into());
+                return Err("No times to test".into());
             }
             if times.len() > MOST {
-                return Err(format!("A test takes {MOST} cards at most."));
+                return Err(format!("{MOST} cards at most"));
             }
             let spots = layout(times.len(), plate).ok_or_else(|| match room_for(plate) {
-                0 => "A card does not fit this plate.".to_string(),
-                room => format!("{} cards do not fit this plate; {room} do.", times.len()),
+                0 => "No room for a card on this plate".to_string(),
+                room => format!("{} cards do not fit this plate · {room} do", times.len()),
             })?;
             Cards {
                 texts: times.iter().map(|&t| label(t, times)).collect(),
@@ -304,7 +304,7 @@ pub fn models(
         }
         Plan::Rerf => {
             let (spots, turn) =
-                rerf_layout(plate).ok_or("This plate's RERF zones are too small for a card.")?;
+                rerf_layout(plate).ok_or("RERF zones too small for a card on this plate")?;
             Cards {
                 texts: (1..=spots.len()).map(|zone| zone.to_string()).collect(),
                 own: vec![None; spots.len()],
@@ -314,7 +314,7 @@ pub fn models(
         }
         Plan::One => Cards {
             texts: vec![label(plate_s, &[plate_s])],
-            spots: layout(1, plate).ok_or("A card does not fit this plate.")?,
+            spots: layout(1, plate).ok_or("No room for a card on this plate")?,
             turn: false,
             own: vec![None],
         },

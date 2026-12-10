@@ -168,15 +168,12 @@ impl Notes {
         let mut lines = Vec::new();
         if !self.missing.is_empty() {
             lines.push(format!(
-                "This font has no letter for {}. Those are left out; pick another font to show them.",
+                "Font has no letter for {} · left out",
                 self.missing.iter().take(8).collect::<String>()
             ));
         }
         if self.hanging {
-            lines.push(
-                "Part of it runs past the edge of the model. Slide it or make it smaller to keep it all on the surface."
-                    .to_string(),
-            );
+            lines.push("Runs past the edge of the model · slide it or make it smaller".to_string());
         }
         lines.join(" ")
     }

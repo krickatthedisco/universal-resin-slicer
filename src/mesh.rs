@@ -1168,7 +1168,7 @@ fn flat_face(vertices: &[[f32; 3]], t: [u32; 3]) -> bool {
 pub fn load_mesh(path: &Path) -> Result<Mesh> {
     let mut meshes = load_meshes(path)?;
     if meshes.is_empty() {
-        bail!("That file has no triangles.");
+        bail!("File has no triangles");
     }
     if meshes.len() == 1 {
         return Ok(meshes.remove(0).1);
@@ -1194,11 +1194,11 @@ pub fn load_meshes(path: &Path) -> Result<Vec<(String, Mesh)>> {
         "obj" => vec![("model".into(), load_obj(path)?)],
         "3mf" => load_3mf(path)?,
         "ply" => vec![("model".into(), ply::parse_ply(&std::fs::read(path)?)?)],
-        _ => bail!("Amber imports STL, OBJ, 3MF and PLY. `{ext}` is not one of those."),
+        _ => bail!("Unsupported file type `{ext}` · Amber imports STL, OBJ, 3MF and PLY"),
     };
     meshes.retain(|(_, mesh)| mesh.triangle_count() > 0);
     if meshes.is_empty() {
-        bail!("That file has no triangles.");
+        bail!("File has no triangles");
     }
     for (_, mesh) in &mut meshes {
         mesh.tidy_import();
@@ -1290,7 +1290,7 @@ fn parse_stl_binary(bytes: &[u8], count: u32) -> Result<Mesh> {
             let y = f32::from_le_bytes(face[o + 4..o + 8].try_into().unwrap());
             let z = f32::from_le_bytes(face[o + 8..o + 12].try_into().unwrap());
             if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-                bail!("STL contains a non-finite vertex.");
+                bail!("STL contains a non-finite vertex");
             }
             let id = vertices.len() as u32;
             vertices.push([x, y, z]);
@@ -1348,7 +1348,7 @@ fn load_stl_ascii(path: &Path) -> Result<Mesh> {
         }
     }
     if indices.is_empty() {
-        bail!("Could not read an ASCII or binary STL from that file.");
+        bail!("Not a readable ASCII or binary STL");
     }
     Ok(Mesh { vertices, indices })
 }
@@ -1390,7 +1390,7 @@ fn load_obj(path: &Path) -> Result<Mesh> {
         }
     }
     if indices.is_empty() {
-        bail!("OBJ file has no faces.");
+        bail!("OBJ file has no faces");
     }
     Ok(Mesh { vertices, indices })
 }
@@ -1497,7 +1497,7 @@ fn load_3mf(path: &Path) -> Result<Vec<(String, Mesh)>> {
         }
     }
     if !found {
-        bail!("3MF archive has no model part.");
+        bail!("3MF archive has no model part");
     }
     let scale = unit_scale(&xml);
     let mut meshes = Vec::new();
@@ -1537,7 +1537,7 @@ fn load_3mf(path: &Path) -> Result<Vec<(String, Mesh)>> {
         }
     }
     if meshes.is_empty() {
-        bail!("3MF model has no triangles.");
+        bail!("3MF model has no triangles");
     }
     Ok(meshes)
 }

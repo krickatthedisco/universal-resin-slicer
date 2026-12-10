@@ -157,7 +157,7 @@
   watched. A camera that does not answer is tried three times, slowly,
   then left alone. A printer's own camera starts from the print's third
   layer, because printers asked to stream during the first layers can stop
-  streaming until they are restarted; **Start it now** skips the wait.
+  streaming until they are restarted; **Start now** skips the wait.
 - `amber remote camera PRINTER --picture shot.png` saves one picture, and
   `amber remote add … --camera URL` gives a printer a camera.
 

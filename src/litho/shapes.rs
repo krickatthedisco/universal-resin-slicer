@@ -417,7 +417,7 @@ fn plate(s: &Litho, pics: &[Picture], detail: Detail) -> Result<Built> {
     if bend > 0.0 && w / bend < 3.0 * deepest {
         bend = w / (3.0 * deepest);
         notes.push(format!(
-            "The curve is eased to {:.0}° so the plate does not run into itself.",
+            "Curve eased to {:.0}° so the plate clears itself",
             bend.to_degrees()
         ));
     }
@@ -796,7 +796,7 @@ fn tube(s: &Litho, pics: &[Picture], lid_pic: Option<&Picture>, detail: Detail) 
         let lean = rise.atan2(height).to_degrees();
         if lean > 35.0 {
             notes.push(format!(
-                "The wall leans {lean:.0}° from upright, which is a lot to print without supports. A taller lampshade, or ends closer in size, lean less."
+                "Wall leans {lean:.0}° from upright · hard to print without supports · a taller shade or closer end sizes lean less"
             ));
         }
     }
@@ -930,7 +930,7 @@ fn tube(s: &Litho, pics: &[Picture], lid_pic: Option<&Picture>, detail: Detail) 
             let hole = (light_d + s.clearance_mm) * 0.5;
             if hole > wall.inner_reach(b0) {
                 notes.push(
-                    "The light is wider than the inside of the lamp, so the lamp's wall sits over the light's hole. Pick a wider lamp or a smaller light."
+                    "Light wider than the inside of the lamp · pick a wider lamp or a smaller light"
                         .to_string(),
                 );
             }
@@ -972,7 +972,7 @@ fn tube(s: &Litho, pics: &[Picture], lid_pic: Option<&Picture>, detail: Detail) 
             let hole = s.socket_hole() * 0.5;
             if hole + 1.0 >= wall.inner_reach(b0) {
                 notes.push(format!(
-                    "The socket hole, {:.0} mm, is as wide as the inside of the lamp, so there is no ring to hold it.",
+                    "Socket hole ({:.0} mm) as wide as the inside of the lamp · no ring to hold it",
                     hole * 2.0
                 ));
             } else if print {
@@ -1174,12 +1174,12 @@ fn globe(s: &Litho, pics: &[Picture], detail: Detail) -> Result<Built> {
     let lean = 90.0 - phi0.abs().to_degrees();
     if lean < 35.0 {
         notes.push(format!(
-            "Near the opening the shell is only {lean:.0}° from flat, which prints poorly without supports. A wider opening helps."
+            "Shell only {lean:.0}° from flat near the opening · prints poorly without supports · a wider opening helps"
         ));
     }
     if closed && !s.notch {
         notes.push(
-            "A closed top makes a sealed hollow while it prints, which pulls on each layer and traps resin. A vent hole, a notch at the opening, or supports under it avoid that."
+            "Closed top makes a sealed hollow · suction on every layer, trapped resin · add a vent hole, a notch at the opening, or supports"
                 .to_string(),
         );
     }
@@ -1218,7 +1218,7 @@ fn globe(s: &Litho, pics: &[Picture], detail: Detail) -> Result<Built> {
             let hole = (light_d + s.clearance_mm) * 0.5;
             if hole > r_in {
                 notes.push(
-                    "The light is wider than the globe's opening, so the globe sits over its hole. Widen the opening or pick a smaller light."
+                    "Light wider than the globe's opening · widen the opening or pick a smaller light"
                         .to_string(),
                 );
             }
@@ -1245,7 +1245,7 @@ fn globe(s: &Litho, pics: &[Picture], detail: Detail) -> Result<Built> {
             let hole = s.socket_hole() * 0.5;
             if hole + 1.0 >= r_in {
                 notes.push(format!(
-                    "The socket hole, {:.0} mm, is as wide as the opening, so there is no ring to hold it.",
+                    "Socket hole ({:.0} mm) as wide as the opening · no ring to hold it",
                     hole * 2.0
                 ));
             } else if print {

@@ -250,7 +250,7 @@ impl AmberApp {
                 }
                 (Ok(()), None) => {
                     let _ = std::fs::remove_file(&writing.path);
-                    self.status = format!("{} is no longer saved.", writing.printer);
+                    self.status = format!("{} no longer saved", writing.printer);
                 }
                 (Err(err), _) => {
                     let _ = std::fs::remove_file(&writing.path);
@@ -264,7 +264,7 @@ impl AmberApp {
             if let Some(sending) = watch.seen().sending {
                 let seconds = sending.started.elapsed().as_secs_f64().max(0.001);
                 self.status = format!(
-                    "Sending {} to {}: {:.0} % ({:.1} of {:.1} MB, {:.1} MB/s)",
+                    "Sending {} to {} · {:.0} % · {:.1} of {:.1} MB · {:.1} MB/s",
                     sending.name,
                     watch.printer.name,
                     sending.done as f64 * 100.0 / sending.total.max(1) as f64,
@@ -288,9 +288,7 @@ impl AmberApp {
     /// The top bar's Printers button: how the printers are doing at a glance.
     pub(super) fn printers_button(&mut self, ui: &mut egui::Ui) {
         let mut label = format!("{}  Printers", icon::PRINTER);
-        let mut tip = String::from(
-            "Printers on the network: watch them, send them the slice, pause or stop them.",
-        );
+        let mut tip = String::from("Network printers · watch, send, pause, stop");
         let mut busy = None;
         for watch in &self.printers.watches {
             let seen = watch.seen();
@@ -347,7 +345,7 @@ impl AmberApp {
             ui.menu_button(format!("{}  Send", icon::PAPER_PLANE_TILT), |ui| {
                 let printers = self.printers.saved.clone();
                 if printers.is_empty() {
-                    ui.label("No printers yet.");
+                    ui.weak("No printers");
                 }
                 for p in &printers {
                     let can = p.kind.can();
@@ -356,7 +354,7 @@ impl AmberApp {
                     let busy = seen.as_ref().is_some_and(|s| s.snapshot.state.active());
                     ui.add_enabled_ui(can.send && !sending, |ui| {
                         let why = if sending {
-                            "A file is going to it already."
+                            "Already sending a file"
                         } else {
                             p.kind.note()
                         };
@@ -366,7 +364,7 @@ impl AmberApp {
                                 egui::Button::new(format!("Send to {} and print", p.name)),
                             )
                             .on_disabled_hover_text(if busy && !sending {
-                                "It is printing. Send the file now and start it when it is done."
+                                "Printing · send now, start later"
                             } else {
                                 why
                             });
@@ -390,7 +388,7 @@ impl AmberApp {
                 }
             })
             .response
-            .on_hover_text("Slice if needed, then send the file to a printer on the network.");
+            .on_hover_text("Slice if needed and send to a network printer");
         });
     }
 
@@ -405,7 +403,7 @@ impl AmberApp {
             return;
         }
         if let Some(writing) = &self.printers.writing {
-            self.status = format!("Still writing the file for {}.", writing.printer);
+            self.status = format!("Still writing the file for {}", writing.printer);
             return;
         }
         if self
@@ -413,7 +411,7 @@ impl AmberApp {
             .watch(name)
             .is_some_and(|w| w.seen().sending.is_some())
         {
-            self.status = format!("A file is going to {name} already.");
+            self.status = format!("Already sending to {name}");
             return;
         }
         if !checked && !printer.machine.is_empty() && printer.machine != self.machine.id {
@@ -493,26 +491,24 @@ impl AmberApp {
             ui.group(|ui| {
                 ui.label(
                     egui::RichText::new(format!(
-                        "{} {name} is a {theirs}, but this slice is for the {}.",
+                        "{} {name} is a {theirs} · this slice is for the {}",
                         icon::WARNING_CIRCLE,
                         self.machine.name
                     ))
                     .strong(),
                 );
-                ui.label(
-                    "A file sliced for another printer can print at the wrong size, or not at all.",
-                );
+                ui.label("Slices for another printer may print at the wrong size or fail");
                 ui.horizontal(|ui| {
                     if let Some(profile) = profile
                         && ui
-                            .button(format!("Switch to the {} and slice again", profile.name))
+                            .button(format!("Switch to the {} and re-slice", profile.name))
                             .clicked()
                     {
                         self.printers.mismatch = None;
                         self.select_printer(profile.id);
                         self.send_to_printer(&name, start, true);
                     }
-                    if ui.button("Send it anyway").clicked() {
+                    if ui.button("Send anyway").clicked() {
                         self.printers.mismatch = None;
                         self.send_to_printer(&name, start, true);
                     }
@@ -531,7 +527,9 @@ impl AmberApp {
                     !scanning,
                     egui::Button::new(format!("{}  Find printers", icon::MAGNIFYING_GLASS)),
                 )
-                .on_hover_text("Elegoo, Chitu and other SDCP printers answer when asked across the network. Others are added by address.")
+                .on_hover_text(
+                    "Finds SDCP printers such as Elegoo and Chitu · add others by address",
+                )
                 .clicked()
             {
                 self.printers.scan = Some(std::thread::spawn(|| {
@@ -567,9 +565,11 @@ impl AmberApp {
                 })
                 .collect();
             if found.is_empty() {
-                ui.label("Nothing answered. Printers from Anycubic, Creality, Prusa and NanoDLP do not answer the call: add them by address.");
+                ui.label(
+                    "No printers found · Anycubic, Creality, Prusa and NanoDLP need an address",
+                );
             } else if new.is_empty() {
-                ui.label("Every printer that answered is saved already.");
+                ui.label("All found printers are saved");
             }
             for f in new {
                 ui.horizontal(|ui| {
@@ -591,8 +591,8 @@ impl AmberApp {
 
         ui.add_space(6.0);
         if self.printers.saved.is_empty() && self.printers.form.is_none() {
-            ui.label("Save a printer here to watch its prints, and to send it the slice with Send at the top.");
-            ui.weak("Amber talks to Elegoo and other Chitu boards (SDCP), early Chitu WiFi boards, Anycubic WiFi boards, Creality HALOT, Prusa SL1 and SL1S (PrusaLink) and NanoDLP.");
+            ui.label("No saved printers");
+            ui.weak("Supported: Elegoo and Chitu (SDCP), early Chitu WiFi, Anycubic WiFi, Creality HALOT, Prusa SL1 and SL1S (PrusaLink), NanoDLP");
         }
         let mut acts = Vec::new();
         for printer in self.printers.saved.clone() {
@@ -605,7 +605,7 @@ impl AmberApp {
 
         if !self.printers.log.is_empty() {
             ui.separator();
-            egui::CollapsingHeader::new("Lately")
+            egui::CollapsingHeader::new("Activity")
                 .default_open(false)
                 .show(ui, |ui| {
                     for (when, what, bad) in self.printers.log.iter().rev() {
@@ -650,7 +650,7 @@ impl AmberApp {
                         p.user = "maker".into();
                     }
                     form.note = Some(format!(
-                        "Found {} ({}). {}",
+                        "Found {} ({}) · {}",
                         found.name,
                         found.kind.short(),
                         found.about
@@ -664,9 +664,9 @@ impl AmberApp {
         ui.group(|ui| {
             ui.label(
                 egui::RichText::new(if form.editing.is_some() {
-                    "Change the printer"
+                    "Edit printer"
                 } else {
-                    "Add a printer"
+                    "Add printer"
                 })
                 .strong(),
             );
@@ -685,9 +685,9 @@ impl AmberApp {
                         if ui
                             .add_enabled(
                                 !finding && !form.printer.host.trim().is_empty(),
-                                egui::Button::new("Find out"),
+                                egui::Button::new("Identify"),
                             )
-                            .on_hover_text("Ask the address what it is, trying each kind of printer Amber knows.")
+                            .on_hover_text("Identify the printer at this address")
                             .clicked()
                         {
                             let (host, user, password) = (
@@ -720,7 +720,7 @@ impl AmberApp {
                     ui.label("Name");
                     ui.add(
                         egui::TextEdit::singleline(&mut form.printer.name)
-                            .hint_text("What to call it")
+                            .hint_text("Name")
                             .desired_width(200.0),
                     );
                     ui.end_row();
@@ -751,14 +751,14 @@ impl AmberApp {
                     ui.add(
                         egui::TextEdit::singleline(&mut form.printer.camera)
                             .hint_text(if form.printer.kind.can().camera {
-                                "The printer's own"
+                                "Printer's own camera"
                             } else {
                                 "rtsp://… or http://…"
                             })
                             .desired_width(260.0),
                     )
                     .on_hover_text(
-                        "A camera to watch this printer by: an RTSP address sending H.264 video, or an HTTP address sending Motion JPEG or pictures. Put a user name and password in the address when the camera needs them: rtsp://user:password@camera/stream. Leave it empty to watch the printer's own camera, where it has one.",
+                        "RTSP (H.264) or HTTP (MJPEG or stills) address\nCredentials go in the address: rtsp://user:password@camera/stream\nEmpty: the printer's own camera, if any",
                     );
                     ui.end_row();
 
@@ -773,7 +773,7 @@ impl AmberApp {
                         if form.printer.machine != current.0
                             && ui
                                 .small_button(format!("Use the {}", current.1))
-                                .on_hover_text("The printer picked in Amber now. Amber warns when a slice for another printer is sent to it.")
+                                .on_hover_text("The printer selected in Amber · sending another printer's slice warns first")
                                 .clicked()
                         {
                             form.printer.machine = current.0.to_string();
@@ -804,7 +804,7 @@ impl AmberApp {
                 && !taken
                 && camera_problem.is_none();
             if taken {
-                ui.colored_label(ui.visuals().warn_fg_color, "Another printer has that name.");
+                ui.colored_label(ui.visuals().warn_fg_color, "Name already in use");
             }
             if let Some(problem) = camera_problem {
                 ui.colored_label(ui.visuals().warn_fg_color, problem);
@@ -881,7 +881,7 @@ impl AmberApp {
                 ui.weak(format!("Slices for the {}", machine_name(&printer.machine)));
             }
             if let Some(why) = &seen.unreachable {
-                ui.colored_label(warn, format!("{why} Trying again."));
+                ui.colored_label(warn, format!("{why} · retrying"));
             } else if seen.checked.is_none() {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -938,7 +938,7 @@ impl AmberApp {
             {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Writing the file…");
+                    ui.label("Writing file…");
                 });
             }
 
@@ -985,7 +985,7 @@ impl AmberApp {
                                 icon::PAPER_PLANE_TILT
                             )),
                         )
-                        .on_hover_text("Slice if needed, send the file, and start printing it.")
+                        .on_hover_text("Slice if needed, send and start printing")
                         .clicked()
                     {
                         acts.push(Act::Send(name.clone(), true));
@@ -995,7 +995,7 @@ impl AmberApp {
                             !self.doc.objects.is_empty() && self.job.is_none() && !busy,
                             egui::Button::new(format!("{}  Send", icon::UPLOAD_SIMPLE)),
                         )
-                        .on_hover_text("Slice if needed and send the file, to print later.")
+                        .on_hover_text("Slice if needed and send, to print later")
                         .clicked()
                     {
                         acts.push(Act::Send(name.clone(), false));
@@ -1021,9 +1021,9 @@ impl AmberApp {
                                 .selected(showing),
                         )
                         .on_hover_text(if own {
-                            "Watch the camera set for this printer."
+                            "Watch this printer's camera"
                         } else {
-                            "Watch the printer's camera."
+                            "Watch the printer's camera"
                         })
                         .clicked()
                     {
@@ -1033,7 +1033,7 @@ impl AmberApp {
             });
             if self.printers.stopping.as_deref() == Some(name.as_str()) {
                 ui.horizontal(|ui| {
-                    ui.colored_label(warn, "Stop the print? It cannot be resumed.");
+                    ui.colored_label(warn, "Stop the print? It can't be resumed");
                     if ui.button("Stop it").clicked() {
                         acts.push(Act::Order(name.clone(), Order::Stop));
                     }
@@ -1048,14 +1048,14 @@ impl AmberApp {
                     None if seen.working.is_some() => {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label("Reading the files…");
+                            ui.label("Reading files…");
                         });
                     }
                     None => {
-                        ui.label("The files could not be read; see Lately below.");
+                        ui.label("Could not read the files · see Activity");
                     }
                     Some(files) if files.is_empty() => {
-                        ui.label("No print files on it.");
+                        ui.weak("No print files");
                     }
                     Some(files) => {
                         let can_print = can.start && !s.state.active() && seen.online && !busy;
@@ -1091,7 +1091,7 @@ impl AmberApp {
                                                     !busy,
                                                     egui::Button::new(icon::TRASH).small(),
                                                 )
-                                                .on_hover_text("Delete it from the printer")
+                                                .on_hover_text("Delete from the printer")
                                                 .clicked()
                                         {
                                             acts.push(Act::Order(

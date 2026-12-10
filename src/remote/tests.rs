@@ -1418,7 +1418,7 @@ fn prusalink_logs_in_and_sends_by_put() {
 
     printer.password = "wrong".into();
     let err = open(&printer).err().unwrap();
-    assert!(err.contains("login"), "{err}");
+    assert!(err.contains("Login refused"), "{err}");
 }
 
 #[test]

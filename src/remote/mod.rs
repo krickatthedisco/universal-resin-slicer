@@ -165,13 +165,11 @@ impl Kind {
     /// The printer asks for a password (or key, or token).
     pub fn password(self) -> Option<&'static str> {
         match self {
-            Kind::Halot => Some("The password set on the printer's screen for network control."),
-            Kind::PrusaLink => Some(
-                "On the printer: Settings, Network, Login credentials. Or an API key, with the user left empty.",
-            ),
-            Kind::NanoDlp => {
-                Some("An API token, if your NanoDLP asks for one. Leave empty if not.")
+            Kind::Halot => Some("Network password set on the printer's screen"),
+            Kind::PrusaLink => {
+                Some("Printer: Settings → Network → Login credentials · or an API key with no user")
             }
+            Kind::NanoDlp => Some("NanoDLP API token, if required"),
             _ => None,
         }
     }
@@ -192,13 +190,9 @@ impl Kind {
     /// Where the printer finds the file it is asked to print.
     pub fn note(self) -> &'static str {
         match self {
-            Kind::Anycubic => {
-                "Prints files already on its USB stick: Amber cannot send files to it over WiFi."
-            }
-            Kind::Halot => "Amber can watch, pause and stop it. Send files with a USB stick.",
-            Kind::Sdcp1 => {
-                "The printer connects back to Amber, so let Amber through your firewall when asked."
-            }
+            Kind::Anycubic => "Prints from its USB stick only · no WiFi uploads",
+            Kind::Halot => "Watch, pause and stop only · send files by USB stick",
+            Kind::Sdcp1 => "Connects back to Amber · allow Amber through the firewall",
             _ => "",
         }
     }
@@ -1212,18 +1206,14 @@ pub fn duration_words(d: Duration) -> String {
 pub(crate) fn unreachable(target: impl std::fmt::Display, err: &std::io::Error) -> String {
     use std::io::ErrorKind as K;
     let why = match err.kind() {
-        K::ConnectionRefused => {
-            "nothing answered there. Is it on, and is the address right?".into()
-        }
-        K::TimedOut | K::WouldBlock => "no answer. Is it on, and on this network?".into(),
-        K::HostUnreachable | K::NetworkUnreachable | K::AddrNotAvailable => {
-            "no way through to it. Is it on this network?".into()
-        }
-        K::ConnectionReset | K::ConnectionAborted => "it hung up.".into(),
+        K::ConnectionRefused => "nothing answered · check the address".into(),
+        K::TimedOut | K::WouldBlock => "no answer".into(),
+        K::HostUnreachable | K::NetworkUnreachable | K::AddrNotAvailable => "no route to it".into(),
+        K::ConnectionReset | K::ConnectionAborted => "it hung up".into(),
         _ => {
             let text = err.to_string();
             match text.find(" (os error") {
-                Some(at) => format!("{}.", &text[..at]),
+                Some(at) => text[..at].to_string(),
                 None => text,
             }
         }

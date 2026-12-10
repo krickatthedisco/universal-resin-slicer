@@ -79,7 +79,7 @@ impl AmberApp {
 
     fn exposure_test_ui(&mut self, ui: &mut egui::Ui) {
         ui.label(
-            "Each card has pins, fins, slits and holes. With too little light the thinnest pins and fins are missing or bent; with too much the narrowest slits and smallest holes close up. The card that keeps the most of both has the time to use.",
+            "Too little light: thin pins and fins missing or bent\nToo much: narrow slits and small holes closed\nUse the time of the card that keeps the most",
         );
         ui.add_space(6.0);
         let plate = self.plate();
@@ -100,18 +100,20 @@ impl AmberApp {
 
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(can_step, |ui| {
-                ui.radio_value(&mut test.plan, Plan::Steps, "A card per time")
-                    .on_hover_text("Every card in one print, each cured for its own time.")
+                ui.radio_value(&mut test.plan, Plan::Steps, "Card per time")
+                    .on_hover_text("All cards in one print, each at its own time")
                     .on_disabled_hover_text(format!(
-                        "{printer} reads no file that cures a layer in steps, so each card needs a print of its own."
+                        "{printer} reads no file with per-model times · one card per print"
                     ));
             });
             if anycubic {
                 ui.radio_value(&mut test.plan, Plan::Rerf, "RERF")
-                    .on_hover_text("Anycubic's own test: eight cards, and the printer steps the time from zone to zone.");
+                    .on_hover_text(
+                        "Anycubic's test: eight cards, the printer steps the time zone by zone",
+                    );
             }
             ui.radio_value(&mut test.plan, Plan::One, "One card")
-                .on_hover_text("A card cured for the plate's time: print it, change the time, and print another.");
+                .on_hover_text("One card at the plate's time · print, change the time, repeat");
         });
         ui.add_space(4.0);
 
@@ -145,12 +147,12 @@ impl AmberApp {
                                 .speed(0.1)
                                 .range(2..=exposure_test::MOST.min(room.max(2))),
                         )
-                        .on_hover_text(format!("{room} cards fit this plate."));
+                        .on_hover_text(format!("{room} fit this plate"));
                         ui.end_row();
                     });
                 if ui
-                    .small_button(format!("Round the plate's {plate_s:.2} s"))
-                    .on_hover_text("From half the plate's time to half again.")
+                    .small_button(format!("Around {plate_s:.2} s"))
+                    .on_hover_text("0.5× to 1.5× the plate's time")
                     .clicked()
                 {
                     (test.from, test.to) = exposure_test::range_round(plate_s);
@@ -162,7 +164,7 @@ impl AmberApp {
                     .collect();
                 ui.label(format!("Times: {}", shown.join("  ·  ")));
                 ui.label(format!(
-                    "Each card's base is {base:.2} mm thick, past the {shared} bottom and transition layers every card shares, so the pins and fins print on normal layers at the card's time."
+                    "Card base {base:.2} mm · clears the {shared} shared bottom and transition layers"
                 ));
                 if let Some(why) = &step_trouble {
                     ui.colored_label(ui.visuals().warn_fg_color, why);
@@ -170,31 +172,31 @@ impl AmberApp {
             }
             Plan::Rerf => {
                 ui.label(format!(
-                    "Eight cards, numbered by zone. Save the file as R_E_R_F.{ext} and the printer cures each zone a little longer than the last, from the plate's {plate_s:.2} s in zone 1, the front-left box, often in 0.25 s steps. Its screen or manual gives each zone's time: the best card's zone has the time to use."
+                    "Eight cards numbered by zone · saves as R_E_R_F.{ext}\nZone 1 (front left) at {plate_s:.2} s, each next zone a step longer, often 0.25 s\nThe printer's screen or manual lists each zone's time"
                 ));
                 if exposure_test::rerf_layout([plate.x, plate.y]).is_none() {
                     ui.colored_label(
                         ui.visuals().warn_fg_color,
-                        "This plate's zones are too small for a card.",
+                        "RERF zones too small for a card on this plate",
                     );
                 }
             }
             Plan::One => {
                 ui.label(format!(
-                    "One card, cured for the plate's {plate_s:.2} s. Print it, change Exposure, and print another, until a card keeps the thin pins and the narrow slits."
+                    "One card at {plate_s:.2} s · change Exposure and repeat until a card keeps thin pins and narrow slits"
                 ));
             }
         }
         ui.add_space(6.0);
-        ui.checkbox(&mut test.clear, "Take the other models off the plate")
-            .on_hover_text("Undo puts them back.");
+        ui.checkbox(&mut test.clear, "Clear the plate")
+            .on_hover_text("Removes the other models");
         if before != (test.plan, test.from, test.to, test.count) {
             test.trouble = None;
         }
         if let Some(why) = &test.trouble {
             ui.colored_label(ui.visuals().error_fg_color, why);
         }
-        if ui.button("Put the test on the plate").clicked() {
+        if ui.button("Place test").clicked() {
             self.place_exposure_test();
         }
     }
@@ -227,14 +229,14 @@ impl AmberApp {
         };
         self.status = match plan {
             Plan::Steps => format!(
-                "Put {count} cards on the plate, from {} to {}. Slice and print them together.",
+                "Placed {count} cards · {} to {}",
                 exposure_test::label(times[0], &times),
                 exposure_test::label(times[times.len() - 1], &times),
             ),
-            Plan::Rerf => format!(
-                "Put {count} cards on the RERF zones. The file is named R_E_R_F.{ext} so the printer steps the time."
-            ),
-            Plan::One => "Put a card on the plate at the plate's time.".to_string(),
+            Plan::Rerf => {
+                format!("Placed {count} cards on the RERF zones · saves as R_E_R_F.{ext}")
+            }
+            Plan::One => format!("Placed one card at {:.2} s", self.settings.exposure_s),
         };
         if !ids.is_empty() {
             self.exposure_test.open = false;

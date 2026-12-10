@@ -1400,11 +1400,10 @@ pub fn make(description: &str, base: &Texture) -> Result<Made, String> {
 
 fn not_understood(unknown: &[String]) -> String {
     if unknown.is_empty() {
-        "Describe a pattern: hexagons, diamond plate, bricks, stars, your initials in quotes…"
-            .into()
+        "Describe a pattern: hexagons, diamond plate, bricks, stars, \"initials\" in quotes…".into()
     } else {
         format!(
-            "Amber has no pattern or picture for {}. Try words like hexagons, diamond plate, bricks, stars or birds, or letters in quotes.",
+            "No pattern or picture for {} · try hexagons, diamond plate, bricks, stars, birds, or letters in quotes",
             listed(unknown)
         )
     }
@@ -1952,7 +1951,7 @@ impl Glyph {
         let laid = text::layout(&string, &style).map_err(|e| e.to_string())?;
         let (w, h) = (laid.max[0] - laid.min[0], laid.max[1] - laid.min[1]);
         if !(w > 1e-3 && h > 1e-3) {
-            return Err("Those letters have nothing to draw.".into());
+            return Err("Nothing to draw in those letters".into());
         }
         let side = 256;
         let mid = [

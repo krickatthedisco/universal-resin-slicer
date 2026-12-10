@@ -84,7 +84,7 @@ fn first_layers(s: &Snapshot) -> bool {
 fn begin(printers: &Printers, view: &mut CameraView, ctx: &egui::Context, anyway: bool) {
     view.note = None;
     let Some(printer) = printers.saved.iter().find(|p| p.name == view.printer) else {
-        view.stage = Stage::Refused("The printer is no longer saved.".into());
+        view.stage = Stage::Refused("Printer no longer saved".into());
         return;
     };
     let wake = {
@@ -97,7 +97,7 @@ fn begin(printers: &Printers, view: &mut CameraView, ctx: &egui::Context, anyway
         return;
     }
     let Some(watch) = printers.watch(&printer.name) else {
-        view.stage = Stage::Refused("The printer is not being watched.".into());
+        view.stage = Stage::Refused("Printer not being watched".into());
         return;
     };
     if !anyway && first_layers(&watch.seen().snapshot) {
@@ -124,7 +124,7 @@ fn tend(printers: &Printers, view: &mut CameraView, ctx: &egui::Context) {
         }
         Stage::Asking => {
             let Some(watch) = printers.watch(&view.printer) else {
-                view.stage = Stage::Refused("The printer is no longer saved.".into());
+                view.stage = Stage::Refused("Printer no longer saved".into());
                 return;
             };
             match watch.take_camera() {
@@ -306,10 +306,10 @@ fn camera_window(
                     ui.colored_label(
                         warn,
                         format!(
-                            "{name} is on layer {layer} of its print. Printers asked to stream during the first layers can stop streaming until they are restarted, so the camera starts at layer {HOLD_LAYERS}."
+                            "{name} on layer {layer} · camera starts at layer {HOLD_LAYERS}\nStreaming during the first layers can stall the camera until a restart"
                         ),
                     );
-                    if ui.button("Start it now").clicked() {
+                    if ui.button("Start now").clicked() {
                         ask = Some(Ask::Anyway);
                     }
                 }
@@ -321,7 +321,7 @@ fn camera_window(
                             Some(w) if !w.starts_with("Turning the camera") => {
                                 format!("Waiting for {name}: {w}")
                             }
-                            _ => format!("Asking {name} to turn its camera on…"),
+                            _ => format!("Turning on the camera of {name}…"),
                         },
                     );
                 }
@@ -334,11 +334,11 @@ fn camera_window(
                 Stage::Showing(viewer) => {
                     let w = viewer.watching();
                     let tally = format!(
-                        "{} pictures shown, {} could not be shown.",
+                        "{} frames shown · {} skipped",
                         w.shown, w.skipped
                     );
                     match &w.seeing {
-                        Seeing::Connecting => busy(ui, "Connecting to the camera…"),
+                        Seeing::Connecting => busy(ui, "Connecting…"),
                         Seeing::Playing => {
                             let mut words = Vec::new();
                             if let Some(way) = w.way {
@@ -348,7 +348,7 @@ fn camera_window(
                                 words.push(format!("{wide} × {high}"));
                             }
                             if w.fps > 0.0 {
-                                words.push(format!("{:.0} pictures a second", w.fps));
+                                words.push(format!("{:.0} fps", w.fps));
                             }
                             ui.label(egui::RichText::new(words.join(" · ")).color(weak))
                                 .on_hover_text(tally);
@@ -358,7 +358,7 @@ fn camera_window(
                             ui.colored_label(bad, why);
                         }
                         Seeing::Stopped => {
-                            ui.label("The camera stopped.");
+                            ui.label("Camera stopped");
                         }
                     }
                     if matches!(w.seeing, Seeing::Failed(_) | Seeing::Stopped)
@@ -379,7 +379,7 @@ fn camera_window(
                         view.picture.is_some(),
                         egui::Button::new(format!("{}  Save picture", icon::IMAGE)),
                     )
-                    .on_hover_text("Save the picture shown now as a PNG.")
+                    .on_hover_text("Current frame as PNG")
                     .clicked()
                 {
                     ask = Some(Ask::Save);
@@ -387,11 +387,11 @@ fn camera_window(
                 if let Stage::Showing(viewer) = &view.stage
                     && ui
                         .button(format!("{}  Copy address", icon::COPY))
-                        .on_hover_text("Copy the stream's address, to open it in a video player.")
+                        .on_hover_text("Stream address, for a video player")
                         .clicked()
                 {
                     ui.ctx().copy_text(viewer.url.clone());
-                    view.note = Some("Copied the address.".into());
+                    view.note = Some("Address copied".into());
                 }
             });
             if let Some(note) = &view.note {

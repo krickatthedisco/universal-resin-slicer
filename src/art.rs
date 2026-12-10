@@ -59,15 +59,11 @@ impl Drawing {
     /// Something to tell the user about what was left out.
     pub fn note(&self) -> Option<&'static str> {
         match (self.has_text, self.has_images) {
-            (true, true) => Some(
-                "The drawing's text and pictures are left out. Turn text into outlines (paths) in your drawing program.",
-            ),
-            (true, false) => Some(
-                "The drawing's text is left out. Turn it into outlines (paths) in your drawing program.",
-            ),
-            (false, true) => {
-                Some("The drawing's pictures are left out; only shapes and lines can be raised.")
+            (true, true) => {
+                Some("Text and pictures left out · convert text to paths in the drawing program")
             }
+            (true, false) => Some("Text left out · convert it to paths in the drawing program"),
+            (false, true) => Some("Pictures left out · only shapes and lines can be raised"),
             (false, false) => None,
         }
     }
@@ -76,12 +72,11 @@ impl Drawing {
 /// Reads an SVG (or gzip-packed SVGZ) file's bytes into text.
 pub fn svg_text(bytes: &[u8]) -> Result<String, String> {
     let bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
-        usvg::decompress_svgz(bytes)
-            .map_err(|e| format!("That SVGZ file could not be unpacked ({e})."))?
+        usvg::decompress_svgz(bytes).map_err(|e| format!("Could not unpack the SVGZ file ({e})"))?
     } else {
         bytes.to_vec()
     };
-    String::from_utf8(bytes).map_err(|_| "That file is not an SVG drawing.".to_string())
+    String::from_utf8(bytes).map_err(|_| "Not an SVG drawing".to_string())
 }
 
 /// The drawing in an SVG document. Drawings are kept for reuse, so
@@ -123,12 +118,12 @@ fn read(svg: &str) -> Result<Drawing, String> {
         },
         ..usvg::Options::default()
     };
-    let tree = usvg::Tree::from_str(svg, &options)
-        .map_err(|e| format!("That SVG could not be read ({e})."))?;
+    let tree =
+        usvg::Tree::from_str(svg, &options).map_err(|e| format!("Could not read the SVG ({e})"))?;
     let mut shapes = Vec::new();
     let mut has_images = false;
     collect(tree.root(), &mut shapes, &mut has_images);
-    let empty = || "That SVG has no filled shapes or lines to raise.".to_string();
+    let empty = || "No filled shapes or lines to raise".to_string();
     // Curves are flattened finely for the drawing's own size.
     let extent = shapes
         .iter()

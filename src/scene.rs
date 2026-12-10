@@ -1352,10 +1352,10 @@ impl Document {
         let extra = extra.clamp(1, 40) as usize;
         let gap = gap.clamp(0.0, 40.0);
         let Some((min, max)) = self.object(id).and_then(Self::world_bounds) else {
-            return Err("That model has no triangles.");
+            return Err("Model has no triangles");
         };
         let Some(origin) = self.object(id).cloned() else {
-            return Err("That model is gone.");
+            return Err("Model no longer exists");
         };
         let with_text = !self.labels_on(id).is_empty();
         if with_text {
@@ -1379,7 +1379,7 @@ impl Document {
             }
             if x + w > plate_x + 0.5 || y + d > plate_y + 0.5 {
                 return if added == 0 {
-                    Err("Those copies do not fit on the plate. Use a smaller gap or fewer copies.")
+                    Err("Copies do not fit on the plate · use a smaller gap or fewer copies")
                 } else {
                     Ok(added)
                 };
@@ -1412,21 +1412,19 @@ impl Document {
     /// them.
     pub fn cut_at_z(&mut self, id: u64, z: f32, plate: Option<Vec3>) -> Result<u64, &'static str> {
         let Some(obj) = self.object(id).cloned() else {
-            return Err("Select a model first.");
+            return Err("No model selected");
         };
         // A painted texture is pressed in for good: the pieces keep it.
         let world = self.printed_mesh(&obj);
         let Some((min, max)) = world.bounds() else {
-            return Err("That model has no triangles.");
+            return Err("Model has no triangles");
         };
         if z <= min[2] + 0.05 || z >= max[2] - 0.05 {
-            return Err(
-                "The cut sits outside the model. Pick a height between its bottom and its top.",
-            );
+            return Err("Cut is outside the model · pick a height between its bottom and top");
         }
         let (below, above) = world.split_at_z(z);
         if below.triangle_count() == 0 || above.triangle_count() == 0 {
-            return Err("The cut did not produce two pieces.");
+            return Err("Cut did not make two pieces");
         }
         self.push_undo(self.plate_snapshot());
         let tips = self.tips_on_plate(&[id]);
@@ -1662,26 +1660,22 @@ impl Document {
         plate_y: f32,
     ) -> std::result::Result<usize, &'static str> {
         let Some((min, max)) = self.object(id).and_then(Self::world_bounds) else {
-            return Err("That model has no triangles.");
+            return Err("Model has no triangles");
         };
         let gap = 3.0f32;
         let w = (max.x - min.x).max(0.1);
         let d = (max.y - min.y).max(0.1);
         if w + gap > plate_x || d + gap > plate_y {
-            return Err(
-                "That model is larger than the plate, so it cannot be copied across the bed.",
-            );
+            return Err("Model larger than the plate · cannot fill the bed");
         }
         let cols = ((plate_x - gap) / (w + gap)).floor().max(1.0) as i32;
         let rows = ((plate_y - gap) / (d + gap)).floor().max(1.0) as i32;
         let total = (cols * rows) as usize;
         if total <= 1 {
-            return Err(
-                "Only one copy fits. Scale it down or use Layout if several models are already on the plate.",
-            );
+            return Err("Only one copy fits · scale it down, or use Layout for several models");
         }
         let Some(origin) = self.object(id).cloned() else {
-            return Err("That model is gone.");
+            return Err("Model no longer exists");
         };
         let with_text = !self.labels_on(id).is_empty();
         if with_text {
@@ -3134,10 +3128,10 @@ impl Document {
 
     /// Separate shells become their own models. `as_parts` keeps them in one assembly.
     pub fn split_shells(&mut self, id: u64, as_parts: bool) -> Result<usize, &'static str> {
-        let obj = self.object(id).cloned().ok_or("Select a model first.")?;
+        let obj = self.object(id).cloned().ok_or("No model selected")?;
         let shells = crate::mesh::connected_shells(&self.printed_mesh(&obj));
         if shells.len() < 2 {
-            return Err("This model is one shell. Split needs pieces that do not share an edge.");
+            return Err("Model is one shell · Split needs pieces that share no edge");
         }
         let count = shells.len();
         self.push_undo(self.plate_snapshot());
@@ -3201,7 +3195,7 @@ impl Document {
             .filter(|id| self.object(*id).is_some())
             .collect();
         if ids.len() < 2 {
-            return Err("Shift-click at least two models, then assemble them.");
+            return Err("Shift-click two or more models to assemble");
         }
         let mut groups = HashSet::new();
         for id in &ids {
@@ -3241,18 +3235,19 @@ impl Document {
         op: BooleanOp,
     ) -> Result<(), &'static str> {
         if keep == tool {
-            return Err("Pick two different models. Shift-click the second one.");
+            return Err("Pick two different models · Shift-click the second");
         }
         let mesh_a = self.solid_input(keep)?;
         let mesh_b = self
             .solid_input(tool)
-            .map_err(|_| "Shift-click the other model.")?;
-        let (result, _) = crate::csg::boolean_or_voxel(&mesh_a, &mesh_b, op, None).map_err(|err| match err {
-            crate::csg::CsgError::Empty => {
-                "That boolean is empty. The two models need to overlap for a subtraction or an intersection."
-            }
-            _ => "That boolean could not be worked out. Try Repair on both models first.",
-        })?;
+            .map_err(|_| "Shift-click the other model")?;
+        let (result, _) =
+            crate::csg::boolean_or_voxel(&mesh_a, &mesh_b, op, None).map_err(|err| match err {
+                crate::csg::CsgError::Empty => {
+                    "Empty result · the models must overlap to subtract or intersect"
+                }
+                _ => "Boolean failed · repair both models first",
+            })?;
         self.finish_boolean(keep, &[tool], result);
         Ok(())
     }
@@ -3266,12 +3261,12 @@ impl Document {
         plate_y: f32,
         plate_z: f32,
     ) -> Result<RerfSpread, &'static str> {
-        let obj = self.object(id).cloned().ok_or("Select a model first.")?;
+        let obj = self.object(id).cloned().ok_or("No model selected")?;
         let source = self.printed_mesh(&obj);
-        let (min, max) = source.bounds().ok_or("That model has no triangles.")?;
+        let (min, max) = source.bounds().ok_or("Model has no triangles")?;
         let slots = rerf_slots(plate_x, plate_y);
         if slots.len() < 2 {
-            return Err("This plate is too small to lay out a RERF grid.");
+            return Err("Plate too small for a RERF grid");
         }
         let width = (max[0] - min[0]).max(0.2);
         let depth = (max[1] - min[1]).max(0.2);
@@ -3472,7 +3467,7 @@ impl Document {
         }
         let host = self
             .object(label.host)
-            .ok_or_else(|| format!("The model this {} was on is gone.", label.noun()))?;
+            .ok_or_else(|| format!("The model under this {} no longer exists", label.noun()))?;
         let (_, surface) = self.shape(host);
         label::build(label, engrave, Some((Self::matrix(host), &surface)))
     }
@@ -3489,11 +3484,9 @@ impl Document {
         template: &Label,
         engrave: bool,
     ) -> Result<(u64, label::Notes), String> {
-        let host_obj = self
-            .object(host)
-            .ok_or("Click a model to put text on it.")?;
+        let host_obj = self.object(host).ok_or("Click a model to place text")?;
         if host_obj.label.is_some() {
-            return Err("Text cannot go on other text. Click the model itself.".into());
+            return Err("Text cannot go on text · click the model".into());
         }
         let matrix = Self::matrix(host_obj);
         let (position, rotation_deg, scale) =
@@ -3583,13 +3576,13 @@ impl Document {
         engrave: bool,
         undo: bool,
     ) -> Result<label::Notes, String> {
-        let before = self.object(id).ok_or("That text is gone.")?.clone();
+        let before = self.object(id).ok_or("Text no longer exists")?.clone();
         let built = self.build_label(&label, engrave)?;
         if undo {
             self.push_undo(Undo::Object(Box::new(before)));
         }
         let Some(obj) = self.object_mut(id) else {
-            return Err("That text is gone.".into());
+            return Err("Text no longer exists".into());
         };
         obj.mesh = built.mesh;
         obj.mesh_rev = next_mesh_rev();
@@ -3614,12 +3607,12 @@ impl Document {
         normal: Vec3,
         undo: bool,
     ) -> Result<label::Notes, String> {
-        let obj = self.object(id).ok_or("That text is gone.")?;
-        let mut label = obj.label.as_deref().cloned().ok_or("That is not text.")?;
+        let obj = self.object(id).ok_or("Text no longer exists")?;
+        let mut label = obj.label.as_deref().cloned().ok_or("Not text")?;
         let engrave = obj.kind == VolumeKind::Negative;
         let host = self
             .object(label.host)
-            .ok_or("Only text on a model slides over it.")?;
+            .ok_or("Only text on a model can slide")?;
         label.slide(Self::matrix(host), point, normal);
         self.edit_label(id, label, engrave, undo)
     }

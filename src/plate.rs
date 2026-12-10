@@ -177,7 +177,7 @@ pub fn read_plate(path: &Path) -> Result<PlateData> {
     };
     if json.version != VERSION {
         return Err(anyhow!(
-            "This plate was written by a newer Amber (version {}). This copy reads version {VERSION}.",
+            "Plate from a newer Amber (plate version {}) · this one reads version {VERSION}",
             json.version
         ));
     }

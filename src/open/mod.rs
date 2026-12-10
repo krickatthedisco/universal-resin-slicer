@@ -97,7 +97,7 @@ pub fn open_bytes(data: &[u8], ext: &str) -> Result<PrintFile> {
         Some(format) if !READS.contains(&format) => {
             let names: Vec<&str> = READS.iter().map(|f| f.label()).collect();
             anyhow::anyhow!(
-                "Amber saves .{ext} files but cannot open them yet. It opens {}.",
+                "Cannot open .{ext} files yet, only save them · opens {}",
                 names.join(", ")
             )
         }
@@ -856,7 +856,7 @@ pub fn refit(slice: &Slice, from: Machine, to: Machine) -> Slice {
     let mut warnings = slice.warnings.clone();
     if cut {
         warnings.push(format!(
-            "Part of the print is beyond {}'s screen and is cut off.",
+            "Part of the print is beyond the screen of {} · cut off",
             to.name
         ));
     }

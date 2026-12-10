@@ -102,79 +102,60 @@ impl AmberApp {
     pub(super) fn design_intro(&mut self, ui: &mut egui::Ui) {
         use egui_phosphor::regular as icon;
         ui.heading(format!("{}  Design", icon::PENCIL_RULER));
-        ui.label("Change the models themselves. Pick a tool on the left, or one of these:");
         for (tool, text) in [
             (
                 Tool::Shapes,
                 format!(
-                    "{}  Shapes: boxes, cylinders, spheres and more, as models or as parts",
+                    "{}  Shapes · boxes, cylinders, spheres and more",
                     icon::SHAPES
                 ),
             ),
             (
                 Tool::Text,
-                format!("{}  Text: raised or sunken lettering", icon::TEXT_T),
+                format!("{}  Text · raised or sunken lettering", icon::TEXT_T),
             ),
             (
                 Tool::Svg,
-                format!(
-                    "{}  SVG: a logo or drawing pressed into a surface",
-                    icon::FILE_SVG
-                ),
+                format!("{}  SVG · logos and drawings on a surface", icon::FILE_SVG),
             ),
             (
                 Tool::Texture,
                 format!(
-                    "{}  Texture: knurling, wood, leather, or your own picture",
+                    "{}  Texture · knurling, wood, leather or a picture",
                     icon::PAINT_ROLLER
                 ),
             ),
             (
                 Tool::Lithophane,
                 format!(
-                    "{}  Lithophane: a picture that shows when lit from behind",
+                    "{}  Lithophane · backlit pictures, lamps and globes",
                     icon::IMAGE
                 ),
             ),
             (
                 Tool::Cut,
-                format!(
-                    "{}  Cut: on a plane at any angle, with pegs or pins",
-                    icon::KNIFE
-                ),
+                format!("{}  Cut · any angle, with pegs or pins", icon::KNIFE),
             ),
             (
                 Tool::Combine,
-                format!(
-                    "{}  Combine: join models, cut one out of another, or bake parts into one",
-                    icon::UNITE
-                ),
+                format!("{}  Combine · join, subtract, intersect, bake", icon::UNITE),
             ),
             (
                 Tool::Drill,
                 format!(
-                    "{}  Drill: holes for magnets, screws and nuts",
+                    "{}  Drill · holes for magnets, screws and nuts",
                     icon::CROSSHAIR
                 ),
             ),
             (
                 Tool::Mesh,
-                format!(
-                    "{}  Mesh: repair, simplify, smooth or wrap in a hull",
-                    icon::WRENCH
-                ),
+                format!("{}  Mesh · repair, simplify, smooth, hull", icon::WRENCH),
             ),
         ] {
             if ui.link(text).clicked() {
                 self.tool = tool;
             }
         }
-        ui.label(
-            egui::RichText::new(
-                "Each change is one undo step. When the models are done, Prepare lays them out and supports them.",
-            )
-            .weak(),
-        );
     }
 
     // -----------------------------------------------------------------------
@@ -214,7 +195,7 @@ impl AmberApp {
         match target {
             Some(id) => self.texture_model_ui(ui, id),
             None => {
-                ui.label("Pick a texture, then paint it on a model. Click a model to see its own.");
+                ui.weak("No model selected");
             }
         }
     }
@@ -248,7 +229,7 @@ impl AmberApp {
                 }
                 if let Pattern::Custom(id) = pattern {
                     response.context_menu(|ui| {
-                        if ui.button("Remove from my textures").clicked() {
+                        if ui.button("Remove from library").clicked() {
                             remove = Some(id);
                             ui.close();
                         }
@@ -259,10 +240,10 @@ impl AmberApp {
                 && ui
                     .add_sized(
                         egui::vec2(tile + 8.0, tile + 22.0),
-                        egui::Button::new(format!("{}\nAdd your\nown…", icon::PLUS)),
+                        egui::Button::new(format!("{}\nAdd\npicture…", icon::PLUS)),
                     )
                     .on_hover_text(
-                        "A PNG, JPEG, BMP, WebP, TGA, TIFF or GIF picture. Light parts stand up, dark parts sink in. Pictures that tile without a seam work best.",
+                        "PNG, JPEG, BMP, WebP, TGA, TIFF or GIF · light stands up, dark sinks in · seamless tiles work best",
                     )
                     .clicked()
             {
@@ -270,12 +251,7 @@ impl AmberApp {
             }
         });
         if self.texture_shelf == Category::Mine && patterns.is_empty() {
-            ui.label(
-                egui::RichText::new(
-                    "Your own textures go here. Add a picture: a photo of bark, a pattern you drew, a scan of fabric.",
-                )
-                .weak(),
-            );
+            ui.label(egui::RichText::new("No textures of your own yet").weak());
         }
         if add && let Some(id) = self.add_picture() {
             texture.pattern = Pattern::Custom(id);
@@ -342,9 +318,9 @@ impl AmberApp {
                 && std::fs::write(texture::picture_file(&dir, id), &png).is_ok()
         });
         self.status = if kept {
-            format!("Added {shown} to your textures. Paint it on a model.")
+            format!("Added {shown} to the library")
         } else {
-            format!("Added {shown} for now, but it could not be saved for next time.")
+            format!("Added {shown} for this session · could not save it")
         };
         Some(id)
     }
@@ -359,12 +335,12 @@ impl AmberApp {
             .iter()
             .any(|obj| obj.texture.pattern == Pattern::Custom(id));
         if in_use {
-            self.status = "Taken out of your library. The models that use it keep it until you change their texture.".into();
+            self.status = "Removed from the library · models using it keep it".into();
             // It stays loaded for those models, but is no longer offered.
         } else {
             texture::forget_picture(id);
             self.swatches.retain(|(p, _), _| *p != Pattern::Custom(id));
-            self.status = "Removed that picture from your textures.".into();
+            self.status = "Removed from the library".into();
         }
         if texture.pattern == Pattern::Custom(id) && !in_use {
             texture.pattern = Pattern::Knurl;
@@ -381,34 +357,34 @@ impl AmberApp {
         {
             ui.colored_label(
                 egui::Color32::from_rgb(230, 150, 60),
-                "This picture is not in your library, so the texture prints flat. Add the picture again.",
+                "Picture missing from the library · prints flat until added again",
             );
         }
         ui.horizontal_wrapped(|ui| {
             let way = (texture.sunken, texture.both_ways);
             if ui
                 .radio(!way.0 && !way.1, "Raised")
-                .on_hover_text("The pattern stands out of the surface.")
+                .on_hover_text("Pattern stands out of the surface")
                 .clicked()
             {
                 (texture.sunken, texture.both_ways) = (false, false);
             }
             if ui
                 .radio(way.0 && !way.1, "Sunken")
-                .on_hover_text("The pattern cuts into the surface.")
+                .on_hover_text("Pattern cuts into the surface")
                 .clicked()
             {
                 (texture.sunken, texture.both_ways) = (true, false);
             }
             if ui
                 .radio(way.1, "Both ways")
-                .on_hover_text("Mid grey stays on the surface: light parts stand out, dark parts sink in, so the part keeps about the same size and volume.")
+                .on_hover_text("Mid grey stays on the surface · light stands out, dark sinks in · size and volume kept")
                 .clicked()
             {
                 texture.both_ways = true;
             }
             ui.checkbox(&mut texture.invert, "Invert")
-                .on_hover_text("Swap high and low: grooves become ridges.");
+                .on_hover_text("Swap high and low");
         });
         let mut slider = |ui: &mut egui::Ui, slider: egui::Slider, tip: &str| {
             let response = ui.add(slider).on_hover_text(tip);
@@ -424,12 +400,12 @@ impl AmberApp {
                 .text("depth")
                 .suffix(" mm")
                 .max_decimals(2),
-            "How far the pattern stands out, or cuts in. 0.3 to 0.6 mm reads well and still feels smooth enough to hold.",
+            "Raise or cut depth · 0.3 to 0.6 mm reads well and stays comfortable to hold",
         );
         let (size_label, size_tip) = if pattern == Pattern::Fuzzy {
-            ("point spacing", "How far apart the random points are.")
+            ("point spacing", "Distance between random points")
         } else {
-            ("repeat", "One repeat of the pattern on the printed part.")
+            ("repeat", "Size of one repeat on the part")
         };
         slider(
             ui,
@@ -449,7 +425,7 @@ impl AmberApp {
                     .text("angle")
                     .suffix("°")
                     .max_decimals(0),
-                "Turns the pattern. Wrapped round a model it leans into a spiral.",
+                "Rotates the pattern · wrapped round a model it spirals",
             );
         }
         if pattern.layered() {
@@ -459,7 +435,7 @@ impl AmberApp {
                 egui::Slider::new(&mut octaves, 1..=8)
                     .update_while_editing(false)
                     .text("detail layers"),
-                "Layers of finer and finer noise on top of each other.",
+                "Layers of finer noise",
             );
             texture.octaves = octaves as u8;
             slider(
@@ -468,7 +444,7 @@ impl AmberApp {
                     .update_while_editing(false)
                     .text("roughness")
                     .max_decimals(2),
-                "How strong each finer layer is. Higher is rougher.",
+                "Strength of each finer layer · higher is rougher",
             );
         }
         if pattern.uses_mapping() {
@@ -480,19 +456,19 @@ impl AmberApp {
     /// Faces facing up or down that stay smooth.
     fn plain_faces_ui(ui: &mut egui::Ui, texture: &mut Texture, settled: &mut bool) {
         ui.horizontal(|ui| {
-            ui.label("Leave plain:");
+            ui.label("Leave plain");
             for (on, deg, label, tip) in [
                 (
                     texture.plain_top_deg > 0.0,
                     &mut texture.plain_top_deg,
                     "the top",
-                    "Faces pointing up stay smooth, in the model's own frame (as it was made, before any turn on the plate).",
+                    "Upward faces stay smooth, in the model's own frame",
                 ),
                 (
                     texture.plain_bottom_deg > 0.0,
                     &mut texture.plain_bottom_deg,
                     "the bottom",
-                    "Faces pointing down stay smooth, such as a base that sits flat on the plate.",
+                    "Downward faces stay smooth, such as a flat base",
                 ),
             ] {
                 let mut keep = on;
@@ -508,12 +484,13 @@ impl AmberApp {
             if *deg > 0.0 {
                 let response = ui
                     .add(
-                        egui::Slider::new(deg, 1.0..=90.0).update_while_editing(false)
+                        egui::Slider::new(deg, 1.0..=90.0)
+                            .update_while_editing(false)
                             .text(format!("plain {which}, within"))
                             .suffix("°")
                             .max_decimals(0),
                     )
-                    .on_hover_text("How far a face may lean from flat and still stay plain. 90° keeps the whole half plain.");
+                    .on_hover_text("Max lean from flat that stays plain · 90°: the whole half");
                 if response.dragged() {
                     *settled = false;
                 }
@@ -566,12 +543,12 @@ impl AmberApp {
             let (label, tip) = if mapping == Mapping::Box {
                 (
                     "corner blend",
-                    "How softly the three sides blend into each other. Low keeps each side crisp.",
+                    "Blend between the three sides · low keeps them crisp",
                 )
             } else {
                 (
                     "seam blend",
-                    "How wide the blend is where one side of the mapping meets the next. Low leaves a crisp seam.",
+                    "Blend width at seams · low leaves a crisp seam",
                 )
             };
             slider(
@@ -587,15 +564,14 @@ impl AmberApp {
             let (what, tip) = match mapping {
                 Mapping::Sphere => (
                     "pole",
-                    "Which way the globe's pole points. The pattern gathers in at the poles, so point them where they show least.",
+                    "Pole direction · the pattern gathers at the poles, so hide them",
                 ),
-                Mapping::WrapAimed => (
-                    "axis",
-                    "The line the pattern wraps around, like the middle of a can.",
-                ),
+                Mapping::WrapAimed => {
+                    ("axis", "Line the pattern wraps around, like a can's centre")
+                }
                 _ => (
                     "aim",
-                    "The side the pattern is projected from, like a slide projector. Surfaces facing it read the pattern the right way round.",
+                    "Projection direction, like a slide projector · facing surfaces read it the right way round",
                 ),
             };
             slider(
@@ -605,9 +581,7 @@ impl AmberApp {
                     .text(format!("{what} turned"))
                     .suffix("°")
                     .max_decimals(0),
-                &format!(
-                    "{tip}\n\nTurned round the plate: 0° points to +X, 90° to +Y, in the model's own frame."
-                ),
+                &format!("{tip}\n0°: +X · 90°: +Y, in the model's frame"),
             );
             slider(
                 ui,
@@ -616,16 +590,14 @@ impl AmberApp {
                     .text(format!("{what} tilted"))
                     .suffix("°")
                     .max_decimals(0),
-                &format!(
-                    "{tip}\n\nTilted up from flat: 90° points straight up, −90° straight down."
-                ),
+                &format!("{tip}\n90°: straight up · −90°: straight down"),
             );
             ui.horizontal_wrapped(|ui| {
                 ui.label("Point it");
                 for (label, direction, about) in [
-                    ("Up", Vec3::Z, "Straight up from the plate."),
-                    ("Front", Vec3::NEG_Y, "Towards the front of the plate."),
-                    ("Right", Vec3::X, "Towards the right of the plate."),
+                    ("Up", Vec3::Z, "Straight up"),
+                    ("Front", Vec3::NEG_Y, "Towards the front"),
+                    ("Right", Vec3::X, "Towards the right"),
                 ] {
                     if ui.small_button(label).on_hover_text(about).clicked() {
                         texture.aim_along(self.in_model_frame(direction));
@@ -633,7 +605,7 @@ impl AmberApp {
                 }
                 if ui
                     .small_button("At me")
-                    .on_hover_text("Towards you, along the way you are looking at the model now.")
+                    .on_hover_text("Along the current view")
                     .clicked()
                 {
                     let towards = self.camera.eye() - self.camera.target;
@@ -649,7 +621,7 @@ impl AmberApp {
                     .text("end caps within")
                     .suffix("°")
                     .max_decimals(0),
-                "Surfaces this close to facing along the axis are ends, and take the pattern flat instead of wrapped. 0 wraps everything.",
+                "Faces this close to the axis get the pattern flat, not wrapped · 0 wraps everything",
             );
         }
         egui::CollapsingHeader::new("Stretch, shift and soften")
@@ -658,9 +630,7 @@ impl AmberApp {
                 let mut tall = texture.size_v_mm > 0.0;
                 if ui
                     .checkbox(&mut tall, "Its own height")
-                    .on_hover_text(
-                        "Stretch the pattern: a repeat taller or shorter than it is wide.",
-                    )
+                    .on_hover_text("Separate repeat height")
                     .changed()
                 {
                     texture.size_v_mm = if tall { texture.size_mm } else { 0.0 };
@@ -674,7 +644,7 @@ impl AmberApp {
                             .text("repeat height")
                             .suffix(" mm")
                             .max_decimals(2),
-                        "One repeat up the surface. The repeat above is its width.",
+                        "Repeat height · the repeat above is its width",
                     );
                 }
                 for (k, label) in [(0, "shift across"), (1, "shift up")] {
@@ -686,7 +656,7 @@ impl AmberApp {
                             .text(label)
                             .suffix("% of a repeat")
                             .max_decimals(0),
-                        "Slides the pattern so a groove or a tile lands where you want it.",
+                        "Slide the pattern to line up a groove or tile",
                     );
                     texture.offset[k] = (percent / 100.0).rem_euclid(1.0);
                 }
@@ -696,7 +666,7 @@ impl AmberApp {
                         .update_while_editing(false)
                         .text("soften")
                         .max_decimals(2),
-                    "Rounds off sharp edges in the pattern, so it prints and feels smoother.",
+                    "Rounds off sharp edges in the pattern",
                 );
             });
     }
@@ -710,12 +680,12 @@ impl AmberApp {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .button("Texture the whole model")
-                .on_hover_text("Paint every face. Erase where you want it plain.")
+                .on_hover_text("Paint every face")
                 .clicked()
                 && self.doc.paint_all(id, paint::TEXTURE, paint::TEXTURE)
             {
                 self.invalidate_slice();
-                self.status = "The whole model is textured. Undo takes it off.".into();
+                self.status = "Whole model textured".into();
             }
             if ui
                 .add_enabled(painted, egui::Button::new("Clear texture"))
@@ -723,13 +693,13 @@ impl AmberApp {
                 && self.doc.clear_paint(id, paint::TEXTURE)
             {
                 self.invalidate_slice();
-                self.status = "Texture cleared. Undo puts it back.".into();
+                self.status = "Texture cleared".into();
             }
         });
         let mut relief = self.plate_view.relief;
         if ui
             .checkbox(&mut relief, "Show the texture")
-            .on_hover_text("Off shows only where the paint is, which is quicker on a big model.")
+            .on_hover_text("Off: show paint only, faster on big models")
             .changed()
         {
             self.plate_view.relief = relief;
@@ -739,7 +709,7 @@ impl AmberApp {
         if painted && supported {
             ui.label(
                 egui::RichText::new(
-                    "Tips land on the plain surface. Leave the underside they hold untextured, most of all with a sunken pattern.",
+                    "Tips land on the plain surface · keep supported undersides untextured",
                 )
                 .weak(),
             );
@@ -757,16 +727,11 @@ impl AmberApp {
                 ui.colored_label(
                     egui::Color32::from_rgb(230, 150, 60),
                     format!(
-                        "The texture is {depth:.2} mm deep on a part {thin:.1} mm across at its thinnest: more than a tenth of it, so thin walls may break through."
+                        "{depth:.2} mm deep on a part {thin:.1} mm thin · thin walls may break through"
                     ),
                 );
             }
-            ui.label(
-                egui::RichText::new(
-                    "The texture prints with the model. Cut, split and the booleans press it in for good.",
-                )
-                .weak(),
-            );
+            ui.label(egui::RichText::new("Cut, split and booleans bake the texture in").weak());
         }
     }
 
@@ -814,20 +779,17 @@ impl AmberApp {
             self.shape_use = ShapeUse::Model;
         }
         ui.horizontal_wrapped(|ui| {
-            ui.radio_value(&mut self.shape_use, ShapeUse::Model, "A model of its own")
-                .on_hover_text("A new model on the plate.");
+            ui.radio_value(&mut self.shape_use, ShapeUse::Model, "New model")
+                .on_hover_text("A separate model on the plate");
             ui.add_enabled_ui(host.is_some(), |ui| {
-                ui.radio_value(&mut self.shape_use, ShapeUse::Add, "Join to the model")
-                    .on_hover_text("Another part of the selected model, sitting on top of it. Move it where you want it.");
-                ui.radio_value(&mut self.shape_use, ShapeUse::Cut, "Cut out of the model")
-                    .on_hover_text("A negative part: it cuts its shape out of the selected model, for a pocket, a slot or a hole.");
+                ui.radio_value(&mut self.shape_use, ShapeUse::Add, "Join to model")
+                    .on_hover_text("A part of the selected model, placed on top");
+                ui.radio_value(&mut self.shape_use, ShapeUse::Cut, "Cut out of model")
+                    .on_hover_text("Negative part for pockets, slots and holes");
             });
         });
         if host.is_none() {
-            ui.label(
-                egui::RichText::new("Select a model to join a shape to it or cut one out of it.")
-                    .weak(),
-            );
+            ui.label(egui::RichText::new("Select a model to join or cut").weak());
         }
         let label = match self.shape_use {
             ShapeUse::Model => format!(
@@ -852,12 +814,7 @@ impl AmberApp {
         {
             self.add_solid(host);
         }
-        ui.label(
-            egui::RichText::new(
-                "Move, Rotate and Scale place it. A cut-out shows red and cuts the model when it slices; Combine bakes it in for good.",
-            )
-            .weak(),
-        );
+        ui.label(egui::RichText::new("Cut-outs show red · Combine bakes them in").weak());
     }
 
     /// The measurements that matter for the shape picked.
@@ -876,16 +833,16 @@ impl AmberApp {
                         "round corners",
                         &mut s.round_mm,
                         0.0..=most,
-                        "Rounds the four upright edges.",
+                        "Radius of the upright edges",
                     );
                 }
             }
             ShapeKind::Cylinder | ShapeKind::Capsule | ShapeKind::Prism => {
                 let mut d = s.size.x;
                 let tip = if s.kind == ShapeKind::Prism {
-                    "Across the corners."
+                    "Across the corners"
                 } else {
-                    "Across the round."
+                    "Diameter"
                 };
                 if mm_field(ui, "diameter", &mut d, big.clone(), tip) {
                     s.size.x = d;
@@ -902,13 +859,13 @@ impl AmberApp {
             }
             ShapeKind::Sphere => {
                 let mut d = s.size.x;
-                if mm_field(ui, "diameter", &mut d, big.clone(), "Across the ball.") {
+                if mm_field(ui, "diameter", &mut d, big.clone(), "Diameter") {
                     s.size = Vec3::splat(d);
                 }
             }
             ShapeKind::Cone => {
                 let mut d = s.size.x;
-                if mm_field(ui, "base", &mut d, big.clone(), "Across the bottom.") {
+                if mm_field(ui, "base", &mut d, big.clone(), "Bottom diameter") {
                     s.size.x = d;
                     s.size.y = d;
                 }
@@ -918,7 +875,7 @@ impl AmberApp {
                     "top",
                     &mut top,
                     0.0..=s.size.x,
-                    "Across the top. 0 comes to a point.",
+                    "Top diameter · 0 for a point",
                 ) {
                     s.top = (top / s.size.x.max(0.01)).clamp(0.0, 1.0);
                 }
@@ -926,39 +883,21 @@ impl AmberApp {
             }
             ShapeKind::Torus => {
                 let mut d = s.size.x;
-                if mm_field(
-                    ui,
-                    "outside",
-                    &mut d,
-                    big.clone(),
-                    "Across the outside of the ring.",
-                ) {
+                if mm_field(ui, "outside", &mut d, big.clone(), "Outside diameter") {
                     s.size.x = d;
                     s.size.y = d;
                 }
                 let most = s.size.x * 0.5;
-                mm_field(
-                    ui,
-                    "thickness",
-                    &mut s.size.z,
-                    0.2..=most,
-                    "How thick the ring's tube is.",
-                );
+                mm_field(ui, "thickness", &mut s.size.z, 0.2..=most, "Tube thickness");
             }
             ShapeKind::Tube => {
                 let mut d = s.size.x;
-                if mm_field(ui, "outside", &mut d, big.clone(), "Across the outside.") {
+                if mm_field(ui, "outside", &mut d, big.clone(), "Outside diameter") {
                     s.size.x = d;
                     s.size.y = d;
                 }
                 let most = (s.size.x * 0.5 - 0.1).max(0.1);
-                mm_field(
-                    ui,
-                    "wall",
-                    &mut s.wall_mm,
-                    0.1..=most,
-                    "How thick the tube's wall is.",
-                );
+                mm_field(ui, "wall", &mut s.wall_mm, 0.1..=most, "Wall thickness");
                 mm_field(ui, "height", &mut s.size.z, big, "Along Z.");
             }
         }
@@ -996,18 +935,11 @@ impl AmberApp {
         self.export_name = default_export_name(&self.doc, self.machine.extension);
         self.invalidate_slice();
         self.status = match join {
-            None => format!(
-                "Added a {}. Move it where you want it.",
-                name.to_lowercase()
-            ),
-            Some((_, VolumeKind::Part)) => format!(
-                "Joined a {} to the model. Move it where you want it.",
-                name.to_lowercase()
-            ),
-            Some((_, VolumeKind::Negative)) => format!(
-                "A {} now cuts the model, shown red. Move it where the cut should be.",
-                name.to_lowercase()
-            ),
+            None => format!("Added a {}", name.to_lowercase()),
+            Some((_, VolumeKind::Part)) => format!("Joined a {} to the model", name.to_lowercase()),
+            Some((_, VolumeKind::Negative)) => {
+                format!("Cut-out {} added (red)", name.to_lowercase())
+            }
         };
     }
 

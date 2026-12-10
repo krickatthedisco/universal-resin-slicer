@@ -35,16 +35,10 @@ pub enum CsgError {
 impl std::fmt::Display for CsgError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Open => write!(
-                f,
-                "That model has holes in its surface, so it has no inside to work with. Repair it first."
-            ),
-            Self::Empty => write!(
-                f,
-                "Nothing would be left. The models need to overlap for that."
-            ),
-            Self::Cancelled => write!(f, "Stopped before it finished."),
-            Self::Kernel(what) => write!(f, "The geometry could not be worked out ({what})."),
+            Self::Open => write!(f, "Model has holes in its surface · repair it first"),
+            Self::Empty => write!(f, "Nothing would be left · the models must overlap"),
+            Self::Cancelled => write!(f, "Stopped"),
+            Self::Kernel(what) => write!(f, "Geometry failed ({what})"),
         }
     }
 }

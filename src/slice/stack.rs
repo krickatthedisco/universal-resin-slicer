@@ -103,7 +103,7 @@ pub fn slice_groups(
     let s = settings.sanitized();
     let mut groups = merge(groups, &s);
     if groups.is_empty() {
-        return Err("Nothing on the plate to slice.".into());
+        return Err("Nothing to slice".into());
     }
     if groups.len() == 1 {
         let one = groups.remove(0);
@@ -155,14 +155,15 @@ pub fn slice_groups(
         }
     }
     if parts.is_empty() {
-        return Err("The slice produced no exposed pixels. The mesh may be below the bed or inside out. Try Flip normals.".into());
+        return Err(
+            "No lit pixels · the mesh may be below the bed or inside out · try Flip normals".into(),
+        );
     }
     let solids: Vec<Solid> = groups.into_iter().flat_map(|g| g.solids).collect();
     let mut sliced = stack(parts, &s, &solids);
     if s.variable_layers {
         sliced.warnings.push(
-            "Models with their own exposure print on one layer height, so variable layers were left off."
-                .into(),
+            "Variable layers off · models with their own exposure print at one layer height".into(),
         );
     }
     Ok(sliced)
@@ -558,7 +559,12 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(slice.warnings.iter().any(|w| w.contains("variable layers")));
+        assert!(
+            slice
+                .warnings
+                .iter()
+                .any(|w| w.contains("Variable layers off"))
+        );
         let (thin, thick) = slice
             .layers
             .iter()
