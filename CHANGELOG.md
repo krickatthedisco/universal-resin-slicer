@@ -286,6 +286,12 @@ one's firmware reads.
   lift pulls on like a plunger. The status line, the plate's checklist and
   the layer view name it, a blue ring marks its floor where a vent lets
   resin in, and the command line prints where to put the vent.
+- Vent suction cups, in the plate's checks, the Slice menu and the layer
+  view's toolbar, drills a drain up through each cup's floor from the
+  underside, stepping around support tips, as one undo step. A floor
+  resting on the plate is left alone, since the plate would close the
+  hole. `amber slice --vent-cups` does the same and slices again. The
+  layer view's toolbar also steps between suction cups.
 - Island marks and suction cup rings are drawn wider and show through the
   model in front of them, so one under an overhang is not missed.
 - Beside the layer slider in Preview, a strip shows each layer's cured

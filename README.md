@@ -184,8 +184,10 @@ Amber shows this warning wherever they can be turned on.
   time split into light and lifting. Volume, weight and cost.
 - **Suction cups:** slicing finds hollows closed toward the plate and open
   toward the film, which each lift pulls on like a plunger, and marks the
-  floor of each with a blue ring where a vent lets resin in. Islands and
-  cups show through the model, so none hides under an overhang.
+  floor of each with a blue ring where a vent lets resin in. One click
+  drills that vent up through each floor, stepping around support tips.
+  Islands and cups show through the model, so none hides under an
+  overhang.
 - **Pixel editing** on any layer, sliced here or opened from a file: a
   brush, straight strokes, boxes and fills light or darken printer pixels,
   on one layer or on a run of layers at once, in any of 16 grays, with
@@ -253,6 +255,7 @@ amber slice model.stl --printer elegoo-saturn-3-ultra --resin "elegoo abs-like g
 amber slice part.stl --supports heavy --two-stage -o part.ctb
 amber slice bust.stl --variable-layers --min-layer 0.02 --max-layer 0.1 --layer-detail 0.7
 amber slice mini.stl --supports medium --raft grid --raft-thickness 1.2
+amber slice cup.stl --supports medium --vent-cups  # drill a vent into each suction cup
 amber slice plate.amber -o plate.3mf            # the plate and its supports as a mesh
 amber slice model.stl --send "Workshop Saturn" --print
 amber info print.ctb --layers                   # what is in a print file

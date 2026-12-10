@@ -45,10 +45,37 @@ pub(super) struct Pocket {
 }
 
 impl Pocket {
-    /// Its centre in plate pixels.
+    /// A point inside it near its middle, in plate pixels: the centroid
+    /// when that lies in it, else the middle of the nearest run, centred
+    /// down its column, for a pocket that wraps round something.
     pub fn centre(&self) -> (i32, i32) {
         let area = i64::from(self.area.max(1));
-        ((self.sum_x / area) as i32, (self.sum_y / area) as i32)
+        let (cx, cy) = ((self.sum_x / area) as i32, (self.sum_y / area) as i32);
+        let has = |x: i32, y: i32| {
+            self.runs
+                .iter()
+                .any(|&(ry, x0, x1)| ry == y && (x0..x1).contains(&x))
+        };
+        if self.runs.is_empty() || has(cx, cy) {
+            return (cx, cy);
+        }
+        let mut best = (i64::MAX, (cx, cy));
+        for &(y, x0, x1) in &self.runs {
+            let mid = (x0 + (x1 - 1)) / 2;
+            let d = i64::from(mid - cx).pow(2) + i64::from(y - cy).pow(2);
+            if d < best.0 {
+                best = (d, (mid, y));
+            }
+        }
+        let (x, y) = best.1;
+        let (mut lo, mut hi) = (y, y);
+        while has(x, lo - 1) {
+            lo -= 1;
+        }
+        while has(x, hi + 1) {
+            hi += 1;
+        }
+        (x, (lo + hi) / 2)
     }
 }
 
@@ -406,4 +433,45 @@ pub(super) fn warning(cups: &[Cup]) -> Option<String> {
             widest.area_mm2
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pocket of the pixels `keep` picks in a square of half-width `r`.
+    fn pocket(r: i32, keep: impl Fn(i32, i32) -> bool) -> Pocket {
+        let mut p = Pocket::default();
+        for y in -r..=r {
+            let mut x = -r;
+            while x <= r {
+                if !keep(x, y) {
+                    x += 1;
+                    continue;
+                }
+                let x0 = x;
+                while x <= r && keep(x, y) {
+                    x += 1;
+                }
+                let len = i64::from(x - x0);
+                p.area += (x - x0) as u32;
+                p.sum_x += len * i64::from(x0) + len * (len - 1) / 2;
+                p.sum_y += len * i64::from(y);
+                p.runs.push((y, x0, x));
+            }
+        }
+        p
+    }
+
+    #[test]
+    fn a_pockets_centre_lies_in_it() {
+        let disc = pocket(10, |x, y| x * x + y * y <= 100);
+        assert_eq!(disc.centre(), (0, 0));
+        // A ring's centroid is in its hole: the vent goes in the ring,
+        // halfway across it.
+        let ring = pocket(20, |x, y| (100..=400).contains(&(x * x + y * y)));
+        let (x, y) = ring.centre();
+        let d2 = x * x + y * y;
+        assert!((144..=324).contains(&d2), "({x}, {y})");
+    }
 }

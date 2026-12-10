@@ -102,6 +102,8 @@ amber slice <model.stl|obj|3mf|ply|plate.amber>... [options]
                            one open space that drains
   --infill-spacing MM      the rods' grid step (default 8)
   --orient                 turn each model the way the window's auto-orient does
+  --vent-cups              drill a vent up through the floor of each suction
+                           cup the slice finds, then slice again
   --copies N               print N of each model
   --keep-place             keep the models where they are instead of laying them out
   --send PRINTER           then send the file to a printer on the network: a
@@ -266,6 +268,7 @@ struct Options {
     infill: Option<crate::scene::InfillPattern>,
     infill_spacing: Option<f32>,
     orient: bool,
+    vent_cups: bool,
     copies: u32,
     keep_place: bool,
     send: Option<String>,
@@ -484,6 +487,7 @@ impl Options {
                 }
                 "--infill-spacing" => o.infill_spacing = Some(number(arg, value()?)?),
                 "--orient" => o.orient = true,
+                "--vent-cups" => o.vent_cups = true,
                 "--copies" => {
                     o.copies = number(arg, value()?)?;
                     if !(1..=100).contains(&o.copies) {
@@ -839,8 +843,26 @@ fn slice_with(opts: Options) -> Result<()> {
         bail!("{}", formats::no_steps(machine, format));
     }
     let drains = doc.drain_inputs();
-    let sliced = stack::slice_groups(doc.solid_groups(), &drains, machine, &settings, None, None)
-        .map_err(|e| anyhow::anyhow!(e))?;
+    let mut sliced =
+        stack::slice_groups(doc.solid_groups(), &drains, machine, &settings, None, None)
+            .map_err(|e| anyhow::anyhow!(e))?;
+    // Vent the suction cups the slice found, then slice the vented plate.
+    let mut vented = None;
+    if opts.vent_cups && !sliced.cups.is_empty() {
+        let floors: Vec<(glam::Vec3, f32)> = sliced
+            .cups
+            .iter()
+            .map(|cup| (glam::Vec3::new(cup.x_mm, cup.y_mm, cup.z_mm), cup.top_mm))
+            .collect();
+        let made = doc.vent_floors(&floors);
+        if made > 0 {
+            let drains = doc.drain_inputs();
+            sliced =
+                stack::slice_groups(doc.solid_groups(), &drains, machine, &settings, None, None)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+        }
+        vented = Some((made, floors.len()));
+    }
     formats::save_print(&output, &sliced, machine, &settings, format)
         .with_context(|| format!("could not write {}", output.display()))?;
     if let Some(note) = note {
@@ -898,6 +920,29 @@ fn slice_with(opts: Options) -> Result<()> {
             "{islands} island regions start in mid-air. Pass --supports medium, or use Support sliced islands in the window."
         );
     }
+    match vented {
+        Some((0, all)) => println!(
+            "No floor to vent under {}: a floor on the plate needs --supports first.",
+            if all == 1 {
+                "the suction cup"
+            } else {
+                "the suction cups"
+            }
+        ),
+        Some((made, all)) if made == all => println!(
+            "Vented {} through {}.",
+            plural(made, "suction cup", "suction cups"),
+            if made == 1 {
+                "its floor"
+            } else {
+                "their floors"
+            }
+        ),
+        Some((made, all)) => println!(
+            "Vented {made} of {all} suction cups through their floors; a floor on the plate needs --supports first."
+        ),
+        None => {}
+    }
     if !sliced.cups.is_empty() {
         let places: Vec<String> = sliced
             .cups
@@ -909,12 +954,19 @@ fn slice_with(opts: Options) -> Result<()> {
                 )
             })
             .collect();
-        let which = if places.len() == 1 {
-            "the suction cup"
+        if vented.is_some() {
+            println!("Left unvented: {}.", places.join("; "));
         } else {
-            "each suction cup"
-        };
-        println!("Vent {which} through its floor at {}.", places.join("; "));
+            let which = if places.len() == 1 {
+                "the suction cup"
+            } else {
+                "each suction cup"
+            };
+            println!(
+                "Vent {which} through its floor at {}, or pass --vent-cups.",
+                places.join("; ")
+            );
+        }
     }
     if let Some(target) = &target {
         network::send(target, &output, None, opts.print)?;
@@ -1313,6 +1365,7 @@ pub fn convert(args: &[String]) -> Result<()> {
         (opts.raft_angle.is_some(), "--raft-angle"),
         (opts.hollow.is_some(), "--hollow"),
         (opts.orient, "--orient"),
+        (opts.vent_cups, "--vent-cups"),
         (opts.copies > 1, "--copies"),
         (opts.keep_place, "--keep-place"),
         (opts.saved.is_some(), "--settings"),
@@ -2718,6 +2771,7 @@ mod tests {
             "--hollow",
             "2",
             "--orient",
+            "--vent-cups",
             "--copies",
             "3",
             "--keep-place",
@@ -2729,7 +2783,7 @@ mod tests {
         assert_eq!(o.anti_alias, Some(8));
         assert_eq!(o.bottom_layers, Some(5));
         assert_eq!(o.copies, 3);
-        assert!(o.orient && o.keep_place);
+        assert!(o.orient && o.keep_place && o.vent_cups);
         assert_eq!(o.layer, Some(0.03));
         assert!(Options::parse(&args(&["--aa", "3"])).is_err());
         assert!(Options::parse(&args(&["--supports", "huge"])).is_err());

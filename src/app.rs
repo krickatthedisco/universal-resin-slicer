@@ -38,6 +38,8 @@ const AREA_STRIP: f32 = 20.0;
 /// What Auto orient does, on hover.
 const ORIENT_HINT: &str =
     "Way up with the fewest supports at the model's overhang angle · tilts flat faces off the bed";
+/// What venting suction cups does, on hover.
+const VENT_HINT: &str = "A drain up through each cup's floor, from the underside · resin flows in on each lift · steps aside from support tips · a floor on the bed needs supports first";
 
 /// Said wherever a model can be hollowed or given infill: the inside of a
 /// hollow part is very hard to cure, so solid is the safer print.
@@ -2794,6 +2796,19 @@ impl AmberApp {
                     ui.close();
                 }
                 ui.separator();
+                if ui
+                    .add_enabled(
+                        self.cups_to_vent() > 0,
+                        egui::Button::new("Vent suction cups"),
+                    )
+                    .on_hover_text(VENT_HINT)
+                    .on_disabled_hover_text("No suction cups in the last slice")
+                    .clicked()
+                {
+                    self.vent_cups();
+                    ui.close();
+                }
+                ui.separator();
                 if ui.button("Printers on the network…").clicked() {
                     self.printers.open = true;
                     ui.close();
@@ -3375,6 +3390,14 @@ impl AmberApp {
             } else {
                 ui.label(line);
             }
+        }
+        if self.cups_to_vent() > 0
+            && ui
+                .button("Vent suction cups")
+                .on_hover_text(VENT_HINT)
+                .clicked()
+        {
+            self.vent_cups();
         }
         ui.separator();
         let id = self.doc.edit_target();
@@ -5004,6 +5027,46 @@ impl AmberApp {
             )
         } else {
             "Already the way up with the fewest supports · dropped to the bed".into()
+        };
+    }
+
+    /// The suction cups the last slice of this plate found, while it
+    /// still matches the plate.
+    pub(super) fn cups_to_vent(&self) -> usize {
+        if self.opened.is_some() || self.slice_gen != self.doc.changed {
+            return 0;
+        }
+        self.slice.as_ref().map_or(0, |slice| slice.cups.len())
+    }
+
+    /// Drills a vent up through the floor of each suction cup the last
+    /// slice found, and says how many.
+    pub(super) fn vent_cups(&mut self) {
+        if self.cups_to_vent() == 0 {
+            return;
+        }
+        let Some(slice) = &self.slice else {
+            return;
+        };
+        let floors: Vec<(Vec3, f32)> = slice
+            .cups
+            .iter()
+            .map(|cup| (Vec3::new(cup.x_mm, cup.y_mm, cup.z_mm), cup.top_mm))
+            .collect();
+        let vented = self.doc.vent_floors(&floors);
+        if vented > 0 {
+            self.invalidate_slice();
+        }
+        self.status = match (vented, floors.len()) {
+            (0, 1) => "No floor to vent · a floor on the bed needs supports first".into(),
+            (0, _) => "No floors to vent · a floor on the bed needs supports first".into(),
+            (n, all) if n == all => format!(
+                "Vented {} · slice again to check",
+                plural(n, "suction cup", "suction cups")
+            ),
+            (n, all) => format!(
+                "Vented {n} of {all} suction cups · a floor on the bed needs supports first · slice again to check"
+            ),
         };
     }
 

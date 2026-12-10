@@ -2861,6 +2861,125 @@ impl Document {
         self.commit_hole(origin, Vec3::Z, id)
     }
 
+    /// Drills a vent up through the floor of each suction cup, from the
+    /// model's underside into the cup, so resin flows in on every lift.
+    /// Each cup is given by a point in the middle of its floor and the top
+    /// of its first layers, as slicing finds them. A vent steps aside from
+    /// a support tip it would cut. A cup with no floor of the model under
+    /// it, or one whose floor rests on the bed, is left alone. Returns how
+    /// many were vented; one undo step covers them all.
+    pub fn vent_floors(&mut self, cups: &[(Vec3, f32)]) -> usize {
+        let (outer, inner, extend, _) = self.hole_dims();
+        let tips: Vec<Vec3> = self
+            .supports
+            .iter()
+            .map(|support| self.support_world(support).0)
+            .collect();
+        // A tip this close to the vent's axis, near the underside, is cut.
+        let clear = outer + 0.6;
+        let blocked = |under: Vec3| {
+            tips.iter().any(|tip| {
+                (tip.z - under.z).abs() < extend + 1.0
+                    && tip.truncate().distance(under.truncate()) < clear
+            })
+        };
+        let mut made = Vec::new();
+        for &(floor, top) in cups {
+            // Just above the floor, inside the cup.
+            let lift = (0.5 * (top - floor.z)).clamp(0.01, 0.2);
+            let start = floor + Vec3::Z * lift;
+            let Some(first) = self.floor_under(start) else {
+                continue;
+            };
+            if first.1.z < 0.05 {
+                continue;
+            }
+            let mut pick = first;
+            if blocked(first.1) {
+                'search: for ring in 1..=6 {
+                    let r = 0.5 * ring as f32;
+                    for step in 0..8 {
+                        let a = step as f32 * std::f32::consts::FRAC_PI_4;
+                        let dir = Vec3::new(a.cos(), a.sin(), 0.0);
+                        // Still inside the cup: no wall between here and there.
+                        if self.ray_hits_model(start, dir, r) {
+                            continue;
+                        }
+                        let Some(found) = self.floor_under(start + dir * r) else {
+                            continue;
+                        };
+                        if (found.0.z - first.0.z).abs() < 0.3
+                            && found.1.z >= 0.05
+                            && !blocked(found.1)
+                        {
+                            pick = found;
+                            break 'search;
+                        }
+                    }
+                }
+            }
+            let (upper, under) = pick;
+            made.push(DrainHole {
+                id: 0,
+                origin: under,
+                axis: Vec3::Z,
+                radius_mm: outer,
+                // Through the floor and a millimetre into the cup.
+                depth_mm: upper.z - under.z + 1.0,
+                inner_radius_mm: inner,
+                extend_mm: extend,
+            });
+        }
+        if made.is_empty() {
+            return 0;
+        }
+        self.push_undo(Undo::Drains(self.drains.clone()));
+        let count = made.len();
+        for mut drain in made {
+            drain.id = self.alloc();
+            self.drains.push(drain);
+        }
+        self.touch();
+        count
+    }
+
+    /// The floor straight under `start`: its upper face and its underside,
+    /// on the model whose floor is highest there.
+    fn floor_under(&self, start: Vec3) -> Option<(Vec3, Vec3)> {
+        let down = Vec3::NEG_Z;
+        let mut best: Option<(Vec3, Vec3)> = None;
+        for obj in &self.objects {
+            if obj.kind == VolumeKind::Negative {
+                continue;
+            }
+            let (_, bvh) = self.shape(obj);
+            let Some(upper) = bvh.raycast(start, down, 1000.0) else {
+                continue;
+            };
+            if upper.normal.z <= 0.0 {
+                continue;
+            }
+            let Some(under) = bvh.raycast(upper.point + down * 1e-3, down, 1000.0) else {
+                continue;
+            };
+            if under.normal.z >= 0.0 {
+                continue;
+            }
+            if best.is_none_or(|(near, _)| upper.point.z > near.z) {
+                best = Some((upper.point, under.point));
+            }
+        }
+        best
+    }
+
+    /// Whether a ray from `origin` meets a model within `reach`.
+    fn ray_hits_model(&self, origin: Vec3, dir: Vec3, reach: f32) -> bool {
+        self.objects
+            .iter()
+            .filter(|obj| obj.kind != VolumeKind::Negative)
+            .any(|obj| self.shape(obj).1.raycast(origin, dir, reach).is_some())
+    }
+
     /// Raise the part until its lowest point is `lift` above the bed.
     /// A second support pass does not stack another lift on top.
     fn raise_bottom(&mut self, id: u64, lift: f32) -> Option<Vec3> {
@@ -4887,6 +5006,53 @@ mod tests {
         assert!(doc.undo());
         let (_, max) = Document::world_bounds(doc.object(id).unwrap()).unwrap();
         assert!((max.z - 20.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_vent_goes_up_through_a_cups_floor() {
+        let mut doc = Document::new();
+        // The drain cup: 24 mm across, a 1.6 mm floor, standing 3 mm up.
+        let id = doc.add_mesh("cup".into(), crate::shapes::drain_cup());
+        doc.center_on_plate(id, 120.0, 80.0);
+        doc.drop_object(id);
+        doc.object_mut(id).unwrap().position.z += 3.0;
+        let (min, _) = Document::world_bounds(doc.object(id).unwrap()).unwrap();
+        assert!((min.z - 3.0).abs() < 1e-3);
+        let floor = Vec3::new(60.0, 40.0, 4.6);
+        assert_eq!(doc.vent_floors(&[(floor, 18.0)]), 1);
+        let vent = &doc.drains[0];
+        assert!(
+            (vent.origin - Vec3::new(60.0, 40.0, 3.0)).length() < 0.05,
+            "{:?}",
+            vent.origin
+        );
+        assert_eq!(vent.axis, Vec3::Z);
+        assert!((vent.depth_mm - 2.6).abs() < 0.1, "{}", vent.depth_mm);
+        assert!(doc.undo());
+        assert!(doc.drains.is_empty());
+        // A tip under the middle of the floor: the vent steps aside.
+        assert!(matches!(
+            doc.add_support_at(Vec3::new(60.0, 40.0, 3.0), id),
+            AddTip::Added(_)
+        ));
+        assert_eq!(doc.vent_floors(&[(floor, 18.0)]), 1);
+        let aside = doc.drains[0].origin;
+        let off = aside.truncate().distance(glam::Vec2::new(60.0, 40.0));
+        assert!((1.35..=3.1).contains(&off), "{aside:?}");
+        assert!((aside.z - 3.0).abs() < 0.05, "{aside:?}");
+        // A floor on the bed: a hole there opens onto the plate.
+        let mut doc = Document::new();
+        let cup = doc.add_mesh("cup".into(), crate::shapes::drain_cup());
+        doc.center_on_plate(cup, 120.0, 80.0);
+        doc.drop_object(cup);
+        assert_eq!(doc.vent_floors(&[(Vec3::new(60.0, 40.0, 1.6), 18.0)]), 0);
+        // A tube on the bed has no floor to drill: the bed closes it.
+        let mut doc = Document::new();
+        let tube = doc.add_mesh("tube".into(), crate::shapes::tube(10.0, 7.0, 20.0, 32));
+        doc.center_on_plate(tube, 120.0, 80.0);
+        doc.drop_object(tube);
+        assert_eq!(doc.vent_floors(&[(Vec3::new(60.0, 40.0, 0.0), 20.0)]), 0);
+        assert!(doc.drains.is_empty());
     }
 
     #[test]

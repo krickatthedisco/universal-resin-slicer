@@ -258,6 +258,20 @@ impl AmberApp {
                 }
             }
         }
+        // Suction cups: the nearest below and above, by where each starts.
+        let cups = self.cups_to_vent();
+        let (mut cup_down, mut cup_up) = (None, None);
+        if let Some(slice) = self.slice.as_ref().filter(|_| cups > 0) {
+            for cup in &slice.cups {
+                let first = cup.first_layer as usize;
+                if first < at {
+                    cup_down = cup_down.max(Some(first));
+                } else if first > at {
+                    cup_up = Some(cup_up.map_or(first, |up: usize| up.min(first)));
+                }
+            }
+        }
+        let mut vent = false;
         let mut go = None;
         let p = &mut self.pixels;
         ui.horizontal_wrapped(|ui| {
@@ -305,6 +319,35 @@ impl AmberApp {
                 }
             } else {
                 ui.label(egui::RichText::new(format!("{} No islands", icon::ISLAND)).weak());
+            }
+            if cups > 0 {
+                ui.separator();
+                ui.colored_label(
+                    egui::Color32::from_rgb(77, 158, 250),
+                    format!(
+                        "{} {}",
+                        icon::CIRCLE_DASHED,
+                        super::plural(cups, "suction cup", "suction cups")
+                    ),
+                )
+                .on_hover_text(
+                    "Closed below and open toward the film · each lift pulls on it · blue rings on the plate",
+                );
+                if ui
+                    .add_enabled(cup_down.is_some(), egui::Button::new(icon::CARET_DOWN))
+                    .on_hover_text("The next suction cup down")
+                    .clicked()
+                {
+                    go = cup_down;
+                }
+                if ui
+                    .add_enabled(cup_up.is_some(), egui::Button::new(icon::CARET_UP))
+                    .on_hover_text("The next suction cup up")
+                    .clicked()
+                {
+                    go = cup_up;
+                }
+                vent = ui.button("Vent").on_hover_text(super::VENT_HINT).clicked();
             }
             if !p.on {
                 return;
@@ -389,6 +432,9 @@ impl AmberApp {
         }
         if let Some(layer) = go {
             self.preview_index = layer;
+        }
+        if vent {
+            self.vent_cups();
         }
     }
 
