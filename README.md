@@ -328,7 +328,10 @@ layouts and network protocols follow their public documentation and the
 open-source projects that describe them; Amber's code is its own. Exact
 booleans use manifold-rust (Apache-2.0). Bundled fonts are under the SIL
 Open Font License ([assets/fonts](assets/fonts)). #3DBenchy is by Creative
-Tools, released to the public domain.
+Tools, released to the public domain. Help → Licenses (or `amber --licenses`)
+lists every library and font built into Amber with its license
+([assets/licenses.txt](assets/licenses.txt)); the Linux and macOS downloads
+carry the same file.
 
 ## Buy me a coffee
 

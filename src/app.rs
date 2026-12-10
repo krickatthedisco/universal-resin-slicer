@@ -436,6 +436,7 @@ pub struct AmberApp {
     /// 0 home, 1 printer, 2 resin. Only the Simple view uses it.
     simple_page: u8,
     help_open: bool,
+    licenses_open: bool,
     measure_a: Option<Vec3>,
     measure_b: Option<Vec3>,
     measure_gen: u64,
@@ -725,6 +726,7 @@ impl AmberApp {
             plate_path: None,
             simple_page: 0,
             help_open: false,
+            licenses_open: false,
             measure_a: None,
             measure_b: None,
             measure_gen: 0,
@@ -2369,6 +2371,7 @@ impl eframe::App for AmberApp {
         egui::CentralPanel::default().show(ui, |ui| self.center(ui));
         self.show_part_menu(&ctx);
         self.show_help(&ctx);
+        self.show_licenses(&ctx);
         self.show_printers(&ctx);
         self.show_cameras(&ctx);
         self.show_exposure_test(&ctx);
@@ -2626,6 +2629,10 @@ impl AmberApp {
             ui.menu_button("Help", |ui| {
                 if ui.button("How to print").clicked() {
                     self.help_open = true;
+                    ui.close();
+                }
+                if ui.button("Licenses").clicked() {
+                    self.licenses_open = true;
                     ui.close();
                 }
                 if ui.button("Buy me a coffee").clicked() {
@@ -7816,6 +7823,46 @@ impl AmberApp {
                 ));
             });
         self.help_open = open;
+    }
+
+    /// Amber's license and those of the libraries and fonts built into it.
+    fn show_licenses(&mut self, ctx: &egui::Context) {
+        if !self.licenses_open {
+            return;
+        }
+        static LINES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+        let lines = LINES.get_or_init(|| crate::LICENSES.lines().collect());
+        let mut open = true;
+        egui::Window::new("Licenses")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size([640.0, 540.0])
+            .show(ctx, |ui| {
+                ui.label(
+                    "Amber is free software under the MIT License. It is built with the \
+                     open-source libraries and fonts below, whose licenses ask that these \
+                     notices go with every copy.",
+                );
+                if ui.button("Copy all").clicked() {
+                    ui.ctx().copy_text(crate::LICENSES.to_string());
+                }
+                ui.separator();
+                let row = ui.text_style_height(&egui::TextStyle::Monospace);
+                egui::ScrollArea::both().auto_shrink(false).show_rows(
+                    ui,
+                    row,
+                    lines.len(),
+                    |ui, range| {
+                        for line in &lines[range] {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(*line).monospace()).extend(),
+                            );
+                        }
+                    },
+                );
+            });
+        self.licenses_open = open;
     }
 
     fn show_part_menu(&mut self, ctx: &egui::Context) {

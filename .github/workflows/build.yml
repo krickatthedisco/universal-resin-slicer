@@ -118,6 +118,7 @@ jobs:
         run: |
           mkdir -p dist/amber
           cp target/release/amber LICENSE README.md dist/amber/
+          cp assets/licenses.txt dist/amber/licenses.txt
           dist/amber/amber --version
           tar -C dist -czf dist/amber-linux-x86_64.tar.gz amber
       - uses: actions/upload-artifact@v6
@@ -139,6 +140,8 @@ jobs:
           rustup update stable --no-self-update
           rustup default stable
           rustup target add x86_64-pc-windows-gnu
+      - name: Check the license notices are current
+        run: python3 packaging/licenses.py --check
       - uses: actions/cache@v5
         with:
           path: |

@@ -10,7 +10,7 @@ shot=${1:-"$root/dist/window.png"}
 logs=$(mktemp -d)
 wait_seconds=25
 
-if ! open -n "$app" --stdout "$logs/out.txt" --stderr "$logs/err.txt"; then
+if ! open -n --stdout "$logs/out.txt" --stderr "$logs/err.txt" "$app"; then
     echo "open could not start the app, so starting the program directly."
     "$app/Contents/MacOS/amber" >"$logs/out.txt" 2>"$logs/err.txt" &
 fi

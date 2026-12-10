@@ -63,6 +63,7 @@ done
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/Amber.icns"
 
 cp "$root/LICENSE" "$app/Contents/Resources/LICENSE"
+cp "$root/assets/licenses.txt" "$app/Contents/Resources/Licenses.txt"
 
 # Signed ad hoc: Apple silicon runs nothing unsigned. A Developer ID would
 # also stop the "cannot check it for malicious software" question.

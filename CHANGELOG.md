@@ -180,6 +180,13 @@
 - If the 3D view cannot start, Amber also says why on the terminal, where
   it can be copied into a bug report.
 
+### Licenses
+
+- Help → Licenses and `amber --licenses` show the license of every library
+  and font built into Amber, about 300 of them, as their licenses ask. The
+  Linux and macOS downloads carry the same text as `licenses.txt`. Where a
+  library offers a choice, Amber takes it under the MIT License.
+
 ### Fixed
 
 - Printers whose screen pixels are not square (most 12K and 16K screens,
