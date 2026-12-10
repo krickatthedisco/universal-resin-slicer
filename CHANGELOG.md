@@ -339,7 +339,8 @@ one's firmware reads.
   Bambu Studio and Orca Slicer, which keep their meshes in a separate part
   of the package, now open; some opened as "no triangles" before. Mirrored
   parts and centimetre, inch and other units come in the right way round
-  and the right size.
+  and the right size. Large 3MF files are read on every core and written
+  in half the time, at the same size.
 - A command line for everything: `amber slice`, `info`, `convert`,
   `printers`, `resins`, `check`, `repair`, `texture` and `remote`.
 - Slicing is several times faster on plates with many models, and large

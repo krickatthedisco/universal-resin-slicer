@@ -173,7 +173,9 @@ fn read_part(xml: &str) -> Result<Part> {
     };
     let mut current: Option<(u32, Object)> = None;
     let mut in_build = false;
-    for tag in tags(xml) {
+    let mut rest = xml;
+    while let Some((tag, after)) = next_tag(rest) {
+        rest = after;
         match (tag.name, tag.closing) {
             ("model", false) => part.scale = unit_scale(attr(&tag, "unit").as_deref()),
             ("object", false) => {
@@ -198,41 +200,28 @@ fn read_part(xml: &str) -> Result<Part> {
                     part.objects.insert(id, object);
                 }
             }
-            ("vertex", false) => {
+            // The long lists of corners and triangles are read on every
+            // core.
+            ("vertices", false) if !tag.empty => {
                 if let Some((id, object)) = &mut current {
-                    let mut p = [f32::NAN; 3];
-                    for (name, value) in attributes(tag.attrs) {
-                        let k = match name {
-                            "x" => 0,
-                            "y" => 1,
-                            "z" => 2,
-                            _ => continue,
-                        };
-                        p[k] = value.trim().parse().unwrap_or(f32::NAN);
-                    }
-                    ensure!(
-                        p.iter().all(|c| c.is_finite()),
-                        "object {id} has a corner whose position is not a number"
-                    );
-                    object.mesh.vertices.push(p);
+                    let (list, after) = block(rest, tag.qualified)
+                        .with_context(|| format!("object {id}'s corners never end"))?;
+                    rest = after;
+                    object.mesh.vertices =
+                        read_list(list, "vertex", corner).with_context(|| {
+                            format!("object {id} has a corner whose position is not a number")
+                        })?;
                 }
             }
-            ("triangle", false) => {
+            ("triangles", false) if !tag.empty => {
                 if let Some((id, object)) = &mut current {
-                    let mut t = [None; 3];
-                    for (name, value) in attributes(tag.attrs) {
-                        let k = match name {
-                            "v1" => 0,
-                            "v2" => 1,
-                            "v3" => 2,
-                            _ => continue,
-                        };
-                        t[k] = value.trim().parse::<u32>().ok();
-                    }
-                    let [Some(a), Some(b), Some(c)] = t else {
-                        bail!("object {id} has a triangle without three corners");
-                    };
-                    object.mesh.indices.extend_from_slice(&[a, b, c]);
+                    let (list, after) = block(rest, tag.qualified)
+                        .with_context(|| format!("object {id}'s triangles never end"))?;
+                    rest = after;
+                    let triangles = read_list(list, "triangle", triangle).with_context(|| {
+                        format!("object {id} has a triangle without three corners")
+                    })?;
+                    object.mesh.indices = triangles.concat();
                 }
             }
             ("component", false) => {
@@ -247,6 +236,93 @@ fn read_part(xml: &str) -> Result<Part> {
         }
     }
     Ok(part)
+}
+
+/// The text inside an element whose start tag was just read: up to the
+/// tag that closes `qualified`, and the text after that tag.
+fn block<'a>(rest: &'a str, qualified: &str) -> Option<(&'a str, &'a str)> {
+    let at = rest.find(&format!("</{qualified}"))?;
+    let end = at + rest[at..].find('>')?;
+    Some((&rest[..at], &rest[end + 1..]))
+}
+
+/// Every `name` tag in `list`, read by `read`, in order: the list is cut
+/// into pieces at tags and the pieces read on every core. None when a tag
+/// does not read.
+fn read_list<T: Send + Clone>(
+    list: &str,
+    name: &str,
+    read: impl Fn(&Tag) -> Option<T> + Sync,
+) -> Option<Vec<T>> {
+    use rayon::prelude::*;
+    let bytes = list.as_bytes();
+    // A comment could hold a `<` where a cut would land, so a list with
+    // one is read in one piece.
+    let count = if list.len() < 1 << 16 || list.contains("<!") {
+        1
+    } else {
+        rayon::current_num_threads() * 4
+    };
+    let step = list.len() / count + 1;
+    let mut cuts = vec![0];
+    while let Some(&last) = cuts.last()
+        && last < list.len()
+    {
+        let from = (last + step).min(list.len());
+        let next = bytes[from..]
+            .iter()
+            .position(|&b| b == b'<')
+            .map_or(list.len(), |k| from + k);
+        cuts.push(next);
+    }
+    let pieces: Option<Vec<Vec<T>>> = cuts
+        .par_windows(2)
+        .map(|w| {
+            let mut out = Vec::new();
+            let mut rest = &list[w[0]..w[1]];
+            while let Some((tag, after)) = next_tag(rest) {
+                rest = after;
+                if tag.name == name && !tag.closing {
+                    out.push(read(&tag)?);
+                }
+            }
+            Some(out)
+        })
+        .collect();
+    Some(pieces?.concat())
+}
+
+/// A `vertex` tag's position, when it has three numbers.
+fn corner(tag: &Tag) -> Option<[f32; 3]> {
+    let mut p = [f32::NAN; 3];
+    for (name, value) in attributes(tag.attrs) {
+        let k = match name {
+            "x" => 0,
+            "y" => 1,
+            "z" => 2,
+            _ => continue,
+        };
+        p[k] = value.trim().parse().unwrap_or(f32::NAN);
+    }
+    p.iter().all(|c| c.is_finite()).then_some(p)
+}
+
+/// A `triangle` tag's three corners.
+fn triangle(tag: &Tag) -> Option<[u32; 3]> {
+    let mut t = [None; 3];
+    for (name, value) in attributes(tag.attrs) {
+        let k = match name {
+            "v1" => 0,
+            "v2" => 1,
+            "v3" => 2,
+            _ => continue,
+        };
+        t[k] = value.trim().parse::<u32>().ok();
+    }
+    let [Some(a), Some(b), Some(c)] = t else {
+        return None;
+    };
+    Some([a, b, c])
 }
 
 fn placed(tag: &Tag) -> Result<Placed> {
@@ -347,6 +423,8 @@ impl Affine {
 struct Tag<'a> {
     /// Its name, without a namespace prefix.
     name: &'a str,
+    /// Its name as written, with any prefix.
+    qualified: &'a str,
     /// The text of its attributes.
     attrs: &'a str,
     /// `</name>`.
@@ -360,51 +438,83 @@ struct Tag<'a> {
 fn tags(xml: &str) -> impl Iterator<Item = Tag<'_>> {
     let mut rest = xml;
     std::iter::from_fn(move || {
-        loop {
-            let at = rest.find('<')?;
-            rest = &rest[at + 1..];
-            let skip = [("!--", "-->"), ("![CDATA[", "]]>"), ("?", "?>"), ("!", ">")]
-                .into_iter()
-                .find_map(|(open, close)| rest.strip_prefix(open).map(|after| (after, close)));
-            if let Some((after, close)) = skip {
-                rest = &after[after.find(close)? + close.len()..];
-                continue;
-            }
-            // The tag ends at the first `>` outside a quoted value.
-            let mut quote = None;
-            let end = rest.bytes().position(|b| match quote {
-                Some(q) => {
-                    if b == q {
-                        quote = None;
-                    }
-                    false
-                }
-                None if b == b'"' || b == b'\'' => {
-                    quote = Some(b);
-                    false
-                }
-                None => b == b'>',
-            })?;
-            let mut body = &rest[..end];
-            rest = &rest[end + 1..];
-            let closing = body.starts_with('/');
-            if closing {
-                body = &body[1..];
-            }
-            let empty = body.ends_with('/');
-            if empty {
-                body = &body[..body.len() - 1];
-            }
-            let (qualified, attrs) =
-                body.split_at(body.find(char::is_whitespace).unwrap_or(body.len()));
-            let name = qualified.rsplit(':').next().unwrap_or(qualified);
-            return Some(Tag {
-                name,
-                attrs,
-                closing,
-                empty,
-            });
+        let (tag, after) = next_tag(rest)?;
+        rest = after;
+        Some(tag)
+    })
+}
+
+/// The next tag in `xml`, and the text after it.
+fn next_tag(xml: &str) -> Option<(Tag<'_>, &str)> {
+    let mut rest = xml;
+    loop {
+        let at = rest.find('<')?;
+        rest = &rest[at + 1..];
+        if rest.starts_with(['!', '?']) {
+            let close = if rest.starts_with("!--") {
+                "-->"
+            } else if rest.starts_with("![CDATA[") {
+                "]]>"
+            } else if rest.starts_with('?') {
+                "?>"
+            } else {
+                ">"
+            };
+            rest = &rest[rest.find(close)? + close.len()..];
+            continue;
         }
+        let end = tag_end(rest)?;
+        let mut body = &rest[..end];
+        let after = &rest[end + 1..];
+        let closing = body.starts_with('/');
+        if closing {
+            body = &body[1..];
+        }
+        let empty = body.ends_with('/');
+        if empty {
+            body = &body[..body.len() - 1];
+        }
+        let (qualified, attrs) =
+            body.split_at(body.find(char::is_whitespace).unwrap_or(body.len()));
+        let name = qualified.rsplit(':').next().unwrap_or(qualified);
+        let tag = Tag {
+            name,
+            qualified,
+            attrs,
+            closing,
+            empty,
+        };
+        return Some((tag, after));
+    }
+}
+
+/// Where a tag that starts `text` ends: its first `>` outside a quoted
+/// value.
+fn tag_end(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let first = text.find('>')?;
+    // Mostly the values use one kind of quote and hold no `>`: the first
+    // `>` is the end when the quotes before it pair up.
+    let head = &bytes[..first];
+    let (double, single) = head.iter().fold((0, 0), |(d, s), &b| {
+        (d + usize::from(b == b'"'), s + usize::from(b == b'\''))
+    });
+    if (single == 0 && double % 2 == 0) || (double == 0 && single % 2 == 0) {
+        return Some(first);
+    }
+    let mut quote = None;
+    bytes.iter().position(|&b| match quote {
+        Some(q) => {
+            if b == q {
+                quote = None;
+            }
+            false
+        }
+        None if b == b'"' || b == b'\'' => {
+            quote = Some(b);
+            false
+        }
+        None => b == b'>',
     })
 }
 
@@ -618,6 +728,94 @@ mod tests {
         assert_eq!(names, ["Base", "Tower"]);
         assert!(near(bounds(&built[0].1).0, [100.0, 100.0, 0.0]));
         assert!(near(bounds(&built[1].1).1, [140.0, 110.0, 30.0]));
+    }
+
+    /// A grid of `n` × `n` corners with uneven heights, two triangles a
+    /// cell.
+    fn grid(n: u32) -> Mesh {
+        let mut mesh = Mesh::empty();
+        for j in 0..n {
+            for i in 0..n {
+                let z = ((i * 7 + j * 13) % 29) as f32 * 0.137 - 1.9;
+                mesh.vertices
+                    .push([i as f32 * 0.37 - 11.1, j as f32 / 3.0, z]);
+            }
+        }
+        for j in 0..n - 1 {
+            for i in 0..n - 1 {
+                let a = j * n + i;
+                mesh.indices
+                    .extend_from_slice(&[a, a + 1, a + n + 1, a, a + n + 1, a + n]);
+            }
+        }
+        mesh
+    }
+
+    /// A mesh's lists as a 3MF object holds them, with a namespace prefix.
+    fn lists(mesh: &Mesh) -> String {
+        let mut xml = String::from("<m:vertices>\n");
+        for v in &mesh.vertices {
+            xml += &format!("<m:vertex x=\"{}\" y='{}' z=\"{}\"/>\n", v[0], v[1], v[2]);
+        }
+        xml += "</m:vertices><m:triangles>\n";
+        for t in mesh.indices.chunks_exact(3) {
+            xml += &format!(
+                "<m:triangle v1=\"{}\" v2=\"{}\" v3=\"{}\"/>\n",
+                t[0], t[1], t[2]
+            );
+        }
+        xml + "</m:triangles>"
+    }
+
+    #[test]
+    fn long_lists_are_read_in_pieces_and_come_out_in_order() {
+        let mesh = grid(150);
+        let text = lists(&mesh);
+        assert!(text.len() > 1 << 19, "the lists must be long enough to cut");
+        let model = |lists: &str| {
+            format!(
+                "<m:model><m:resources><m:object id='1' name='a > b'><m:mesh>{lists}</m:mesh></m:object></m:resources></m:model>"
+            )
+        };
+        let read = |lists: &str| {
+            read_part(&model(lists)).map(|mut part| {
+                let object = part.objects.remove(&1).unwrap();
+                assert_eq!(object.name, "a > b");
+                object.mesh
+            })
+        };
+        let got = read(&text).unwrap();
+        assert_eq!(got.vertices, mesh.vertices);
+        assert_eq!(got.indices, mesh.indices);
+        // A comment with tags in it, in the middle of a list.
+        let middle = text.len() / 3;
+        let at = middle + text[middle..].find('<').unwrap();
+        let commented = format!(
+            "{}<!-- <m:vertex x=\"1\"/> < -->{}",
+            &text[..at],
+            &text[at..]
+        );
+        let got = read(&commented).unwrap();
+        assert_eq!(got.vertices, mesh.vertices);
+        assert_eq!(got.indices, mesh.indices);
+        // One corner that is not a number, far into the list.
+        let mut bad = mesh.clone();
+        bad.vertices[20_000][2] = f32::INFINITY;
+        let err = read(&lists(&bad)).unwrap_err();
+        assert!(format!("{err:#}").contains("not a number"), "{err:#}");
+        // One triangle naming a corner past what a u32 holds, far into the
+        // list.
+        let wild = text.replacen(
+            &format!("v1=\"{}\"", mesh.indices[30_000 * 3]),
+            "v1=\"4294967296\"",
+            1,
+        );
+        assert!(wild.find("4294967296").unwrap() > text.len() / 2);
+        let err = read(&wild).unwrap_err();
+        assert!(format!("{err:#}").contains("three corners"), "{err:#}");
+        // A list that never ends.
+        let cut = &text[..text.find("</m:vertices>").unwrap()];
+        assert!(read(cut).is_err());
     }
 
     #[test]
