@@ -31,6 +31,11 @@ use glow::HasContext;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
+
+/// Said wherever a model can be hollowed or given infill: the inside of a
+/// hollow part is very hard to cure, so solid is the safer print.
+const HOLLOW_RISK: &str =
+    "The inside of a hollow part is very hard to cure · print solid instead · use at your own risk";
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -2796,7 +2801,7 @@ impl AmberApp {
                     Tool::Hollow,
                     icon::CUBE_TRANSPARENT,
                     "Hollow",
-                    "Hollow the selection",
+                    "Hollow the selection · not recommended",
                 ),
                 (
                     Tool::Drain,
@@ -3178,8 +3183,13 @@ impl AmberApp {
         });
         ui.separator();
         ui.strong("Checks");
+        let warn = ui.visuals().warn_fg_color;
         for line in self.readiness() {
-            ui.label(line);
+            if line.starts_with(egui_phosphor::regular::WARNING) {
+                ui.colored_label(warn, line);
+            } else {
+                ui.label(line);
+            }
         }
         ui.separator();
         let id = self.doc.edit_target();
@@ -3193,6 +3203,14 @@ impl AmberApp {
             }
             let hollow = self.doc.object(id).is_some_and(|obj| obj.hollow);
             if hollow {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!(
+                        "{}  Hollow at your own risk · solid is safer",
+                        egui_phosphor::regular::WARNING
+                    ),
+                )
+                .on_hover_text(HOLLOW_RISK);
                 let mut wall = self.doc.object(id).map(|obj| obj.wall_mm).unwrap_or(2.0);
                 if drag_f32(ui, "Wall thickness", &mut wall, 0.05, 0.4, 8.0, "mm") {
                     if let Some(obj) = self.doc.object_mut(id) {
@@ -3271,7 +3289,10 @@ impl AmberApp {
         });
     }
 
+    /// The plate's checks for the Simple view. Warnings start with the
+    /// warning sign, and are drawn in the warning colour.
     fn readiness(&self) -> Vec<String> {
+        let warning = |text: String| format!("{}  {text}", egui_phosphor::regular::WARNING);
         let mut lines = Vec::new();
         let tall = self
             .doc
@@ -3306,15 +3327,32 @@ impl AmberApp {
             ));
         }
         if self.doc.outside_plate(self.plate()) {
-            lines.push("Model outside the plate".into());
+            lines.push(warning("Model outside the plate".into()));
         } else {
             lines.push("All models on the plate".into());
         }
         if let Some(overlap) = self.doc.overlap_warning() {
-            lines.push(overlap);
+            lines.push(warning(overlap));
+        }
+        let hollow: Vec<&str> = self
+            .doc
+            .objects
+            .iter()
+            .filter(|obj| obj.hollow)
+            .map(|obj| obj.name.as_str())
+            .collect();
+        match hollow.as_slice() {
+            [] => {}
+            [name] => lines.push(warning(format!(
+                "{name} is hollow · the inside is very hard to cure · solid is safer"
+            ))),
+            many => lines.push(warning(format!(
+                "{} models are hollow · the inside is very hard to cure · solid is safer",
+                many.len()
+            ))),
         }
         if let Some(name) = self.doc.hollow_without_drain() {
-            lines.push(format!("{name} is hollow with no drain hole"));
+            lines.push(warning(format!("{name} is hollow with no drain hole")));
         }
         if self.slice.is_none() {
             lines.push("Not sliced".into());
@@ -4342,10 +4380,13 @@ impl AmberApp {
         };
         let hollow = self.doc.object(id).is_some_and(|obj| obj.hollow);
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .button(if hollow { "Make solid" } else { "Hollow" })
-                .clicked()
-            {
+            let button = ui.button(if hollow { "Make solid" } else { "Hollow" });
+            let button = if hollow {
+                button
+            } else {
+                button.on_hover_text(format!("Not recommended · {HOLLOW_RISK}"))
+            };
+            if button.clicked() {
                 self.toggle_hollow(id);
             }
             if ui.button("Punch hole").clicked() {
@@ -4366,7 +4407,8 @@ impl AmberApp {
         self.doc.touch_xform();
         self.invalidate_slice();
         self.status = if on {
-            "Hollowed · punch a drain hole".into()
+            "Hollowed at your own risk · the inside is very hard to cure · punch a drain hole"
+                .into()
         } else {
             "Set to solid".into()
         };
@@ -5086,6 +5128,21 @@ impl AmberApp {
 
     fn hollow_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Hollow");
+        let warn = ui.visuals().warn_fg_color;
+        egui::Frame::group(ui.style())
+            .stroke(egui::Stroke::new(1.0, warn))
+            .show(ui, |ui| {
+                ui.colored_label(
+                    warn,
+                    egui::RichText::new(format!(
+                        "{}  Hollowing and infill not recommended",
+                        egui_phosphor::regular::WARNING
+                    ))
+                    .strong(),
+                );
+                ui.label(HOLLOW_RISK);
+            });
+        ui.add_space(4.0);
         let Some(id) = self.doc.edit_target() else {
             ui.weak("No model selected");
             return;
@@ -7882,7 +7939,7 @@ impl AmberApp {
                 for step in [
                     "1. Open or drop a model",
                     "2. Pick the printer and resin · times come from published tables",
-                    "3. Hollow models: punch a drain hole near the bottom",
+                    "3. Print models solid · hollowing is at your own risk and needs a drain hole near the bottom",
                     "4. Floating parts and steep undersides: add supports",
                     "5. Slice and save, or send to a networked printer",
                 ] {
@@ -8155,7 +8212,13 @@ impl AmberApp {
         }
         ui.separator();
         let hollow = self.doc.object(id).is_some_and(|obj| obj.hollow);
-        if click(ui, if hollow { "Make solid" } else { "Hollow" }) {
+        let item = ui.button(if hollow { "Make solid" } else { "Hollow" });
+        let item = if hollow {
+            item
+        } else {
+            item.on_hover_text(format!("Not recommended · {HOLLOW_RISK}"))
+        };
+        if item.clicked() {
             self.toggle_hollow(id);
             close = true;
         }

@@ -56,6 +56,11 @@ one's firmware reads.
 
 ### Hollowing
 
+- Hollowing and infill are not recommended, and Amber says so wherever
+  they can be turned on: the inside of a hollow part is very hard to cure,
+  so print solid where you can and hollow at your own risk. The plate's
+  checklist names hollow models, and the command line prints the same
+  warning.
 - Walls are measured in 3D, so sloped roofs and floors keep their full
   thickness.
 - Pillars or a lattice can stay inside a hollow, as rods that leave it one

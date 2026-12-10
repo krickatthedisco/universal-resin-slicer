@@ -1,8 +1,8 @@
 # Amber
 
 Amber is a free desktop slicer for resin (MSLA, DLP and LCD) 3D printers. It
-prepares models, supports and hollows them, slices them, and saves the file
-your printer reads. It knows **167 printers from 21 makers**, writes **23
+prepares and supports models, slices them, and saves the file your printer
+reads. It knows **167 printers from 21 makers**, writes **23
 kinds of print file**, carries **390 resins** with about 1,480 published
 starting points, and can send a print to printers on your network and watch
 it run.
@@ -56,7 +56,9 @@ or Wayland.
    fills the times from the maker's published table for that printer, when
    there is one. When there is none, the times stay as they are: run a RERF
    before a long print.
-3. **Hollow and punch a drain** if the part is big and solid.
+3. **Print solid.** Hollowing is not recommended: the inside of a hollow
+   part is very hard to cure. If you hollow a part anyway, it is at your own
+   risk, and it needs a drain hole near the bottom.
 4. **Add supports.** Pick Light, Medium, Heavy or Hairpin and press Add
    supports. Tips that cannot reach the plate show red; press N to visit
    them.
@@ -107,6 +109,11 @@ Help → How to print (F1) repeats the steps.
   tip.
 
 ### Hollow and drain
+
+**Not recommended.** The inside of a hollow part is very hard to cure, and
+resin left in it can seep out or crack the part later. Print solid where
+you can; hollowing and infill are there for those who accept the risk, and
+Amber shows this warning wherever they can be turned on.
 
 - Hollowing measures the wall in 3D, so sloped roofs and floors keep their
   full thickness. Top and bottom caps are set apart from the wall.
@@ -234,7 +241,7 @@ every option.
 
 ```text
 amber slice model.stl --printer elegoo-saturn-3-ultra --resin "elegoo abs-like grey" --supports medium
-amber slice part.stl --hollow 2 --infill lattice --two-stage -o part.ctb
+amber slice part.stl --supports heavy --two-stage -o part.ctb
 amber slice bust.stl --variable-layers --min-layer 0.02 --max-layer 0.1 --layer-detail 0.7
 amber slice mini.stl --supports medium --raft grid --raft-thickness 1.2
 amber slice plate.amber -o plate.3mf            # the plate and its supports as a mesh

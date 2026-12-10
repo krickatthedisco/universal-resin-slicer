@@ -94,7 +94,9 @@ amber slice <model.stl|obj|3mf|ply|plate.amber>... [options]
   --raft-oversize MM       how far each pad reaches past its foot (default 2)
   --raft-angle DEG         how far the raft's edge leans out from upright, so
                            a scraper gets under it (default 30; 0 is straight)
-  --hollow MM              hollow each model with this wall
+  --hollow MM              hollow each model with this wall. Not recommended:
+                           the inside of a hollow part is very hard to cure,
+                           so print solid where you can; at your own risk
   --infill KIND            leave rods in the hollow: pillars, or lattice
                            (pillars tied by level rods); the hollow stays
                            one open space that drains
@@ -750,6 +752,9 @@ fn slice_with(opts: Options) -> Result<()> {
             "Some of the plate is outside {}'s build area and is cut off.",
             machine.name
         );
+    }
+    if doc.objects.iter().any(|obj| obj.hollow) {
+        eprintln!("{HOLLOW_RISK}");
     }
 
     // A mesh name writes the supported plate to share instead of slicing.
@@ -1635,6 +1640,10 @@ pub fn list_resins(args: &[String]) -> Result<()> {
     }
     Ok(())
 }
+
+/// Printed when a hollow model is sliced: hollowing and infill leave an
+/// inside that is very hard to cure, so solid is the safer print.
+pub(crate) const HOLLOW_RISK: &str = "Hollowing and infill are not recommended: the inside of a hollow part is very hard to cure. Print solid where you can; hollow at your own risk.";
 
 /// A count and its noun: "1 tip", "3 tips".
 pub(crate) fn plural(n: usize, one: &str, many: &str) -> String {
