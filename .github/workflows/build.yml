@@ -59,11 +59,10 @@ jobs:
       - name: Check the program
         run: |
           amber=dist/Amber.app/Contents/MacOS/amber
-          lipo -archs "$amber"
-          "$amber" --version
+          echo "::notice title=Program::$(lipo -archs "$amber"): $("$amber" --version), $(du -h dist/Amber-macos.dmg | cut -f1) disk image"
           "$amber" printers saturn
           if arch -x86_64 /usr/bin/true 2>/dev/null; then
-            arch -x86_64 "$amber" --version
+            echo "::notice title=Intel::$(arch -x86_64 "$amber" --version) runs under Rosetta"
           else
             echo "::notice title=Intel::Rosetta is not on this runner, so the Intel half was not run."
           fi
@@ -71,7 +70,12 @@ jobs:
       - name: Open the window
         # A runner without a usable display says nothing about Amber.
         continue-on-error: true
-        run: packaging/macos/check-window.sh "$RUNNER_TEMP/macos-window.png"
+        run: |
+          packaging/macos/check-window.sh "$RUNNER_TEMP/macos-window.png"
+          if [ -f "$RUNNER_TEMP/macos-window.png" ]; then
+            sips -Z 480 "$RUNNER_TEMP/macos-window.png" --out "$RUNNER_TEMP/small.png" >/dev/null
+            python3 packaging/macos/describe-shot.py "$RUNNER_TEMP/small.png"
+          fi
       - uses: actions/upload-artifact@v6
         with:
           name: Amber-macos
