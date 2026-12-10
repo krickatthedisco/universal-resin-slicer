@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.0
+## 0.3.0
 
 Amber now slices for 167 printers from 21 makers and writes the file each
 one's firmware reads.

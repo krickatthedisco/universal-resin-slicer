@@ -23,7 +23,7 @@ copy it anywhere and double-click it.
 Windows Defender sometimes calls unsigned Rust programs
 `Trojan:Win32/Wacatac.B!ml`. That name is a machine-learning guess that also
 hits a hello-world built the same way. File Properties should show Amber,
-version 1.0.0, and Tyler Krick. If the download is blocked, open Properties
+version 0.3.0, and Tyler Krick. If the download is blocked, open Properties
 and check Unblock. If Defender already quarantined it, open Windows Security,
 Protection history, and choose Restore. SmartScreen may say the publisher is
 unrecognized because the file is not code-signed: More info, then Run anyway.
