@@ -62,8 +62,51 @@ pub mod viewport;
 pub mod zcode;
 pub mod zcodex;
 
+/// The first arguments that run a command instead of opening the window.
+const COMMANDS: &[&str] = &[
+    "slice",
+    "exposure-test",
+    "printers",
+    "resins",
+    "info",
+    "convert",
+    "check",
+    "repair",
+    "texture",
+    "lithophane",
+    "remote",
+    "--version",
+    "-V",
+    "--licenses",
+    "--help",
+    "-h",
+    "help",
+];
+
+#[cfg(unix)]
+fn quiet_pipes() {
+    // SAFETY: puts SIGPIPE back to its default action. No handler of ours
+    // runs, and sockets are unaffected: std sends with MSG_NOSIGNAL or sets
+    // SO_NOSIGPIPE.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
+#[cfg(not(unix))]
+fn quiet_pipes() {}
+
 pub fn start() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Commands end quietly when the pipe they print into closes
+    // (`amber printers | head`), as command-line tools do. The window keeps
+    // Rust's default, which reports that as an error to whatever wrote.
+    if args
+        .first()
+        .is_some_and(|arg| COMMANDS.contains(&arg.as_str()))
+    {
+        quiet_pipes();
+    }
     // The person's own printers join the catalog before anything looks one up.
     own::startup();
     match args.first().map(String::as_str) {

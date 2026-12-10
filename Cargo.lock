@@ -59,6 +59,7 @@ dependencies = [
  "glow",
  "harfrust",
  "image",
+ "libc",
  "lyon_tessellation",
  "manifold-rust",
  "md-5",

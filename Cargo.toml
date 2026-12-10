@@ -48,6 +48,10 @@ des = "0.9"
 # of the whole program, so only the decoder and its SIMD are turned on.
 rusty_h264-decoder = { version = "0.17.4", default-features = false, features = ["std", "asm"] }
 
+[target.'cfg(unix)'.dependencies]
+# Lets a command end quietly when the pipe it prints into closes.
+libc = "0.2"
+
 [dev-dependencies]
 # Packs a test SVGZ. Already in the build through usvg.
 flate2 = "1"
