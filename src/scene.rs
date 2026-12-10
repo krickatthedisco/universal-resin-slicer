@@ -426,6 +426,38 @@ enum Undo {
         drains: Vec<DrainHole>,
         selection: Selection,
     },
+    /// One half of a move between plates. The other plate's half carries
+    /// the same link, so undoing one can undo both.
+    Linked(u64, Box<Undo>),
+}
+
+/// Where a new document's change counts start: far from every other
+/// document's, so a view or cache keyed on them never takes one plate of a
+/// project for another.
+fn fresh_count() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1 << 32, Ordering::Relaxed)
+}
+
+/// Models lifted from a plate: every part and text of each, their tips,
+/// and their holes, to put on another plate or paste.
+#[derive(Clone, Default)]
+pub struct Carried {
+    objects: Vec<Object>,
+    supports: Vec<Support>,
+    drains: Vec<DrainHole>,
+}
+
+impl Carried {
+    /// How many models: a model with parts or text counts once.
+    pub fn models(&self) -> usize {
+        let groups: HashSet<u64> = self.objects.iter().map(Object::assembly_id).collect();
+        groups.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.objects.is_empty()
+    }
 }
 
 /// The gap a layout leaves between models.
@@ -602,8 +634,8 @@ impl Document {
             next_id: 1,
             undo: Vec::new(),
             redo: Vec::new(),
-            changed: 1,
-            structure: 1,
+            changed: fresh_count(),
+            structure: fresh_count(),
             tip_size: TipSize::Normal,
             stroke: None,
             cache: RefCell::new(Caches::default()),
@@ -1329,6 +1361,9 @@ impl Document {
                 }),
             },
             Undo::Plate { .. } => Some(self.plate_snapshot()),
+            Undo::Linked(link, inner) => self
+                .capture_inverse(inner)
+                .map(|inverse| Undo::Linked(*link, Box::new(inverse))),
             Undo::Paint { id, .. } => {
                 let obj = self.object(*id)?;
                 Some(Undo::Paint {
@@ -1342,6 +1377,7 @@ impl Document {
 
     fn apply_history(&mut self, edit: Undo) {
         match edit {
+            Undo::Linked(_, inner) => self.apply_history(*inner),
             Undo::Placed(list) => {
                 for (id, [position, rotation_deg, scale]) in list {
                     if let Some(obj) = self.object_mut(id) {
@@ -2271,6 +2307,224 @@ impl Document {
         let groups = self.groups_of(ids);
         let left = self.place_groups(&groups, aside_spot(plate_x, plate_y));
         groups.len() - left.len()
+    }
+
+    /// A new empty plate with this one's support, raft and hole settings.
+    pub fn empty_like(&self) -> Document {
+        let mut doc = Document::new();
+        doc.copy_settings(self);
+        doc
+    }
+
+    /// Takes on `from`'s support, raft and hole settings and plate size,
+    /// which the plates of a project share.
+    pub fn copy_settings(&mut self, from: &Document) {
+        self.raft = from.raft;
+        self.raft_kind = from.raft_kind;
+        self.raft_mm = from.raft_mm;
+        self.raft_margin = from.raft_margin;
+        self.raft_angle = from.raft_angle;
+        self.braces_on = from.braces_on;
+        self.brace_dist = from.brace_dist;
+        self.brace_angle = from.brace_angle;
+        self.preset = from.preset;
+        self.style = from.style;
+        self.platform_only = from.platform_only;
+        self.support_lift_mm = from.support_lift_mm;
+        self.drain_diameter_mm = from.drain_diameter_mm;
+        self.drain_inner_mm = from.drain_inner_mm;
+        self.drain_extend_mm = from.drain_extend_mm;
+        self.drain_depth_mm = from.drain_depth_mm;
+        self.hole_along_view = from.hole_along_view;
+        self.hole_keep = from.hole_keep;
+        self.plug_fit_mm = from.plug_fit_mm;
+        self.plate_mm = from.plate_mm;
+        self.tip_size = from.tip_size;
+        self.touch();
+    }
+
+    /// The models `ids` belong to as they stand: every part and text of
+    /// each, their tips, the holes in them and the holes placed beside
+    /// them on the plate.
+    pub fn carry(&self, ids: &[u64]) -> Carried {
+        let groups = self.groups_of(ids);
+        let objects: Vec<Object> = self
+            .objects
+            .iter()
+            .filter(|o| groups.contains(&o.assembly_id()))
+            .cloned()
+            .collect();
+        let members: HashSet<u64> = objects.iter().map(|o| o.id).collect();
+        let near: HashSet<u64> = members
+            .iter()
+            .flat_map(|&id| self.drain_ids_touching(id))
+            .collect();
+        Carried {
+            supports: self
+                .supports
+                .iter()
+                .filter(|s| members.contains(&s.object_id))
+                .copied()
+                .collect(),
+            drains: self
+                .drains
+                .iter()
+                .filter(|d| {
+                    d.object_id
+                        .map_or(near.contains(&d.id), |o| members.contains(&o))
+                })
+                .copied()
+                .collect(),
+            objects,
+        }
+    }
+
+    /// Takes the models `ids` belong to off the plate with their tips and
+    /// holes, as one undo step that `link` names when the models go to
+    /// another plate. Returns what was taken.
+    pub fn lift(&mut self, ids: &[u64], link: Option<u64>) -> Carried {
+        let carried = self.carry(ids);
+        if carried.is_empty() {
+            return carried;
+        }
+        self.push_linked(self.plate_snapshot(), link);
+        let objects: HashSet<u64> = carried.objects.iter().map(|o| o.id).collect();
+        let drains: HashSet<u64> = carried.drains.iter().map(|d| d.id).collect();
+        self.objects.retain(|o| !objects.contains(&o.id));
+        self.supports.retain(|s| !objects.contains(&s.object_id));
+        self.drains.retain(|d| !drains.contains(&d.id));
+        self.selection = Selection::None;
+        self.touch();
+        carried
+    }
+
+    /// Puts carried models on this plate under new ids, as one undo step
+    /// that `link` names when they came from another plate. Each stays
+    /// where it stood when that spot is free on this plate, and otherwise
+    /// moves to the free space nearest the middle, or aside when there is
+    /// none. Returns the new ids of the objects, and selects the first
+    /// model.
+    pub fn put(
+        &mut self,
+        carried: &Carried,
+        plate_x: f32,
+        plate_y: f32,
+        link: Option<u64>,
+    ) -> Vec<u64> {
+        if carried.is_empty() {
+            return Vec::new();
+        }
+        self.push_linked(self.plate_snapshot(), link);
+        let undo_len = self.undo.len();
+        let ids: HashMap<u64, u64> = carried
+            .objects
+            .iter()
+            .map(|o| (o.id, self.alloc()))
+            .collect();
+        // An assembly number names one of its parts, or a part since gone.
+        let mut assemblies: HashMap<u64, u64> = HashMap::new();
+        let mut added = Vec::new();
+        for obj in &carried.objects {
+            let mut copy = obj.clone();
+            copy.id = ids[&obj.id];
+            if copy.assembly != 0 {
+                copy.assembly = match ids.get(&obj.assembly) {
+                    Some(&id) => id,
+                    None => *assemblies
+                        .entry(obj.assembly)
+                        .or_insert_with(|| self.alloc()),
+                };
+            }
+            if let Some(label) = copy.label.as_mut()
+                && label.host != 0
+            {
+                label.host = ids.get(&label.host).copied().unwrap_or(0);
+            }
+            added.push(copy.id);
+            self.objects.push(copy);
+        }
+        for tip in &carried.supports {
+            let Some(&object_id) = ids.get(&tip.object_id) else {
+                continue;
+            };
+            let mut copy = *tip;
+            copy.id = self.alloc();
+            copy.object_id = object_id;
+            self.supports.push(copy);
+        }
+        for hole in &carried.drains {
+            let mut copy = *hole;
+            copy.id = self.alloc();
+            copy.object_id = hole.object_id.and_then(|o| ids.get(&o).copied());
+            self.drains.push(copy);
+        }
+        self.touch();
+        // Those that land on another model or past an edge find room.
+        let crowded: Vec<u64> = self
+            .groups_of(&added)
+            .into_iter()
+            .filter(|&group| self.crowded(group, plate_x, plate_y))
+            .filter_map(|group| {
+                self.objects
+                    .iter()
+                    .find(|o| o.assembly_id() == group)
+                    .map(|o| o.id)
+            })
+            .collect();
+        if !crowded.is_empty() {
+            self.arrange(&crowded, plate_x, plate_y);
+            // Still one undo step: the snapshot takes all of it back.
+            self.undo.truncate(undo_len);
+        }
+        self.selection = added
+            .iter()
+            .find(|&&id| self.object(id).is_some_and(|o| o.label_host().is_none()))
+            .map_or(Selection::None, |&id| Selection::Object(id));
+        added
+    }
+
+    /// Whether assembly `group` overlaps another model, comes within the
+    /// layout gap of one, or reaches past the plate's edges.
+    fn crowded(&self, group: u64, plate_x: f32, plate_y: f32) -> bool {
+        let boxes = self.group_boxes();
+        let Some(&(_, min, max)) = boxes.iter().find(|b| b.0 == group) else {
+            return false;
+        };
+        let gap = LAYOUT_GAP_MM - 0.01;
+        min.x < 0.0
+            || min.y < 0.0
+            || max.x > plate_x
+            || max.y > plate_y
+            || boxes.iter().any(|&(other, lo, hi)| {
+                other != group
+                    && min.x < hi.x + gap
+                    && max.x + gap > lo.x
+                    && min.y < hi.y + gap
+                    && max.y + gap > lo.y
+            })
+    }
+
+    fn push_linked(&mut self, edit: Undo, link: Option<u64>) {
+        match link {
+            Some(link) => self.push_undo(Undo::Linked(link, Box::new(edit))),
+            None => self.push_undo(edit),
+        }
+    }
+
+    /// The link of the move between plates the next undo would take back.
+    pub fn undo_link(&self) -> Option<u64> {
+        match self.undo.last() {
+            Some(Undo::Linked(link, _)) => Some(*link),
+            _ => None,
+        }
+    }
+
+    /// The link of the move between plates the next redo would make again.
+    pub fn redo_link(&self) -> Option<u64> {
+        match self.redo.last() {
+            Some(Undo::Linked(link, _)) => Some(*link),
+            _ => None,
+        }
     }
 
     /// The assemblies models `ids` belong to, each once, in order.
@@ -5521,6 +5775,82 @@ mod tests {
         let waiting = doc.object(big).unwrap().position;
         doc.auto_layout(60.0, 40.0);
         assert_eq!(doc.object(big).unwrap().position, waiting);
+    }
+
+    #[test]
+    fn models_moved_to_another_plate_keep_their_tips_and_undo_on_both() {
+        let mut a = Document::new();
+        a.plate_mm = Some(Vec3::new(100.0, 60.0, 100.0));
+        a.raft = !a.raft;
+        let m = a.add_mesh("m".into(), box_mesh([10.0, 10.0, 5.0], [30.0, 30.0, 15.0]));
+        let part = a.add_mesh(
+            "part".into(),
+            box_mesh([32.0, 10.0, 0.0], [40.0, 20.0, 5.0]),
+        );
+        a.object_mut(m).unwrap().assembly = m;
+        a.object_mut(part).unwrap().assembly = m;
+        let stay = a.add_mesh(
+            "stay".into(),
+            box_mesh([60.0, 30.0, 0.0], [70.0, 40.0, 5.0]),
+        );
+        a.supports.push(Support {
+            id: 900,
+            object_id: m,
+            x: 0.0,
+            y: 0.0,
+            z_top: -5.0,
+            z_base: 0.0,
+            normal: [0.0, 0.0, -1.0],
+            tip: TipSize::Normal,
+            manual: true,
+            local: true,
+        });
+        let mut b = a.empty_like();
+        assert_eq!((b.raft, b.plate_mm), (a.raft, a.plate_mm));
+        assert_ne!(a.changed, b.changed, "plates never share change counts");
+        // Picking the part carries the whole model.
+        let carried = a.lift(&[part], Some(7));
+        assert_eq!(carried.models(), 1);
+        assert_eq!(
+            a.objects.iter().map(|o| o.id).collect::<Vec<_>>(),
+            vec![stay]
+        );
+        assert!(a.supports.is_empty());
+        let ids = b.put(&carried, 100.0, 60.0, Some(7));
+        assert_eq!(ids.len(), 2);
+        let (m2, part2) = (b.object(ids[0]).unwrap(), b.object(ids[1]).unwrap());
+        assert_eq!(m2.assembly_id(), part2.assembly_id());
+        assert!(ids.contains(&m2.assembly_id()));
+        // Its spot is free on the new plate, so it stays there.
+        assert_eq!(
+            Document::world_bounds(m2).unwrap().0,
+            Vec3::new(10.0, 10.0, 5.0)
+        );
+        assert_eq!(b.supports.len(), 1);
+        assert_eq!(b.supports[0].object_id, m2.id);
+        assert_eq!(b.selection, Selection::Object(ids[0]));
+        // Each plate undoes its half, and the shared link says they go together.
+        assert_eq!((a.undo_link(), b.undo_link()), (Some(7), Some(7)));
+        assert!(b.undo() && a.undo());
+        assert!(b.objects.is_empty() && a.objects.len() == 3 && a.supports.len() == 1);
+        assert_eq!((a.redo_link(), b.redo_link()), (Some(7), Some(7)));
+        assert!(a.redo() && b.redo());
+        assert_eq!((a.objects.len(), b.objects.len()), (1, 2));
+    }
+
+    #[test]
+    fn models_put_where_another_stands_find_room_in_one_step() {
+        let mut a = Document::new();
+        a.plate_mm = Some(Vec3::new(100.0, 60.0, 100.0));
+        let m = a.add_mesh("m".into(), box_mesh([40.0, 20.0, 0.0], [60.0, 40.0, 10.0]));
+        let copied = a.carry(&[m]);
+        let undo_before = a.undo.len();
+        let ids = a.put(&copied, 100.0, 60.0, None);
+        assert_eq!(a.undo.len(), undo_before + 1);
+        let boxes = footprints(&a, &[m, ids[0]]);
+        assert!(apart(boxes[0], boxes[1], LAYOUT_GAP_MM), "{boxes:?}");
+        assert!(a.undo());
+        assert_eq!(a.objects.len(), 1);
     }
 
     #[test]

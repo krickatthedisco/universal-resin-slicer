@@ -109,6 +109,8 @@ amber slice <model.stl|obj|3mf|ply|plate.amber>... [options]
                            floor, or in through the side on the plate
   --copies N               print N of each model
   --keep-place             keep the models where they are instead of laying them out
+  --plate N                slice plate N of an .amber project of several
+                           (default 1)
   --send PRINTER           then send the file to a printer on the network: a
                            saved printer's name (see `amber remote`), or an
                            address Amber can work out on its own; a saved
@@ -274,6 +276,8 @@ struct Options {
     vent_cups: bool,
     copies: u32,
     keep_place: bool,
+    /// Which plate of an .amber project to slice, counting from 1.
+    plate: Option<usize>,
     send: Option<String>,
     print: bool,
     /// What `amber exposure-test` asks for; `None` for `amber slice`.
@@ -498,6 +502,13 @@ impl Options {
                     }
                 }
                 "--keep-place" => o.keep_place = true,
+                "--plate" => {
+                    let n: usize = number(arg, value()?)?;
+                    if n == 0 {
+                        bail!("--plate counts from 1");
+                    }
+                    o.plate = Some(n);
+                }
                 "--send" => o.send = Some(value()?.to_string()),
                 "--print" => o.print = true,
                 "--from" | "--to" | "--cards" | "--rerf" | "--one" if o.test.is_some() => {
@@ -587,7 +598,34 @@ fn slice_with(opts: Options) -> Result<()> {
         printer_id = data.machine_id.clone();
         flips = Some((data.rotate_180, data.mirror_x, data.mirror_y));
         settings = data.settings;
-        doc.load_plate(data.objects, data.supports, data.drains);
+        let count = 1 + data.more.len();
+        let pick = opts.plate.unwrap_or(1);
+        if pick > count {
+            bail!(
+                "{} has {}, so there is no plate {pick}",
+                path.display(),
+                plural(count, "plate", "plates")
+            );
+        }
+        let name = data
+            .names
+            .get(pick - 1)
+            .cloned()
+            .unwrap_or_else(|| format!("Plate {pick}"));
+        if count > 1 {
+            let other = if opts.plate.is_none() {
+                " Pass --plate N for another."
+            } else {
+                ""
+            };
+            println!("Slicing {name}, plate {pick} of {count}.{other}");
+        }
+        match data.more.into_iter().nth(pick.wrapping_sub(2)) {
+            Some(body) if pick > 1 => doc.load_plate(body.objects, body.supports, body.drains),
+            _ => doc.load_plate(data.objects, data.supports, data.drains),
+        }
+    } else if opts.plate.is_some() {
+        bail!("--plate picks a plate of an .amber project");
     }
     if opts.print && opts.send.is_none() {
         bail!("--print goes with --send PRINTER");
@@ -1441,6 +1479,7 @@ pub fn convert(args: &[String]) -> Result<()> {
         (opts.vent_cups, "--vent-cups"),
         (opts.copies > 1, "--copies"),
         (opts.keep_place, "--keep-place"),
+        (opts.plate.is_some(), "--plate"),
         (opts.saved.is_some(), "--settings"),
     ];
     if let Some((_, flag)) = slicing_only.iter().find(|(on, _)| *on) {
@@ -3039,5 +3078,51 @@ mod tests {
             !note.contains("layer 5"),
             "only the first three are placed: {note}"
         );
+    }
+
+    #[test]
+    fn a_project_of_plates_slices_the_plate_asked_for() {
+        let dir = std::env::temp_dir().join(format!("amber-cli-plates-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut tall = Document::new();
+        tall.add_mesh(
+            "tall".into(),
+            crate::mesh::box_mesh([10.0, 10.0, 0.0], [20.0, 20.0, 10.0]),
+        );
+        let mut short = Document::new();
+        short.add_mesh(
+            "short".into(),
+            crate::mesh::box_mesh([10.0, 10.0, 0.0], [20.0, 20.0, 2.0]),
+        );
+        let project = dir.join("two.amber");
+        plate::write_plate(
+            &project,
+            &plate::PlateData {
+                machine_id: "elegoo-saturn-3-ultra".into(),
+                objects: tall.objects.clone(),
+                more: vec![plate::PlateBody {
+                    objects: short.objects.clone(),
+                    ..Default::default()
+                }],
+                names: vec!["Tall".into(), "Short".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let layers = |plate: Option<&str>| {
+            let out = dir.join("plate.goo");
+            let mut list = vec![project.to_str().unwrap(), "-o", out.to_str().unwrap()];
+            if let Some(plate) = plate {
+                list.extend(["--plate", plate]);
+            }
+            run(&args(&list)).map(|()| crate::open::open(&out).unwrap().slice.layers.len())
+        };
+        let layer_mm = PrintSettings::default().layer_mm;
+        let expect = |mm: f32| (mm / layer_mm).round() as usize;
+        assert_eq!(layers(None).unwrap(), expect(10.0));
+        assert_eq!(layers(Some("2")).unwrap(), expect(2.0));
+        let err = layers(Some("3")).unwrap_err();
+        assert!(err.to_string().contains("has 2 plates"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
