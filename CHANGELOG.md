@@ -379,6 +379,9 @@ one's firmware reads.
   and checks that each is opened or refused.
 - An OBJ file whose lines separate their words with tabs lost those
   corners and opened scrambled.
+- Binary STL files whose header gives no triangle count or the wrong one,
+  or that have bytes after the last triangle, failed as "not valid
+  UTF-8". They now open, counted by their length as other slicers do.
 - A fault inside the slicer ended the slicing thread without a word: the
   window kept showing its progress and would not slice again until it was
   restarted. It now says the slice failed and slices again on the next

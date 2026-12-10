@@ -1303,14 +1303,40 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 
 fn load_stl(path: &Path) -> Result<Mesh> {
     let bytes = std::fs::read(path)?;
-    if bytes.len() >= 84 {
-        let count = u32::from_le_bytes(bytes[80..84].try_into().unwrap());
-        let expected = 84usize.saturating_add(count as usize * 50);
-        if count > 0 && expected == bytes.len() {
-            return parse_stl_binary(&bytes, count);
-        }
+    match stl_binary_count(&bytes) {
+        Some(count) => parse_stl_binary(&bytes, count),
+        None => load_stl_ascii(path),
     }
-    load_stl_ascii(path)
+}
+
+/// How many triangles `bytes` holds as a binary STL, or none when it is a
+/// text STL. The count in the header is believed when the file's length
+/// agrees with it. Some programs write 0 there, or a wrong count, or add
+/// bytes after the last triangle: a file that is not text is then counted
+/// by its length.
+fn stl_binary_count(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() < 84 + 50 {
+        return None;
+    }
+    let count = u32::from_le_bytes(bytes[80..84].try_into().unwrap());
+    if count > 0 && 84 + count as usize * 50 == bytes.len() {
+        return Some(count);
+    }
+    // A binary header may start with `solid` like a text STL, but the
+    // triangles after it hold bytes text never does.
+    let head = &bytes[..bytes.len().min(1024)];
+    if head
+        .iter()
+        .all(|&b| b.is_ascii() && (b >= b' ' || b.is_ascii_whitespace()))
+    {
+        return None;
+    }
+    let by_length = ((bytes.len() - 84) / 50) as u32;
+    if count > 0 && count < by_length && !(bytes.len() - 84).is_multiple_of(50) {
+        Some(count)
+    } else {
+        Some(by_length)
+    }
 }
 
 fn parse_stl_binary(bytes: &[u8], count: u32) -> Result<Mesh> {
@@ -2080,6 +2106,39 @@ mod tests {
             load_mesh(&stl).unwrap().triangle_count(),
             2 * cube.triangle_count()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn binary_stls_with_odd_headers_still_open() {
+        let dir = std::env::temp_dir().join(format!("amber-stl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cube.stl");
+        save_mesh(&box_mesh([0.0; 3], [10.0; 3]), &path).unwrap();
+        let good = std::fs::read(&path).unwrap();
+        let load = |bytes: &[u8]| {
+            std::fs::write(&path, bytes).unwrap();
+            load_mesh(&path).map(|mesh| mesh.triangle_count())
+        };
+        assert_eq!(load(&good).unwrap(), 12);
+        let set_count = |n: u32| {
+            let mut bytes = good.clone();
+            bytes[80..84].copy_from_slice(&n.to_le_bytes());
+            bytes
+        };
+        // A header that starts like a text STL.
+        let mut solid = good.clone();
+        solid[..20].copy_from_slice(b"solid cube by a CAD ");
+        assert_eq!(load(&solid).unwrap(), 12);
+        // No count, a wrong count, and bytes after the last triangle.
+        assert_eq!(load(&set_count(0)).unwrap(), 12);
+        assert_eq!(load(&set_count(5)).unwrap(), 12);
+        let mut tail = good.clone();
+        tail.extend_from_slice(b"extra bytes");
+        assert_eq!(load(&tail).unwrap(), 12);
+        // A text STL still reads as text.
+        let text = "solid t\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid t\n";
+        assert_eq!(load(text.as_bytes()).unwrap(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
