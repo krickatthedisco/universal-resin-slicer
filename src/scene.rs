@@ -139,6 +139,24 @@ pub fn to_world(mat: Mat4, p: Vec3, n: Vec3) -> (Vec3, Vec3) {
 }
 
 /// Plate coordinates to model coordinates, for a point and a normal.
+/// How a model's tips are routed: its support style, and the plate or the
+/// raft top its pillars stand on.
+fn route_params(profile: &ModelSupport) -> supports::RouteParams {
+    let bed_z = if profile.raft {
+        profile.raft_mm.clamp(0.2, 5.0) - 0.1
+    } else {
+        0.0
+    };
+    supports::RouteParams {
+        style: profile.style.sanitized(),
+        bed_z,
+        platform_only: profile.platform_only,
+        braces: profile.braces_on,
+        brace_dist: profile.brace_dist,
+        brace_angle: profile.brace_angle,
+    }
+}
+
 pub fn to_local(mat: Mat4, p: Vec3, n: Vec3) -> (Vec3, Vec3) {
     let inv = mat.inverse();
     (
@@ -2367,10 +2385,86 @@ impl Document {
             self.supports.retain(|s| s.object_id != id || s.manual);
         }
         let added = fresh.len();
+        let fresh_ids: HashSet<u64> = fresh.iter().map(|s| s.id).collect();
         self.supports.extend(fresh);
+        self.move_stuck_tips(id, &spots, &fresh_ids);
         self.push_undo(Undo::Supports { list, lifted });
         self.touch();
         added.max(1)
+    }
+
+    /// New tips that found no way down move to the nearest spot on offer
+    /// that has one, and that keeps clear of the other tips, so a fresh set
+    /// of supports needs no clean-up by hand. A tip with nowhere better to
+    /// go stays, drawn red.
+    fn move_stuck_tips(&mut self, id: u64, spots: &[supports::detect::Spot], fresh: &HashSet<u64>) {
+        let Some(obj) = self.object(id) else {
+            return;
+        };
+        let stuck: Vec<u64> = self
+            .routed(obj)
+            .forest
+            .failed
+            .iter()
+            .copied()
+            .filter(|sid| fresh.contains(sid))
+            .collect();
+        if stuck.is_empty() {
+            return;
+        }
+        let (_, bvh) = self.shape(obj);
+        let params = route_params(&obj.support);
+        let mat = Self::matrix(obj);
+        // Up to two spacings away: a tip that moves that far still holds
+        // more than one that prints nothing.
+        let reach = (params.style.spacing_mm * 2.0).clamp(1.0, 6.0);
+        let mut others: Vec<Vec3> = self
+            .supports
+            .iter()
+            .filter(|s| s.object_id == id && !stuck.contains(&s.id))
+            .map(|s| self.support_world(s).0)
+            .collect();
+        let mut moves = Vec::new();
+        for sid in stuck {
+            let Some(tip) = self.supports.iter().find(|s| s.id == sid).copied() else {
+                continue;
+            };
+            let at = self.support_world(&tip).0;
+            let mut near: Vec<&supports::detect::Spot> = spots
+                .iter()
+                .filter(|spot| {
+                    let d = spot.pos.distance(at);
+                    d > 1e-3 && d <= reach
+                })
+                .collect();
+            near.sort_by(|a, b| a.pos.distance(at).total_cmp(&b.pos.distance(at)));
+            let found = near.into_iter().take(64).find(|spot| {
+                others
+                    .iter()
+                    .all(|o| o.distance(spot.pos) >= spot.radius * 0.5)
+                    && supports::route::route(
+                        &[supports::TipIn {
+                            id: sid,
+                            pos: spot.pos,
+                            normal: spot.normal,
+                            size: tip.tip,
+                        }],
+                        &bvh,
+                        &params,
+                    )
+                    .failed
+                    .is_empty()
+            });
+            if let Some(spot) = found {
+                others.push(spot.pos);
+                moves.push((sid, to_local(mat, spot.pos, spot.normal)));
+            }
+        }
+        for (sid, (p, n)) in moves {
+            if let Some(slot) = self.supports.iter_mut().find(|s| s.id == sid) {
+                *slot = Support::new_local(sid, id, p, n, slot.tip, false);
+            }
+        }
     }
 
     /// Remember the support list once, so a drag can move many times and still undo in one step.
@@ -2814,23 +2908,7 @@ impl Document {
             })
             .collect();
         let style = profile.style.sanitized();
-        let raft_top = if profile.raft {
-            profile.raft_mm.clamp(0.2, 5.0)
-        } else {
-            0.0
-        };
-        let forest = supports::route::route(
-            &tips,
-            &bvh,
-            &supports::RouteParams {
-                style,
-                bed_z: if profile.raft { raft_top - 0.1 } else { 0.0 },
-                platform_only: profile.platform_only,
-                braces: profile.braces_on,
-                brace_dist: profile.brace_dist,
-                brace_angle: profile.brace_angle,
-            },
-        );
+        let forest = supports::route::route(&tips, &bvh, &route_params(&profile));
         let parts = forest.parts(&style);
         let raft = if profile.raft && !forest.bed_points.is_empty() {
             let foot = if style.foot_diam_mm > 0.05 {
@@ -5168,6 +5246,45 @@ mod tests {
         assert!((mouth.z - vent.radius_mm).abs() < 0.05, "{mouth:?}");
         // Nothing under a cup that is off the plate: no floor to drill.
         assert_eq!(doc.vent_floors(&[(Vec3::new(5.0, 5.0, 30.0), 40.0)]), 0);
+    }
+
+    #[test]
+    fn a_new_tip_with_no_way_down_moves_to_a_spot_that_has_one() {
+        // A shelf over a block, too close above it for a tree to leave,
+        // routed to the plate only: a tip over the block is stuck, one past
+        // its edge stands straight down.
+        let mut doc = Document::new();
+        let mut mesh = box_mesh([0.0, 0.0, 10.0], [30.0, 20.0, 12.0]);
+        mesh.append(&box_mesh([0.0, 0.0, 0.0], [14.0, 20.0, 8.5]));
+        let id = doc.add_mesh("shelf".into(), mesh);
+        doc.center_on_plate(id, 120.0, 80.0);
+        doc.object_mut(id).unwrap().support.platform_only = true;
+        let (min, max) = Document::world_bounds(doc.object(id).unwrap()).unwrap();
+        let y = (min.y + max.y) * 0.5;
+        let under = |x: f32| Vec3::new(min.x + x, y, min.z + 10.0);
+        let AddTip::Added(sid) = doc.add_support_at(under(10.5), id) else {
+            panic!("the shelf's underside takes a tip");
+        };
+        assert_eq!(doc.support_stats(id).failed, 1, "stuck over the block");
+        let spot = |x: f32| supports::detect::Spot {
+            pos: under(x),
+            normal: -Vec3::Z,
+            reason: supports::detect::Reason::Surface,
+            radius: 1.0,
+        };
+        let fresh = HashSet::from([sid]);
+        // Only stuck spots on offer: the tip stays, still red.
+        doc.move_stuck_tips(id, &[spot(9.0), spot(12.0)], &fresh);
+        let tip = *doc.supports.iter().find(|s| s.id == sid).unwrap();
+        assert!(doc.support_world(&tip).0.distance(under(10.5)) < 1e-3);
+        assert_eq!(doc.support_stats(id).failed, 1);
+        // The nearest spot with a way down wins, and the tip is an auto
+        // tip there.
+        doc.move_stuck_tips(id, &[spot(12.0), spot(16.0), spot(16.5)], &fresh);
+        let tip = *doc.supports.iter().find(|s| s.id == sid).unwrap();
+        assert!(doc.support_world(&tip).0.distance(under(16.0)) < 1e-3);
+        assert!(!tip.manual);
+        assert_eq!(doc.support_stats(id).failed, 0);
     }
 
     #[test]

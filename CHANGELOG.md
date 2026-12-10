@@ -47,6 +47,10 @@ one's firmware reads.
 - Tips are no longer placed on faces buried inside the model, where one
   body of a file passes through another (an arm through a torso, steps
   round a post). They had no way down and showed red.
+- A new automatic tip that finds no way down moves to the nearest spot
+  within two tip spacings that has one. On Amber's test shapes this
+  clears every red tip that was left after automatic supports except
+  three, which sit between close steps with nowhere to go.
 - Overlapping supports slice as one solid, and skate rafts are always
   closed.
 - Auto orient looks at every way up for the one that needs the fewest
