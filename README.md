@@ -179,8 +179,9 @@ Amber shows this warning wherever they can be turned on.
   times; **two-stage lift** (slow peel, fast travel, slow approach) and
   **dynamic lift** (smaller layers lift less and faster), each written into
   the files that keep them.
-- Layer preview with zoom to single printer pixels, islands tinted, and a
-  print time split into light and lifting. Volume, weight and cost.
+- Layer preview with zoom to single printer pixels, islands tinted, a
+  strip of each layer's cured area beside the layer slider, and a print
+  time split into light and lifting. Volume, weight and cost.
 - **Suction cups:** slicing finds hollows closed toward the plate and open
   toward the film, which each lift pulls on like a plunger, and marks the
   floor of each with a blue ring where a vent lets resin in. Islands and

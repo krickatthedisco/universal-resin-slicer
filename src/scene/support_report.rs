@@ -301,9 +301,10 @@ fn support_report() {
     }
 }
 
-/// Lists the tips that found no way down, for one shape and preset:
+/// Lists the islands the slicer still finds, each with the tip nearest it,
+/// and the tips that found no way down, for one shape and preset:
 /// `REPORT_SHAPE=stairs REPORT_PRESET=0 cargo test -j 3 support_report_failed
-/// -- --ignored --nocapture`.
+/// -- --ignored --nocapture`. `REPORT_ORIENT=1` turns the shape first.
 #[test]
 #[ignore]
 fn support_report_failed() {
@@ -321,7 +322,33 @@ fn support_report_failed() {
     doc.center_on_plate(id, 100.0, 100.0);
     doc.drop_object(id);
     doc.set_preset(preset);
+    if std::env::var_os("REPORT_ORIENT").is_some() {
+        doc.auto_orient(id);
+    }
+    let start = std::time::Instant::now();
     doc.add_auto_supports();
+    let supports_ms = start.elapsed().as_millis();
+    let start = std::time::Instant::now();
+    let sliced = slice_doc(&doc, 0.05);
+    println!(
+        "supports {supports_ms} ms, slice {} ms for {} layers",
+        start.elapsed().as_millis(),
+        sliced.layers.len()
+    );
+    for layer in &sliced.layers {
+        for island in &layer.islands {
+            let at = Vec3::new(island.x_mm, island.y_mm, island.z_mm);
+            let nearest = doc
+                .supports
+                .iter()
+                .map(|s| doc.support_world(s))
+                .min_by(|a, b| (a.0 - at).length().total_cmp(&(b.0 - at).length()));
+            println!(
+                "island at ({:6.2} {:6.2} {:6.2}) {} px, nearest tip {:?}",
+                island.x_mm, island.y_mm, island.z_mm, island.area_px, nearest
+            );
+        }
+    }
     for (_, routed) in doc.routed_forests() {
         for s in doc
             .supports

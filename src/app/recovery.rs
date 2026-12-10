@@ -344,7 +344,7 @@ fn is_id(id: &str) -> bool {
     })
 }
 
-fn models(names: &[String]) -> String {
+pub(super) fn models(names: &[String]) -> String {
     match names {
         [] => "No models".into(),
         [one] => one.clone(),

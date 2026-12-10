@@ -288,6 +288,13 @@ one's firmware reads.
   resin in, and the command line prints where to put the vent.
 - Island marks and suction cup rings are drawn wider and show through the
   model in front of them, so one under an overhang is not missed.
+- Beside the layer slider in Preview, a strip shows each layer's cured
+  area, so the layers that pull hardest on each lift stand out. Hovering
+  names the widest; a click shows a layer.
+- The window title names the plate's file, or its models before it is
+  saved, and says when the plate has changed since.
+- Show overhangs shades each model at its own support style's angle, also
+  when nothing is selected.
 - Import PLY. Export the plate as 3MF, STL or OBJ with its supports.
 - A command line for everything: `amber slice`, `info`, `convert`,
   `printers`, `resins`, `check`, `repair`, `texture` and `remote`.
@@ -308,6 +315,9 @@ one's firmware reads.
   unturned model, turned with it, which is larger than the model.
 - Lay flat and auto orient turn a model about its middle, so it stays
   where it was on the plate.
+- The warning that a layer seals an interior pocket no longer shows for a
+  hollow that a drain vents. Pockets are now followed up through the
+  layers, as for suction cups, and only one that nothing vents counts.
 - Printers whose screen pixels are not square (most 12K and 16K screens,
   such as 19 × 24 µm or 14 × 19 µm) showed every layer in Preview stretched
   sideways by the pixels' shape, so a #3DBenchy's round chimney looked

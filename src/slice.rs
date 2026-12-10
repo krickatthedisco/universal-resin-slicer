@@ -446,14 +446,16 @@ pub fn slice(req: Request<'_>) -> Result<Slice, String> {
     }
     let cured_ml = (cured_mm3 / 1000.0) as f32;
     let cavity_ml = (cavity_px_mm * pixel_area / 1000.0) as f32;
-    let cups = cups::find(
+    let (cups, sealed_hollows) = cups::find(
         &links[..layers.len().min(links.len())],
         |k| (slabs[k].top - slabs[k].thickness, slabs[k].top),
         pixel_area as f32,
         machine,
     );
     warnings.extend(cups::warning(&cups));
-    if sealed_layers > 0 {
+    // A layer closing over a pocket only matters when nothing vents it: a
+    // drain near the floor lets resin in and out.
+    if sealed_layers > 0 && sealed_hollows > 0 {
         let which = if sealed_layers == 1 {
             "1 layer seals".to_string()
         } else {
@@ -4653,6 +4655,60 @@ mod tests {
         assert_eq!(img.get(15, 15), 255, "a gap in the speckle stayed open");
         assert_eq!(img.get(34, 24), 0, "a wide notch was packed solid");
         assert_eq!(img.get(2, 2), 0, "the outside of the part was filled");
+    }
+
+    #[test]
+    fn a_drained_hollow_is_not_sealed() {
+        let hollow_box = || {
+            let mesh = box_mesh([40.0, 40.0, 2.0], [60.0, 60.0, 12.0]);
+            Solid {
+                vertices: mesh.vertices,
+                indices: mesh.indices,
+                hollow: Some(Hollow {
+                    wall_mm: 1.5,
+                    bottom_cap_mm: 2.0,
+                    top_cap_mm: 2.0,
+                    infill_spacing_mm: 0.0,
+                    infill_thickness_mm: 0.4,
+                    pattern: InfillPattern::None,
+                    z_min: 2.0,
+                    z_max: 12.0,
+                }),
+                negative: false,
+                watertight: true,
+                support: false,
+            }
+        };
+        let settings = PrintSettings {
+            layer_mm: 0.2,
+            anti_alias: 1,
+            ..Default::default()
+        };
+        let slice_with = |drains: &[Drain]| {
+            slice(Request {
+                solids: &[hollow_box()],
+                drains,
+                machine: machine_no_flip(),
+                settings: &settings,
+                cancel: None,
+                progress: None,
+            })
+            .unwrap()
+        };
+        let sealed = |slice: &Slice| slice.warnings.iter().any(|w| w.contains("interior pocket"));
+        let shut = slice_with(&[]);
+        assert!(sealed(&shut), "{:?}", shut.warnings);
+        // A drain up through the floor, which stands clear of the bed.
+        let drain = Drain {
+            origin: [50.0, 50.0, 2.0],
+            axis: [0.0, 0.0, 1.0],
+            radius_mm: 1.5,
+            inner_radius_mm: 0.0,
+            extend_mm: 1.0,
+            depth_mm: 3.0,
+        };
+        let drained = slice_with(&[drain]);
+        assert!(!sealed(&drained), "{:?}", drained.warnings);
     }
 
     #[test]

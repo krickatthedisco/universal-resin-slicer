@@ -293,14 +293,15 @@ impl Stats {
     }
 }
 
-/// The suction cups of a print, from each layer's links in order. `z`
-/// gives a layer's bottom and top, and `pixel_mm2` the area of one pixel.
+/// The suction cups of a print, from each layer's links in order, and how
+/// many hollows a layer closes over while nothing vents them. `z` gives a
+/// layer's bottom and top, and `pixel_mm2` the area of one pixel.
 pub(super) fn find(
     layers: &[Links],
     z: impl Fn(usize) -> (f32, f32),
     pixel_mm2: f32,
     machine: Machine,
-) -> Vec<Cup> {
+) -> (Vec<Cup>, usize) {
     let mut parent: Vec<u32> = Vec::new();
     let mut vented: Vec<bool> = Vec::new();
     let mut stats: HashMap<u32, Stats> = HashMap::new();
@@ -357,6 +358,14 @@ pub(super) fn find(
         }
         base_below = base;
     }
+    // A pocket that stops before the print does was closed over; one still
+    // unvented then is sealed all round.
+    let top = layers.len().saturating_sub(1) as u32;
+    let sealed = stats
+        .iter()
+        .filter(|(_, s)| s.last < top && s.widest_px as f32 * pixel_mm2 >= LEAST_MM2)
+        .filter(|&(&root, _)| !vented[find_root(&mut parent, root) as usize])
+        .count();
     let mut cups: Vec<Cup> = stats
         .into_values()
         .filter(|s| {
@@ -376,7 +385,7 @@ pub(super) fn find(
         })
         .collect();
     cups.sort_by_key(|cup| (cup.first_layer, cup.last_layer));
-    cups
+    (cups, sealed)
 }
 
 /// The warning for a print with suction cups, or `None` without.

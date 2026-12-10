@@ -33,6 +33,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+/// How far the widest layer's bar reaches beside the Preview layer slider.
+const AREA_STRIP: f32 = 20.0;
+/// What Auto orient does, on hover.
 const ORIENT_HINT: &str =
     "Way up with the fewest supports at the model's overhang angle · tilts flat faces off the bed";
 
@@ -448,6 +451,8 @@ pub struct AmberApp {
     /// The copy of the plate kept while the window runs, and one a closed
     /// window left behind.
     recovery: recovery::Recovery,
+    /// The window title last sent, so it is only sent again when it changes.
+    title: String,
     /// 0 home, 1 printer, 2 resin. Only the Simple view uses it.
     simple_page: u8,
     help_open: bool,
@@ -737,6 +742,7 @@ impl AmberApp {
             plate_path: None,
             plate_saved: None,
             recovery: recovery::Recovery::start(),
+            title: String::new(),
             simple_page: 0,
             help_open: false,
             licenses_open: false,
@@ -1759,6 +1765,39 @@ impl AmberApp {
     }
 
     /// Keeps the plate's copy up to date a moment after each change.
+    /// The plate's file and whether it changed since it was saved, or the
+    /// print file open, before Amber's own name.
+    fn window_title(&self) -> String {
+        let amber = format!("Amber {}", crate::VERSION);
+        let file_name = |path: &std::path::Path| {
+            path.file_name().map_or_else(
+                || path.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            )
+        };
+        if let Some(opened) = &self.opened {
+            return format!("{} · {amber}", file_name(&opened.path));
+        }
+        if let Some(path) = &self.plate_path {
+            let edited = if self.plate_saved == Some(self.doc.changed) {
+                ""
+            } else {
+                " · edited"
+            };
+            return format!("{}{edited} · {amber}", file_name(path));
+        }
+        if self.doc.objects.is_empty() {
+            return amber;
+        }
+        let names: Vec<String> = self
+            .doc
+            .objects
+            .iter()
+            .map(|obj| obj.name.clone())
+            .collect();
+        format!("{} · {amber}", recovery::models(&names))
+    }
+
     fn poll_recovery(&mut self, ctx: &egui::Context) {
         let wanted = self.recovery_wanted();
         match self.recovery.due(wanted, std::time::Instant::now()) {
@@ -2385,6 +2424,11 @@ impl eframe::App for AmberApp {
         self.poll_mesh_check(&ctx);
         self.poll_lithophane(&ctx);
         self.poll_recovery(&ctx);
+        let title = self.window_title();
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
         self.handle_keys(&ctx);
         self.fit_paint_action();
         if !ctx.input(|i| i.pointer.primary_down() || i.pointer.secondary_down()) {
@@ -8821,6 +8865,7 @@ impl AmberApp {
                 .show_value(false),
         );
         self.preview_index = layer;
+        self.area_strip(ui, slider.rect, count);
         self.thickness_strip(ui, slider.rect, count);
         if ui
             .add(arrow_button(false, egui::vec2(64.0, 28.0)))
@@ -8842,6 +8887,81 @@ impl AmberApp {
         ui.label(format!("/ {count}"));
     }
 
+    /// Beside the layer slider, each layer's cured area as a bar that
+    /// reaches further right the larger it is: where each lift pulls
+    /// hardest. The shown layer's bar is drawn in the accent colour; a click
+    /// picks a layer.
+    fn area_strip(&mut self, ui: &mut egui::Ui, rail: egui::Rect, count: usize) {
+        let Some(slice) = &self.slice else {
+            return;
+        };
+        if count < 2 || slice.layers.len() != count {
+            return;
+        }
+        let pixel_mm2 = (self.machine.pixel_mm() * self.machine.pixel_mm_y()) as f64;
+        let (widest, at) = slice
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(i, layer)| (layer.coverage, i))
+            .fold(
+                (0.0f64, 0usize),
+                |best, next| if next.0 > best.0 { next } else { best },
+            );
+        if widest <= 0.0 {
+            return;
+        }
+        let width = AREA_STRIP;
+        let left = rail.right() + 6.0;
+        let rows = rail.height().max(1.0) as usize;
+        let painter = ui.painter();
+        let color = ui
+            .visuals()
+            .widgets
+            .inactive
+            .fg_stroke
+            .color
+            .gamma_multiply(0.7);
+        let accent = ui.visuals().selection.bg_fill;
+        let shown = self.preview_index.min(count - 1);
+        for row in 0..rows {
+            let y = rail.bottom() - row as f32 - 0.5;
+            let first = row * count / rows;
+            let last = ((row + 1) * count / rows).max(first + 1).min(count);
+            let area = slice.layers[first..last]
+                .iter()
+                .map(|layer| layer.coverage)
+                .fold(0.0f64, f64::max);
+            let t = (area / widest) as f32;
+            let here = (first..last).contains(&shown);
+            painter.line_segment(
+                [egui::pos2(left, y), egui::pos2(left + 1.0 + t * width, y)],
+                egui::Stroke::new(1.0, if here { accent } else { color }),
+            );
+        }
+        let strip = egui::Rect::from_min_max(
+            egui::pos2(left, rail.top()),
+            egui::pos2(left + width + 1.0, rail.bottom()),
+        );
+        let response = ui
+            .interact(
+                strip,
+                egui::Id::unique("amber_area_strip"),
+                egui::Sense::click_and_drag(),
+            )
+            .on_hover_text(format!(
+                "Cured area by layer, bottom to top · the widest is layer {} at {:.0} mm² · click to show a layer",
+                at + 1,
+                widest * pixel_mm2
+            ));
+        if (response.clicked() || response.dragged())
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            let up = ((rail.bottom() - pos.y) / rail.height().max(1.0)).clamp(0.0, 1.0);
+            self.preview_index = ((up * count as f32) as usize).min(count - 1);
+        }
+    }
+
     /// Beside the layer slider, each layer's thickness as a bar that
     /// reaches further right the thicker it is, when they are not all one.
     fn thickness_strip(&self, ui: &mut egui::Ui, rail: egui::Rect, count: usize) {
@@ -8853,7 +8973,8 @@ impl AmberApp {
         }
         let (thin, thick) = slice.thickness_range();
         let span = (thick - thin).max(1e-6);
-        let left = rail.right() + 6.0;
+        // After the area strip.
+        let left = rail.right() + 6.0 + AREA_STRIP + 6.0;
         let width = 16.0;
         let rows = rail.height().max(1.0) as usize;
         let painter = ui.painter();
