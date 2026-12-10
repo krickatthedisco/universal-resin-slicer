@@ -15,7 +15,7 @@ use crate::catalog;
 use crate::cli::{grouped, plural};
 use crate::formats;
 use crate::label::Label;
-use crate::mesh::{BooleanOp, calibration_cube, overhang_bridge};
+use crate::mesh::{BooleanOp, Mesh, calibration_cube, overhang_bridge};
 use crate::paint;
 use crate::plate::{self, PlateData};
 use crate::printer::{Machine, PrintFormat, PrintSettings};
@@ -31,7 +31,7 @@ use glam::Vec3;
 use glow::HasContext;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// How far the widest layer's bar reaches beside the Preview layer slider.
 const AREA_STRIP: f32 = 20.0;
@@ -162,6 +162,12 @@ type Primitive = (&'static str, fn() -> crate::mesh::Mesh);
 type Opening = (
     PathBuf,
     std::thread::JoinHandle<anyhow::Result<crate::open::PrintFile>>,
+);
+
+/// A model file being read and tidied away from the window.
+type Importing = (
+    PathBuf,
+    std::thread::JoinHandle<anyhow::Result<Vec<(String, Mesh)>>>,
 );
 
 struct Job {
@@ -573,6 +579,11 @@ pub struct AmberApp {
     opened: Option<OpenedPrint>,
     /// A print file being read.
     opening: Option<Opening>,
+    /// Model files being read, in the order they were opened.
+    importing: std::collections::VecDeque<Importing>,
+    /// Models on the plate before several files were opened together: once
+    /// they are all in, the plate is arranged if more than one was added.
+    arrange_after: Option<usize>,
     /// The plate being written as a mesh, and what to say when it is done.
     mesh_export: Option<(PathBuf, std::thread::JoinHandle<Result<String, String>>)>,
 }
@@ -823,6 +834,8 @@ impl AmberApp {
             yours: yours::Yours::default(),
             opened: None,
             opening: None,
+            importing: std::collections::VecDeque::new(),
+            arrange_after: None,
             mesh_export: None,
         }
     }
@@ -1622,7 +1635,45 @@ impl AmberApp {
             return;
         }
         self.close_print_file();
-        match self.doc.import(&path) {
+        let target = path.clone();
+        let worker = std::thread::spawn(move || crate::mesh::load_meshes(&target));
+        self.status = format!("Opening {}…", path.display());
+        self.importing.push_back((path, worker));
+    }
+
+    /// Puts each model file on the plate once it has been read, in the
+    /// order the files were opened.
+    fn poll_importing(&mut self, ctx: &egui::Context) {
+        while self
+            .importing
+            .front()
+            .is_some_and(|(_, worker)| worker.is_finished())
+        {
+            let Some((path, worker)) = self.importing.pop_front() else {
+                break;
+            };
+            match worker.join() {
+                Ok(read) => self.add_imported(&path, read),
+                Err(_) => {
+                    self.status = format!("Could not import {}: reading it failed", path.display())
+                }
+            }
+        }
+        if !self.importing.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
+        if let Some(before) = self.arrange_after.take()
+            && self.doc.objects.len() > before + 1
+        {
+            self.doc
+                .auto_layout(self.machine.size_x, self.machine.size_y);
+            self.invalidate_slice();
+        }
+    }
+
+    fn add_imported(&mut self, path: &Path, read: anyhow::Result<Vec<(String, Mesh)>>) {
+        match read.map(|parts| self.doc.add_imported(parts)) {
             Ok(ids) => {
                 let (x, y) = (self.machine.size_x, self.machine.size_y);
                 // A 3MF file's objects keep their places around each other
@@ -1636,7 +1687,7 @@ impl AmberApp {
                 }
                 self.export_name = default_export_name(&self.doc, self.machine.extension);
                 self.invalidate_slice();
-                self.remember_recent(&path);
+                self.remember_recent(path);
                 self.status = match ids.len() {
                     1 => format!("Imported {}", path.display()),
                     n if fits => format!("Imported {} · {n} models", path.display()),
@@ -1656,14 +1707,11 @@ impl AmberApp {
 
     /// Files named on the command line, or handed over by a file manager.
     fn open_files(&mut self, files: Vec<PathBuf>) {
-        let before = self.doc.objects.len();
+        if files.len() > 1 {
+            self.arrange_after = Some(self.doc.objects.len());
+        }
         for path in files {
             self.import_path(path);
-        }
-        if self.doc.objects.len() > before + 1 {
-            self.doc
-                .auto_layout(self.machine.size_x, self.machine.size_y);
-            self.invalidate_slice();
         }
     }
 
@@ -2438,6 +2486,7 @@ impl eframe::App for AmberApp {
         self.poll_job(&ctx);
         self.poll_export(&ctx);
         self.poll_opening(&ctx);
+        self.poll_importing(&ctx);
         self.poll_drawing(&ctx);
         self.poll_islands(&ctx);
         self.poll_mesh_export(&ctx);
@@ -3214,6 +3263,9 @@ impl AmberApp {
                 ui.label(format!("Amber {}", crate::VERSION));
                 ui.add_space(8.0);
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    if self.opening.is_some() || !self.importing.is_empty() {
+                        ui.spinner();
+                    }
                     ui.add(egui::Label::new(&self.status).truncate());
                 });
             });

@@ -759,7 +759,15 @@ impl Document {
     /// as the file places them, or the one model any other file holds.
     /// Each is set down on the plate, and one undo takes them all back.
     pub fn import(&mut self, path: &Path) -> Result<Vec<u64>> {
-        let mut parts = load_meshes(path)?;
+        Ok(self.add_imported(load_meshes(path)?))
+    }
+
+    /// Adds the models of a file as [`crate::mesh::load_meshes`] read them,
+    /// as [`Self::import`] does.
+    pub fn add_imported(&mut self, mut parts: Vec<(String, Mesh)>) -> Vec<u64> {
+        if parts.is_empty() {
+            return Vec::new();
+        }
         if parts.len() == 1 {
             let (name, mesh) = parts.remove(0);
             let id = self.add_mesh(name, mesh);
@@ -767,7 +775,7 @@ impl Document {
             // scaling work about its middle instead.
             self.centre_pivot(id);
             self.drop_object(id);
-            return Ok(vec![id]);
+            return vec![id];
         }
         let models = parts
             .into_iter()
@@ -786,7 +794,7 @@ impl Document {
         for &id in &ids {
             self.drop_object(id);
         }
-        Ok(ids)
+        ids
     }
 
     /// Moves models `ids` together, as they stand to one another, until the

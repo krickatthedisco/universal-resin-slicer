@@ -327,6 +327,9 @@ one's firmware reads.
 - Show overhangs shades each model at its own support style's angle, also
   when nothing is selected.
 - Import PLY. Export the plate as 3MF, STL or OBJ with its supports.
+- Models are read and tidied in the background: a large file no longer
+  freezes the window while it opens, and the status line shows a spinner
+  until it is in. Opening a large model is also about a quarter faster.
 - 3MF files open with each object as its own model, placed and turned as
   the file places it, and one undo takes the whole file back. Files from
   Bambu Studio and Orca Slicer, which keep their meshes in a separate part

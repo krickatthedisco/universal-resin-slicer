@@ -383,7 +383,7 @@ impl Mesh {
         let mended = self.mend_slivers();
         let tris: Vec<[u32; 3]> = self
             .indices
-            .chunks_exact(3)
+            .par_chunks_exact(3)
             .map(|t| [t[0], t[1], t[2]])
             .filter(|&[a, b, c]| {
                 a != b
@@ -399,47 +399,45 @@ impl Mesh {
             broken: (before - tris.len()).max(mended),
             ..Dropped::default()
         };
-        // Repeated corner sets sort next to each other.
-        let mut order: Vec<u32> = (0..tris.len() as u32).collect();
-        let sorted = |t: [u32; 3]| {
-            let mut k = t;
-            k.sort_unstable();
-            k
-        };
-        order.par_sort_unstable_by_key(|&i| (sorted(tris[i as usize]), i));
+        // Repeated corner sets sort next to each other, the first in the
+        // file leading.
+        let mut order: Vec<([u32; 3], u32)> = tris
+            .par_iter()
+            .enumerate()
+            .map(|(i, &t)| {
+                let mut key = t;
+                key.sort_unstable();
+                (key, i as u32)
+            })
+            .collect();
+        order.par_sort_unstable();
         let mut keep = vec![true; tris.len()];
-        let mut i = 0;
-        while i < order.len() {
-            let key = sorted(tris[order[i] as usize]);
-            let mut j = i + 1;
-            while j < order.len() && sorted(tris[order[j] as usize]) == key {
-                j += 1;
+        for run in order
+            .chunk_by(|a, b| a.0 == b.0)
+            .filter(|run| run.len() > 1)
+        {
+            // Copies that wind the same way are one face. A pair that winds
+            // opposite ways is a wall between two bodies: drop it.
+            let first = tris[run[0].1 as usize];
+            let rot = [
+                [first[0], first[1], first[2]],
+                [first[1], first[2], first[0]],
+                [first[2], first[0], first[1]],
+            ];
+            let same = run[1..]
+                .iter()
+                .filter(|&&(_, k)| rot.contains(&tris[k as usize]))
+                .count();
+            let other = run.len() - 1 - same;
+            for &(_, k) in &run[1..] {
+                keep[k as usize] = false;
             }
-            if j - i > 1 {
-                // Copies that wind the same way are one face. A pair that
-                // winds opposite ways is a wall between two bodies: drop it.
-                let first = tris[order[i] as usize];
-                let rot = [
-                    [first[0], first[1], first[2]],
-                    [first[1], first[2], first[0]],
-                    [first[2], first[0], first[1]],
-                ];
-                let same = order[i + 1..j]
-                    .iter()
-                    .filter(|&&k| rot.contains(&tris[k as usize]))
-                    .count();
-                let other = (j - i - 1) - same;
-                for &k in &order[i + 1..j] {
-                    keep[k as usize] = false;
-                }
-                if other > 0 {
-                    keep[order[i] as usize] = false;
-                    dropped.walls += j - i;
-                } else {
-                    dropped.repeated += j - i - 1;
-                }
+            if other > 0 {
+                keep[run[0].1 as usize] = false;
+                dropped.walls += run.len();
+            } else {
+                dropped.repeated += run.len() - 1;
             }
-            i = j;
         }
         self.indices = tris
             .iter()
@@ -780,23 +778,35 @@ impl Mesh {
 
     pub fn weld(&mut self, tolerance_mm: f32) {
         let inv = 1.0 / tolerance_mm.max(1e-6);
-        let mut map: HashMap<(i32, i32, i32), u32> = HashMap::new();
-        let mut new_verts = Vec::new();
-        let mut remap = vec![0u32; self.vertices.len()];
-        for (i, v) in self.vertices.iter().enumerate() {
-            let key = (
-                (v[0] * inv).round() as i32,
-                (v[1] * inv).round() as i32,
-                (v[2] * inv).round() as i32,
-            );
-            if let Some(id) = map.get(&key) {
-                remap[i] = *id;
-            } else {
-                let id = new_verts.len() as u32;
-                map.insert(key, id);
-                new_verts.push(*v);
-                remap[i] = id;
+        let n = self.vertices.len();
+        // Each corner's cell, with the corner's number to keep file order
+        // within a cell, sorted on every core: the corners of one cell end
+        // up side by side, the first of them in the file leading.
+        let mut cells: Vec<([i32; 3], u32)> = self
+            .vertices
+            .par_iter()
+            .enumerate()
+            .map(|(i, v)| (v.map(|c| (c * inv).round() as i32), i as u32))
+            .collect();
+        cells.par_sort_unstable();
+        let mut first = vec![0u32; n];
+        for run in cells.chunk_by(|a, b| a.0 == b.0) {
+            for &(_, i) in run {
+                first[i as usize] = run[0].1;
             }
+        }
+        drop(cells);
+        // New numbers in file order, as each cell's first corner comes.
+        let mut new_verts = Vec::new();
+        let mut remap = vec![0u32; n];
+        for i in 0..n {
+            let lead = first[i] as usize;
+            remap[i] = if lead == i {
+                new_verts.push(self.vertices[i]);
+                new_verts.len() as u32 - 1
+            } else {
+                remap[lead]
+            };
         }
         self.vertices = new_verts;
         let mut tris = Vec::with_capacity(self.indices.len());
