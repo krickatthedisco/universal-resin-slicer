@@ -94,6 +94,8 @@ struct Caches {
     links: HashMap<u64, (u64, Arc<paint::Links>)>,
     /// Each model's exact box on the plate, keyed by [`placed_key`].
     placed: HashMap<u64, (PlacedKey, Vec3, Vec3)>,
+    /// Each model's unscaled volume in mm³, keyed by `mesh_rev`.
+    volumes: HashMap<u64, (u64, f32)>,
 }
 
 /// The mesh and the placement a model's box on the plate depends on.
@@ -1010,6 +1012,28 @@ impl Document {
         let (lo, hi) = Self::world_bounds(obj)?;
         self.cache.borrow_mut().placed.insert(obj.id, (key, lo, hi));
         Some((lo, hi))
+    }
+
+    /// The resin model `obj` takes printed solid, in millilitres: the
+    /// volume its surface closes, as scaled. Worked out again only when its
+    /// mesh changes.
+    pub fn solid_ml(&self, obj: &Object) -> f32 {
+        let known = self
+            .cache
+            .borrow()
+            .volumes
+            .get(&obj.id)
+            .filter(|(rev, _)| *rev == obj.mesh_rev)
+            .map(|&(_, mm3)| mm3);
+        let mm3 = known.unwrap_or_else(|| {
+            let mm3 = obj.mesh.volume_mm3();
+            self.cache
+                .borrow_mut()
+                .volumes
+                .insert(obj.id, (obj.mesh_rev, mm3));
+            mm3
+        });
+        mm3 * (obj.scale.x * obj.scale.y * obj.scale.z).abs() / 1000.0
     }
 
     /// Height of the model's lowest point on the plate. Reads the corners
@@ -4017,6 +4041,19 @@ fn face_areas(mesh: &Mesh) -> Vec<(Vec3, f32)> {
 mod tests {
     use super::*;
     use crate::mesh::box_mesh;
+
+    #[test]
+    fn a_models_resin_follows_its_scale_and_mesh() {
+        let mut doc = Document::new();
+        let id = doc.add_mesh("cube".into(), box_mesh([0.0; 3], [10.0; 3]));
+        let ml = |doc: &Document| doc.solid_ml(doc.object(id).unwrap());
+        assert!((ml(&doc) - 1.0).abs() < 1e-4);
+        doc.object_mut(id).unwrap().scale = Vec3::new(2.0, 2.0, -2.0);
+        assert!((ml(&doc) - 8.0).abs() < 1e-3);
+        doc.object_mut(id).unwrap().scale = Vec3::ONE;
+        assert!(doc.replace_mesh(id, box_mesh([0.0; 3], [10.0, 10.0, 20.0])));
+        assert!((ml(&doc) - 2.0).abs() < 1e-3);
+    }
 
     #[test]
     fn each_object_of_a_3mf_file_comes_in_as_a_model() {

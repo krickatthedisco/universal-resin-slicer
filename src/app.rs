@@ -4671,10 +4671,29 @@ impl AmberApp {
                 ui.label("Name");
                 ui.text_edit_singleline(&mut obj.name);
             });
+            if let Some(line) = self.size_line(id) {
+                ui.weak(line);
+            }
             self.own_exposure_row(ui, id);
         }
         ui.add_space(6.0);
         self.model_actions(ui);
+    }
+
+    /// Model `id`'s size on the plate and the resin it takes solid.
+    fn size_line(&self, id: u64) -> Option<String> {
+        let obj = self.doc.object(id)?;
+        let (lo, hi) = self.doc.placed_bounds(obj)?;
+        let size = hi - lo;
+        let mut line = format!("{:.1} × {:.1} × {:.1} mm", size.x, size.y, size.z);
+        if obj.kind != VolumeKind::Negative {
+            let ml = self.doc.solid_ml(obj);
+            line.push_str(&format!(" · {ml:.1} ml"));
+            if obj.hollow {
+                line.push_str(" before hollowing");
+            }
+        }
+        Some(line)
     }
 
     /// The selected model's own exposure: off cures it for the plate's

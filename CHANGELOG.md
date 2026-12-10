@@ -332,6 +332,8 @@ one's firmware reads.
   until it is in. Opening a large model is also about a quarter faster.
 - Open model picks several files at once, and models picked or dropped
   together are arranged on the plate once the last is in.
+- The selected model's size on the plate and the resin it takes printed
+  solid show under its name.
 - 3MF files open with each object as its own model, placed and turned as
   the file places it, and one undo takes the whole file back. Files from
   Bambu Studio and Orca Slicer, which keep their meshes in a separate part
