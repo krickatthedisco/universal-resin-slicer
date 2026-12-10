@@ -1687,6 +1687,11 @@ impl AmberApp {
     }
 
     fn add_imported(&mut self, path: &Path, read: anyhow::Result<Vec<(String, Mesh)>>) {
+        if read.is_ok() {
+            // A print file opened while this one was read gives way to the
+            // plate again.
+            self.close_print_file();
+        }
         match read.map(|parts| self.doc.add_imported(parts)) {
             Ok(ids) => {
                 let (x, y) = (self.machine.size_x, self.machine.size_y);
