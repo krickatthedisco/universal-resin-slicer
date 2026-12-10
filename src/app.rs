@@ -1719,7 +1719,9 @@ impl AmberApp {
         }
     }
 
-    /// Files named on the command line, or handed over by a file manager.
+    /// Files picked together, dropped together, named on the command line
+    /// or handed over by a file manager. Models from several files are
+    /// arranged on the plate once the last is in.
     fn open_files(&mut self, files: Vec<PathBuf>) {
         if files.len() > 1 {
             self.arrange_after = Some(self.doc.objects.len());
@@ -1960,15 +1962,15 @@ impl AmberApp {
     }
 
     fn open_dialog(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
+        if let Some(paths) = rfd::FileDialog::new()
             .add_filter(
                 "Meshes",
                 &["stl", "obj", "3mf", "ply", "STL", "OBJ", "3MF", "PLY"],
             )
             .add_filter("SVG drawings", &["svg", "svgz", "SVG", "SVGZ"])
-            .pick_file()
+            .pick_files()
         {
-            self.import_path(path);
+            self.open_files(paths);
         }
     }
 
@@ -2533,8 +2535,16 @@ impl eframe::App for AmberApp {
         }
         self.doc.sync_labels();
         self.sync_islands();
-        for file in ctx.input(|i| i.raw.dropped_files.clone()) {
-            self.import_path(file.path().to_path_buf());
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|file| file.path().to_path_buf())
+                .filter(|path| !path.as_os_str().is_empty())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.open_files(dropped);
         }
         if !self.cuts_custom && self.cuts_fit_gen != self.doc.changed {
             if self.model_z_span().is_some() {
