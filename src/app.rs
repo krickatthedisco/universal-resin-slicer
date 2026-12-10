@@ -11,6 +11,7 @@ mod printers;
 mod yours;
 
 use crate::catalog;
+use crate::cli::plural;
 use crate::formats;
 use crate::label::Label;
 use crate::mesh::{BooleanOp, calibration_cube, overhang_bridge};
@@ -1147,8 +1148,9 @@ impl AmberApp {
                 let islands: usize = slice.layers.iter().map(|l| l.islands.len()).sum();
                 let minutes = slice.seconds / 60;
                 let mut line = format!(
-                    "Sliced {layers} layers · {:.2} ml · {minutes} min · {islands} islands",
-                    slice.cured_ml
+                    "Sliced {layers} layers · {:.2} ml · {minutes} min · {}",
+                    slice.cured_ml,
+                    plural(islands, "island", "islands")
                 );
                 if self.settings.price_per_liter > 0.0 {
                     let cost = slice.cured_ml / 1000.0 * self.settings.price_per_liter;
@@ -1159,7 +1161,7 @@ impl AmberApp {
                 }
                 self.status = line;
                 if !slice.warnings.is_empty() {
-                    self.status = format!("{} · {}", self.status, slice.warnings.join(" "));
+                    self.status = format!("{} · {}", self.status, slice.warnings.join(" · "));
                 }
                 self.island_marks = slice::island_contacts(
                     slice.layers.iter().flat_map(|layer| {
@@ -1174,9 +1176,13 @@ impl AmberApp {
                 self.island_gen = self.island_gen.wrapping_add(1);
                 if !self.island_marks.is_empty() {
                     self.status = format!(
-                        "{} · {} red island marks on the plate",
+                        "{} · {} on the plate",
                         self.status,
-                        self.island_marks.len()
+                        plural(
+                            self.island_marks.len(),
+                            "red island mark",
+                            "red island marks"
+                        )
                     );
                 }
                 self.pixels.forget();
@@ -8488,11 +8494,11 @@ impl AmberApp {
             };
             (
                 format!(
-                    "Layer {} / {}    {height}    {time}    {} px    {} islands",
+                    "Layer {} / {}    {height}    {time}    {} px    {}",
                     layer.index + 1,
                     count,
                     layer.nonzero,
-                    layer.islands.len()
+                    plural(layer.islands.len(), "island", "islands")
                 ),
                 layer.seals_cavity_px,
             )
@@ -8904,15 +8910,6 @@ fn arrow_button(up: bool, size: egui::Vec2) -> impl egui::Widget {
             egui::Stroke::NONE,
         ));
         response
-    }
-}
-
-/// A count and its noun: "1 tip", "3 tips".
-fn plural(n: usize, one: &str, many: &str) -> String {
-    if n == 1 {
-        format!("1 {one}")
-    } else {
-        format!("{n} {many}")
     }
 }
 

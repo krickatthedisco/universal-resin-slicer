@@ -437,7 +437,7 @@ pub fn slice(req: Request<'_>) -> Result<Slice, String> {
             format!("{sealed_layers} layers seal")
         };
         warnings.push(format!(
-            "{which} an interior pocket ({cavity_ml:.2} ml of air in the slice). Add a drain at the bottom of a hollow, or it can suction onto the film."
+            "{which} an interior pocket ({cavity_ml:.2} ml of air) · add a drain near the bottom or it can suction onto the film"
         ));
     }
     Ok(Slice {

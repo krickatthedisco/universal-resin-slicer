@@ -50,7 +50,7 @@ amber slice <model.stl|obj|3mf|ply|plate.amber>... [options]
   --resin NAME             a resin from `amber resins`, by id or name; fills
                            the times from the printer's published table
   --settings NAME          settings you saved in the window under NAME
-                           (Save these settings), resin and times included
+                           (Save settings…), resin and times included
   --format NAME            the container, by suffix (ctb, goo, sl1, ...) or
                            ctb-encrypted, klipper-zip
   --layer MM               layer height
@@ -636,12 +636,12 @@ fn slice_with(opts: Options) -> Result<()> {
         note = Some(
             if saved.machine_id.is_empty() || saved.machine_id == machine.id {
                 format!(
-                    "Your settings {}: {:.2} s, bottom {:.0} s.",
+                    "Saved settings {}: {:.2} s, bottom {:.0} s.",
                     saved.name, settings.exposure_s, settings.bottom_exposure_s
                 )
             } else {
                 format!(
-                    "Your settings {} were saved for another printer ({}); check the times.",
+                    "Saved settings {} are for another printer ({}); check the times.",
                     saved.name, saved.machine_id
                 )
             },
@@ -771,11 +771,11 @@ fn slice_with(opts: Options) -> Result<()> {
         }
         let triangles: usize = parts.iter().map(|(_, m)| m.triangle_count()).sum();
         println!(
-            "wrote {}  {} parts  {} triangles  {} supports",
+            "wrote {}  {}  {} triangles  {}",
             path.display(),
-            parts.len(),
+            plural(parts.len(), "part", "parts"),
             triangles,
-            doc.supports.len()
+            plural(doc.supports.len(), "support", "supports")
         );
         return Ok(());
     }
@@ -860,18 +860,18 @@ fn slice_with(opts: Options) -> Result<()> {
         );
     }
     println!(
-        "wrote {}  {} layers  {:.2} ml  {} min  {} models  {} supports",
+        "wrote {}  {} layers  {:.2} ml  {} min  {}  {}",
         output.display(),
         sliced.layers.len(),
         sliced.cured_ml,
         sliced.seconds / 60,
-        doc.objects.len(),
-        doc.supports.len()
+        plural(doc.objects.len(), "model", "models"),
+        plural(doc.supports.len(), "support", "supports")
     );
     let islands: usize = sliced.layers.iter().map(|l| l.islands.len()).sum();
     if islands > 0 {
         println!(
-            "{islands} island regions start in mid-air. Pass --supports medium, or use Support islands in the window."
+            "{islands} island regions start in mid-air. Pass --supports medium, or use Support sliced islands in the window."
         );
     }
     if let Some(target) = &target {
@@ -1634,6 +1634,15 @@ pub fn list_resins(args: &[String]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A count and its noun: "1 tip", "3 tips".
+pub(crate) fn plural(n: usize, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
+    }
 }
 
 /// A count with thousands marks: 225,154.

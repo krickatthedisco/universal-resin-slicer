@@ -56,7 +56,7 @@ impl Yours {
 }
 
 impl AmberApp {
-    /// Add your own printer, and change or remove the one in use when it
+    /// Add a custom printer, and change or remove the one in use when it
     /// is yours. Goes under a printer list.
     pub(super) fn own_printer_buttons(&mut self, ui: &mut egui::Ui) {
         self.yours.load();

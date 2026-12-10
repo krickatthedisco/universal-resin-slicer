@@ -1,6 +1,87 @@
 # Changelog
 
-## Unreleased
+## 1.0.0
+
+Amber now slices for 167 printers from 21 makers and writes the file each
+one's firmware reads.
+
+### Print files
+
+- 23 kinds of print file, all written natively: Photon Workshop v1 and
+  515 to 518, Anycubic zip (M7, M7 Max, M7 Pro, P1, P1 Max, Mono 4 Ultra),
+  CTB v2 to v5, encrypted CTB, Elegoo GOO (and .prz), CBDDLP and Photon,
+  Phrozen PHZ, Voxelab FDG, Longer LGS, NanoDLP, NovaMaker and Creation
+  Workshop CWS, Creality CXDLP v2, v3 and v4, Chitubox zip, Klipper zip,
+  Prusa SL1, Peopoly OSF, FlashForge SVGX, Anet N4 and N7, UniFormation
+  JXS, Zortrax ZCODEX, Emake3D QDT and Uniz ZCODE. Printers that used to
+  fall back to .sl1 now get their own file.
+- Every file carries a shaded 3D picture of the plate as its preview.
+- Export runs in the background and writes to a staging file that is
+  renamed at the end, so a failed export never leaves half a file.
+- Open print files that Amber or another slicer wrote, of every kind
+  Amber writes: see the layers with their heights, times, lifts and waits,
+  change times and lifts, and save again in any format or for another
+  printer. Layers for another screen are redrawn at the same size and
+  place. CWS opens in all three flavours, a Uniz ZCODE's signed script is
+  read back, and FlashForge SVGX outlines are filled back into pixels.
+- Two-stage lift (slow peel, fast travel, slow approach) and dynamic lift
+  (small layers lift less and faster), written into the files that keep
+  them and counted in the time estimate.
+
+### Supports
+
+- Automatic supports are rebuilt: tips come from the mesh itself (islands,
+  ridges, overhang rims and sampled areas), necks lean clear of the model,
+  nearby tips share branches and trunks, and a tip with no way down lands
+  on the model or shows red. Supports follow the model when it moves,
+  turns, scales or mirrors.
+- Editing by hand: a ghost shows where a click puts a tip, drag tips, type
+  their position, erase in a radius, draw a line of tips or fill an area,
+  and press N to visit tips that need attention.
+- Paint support enforcers and blockers onto the model.
+- Overlapping supports slice as one solid, and skate rafts are always
+  closed.
+
+### Rafts
+
+- Three kinds of raft: a skate (pads under the feet, nearby ones joined), a
+  solid plate under each group of feet, and a grid: the plate's outline
+  with crossed bars round 4 mm open squares and a pad under each foot. The
+  grid's squares have straight walls and go right through, so it takes
+  less resin and less force to peel, and resin drains; the outer edge keeps
+  its lip. On a #3DBenchy the grid's first layer is a fifth smaller than
+  the solid plate's.
+- The command line can add rafts: `--raft skate|solid|grid|none`,
+  `--raft-thickness`, `--raft-oversize` and `--raft-angle`.
+
+### Hollowing
+
+- Walls are measured in 3D, so sloped roofs and floors keep their full
+  thickness.
+- Pillars or a lattice can stay inside a hollow, as rods that leave it one
+  space that drains.
+
+### Design tab
+
+- A new tab for changing the models themselves: Shapes, Text (raised or
+  sunken lettering that follows the surface), SVG logos and drawings,
+  Texture, Cut (any angle, with pegs or pins), Combine (exact union,
+  subtract, intersect), Drill (magnets, screws, nut traps) and Mesh.
+- Textures: 39 built-in patterns and your own pictures, pressed into the
+  surface as real geometry, with triplanar, box, cylindrical, spherical,
+  planar from any direction and follow-the-surface mappings. Describe a
+  texture in words and Amber draws it, or use a local image model you
+  install.
+- Mesh check and repair: holes, flipped faces, loose and tiny parts,
+  inside walls, doubled edges, faces passing through others and thin
+  walls, each marked on the model, with Fix all as one undo step.
+  Simplify, smooth, wrap in a hull.
+
+### Mesh repair
+
+- Fill makes a model with hollows sealed inside it solid: on the Hollows
+  row in Mesh, and `amber repair --fill`. The hollow's walls go, and
+  anything sealed inside it. Hollows are marked on the model.
 
 ### Lithophanes
 
@@ -90,24 +171,6 @@
   `--rerf` or `--one` and the slice options. `amber slice` gives a saved
   plate's models their own times.
 
-### Mesh repair
-
-- Fill makes a model with hollows sealed inside it solid: on the Hollows
-  row in Mesh, and `amber repair --fill`. The hollow's walls go, and
-  anything sealed inside it. Hollows are now marked on the model.
-
-### Rafts
-
-- Three kinds of raft: a skate (pads under the feet, nearby ones joined), a
-  solid plate under each group of feet, and a grid: the plate's outline
-  with crossed bars round 4 mm open squares and a pad under each foot. The
-  grid's squares have straight walls and go right through, so it takes
-  less resin and less force to peel, and resin drains; the outer edge keeps
-  its lip. On a #3DBenchy the grid's first layer is a fifth smaller than
-  the solid plate's.
-- The command line can add rafts: `--raft skate|solid|grid|none`,
-  `--raft-thickness`, `--raft-oversize` and `--raft-angle`.
-
 ### Pixel editing
 
 - Edit pixels, above the layer in Preview, draws on the layers themselves:
@@ -121,27 +184,30 @@
   size work as elsewhere. Large edits run alongside the window, the
   volume, weight and dynamic lifts follow the change, and Export saves
   the layers as drawn.
-- Opened print files now show their islands, found while the file opens,
+- Opened print files show their islands, found while the file opens,
   tinted red as on a fresh slice. Buttons above the layer step to the next
   layer with islands, up or down.
 
-### Print files
+### Printers and resins
 
-- Every kind of file Amber writes now opens too, whichever slicer wrote
-  it. New: NovaMaker and Creation Workshop CWS in all three flavours,
-  Phrozen PHZ, Voxelab FDG, Longer LGS (Orange 10, 30, 120 and 4K),
-  NanoDLP plates, Peopoly OSF, Anet N4 and N7, Zortrax ZCODEX, Uniz ZCODE
-  (its signed script read back), Emake3D QDT and FlashForge SVGX (its
-  outlines filled back into pixels). Each opens with its layers, heights
-  and times, and the lifts and waits it keeps.
-- UniFormation JXS files (GKone) open: layers, heights, times, lifts and
-  waits. Until now Amber mistook them for Prusa SL1 files.
-- Creation Workshop files now start their script with the build and
-  slicing parameters block, as Creation Workshop writes it.
+- New printers and makers, including ApexMaker, UniFormation GK3, Creality
+  HALOT-MAGE S, Elegoo Jupiter SE, Phrozen Sonic Mega 8K S and V2,
+  Concepts3D Athena II and Nova3D Whale4 Ultra 16K.
+- 390 resins with about 1,480 published starting points, including the
+  PrusaSlicer SLA material presets for the SL1 and SL1S.
+- Add your own printer by its screen, height, image flips and file type,
+  and save print settings by name for one printer or all.
+
+### Network
+
+- Find printers on the network, watch prints live, send and start a slice,
+  pause, resume and stop, and manage the files on the printer: SDCP 1 and
+  3 (Elegoo and other Chitu WiFi boards), early Chitu UDP boards, Anycubic
+  WiFi, Creality HALOT, PrusaLink and NanoDLP.
 
 ### Printer cameras
 
-- A printer's camera now plays live in a window of its own inside Amber,
+- A printer's camera plays live in a window of its own inside Amber,
   with its size and frame rate, a button to save the picture shown as a
   PNG and one to copy the stream's address. Elegoo's SDCP 3 printers with
   a camera (Saturn 4 Ultra, Mars 5 Ultra) are asked to turn theirs on. Any
@@ -187,101 +253,6 @@
   Linux and macOS downloads carry the same text as `licenses.txt`. Where a
   library offers a choice, Amber takes it under the MIT License.
 
-### Fixed
-
-- Printers whose screen pixels are not square (most 12K and 16K screens,
-  such as 19 × 24 µm or 14 × 19 µm) showed every layer in Preview stretched
-  sideways by the pixels' shape, so a #3DBenchy's round chimney looked
-  oval. The files were right; Preview now draws each pixel its true shape.
-- On those screens, XY compensation and elephant-foot compensation now
-  grow and shrink a layer by the same distance across and down. They took
-  the two pixel sizes' average, which reached about an eighth too short one
-  way and too far the other.
-- On Linux and macOS, a command whose output goes to a program that stops
-  reading early (`amber printers | head`) ended with a "Broken pipe"
-  panic. It now ends quietly, as command-line tools do.
-
-## 1.0.0
-
-Amber now slices for 167 printers from 21 makers and writes the file each
-one's firmware reads.
-
-### Print files
-
-- 23 kinds of print file, all written natively: Photon Workshop v1 and
-  515 to 518, Anycubic zip (M7, M7 Max, M7 Pro, P1, P1 Max, Mono 4 Ultra),
-  CTB v2 to v5, encrypted CTB, Elegoo GOO (and .prz), CBDDLP and Photon,
-  Phrozen PHZ, Voxelab FDG, Longer LGS, NanoDLP, NovaMaker and Creation
-  Workshop CWS, Creality CXDLP v2, v3 and v4, Chitubox zip, Klipper zip,
-  Prusa SL1, Peopoly OSF, FlashForge SVGX, Anet N4 and N7, UniFormation
-  JXS, Zortrax ZCODEX, Emake3D QDT and Uniz ZCODE. Printers that used to
-  fall back to .sl1 now get their own file.
-- Every file carries a shaded 3D picture of the plate as its preview.
-- Export runs in the background and writes to a staging file that is
-  renamed at the end, so a failed export never leaves half a file.
-- Open print files that Amber or another slicer wrote (CTB, encrypted CTB,
-  CBDDLP, GOO, Photon Workshop, Anycubic zip, CXDLP, SL1, Chitubox and
-  Klipper zip): see the layers, change times and lifts, and save again in
-  any format or for another printer. Layers for another screen are redrawn
-  at the same size and place.
-- Two-stage lift (slow peel, fast travel, slow approach) and dynamic lift
-  (small layers lift less and faster), written into the files that keep
-  them and counted in the time estimate.
-
-### Supports
-
-- Automatic supports are rebuilt: tips come from the mesh itself (islands,
-  ridges, overhang rims and sampled areas), necks lean clear of the model,
-  nearby tips share branches and trunks, and a tip with no way down lands
-  on the model or shows red. Supports follow the model when it moves,
-  turns, scales or mirrors.
-- Editing by hand: a ghost shows where a click puts a tip, drag tips, type
-  their position, erase in a radius, draw a line of tips or fill an area,
-  and press N to visit tips that need attention.
-- Paint support enforcers and blockers onto the model.
-- Overlapping supports slice as one solid, and skate rafts are always
-  closed.
-
-### Hollowing
-
-- Walls are measured in 3D, so sloped roofs and floors keep their full
-  thickness.
-- Pillars or a lattice can stay inside a hollow, as rods that leave it one
-  space that drains.
-
-### Design tab
-
-- A new tab for changing the models themselves: Shapes, Text (raised or
-  sunken lettering that follows the surface), SVG logos and drawings,
-  Texture, Cut (any angle, with pegs or pins), Combine (exact union,
-  subtract, intersect), Drill (magnets, screws, nut traps) and Mesh.
-- Textures: 39 built-in patterns and your own pictures, pressed into the
-  surface as real geometry, with triplanar, box, cylindrical, spherical,
-  planar from any direction and follow-the-surface mappings. Describe a
-  texture in words and Amber draws it, or use a local image model you
-  install.
-- Mesh check and repair: holes, flipped faces, loose and tiny parts,
-  inside walls, doubled edges, faces passing through others and thin
-  walls, each marked on the model, with Fix all as one undo step.
-  Simplify, smooth, wrap in a hull.
-
-### Printers and resins
-
-- New printers and makers, including ApexMaker, UniFormation GK3, Creality
-  HALOT-MAGE S, Elegoo Jupiter SE, Phrozen Sonic Mega 8K S and V2,
-  Concepts3D Athena II and Nova3D Whale4 Ultra 16K.
-- 390 resins with about 1,480 published starting points, including the
-  PrusaSlicer SLA material presets for the SL1 and SL1S.
-- Add your own printer by its screen, height, image flips and file type,
-  and save print settings by name for one printer or all.
-
-### Network
-
-- Find printers on the network, watch prints live, send and start a slice,
-  pause, resume and stop, and manage the files on the printer: SDCP 1 and
-  3 (Elegoo and other Chitu WiFi boards), early Chitu UDP boards, Anycubic
-  WiFi, Creality HALOT, PrusaLink and NanoDLP.
-
 ### More
 
 - Import PLY. Export the plate as 3MF, STL or OBJ with its supports.
@@ -297,9 +268,19 @@ one's firmware reads.
   and the cut sliders no longer crash after a model shrinks under them.
 - Settings, command-line numbers and G-code scripts reject NaN and
   infinity.
-- Opening a file Amber can only write now says so plainly.
 - An output name without a suffix gets the container's suffix.
 - Long status messages no longer run into the version number.
+- Printers whose screen pixels are not square (most 12K and 16K screens,
+  such as 19 × 24 µm or 14 × 19 µm) showed every layer in Preview stretched
+  sideways by the pixels' shape, so a #3DBenchy's round chimney looked
+  oval. The files were right; Preview now draws each pixel its true shape.
+- On those screens, XY compensation and elephant-foot compensation now
+  grow and shrink a layer by the same distance across and down. They took
+  the two pixel sizes' average, which reached about an eighth too short one
+  way and too far the other.
+- On Linux and macOS, a command whose output goes to a program that stops
+  reading early (`amber printers | head`) ended with a "Broken pipe"
+  panic. It now ends quietly, as command-line tools do.
 
 ## 0.2.8
 
