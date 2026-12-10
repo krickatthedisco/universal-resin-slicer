@@ -1698,11 +1698,15 @@ impl AmberApp {
                 // A 3MF file's objects keep their places around each other
                 // when they fit the plate.
                 let fits = self.doc.center_group_on_plate(&ids, x, y);
-                if !fits {
+                if fits {
+                    // Models that touch are set down as one stack: a part
+                    // the file stands on its supports stays on them.
+                    self.doc.drop_stacks(&ids);
+                } else {
                     self.doc.auto_layout(x, y);
-                }
-                for &id in &ids {
-                    self.doc.drop_object(id);
+                    for &id in &ids {
+                        self.doc.drop_object(id);
+                    }
                 }
                 self.export_name = default_export_name(&self.doc, self.machine.extension);
                 self.invalidate_slice();

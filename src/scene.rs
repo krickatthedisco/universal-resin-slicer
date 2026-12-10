@@ -777,7 +777,9 @@ impl Document {
 
     /// Adds a file's models: one for each object a 3MF file builds, placed
     /// as the file places them, or the one model any other file holds.
-    /// Each is set down on the plate, and one undo takes them all back.
+    /// Each is set down on the plate, except that models that touch are
+    /// set down as one stack, so a part the file stands on its supports
+    /// keeps standing on them. One undo takes them all back.
     pub fn import(&mut self, path: &Path) -> Result<Vec<u64>> {
         Ok(self.add_imported(load_meshes(path)?))
     }
@@ -811,9 +813,7 @@ impl Document {
             })
             .collect();
         let ids = self.add_models(models, false);
-        for &id in &ids {
-            self.drop_object(id);
-        }
+        self.drop_stacks(&ids);
         ids
     }
 
@@ -1372,6 +1372,54 @@ impl Document {
         };
         if let Some(obj) = self.object_mut(id) {
             obj.position.z -= min.z;
+        }
+        self.touch_xform();
+    }
+
+    /// Sets models `ids` down on the plate a stack at a time. Models whose
+    /// boxes touch or overlap form a stack that keeps its heights: its
+    /// lowest model comes to rest on the plate and the rest stay where they
+    /// stand on it, so a part a file stands on its own supports stays on
+    /// them. A model that touches no other is set down on its own.
+    pub fn drop_stacks(&mut self, ids: &[u64]) {
+        const TOUCH_MM: f32 = 0.05;
+        let boxes: Vec<(u64, Vec3, Vec3)> = ids
+            .iter()
+            .filter_map(|&id| {
+                let (min, max) = self.object(id).and_then(Self::world_bounds)?;
+                Some((id, min, max))
+            })
+            .collect();
+        // Which stack each model is in, joined while any two boxes touch.
+        let mut stack: Vec<usize> = (0..boxes.len()).collect();
+        fn root(stack: &mut [usize], mut i: usize) -> usize {
+            while stack[i] != i {
+                stack[i] = stack[stack[i]];
+                i = stack[i];
+            }
+            i
+        }
+        for i in 0..boxes.len() {
+            for j in i + 1..boxes.len() {
+                let (_, a0, a1) = boxes[i];
+                let (_, b0, b1) = boxes[j];
+                let touch = (0..3).all(|k| a0[k] <= b1[k] + TOUCH_MM && b0[k] <= a1[k] + TOUCH_MM);
+                if touch {
+                    let (ri, rj) = (root(&mut stack, i), root(&mut stack, j));
+                    stack[ri] = rj;
+                }
+            }
+        }
+        let mut lowest = vec![f32::MAX; boxes.len()];
+        for (i, (_, min, _)) in boxes.iter().enumerate() {
+            let r = root(&mut stack, i);
+            lowest[r] = lowest[r].min(min.z);
+        }
+        for (i, &(id, _, _)) in boxes.iter().enumerate() {
+            let drop = lowest[root(&mut stack, i)];
+            if let Some(obj) = self.object_mut(id) {
+                obj.position.z -= drop;
+            }
         }
         self.touch_xform();
     }
@@ -4171,6 +4219,43 @@ mod tests {
         // One undo takes the file back off the plate.
         assert!(doc.undo());
         assert!(doc.objects.is_empty());
+    }
+
+    #[test]
+    fn a_part_on_its_supports_in_a_3mf_file_stays_on_them() {
+        let dir = std::env::temp_dir().join(format!("amber-stack-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("supported.3mf");
+        // As Amber writes a supported plate: the model lifted 5 mm, the
+        // supports from the plate up into it, and a loose part beside them
+        // that the file left in the air.
+        let model = box_mesh([0.0, 0.0, 5.0], [20.0, 20.0, 25.0]);
+        let supports = box_mesh([2.0, 2.0, 0.0], [18.0, 18.0, 5.4]);
+        let loose = box_mesh([40.0, 0.0, 7.0], [50.0, 10.0, 12.0]);
+        crate::mesh::save_parts(
+            &[
+                ("Model".into(), model),
+                ("Supports".into(), supports),
+                ("Loose".into(), loose),
+            ],
+            &path,
+        )
+        .unwrap();
+        let mut doc = Document::new();
+        let ids = doc.import(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let low = |i: usize| {
+            Document::world_bounds(doc.object(ids[i]).unwrap())
+                .unwrap()
+                .0
+                .z
+        };
+        assert!(
+            (low(0) - 5.0).abs() < 1e-3,
+            "the model stays on its supports"
+        );
+        assert!(low(1).abs() < 1e-3, "the supports stand on the plate");
+        assert!(low(2).abs() < 1e-3, "a part on its own is set down");
     }
 
     /// Supports for `mesh` with a preset, then a real slice. Returns the

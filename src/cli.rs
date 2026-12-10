@@ -700,12 +700,16 @@ fn slice_with(opts: Options) -> Result<()> {
     }
 
     let mut added = Vec::new();
+    // Each file's models, which keep their places around each other.
+    let mut groups = Vec::new();
+    let mut all_fit = true;
     for path in &meshes {
         let ids = doc
             .import(path)
             .with_context(|| format!("could not open {}", path.display()))?;
-        doc.center_group_on_plate(&ids, machine.size_x, machine.size_y);
-        added.extend(ids);
+        all_fit &= doc.center_group_on_plate(&ids, machine.size_x, machine.size_y);
+        added.extend(ids.iter().copied());
+        groups.push(ids);
     }
     for &id in &added {
         if opts.orient {
@@ -729,8 +733,9 @@ fn slice_with(opts: Options) -> Result<()> {
                 Some(_) => println!("{name} is already the way up with the fewest supports."),
                 None => {}
             }
+            // Turned on its own, so it is set down on its own.
+            doc.drop_object(id);
         }
-        doc.drop_object(id);
         if let Some(wall) = opts.hollow.filter(|w| *w > 0.0)
             && let Some(obj) = doc.object_mut(id)
         {
@@ -742,6 +747,13 @@ fn slice_with(opts: Options) -> Result<()> {
             if let Some(step) = opts.infill_spacing {
                 obj.infill_spacing_mm = step;
             }
+        }
+    }
+    if !opts.orient {
+        // Models of a file that touch are set down as one stack, so a
+        // model the file stands on its own supports stays on them.
+        for ids in &groups {
+            doc.drop_stacks(ids);
         }
     }
     let mut copies = Vec::new();
@@ -759,7 +771,16 @@ fn slice_with(opts: Options) -> Result<()> {
         }
     }
     added.extend(copies);
-    if !opts.keep_place && doc.objects.len() > 1 && !added.is_empty() {
+    // A file's models keep their places around each other when they fit:
+    // the parts of a 3MF, or a model and the supports it stands on.
+    // Models from several files, copies, turned models and models joining
+    // a plate are spread out instead.
+    let spread = groups.len() > 1
+        || opts.copies > 1
+        || opts.orient
+        || !all_fit
+        || doc.objects.len() > added.len();
+    if !opts.keep_place && spread && doc.objects.len() > 1 && !added.is_empty() {
         doc.auto_layout(machine.size_x, machine.size_y);
     }
     if let Some(preset) = opts.supports {
