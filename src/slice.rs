@@ -2221,6 +2221,41 @@ fn join_rows(rows: &[&[(u32, u32)]], offsets: &[usize], parent: &mut [u32]) {
     }
 }
 
+/// Join runs that come within `gap` dark pixels of one another, across a
+/// row or up to `gap` dark rows, so each root names the runs that cure
+/// together once light spreads `gap` pixels past a lit edge.
+fn join_near(rows: &[&[(u32, u32)]], offsets: &[usize], parent: &mut [u32], gap: u32) {
+    fn union(parent: &mut [u32], a: usize, b: usize) {
+        let (ra, rb) = (find_root(parent, a as u32), find_root(parent, b as u32));
+        if ra != rb {
+            let (lo, hi) = (ra.min(rb), ra.max(rb));
+            parent[hi as usize] = lo;
+        }
+    }
+    let g = i64::from(gap);
+    for (y, row) in rows.iter().enumerate() {
+        // Along the row: runs are sorted and apart, so only neighbours.
+        for k in 1..row.len() {
+            if i64::from(row[k].0) - i64::from(row[k - 1].1) <= g {
+                union(parent, offsets[y] + k - 1, offsets[y] + k);
+            }
+        }
+        // With the rows above, up to `gap` dark rows away.
+        for up in 1..=(gap as usize + 1).min(y) {
+            let above = rows[y - up];
+            for (j, &(b0, b1)) in row.iter().enumerate() {
+                let (b0, b1) = (i64::from(b0), i64::from(b1));
+                // The first run above whose end, widened, passes b0.
+                let mut i = above.partition_point(|&(_, a1)| i64::from(a1) + g < b0);
+                while i < above.len() && i64::from(above[i].0) - g <= b1 {
+                    union(parent, offsets[y - up] + i, offsets[y] + j);
+                    i += 1;
+                }
+            }
+        }
+    }
+}
+
 /// One 4-connected region of runs: its size, centre sums and bounds.
 #[derive(Clone, Copy)]
 struct Region {
@@ -2241,6 +2276,16 @@ struct Region {
 fn regions(
     rows: &[&[(u32, u32)]],
     img: &Image,
+    flag: impl FnMut(i32, u32, u32) -> bool,
+) -> Vec<Region> {
+    regions_within(rows, img, 0, flag)
+}
+
+/// [`regions`], with runs up to `gap` dark pixels apart in one region.
+fn regions_within(
+    rows: &[&[(u32, u32)]],
+    img: &Image,
+    gap: u32,
     mut flag: impl FnMut(i32, u32, u32) -> bool,
 ) -> Vec<Region> {
     let mut offsets = Vec::with_capacity(rows.len() + 1);
@@ -2250,7 +2295,11 @@ fn regions(
         total += row.len();
     }
     let mut parent: Vec<u32> = (0..total as u32).collect();
-    join_rows(rows, &offsets, &mut parent);
+    if gap == 0 {
+        join_rows(rows, &offsets, &mut parent);
+    } else {
+        join_near(rows, &offsets, &mut parent, gap);
+    }
     let mut slot = vec![u32::MAX; total];
     let mut out: Vec<Region> = Vec::new();
     for (y, row) in rows.iter().enumerate() {
@@ -2290,6 +2339,10 @@ fn regions(
     out
 }
 
+/// Dark pixels between two lit areas that still cure into one, on one
+/// layer or from one layer to the next.
+pub const BOND_GAP_PX: u32 = 1;
+
 fn find_islands(
     img: &Image,
     spans: &RowSpans,
@@ -2301,8 +2354,14 @@ fn find_islands(
         return Vec::new();
     }
     let rows: Vec<&[(u32, u32)]> = (0..img.height).map(|y| spans.row(y)).collect();
-    regions(&rows, img, |y, x0, x1| {
-        prev.any_run(img.x0 + x0 as i32, img.x0 + x1 as i32, img.y0 + y)
+    // Resin cures a little past the lit edge. Two areas of one layer, lit
+    // together, cure across a dark pixel between them; on fine screens such
+    // hairline gaps come from rounding, not from the model, and would show
+    // as islands that need no support. An area also bonds to resin on the
+    // layer below that it touches only at a corner.
+    regions_within(&rows, img, BOND_GAP_PX, |y, x0, x1| {
+        let (x0, x1) = (img.x0 + x0 as i32 - 1, img.x0 + x1 as i32 + 1);
+        (img.y0 + y - 1..=img.y0 + y + 1).any(|row| prev.any_run(x0, x1, row))
     })
     .into_iter()
     .filter(|r| !r.flag && r.area >= 8)
@@ -2327,8 +2386,10 @@ fn find_islands(
 }
 
 /// The islands of one layer, as slicing marks them: lit areas of `rle`, at
-/// least 8 pixels, that touch nothing lit in `below`, the layer under it.
-/// Both are `width` × `height` runs; `z` is the layer's height.
+/// least 8 pixels, that touch nothing lit in `below`, the layer under it,
+/// not even at a corner, and come no nearer than [`BOND_GAP_PX`] dark
+/// pixels to a lit area of their own layer that does. Both are `width` ×
+/// `height` runs; `z` is the layer's height.
 pub fn islands_in(
     rle: &[u8],
     below: &[u8],
@@ -5220,6 +5281,48 @@ mod tests {
         paint_bits(&mut painted, &img, &spans);
         assert!(painted.any_run(102, 103, 52) && !painted.any_run(104, 112, 57));
         assert!(painted.any_run(124, 125, 54) && !painted.any_run(124, 125, 53));
+    }
+
+    #[test]
+    fn a_hairline_gap_bonds_and_a_wider_one_does_not() {
+        let machine = machine_no_flip();
+        let (w, h) = (44usize, 12usize);
+        let mut pixels = vec![0u8; w * h];
+        let mut fill = |xs: std::ops::Range<usize>, ys: std::ops::Range<usize>| {
+            for y in ys {
+                for x in xs.clone() {
+                    pixels[y * w + x] = 255;
+                }
+            }
+        };
+        // A wall the layer below holds, a patch one dark pixel beside it,
+        // a patch three dark pixels further on, a patch whose corner
+        // touches resin on the layer below, and one a pixel short of it.
+        fill(2..10, 0..12);
+        fill(11..18, 3..9);
+        fill(21..28, 3..9);
+        fill(33..37, 3..9);
+        fill(39..43, 3..9);
+        let img = Image {
+            x0: 100,
+            y0: 50,
+            width: w as i32,
+            height: h as i32,
+            pixels,
+        };
+        let spans = lit_spans(&img);
+        let mut below = Bits::new(machine.res_x as usize, machine.res_y as usize);
+        below.set_run(100 + 2, 100 + 10, 50 + 6);
+        below.set_run(100 + 32, 100 + 33, 50 + 2);
+        below.set_run(100 + 38, 100 + 39, 50 + 10);
+        let islands = find_islands(&img, &spans, &below, machine, 1.0);
+        let boxes: Vec<[i32; 4]> = islands.iter().map(|i| i.bbox).collect();
+        assert_eq!(
+            boxes,
+            vec![[121, 53, 127, 58], [139, 53, 142, 58]],
+            "the patch three pixels out and the one short of the corner float"
+        );
+        assert_eq!(islands[0].area_px, 7 * 6);
     }
 
     #[test]

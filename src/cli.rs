@@ -972,11 +972,14 @@ fn slice_with(opts: Options) -> Result<()> {
         plural(doc.objects.len(), "model", "models"),
         plural(doc.supports.len(), "support", "supports")
     );
-    let islands: usize = sliced.layers.iter().map(|l| l.islands.len()).sum();
-    if islands > 0 {
-        println!(
-            "{islands} island regions start in mid-air. Pass --supports medium, or use Support sliced islands in the window."
-        );
+    let islands: Vec<(usize, &crate::slice::Island)> = sliced
+        .layers
+        .iter()
+        .enumerate()
+        .flat_map(|(i, layer)| layer.islands.iter().map(move |island| (i + 1, island)))
+        .collect();
+    if !islands.is_empty() {
+        println!("{}", island_note(&islands, opts.supports.is_some()));
     }
     match vented {
         Some((0, all)) => println!(
@@ -1314,12 +1317,19 @@ fn describe_print(path: &str, file: &crate::open::PrintFile, every_layer: bool) 
             )
         },
         format!(
-            "  exposure    {:.2} s; bottom {:.1} s for {} layers{}",
+            "  exposure    {:.2} s; bottom {:.1} s for {}{}",
             s.exposure_s,
             s.bottom_exposure_s,
-            s.bottom_layers,
+            plural(s.bottom_layers as usize, "layer", "layers"),
             if s.transition_layers > 0 {
-                format!(", then {} transition layers", s.transition_layers)
+                format!(
+                    ", then {}",
+                    plural(
+                        s.transition_layers as usize,
+                        "transition layer",
+                        "transition layers"
+                    )
+                )
             } else {
                 String::new()
             }
@@ -1794,6 +1804,36 @@ pub fn list_resins(args: &[String]) -> Result<()> {
 pub(crate) const HOLLOW_RISK: &str = "Hollowing and infill are not recommended: the inside of a hollow part is very hard to cure. Print solid where you can; hollow at your own risk.";
 
 /// A count and its noun: "1 tip", "3 tips".
+/// What to say about islands left after slicing: how many, where the first
+/// few start (layer numbers count from 1), and what to do about them.
+fn island_note(islands: &[(usize, &crate::slice::Island)], supported: bool) -> String {
+    let start = if islands.len() == 1 {
+        "1 island starts in mid-air".to_string()
+    } else {
+        format!("{} islands start in mid-air", islands.len())
+    };
+    let places: Vec<String> = islands
+        .iter()
+        .take(3)
+        .map(|(layer, island)| {
+            format!(
+                "layer {layer} at X {:.1}, Y {:.1} mm, {:.2} mm up",
+                island.x_mm, island.y_mm, island.z_mm
+            )
+        })
+        .collect();
+    let more = match islands.len() {
+        n if n > 3 => format!(" and {} more", n - 3),
+        _ => String::new(),
+    };
+    let advice = if supported {
+        "Open the model in the window, slice it and press Support sliced islands to add tips there."
+    } else {
+        "Pass --supports medium, or press Support sliced islands in the window."
+    };
+    format!("{start}: {}{more}. {advice}", places.join("; "))
+}
+
 pub(crate) fn plural(n: usize, one: &str, many: &str) -> String {
     if n == 1 {
         format!("1 {one}")
@@ -2959,5 +2999,40 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("Anycubic"), "{err}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn islands_left_after_slicing_are_counted_and_placed() {
+        let island = |x: f32| crate::slice::Island {
+            x_mm: x,
+            y_mm: 20.0,
+            z_mm: 1.25,
+            area_px: 30,
+            bbox: [0, 0, 5, 5],
+        };
+        let one = [(25, &island(10.0))];
+        let note = island_note(&one, true);
+        assert!(
+            note.starts_with(
+                "1 island starts in mid-air: layer 25 at X 10.0, Y 20.0 mm, 1.25 mm up."
+            ),
+            "{note}"
+        );
+        assert!(note.contains("Support sliced islands") && !note.contains("--supports"));
+        let (a, b, c, d) = (island(1.0), island(2.0), island(3.0), island(4.0));
+        let four = [(2, &a), (3, &b), (4, &c), (5, &d)];
+        let note = island_note(&four, false);
+        assert!(
+            note.starts_with("4 islands start in mid-air: layer 2"),
+            "{note}"
+        );
+        assert!(
+            note.contains(" and 1 more. ") && note.contains("--supports medium"),
+            "{note}"
+        );
+        assert!(
+            !note.contains("layer 5"),
+            "only the first three are placed: {note}"
+        );
     }
 }
