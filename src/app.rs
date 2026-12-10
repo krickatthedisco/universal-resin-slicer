@@ -164,6 +164,15 @@ type Opening = (
     std::thread::JoinHandle<anyhow::Result<crate::open::PrintFile>>,
 );
 
+/// What a line of the plate's checks can fix with one click.
+#[derive(Clone, Copy)]
+enum Fix {
+    /// Drain each hollow at its lowest point.
+    Drain,
+    /// Vent the suction cups the last slice found.
+    Vent,
+}
+
 /// A model file being read and tidied away from the window.
 type Importing = (
     PathBuf,
@@ -3456,29 +3465,31 @@ impl AmberApp {
         ui.separator();
         ui.strong("Checks");
         let warn = ui.visuals().warn_fg_color;
-        for line in self.readiness() {
+        for (line, fix) in self.readiness() {
             if line.starts_with(egui_phosphor::regular::WARNING) {
                 ui.colored_label(warn, line);
             } else {
                 ui.label(line);
             }
-        }
-        let undrained = self.doc.undrained_hollows();
-        if !undrained.is_empty()
-            && ui
-                .button("Drain at the lowest point")
-                .on_hover_text(DRAIN_HINT)
-                .clicked()
-        {
-            self.drain_models(&undrained);
-        }
-        if self.cups_to_vent() > 0
-            && ui
-                .button("Vent suction cups")
-                .on_hover_text(VENT_HINT)
-                .clicked()
-        {
-            self.vent_cups();
+            // The fix goes under the line it answers.
+            let (label, hint) = match fix {
+                Some(Fix::Drain) => ("Drain at the lowest point", DRAIN_HINT),
+                Some(Fix::Vent) => ("Vent suction cups", VENT_HINT),
+                None => continue,
+            };
+            let clicked = ui
+                .horizontal(|ui| {
+                    ui.add_space(18.0);
+                    ui.button(label).on_hover_text(hint).clicked()
+                })
+                .inner;
+            if clicked {
+                match fix {
+                    Some(Fix::Drain) => self.drain_models(&self.doc.undrained_hollows()),
+                    Some(Fix::Vent) => self.vent_cups(),
+                    None => {}
+                }
+            }
         }
         ui.separator();
         let id = self.doc.edit_target();
@@ -3580,7 +3591,8 @@ impl AmberApp {
 
     /// The plate's checks for the Simple view. Warnings start with the
     /// warning sign, and are drawn in the warning colour.
-    fn readiness(&self) -> Vec<String> {
+    /// The plate's checks, each line with the one-click fix it has, if any.
+    fn readiness(&self) -> Vec<(String, Option<Fix>)> {
         let warning = |text: String| format!("{}  {text}", egui_phosphor::regular::WARNING);
         let mut lines = Vec::new();
         let tall = self
@@ -3597,31 +3609,38 @@ impl AmberApp {
         if let Some(slice) = current.filter(|s| tall > 0.0 && s.heights_vary()) {
             let (thin, thick) = slice.thickness_range();
             let even = (tall / self.settings.layer_mm.max(0.01)).ceil() as u32;
-            lines.push(format!(
+            let text = format!(
                 "{} layers of {thin:.3}–{thick:.3} mm · {tall:.0} mm tall on {} · {even} at a fixed {:.3} mm",
                 slice.layers.len(),
                 self.machine.name,
                 self.settings.layer_mm
-            ));
+            );
+            lines.push((text, None));
         } else if tall > 0.0 && self.settings.variable_layers {
-            lines.push(format!(
-                "{tall:.0} mm tall on {} · layers of {:.3}–{:.3} mm",
-                self.machine.name, self.settings.min_layer_mm, self.settings.max_layer_mm
+            lines.push((
+                format!(
+                    "{tall:.0} mm tall on {} · layers of {:.3}–{:.3} mm",
+                    self.machine.name, self.settings.min_layer_mm, self.settings.max_layer_mm
+                ),
+                None,
             ));
         } else if tall > 0.0 {
             let layers = ((tall / self.settings.layer_mm.max(0.01)).ceil() as u32).max(1);
-            lines.push(format!(
-                "About {layers} layers · {tall:.0} mm tall on {}",
-                self.machine.name
+            lines.push((
+                format!(
+                    "About {layers} layers · {tall:.0} mm tall on {}",
+                    self.machine.name
+                ),
+                None,
             ));
         }
         if self.doc.outside_plate(self.plate()) {
-            lines.push(warning("Model outside the plate".into()));
+            lines.push((warning("Model outside the plate".into()), None));
         } else {
-            lines.push("All models on the plate".into());
+            lines.push(("All models on the plate".into(), None));
         }
         if let Some(overlap) = self.doc.overlap_warning() {
-            lines.push(warning(overlap));
+            lines.push((warning(overlap), None));
         }
         let hollow: Vec<&str> = self
             .doc
@@ -3632,41 +3651,54 @@ impl AmberApp {
             .collect();
         match hollow.as_slice() {
             [] => {}
-            [name] => lines.push(warning(format!(
-                "{name} is hollow · the inside is very hard to cure · solid is safer"
-            ))),
-            many => lines.push(warning(format!(
-                "{} models are hollow · the inside is very hard to cure · solid is safer",
-                many.len()
-            ))),
+            [name] => lines.push((
+                warning(format!(
+                    "{name} is hollow · the inside is very hard to cure · solid is safer"
+                )),
+                None,
+            )),
+            many => lines.push((
+                warning(format!(
+                    "{} models are hollow · the inside is very hard to cure · solid is safer",
+                    many.len()
+                )),
+                None,
+            )),
         }
         if let Some(name) = self.doc.hollow_without_drain() {
-            lines.push(warning(format!("{name} is hollow with no drain hole")));
+            lines.push((
+                warning(format!("{name} is hollow with no drain hole")),
+                Some(Fix::Drain),
+            ));
         }
-        match current.map(|slice| slice.cups.as_slice()) {
-            None | Some([]) => {}
-            Some([cup]) => lines.push(warning(format!(
+        let cups = match current.map(|slice| slice.cups.as_slice()) {
+            None | Some([]) => None,
+            Some([cup]) => Some(format!(
                 "Suction cup from {:.1} to {:.1} mm · vent its floor at the blue ring",
                 cup.z_mm, cup.top_mm
-            ))),
-            Some(many) => lines.push(warning(format!(
+            )),
+            Some(many) => Some(format!(
                 "{} suction cups · vent each floor at its blue ring",
                 many.len()
-            ))),
+            )),
+        };
+        if let Some(text) = cups {
+            let fix = (self.cups_to_vent() > 0).then_some(Fix::Vent);
+            lines.push((warning(text), fix));
         }
         if self.slice.is_none() {
-            lines.push("Not sliced".into());
+            lines.push(("Not sliced".into(), None));
         } else if self.slice_gen != self.doc.changed {
-            lines.push("Plate changed since the last slice".into());
+            lines.push(("Plate changed since the last slice".into(), None));
         } else if let Some(slice) = &self.slice {
             let minutes = slice.seconds / 60;
             let then = match self.printers.can_take_files() {
                 Some(name) => format!("ready to send to {name}"),
                 None => "ready to export".into(),
             };
-            lines.push(format!(
-                "Sliced · {minutes} min · {:.1} ml · {then}",
-                slice.cured_ml
+            lines.push((
+                format!("Sliced · {minutes} min · {:.1} ml · {then}", slice.cured_ml),
+                None,
             ));
         }
         lines
