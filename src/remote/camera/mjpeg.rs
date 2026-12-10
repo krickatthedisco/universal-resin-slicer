@@ -30,7 +30,7 @@ impl Wire<'_> {
                 return Err(String::new());
             }
             match self.stream.read(&mut chunk) {
-                Ok(0) => return Err("The camera closed the connection.".into()),
+                Ok(0) => return Err("The camera closed the connection".into()),
                 Ok(n) => {
                     self.buf.extend_from_slice(&chunk[..n]);
                     return Ok(());
@@ -42,7 +42,7 @@ impl Wire<'_> {
                     ) =>
                 {
                     if since.elapsed() > self.stall {
-                        return Err("The camera stopped sending pictures.".into());
+                        return Err("The camera stopped sending pictures".into());
                     }
                 }
                 Err(err) => return Err(format!("Lost the camera: {err}")),
@@ -59,7 +59,7 @@ impl Wire<'_> {
                     .to_string());
             }
             if self.buf.len() > 16 << 10 {
-                return Err("The camera sent something Amber cannot follow.".into());
+                return Err("The camera sent something Amber cannot follow".into());
             }
             self.more()?;
         }
@@ -84,7 +84,7 @@ impl Wire<'_> {
             }
             from = self.buf.len().saturating_sub(marker.len());
             if self.buf.len() > LARGEST {
-                return Err("A picture from the camera is too big.".into());
+                return Err("A picture from the camera is too big".into());
             }
             self.more()?;
         }
@@ -95,7 +95,7 @@ impl Wire<'_> {
         loop {
             match self.more() {
                 Ok(()) if self.buf.len() <= LARGEST => {}
-                Ok(()) => return Err("A picture from the camera is too big.".into()),
+                Ok(()) => return Err("A picture from the camera is too big".into()),
                 Err(problem) if problem.is_empty() => return Err(problem),
                 Err(_) => return Ok(std::mem::take(&mut self.buf)),
             }
@@ -121,7 +121,7 @@ impl Wire<'_> {
                 headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
             }
             if headers.len() > 200 {
-                return Err("The camera sent something Amber cannot follow.".into());
+                return Err("The camera sent something Amber cannot follow".into());
             }
         }
     }
@@ -207,7 +207,7 @@ pub(super) fn session(
                 };
                 if tried || !login.challenge(&offered) {
                     return Err(Trouble::Fatal(
-                        "The camera turned down the user name and password.".into(),
+                        "The camera turned down the user name and password".into(),
                     ));
                 }
                 tried = true;
@@ -229,7 +229,7 @@ pub(super) fn session(
             }
             404 => {
                 return Err(Trouble::Fatal(
-                    "The camera has nothing at that address.".into(),
+                    "The camera has nothing at that address".into(),
                 ));
             }
             status => return Err(Trouble::Again(format!("The camera answered {status}."))),
@@ -250,7 +250,7 @@ pub(super) fn session(
             let length = header(&headers, "content-length").and_then(|v| v.parse::<usize>().ok());
             let picture = match length {
                 Some(n) if n <= LARGEST => wire.block(n),
-                Some(_) => Err("A picture from the camera is too big.".into()),
+                Some(_) => Err("A picture from the camera is too big".into()),
                 None => wire.rest(),
             };
             let picture = match picture {
@@ -270,7 +270,7 @@ pub(super) fn session(
             return Err(Trouble::Fatal("Address gives a web page, not pictures · use the stream or snapshot address, often ending in /stream or /snapshot.jpg".into()));
         }
         return Err(Trouble::Fatal(format!(
-            "The camera sends {kind}, not pictures Amber can show."
+            "The camera sends {kind}, not pictures Amber can show"
         )));
     }
 }
@@ -306,7 +306,7 @@ fn parts(
                 while !wire.line()?.starts_with("--") {}
                 picture
             }
-            Some(_) => return Err("A picture from the camera is too big.".into()),
+            Some(_) => return Err("A picture from the camera is too big".into()),
             None if !mark.is_empty() => {
                 let mut picture = wire.until(mark.as_bytes())?;
                 // The rest of the boundary line.
@@ -320,7 +320,7 @@ fn parts(
                 }
                 picture
             }
-            None => return Err("The camera's stream does not say where its pictures end.".into()),
+            None => return Err("The camera's stream does not say where its pictures end".into()),
         };
         if kind.is_empty() || kind.starts_with("image/") {
             out(Unit::Picture(picture))?;

@@ -95,14 +95,14 @@ impl Halot {
                     if text(&v["printStatus"]) == "TOKEN_ERROR"
                         || text(&v["status"]) == "TOKEN_ERROR"
                     {
-                        break Err("The printer turned down the password.".to_string());
+                        break Err("The printer turned down the password".to_string());
                     }
                     let about = text(&v["cmd"]);
                     if about.is_empty() || about == cmd {
                         break Ok(v);
                     }
                 }
-                Ok(Message::Close(_)) => break Err("The printer closed the connection.".into()),
+                Ok(Message::Close(_)) => break Err("The printer closed the connection".into()),
                 Ok(_) => {}
                 Err(tungstenite::Error::Io(err))
                     if matches!(
@@ -112,7 +112,7 @@ impl Halot {
                 Err(err) => break Err(format!("Lost the printer: {err}")),
             }
             if Instant::now() >= end {
-                break Err("The printer did not answer.".into());
+                break Err("The printer did not answer".into());
             }
         };
         let _ = ws.close(None);
@@ -124,7 +124,7 @@ impl Halot {
         let answer = self.ask(cmd)?;
         let status = text(&answer["status"]).to_ascii_uppercase();
         if status.contains("ERROR") || status.contains("FAIL") {
-            return Err(format!("The printer turned it down ({status})."));
+            return Err(format!("The printer turned it down ({status})"));
         }
         Ok(())
     }
@@ -220,7 +220,7 @@ impl Link for Halot {
         match self.poll()?.state {
             State::Paused | State::Pausing => Ok(()),
             s if s.active() => self.order("PRINT_PAUSE"),
-            _ => Err("The printer is not printing.".into()),
+            _ => Err("The printer is not printing".into()),
         }
     }
 
@@ -228,7 +228,7 @@ impl Link for Halot {
         match self.poll()?.state {
             State::Paused | State::Pausing => self.order("PRINT_PAUSE"),
             s if s.active() => Ok(()),
-            _ => Err("The printer is not printing.".into()),
+            _ => Err("The printer is not printing".into()),
         }
     }
 

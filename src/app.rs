@@ -184,7 +184,7 @@ fn relief_note(label: &Label, notes: &crate::label::Notes) -> String {
     if !message.is_empty() {
         parts.push(message);
     }
-    parts.join(" ")
+    parts.join(" · ")
 }
 
 /// A filled silhouette of a drawing, as it will be raised.
@@ -881,7 +881,7 @@ impl AmberApp {
                 plural(parts.len(), "part", "parts")
             );
             for note in notes {
-                line = format!("{line} {note}");
+                line = format!("{line} · {note}");
             }
             Ok(line)
         });
@@ -3023,7 +3023,7 @@ impl AmberApp {
                             continue;
                         }
                         let label = if catalog::is_own(printer.id) {
-                            format!("{} (yours)", printer.name)
+                            format!("{} (custom)", printer.name)
                         } else {
                             printer.name.to_string()
                         };
@@ -4534,7 +4534,7 @@ impl AmberApp {
             }
             if ui
                 .button("Edit by hand")
-                .on_hover_text("Support tool: click to place, drag to slide, right-click to remove")
+                .on_hover_text("Support tool\nClick an underside: add a tip\nDrag a tip: slide it\nRight-click a tip: remove it")
                 .clicked()
             {
                 self.tool = Tool::Support;
@@ -5670,8 +5670,7 @@ impl AmberApp {
         if custom {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    egui::RichText::new(format!("{}, with your changes.", PRESETS[current].name))
-                        .weak(),
+                    egui::RichText::new(format!("{} · modified", PRESETS[current].name)).weak(),
                 );
                 if ui.small_button("Reset").clicked() {
                     chosen = Some(current);
@@ -6353,7 +6352,7 @@ impl AmberApp {
                         continue;
                     }
                     let mine = if catalog::is_own(printer.id) {
-                        " (yours)"
+                        " (custom)"
                     } else {
                         ""
                     };
@@ -6421,7 +6420,7 @@ impl AmberApp {
             .count();
         if yours {
             ui.label(format!(
-                "{shown} resins. Set the times from the bottle's sheet or a calibration print, then save them below."
+                "{shown} resins · no published times for custom printers"
             ));
         } else if only_profiled {
             ui.label(format!("{shown} with a published profile on this printer"));

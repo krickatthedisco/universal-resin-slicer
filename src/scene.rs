@@ -277,14 +277,14 @@ pub fn bake_plate(pieces: PlatePieces) -> (Vec<(String, Mesh)>, Vec<String>) {
             match crate::csg::combine(&model.parts, &model.cuts, None) {
                 Ok(baked) => mesh = baked,
                 Err(_) => notes.push(format!(
-                    "{}: the engraving could not be cut into the mesh, so it is left out.",
+                    "{}: engraving could not be cut into the mesh · left out",
                     model.name
                 )),
             }
         }
         if model.hollow {
             notes.push(format!(
-                "{}: hollowing happens as Amber slices, so the mesh is solid.",
+                "{}: exported solid · hollowing happens at slicing",
                 model.name
             ));
         }

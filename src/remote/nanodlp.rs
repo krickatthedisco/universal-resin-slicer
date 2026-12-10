@@ -47,8 +47,8 @@ fn field<'a>(v: &'a Value, keys: &[&str]) -> &'a Value {
 fn check(reply: &Reply) -> Result<(), String> {
     match reply.status {
         200..=399 => Ok(()),
-        401 | 403 => Err("NanoDLP turned the request down: check the API token.".into()),
-        404 => Err("NanoDLP does not know that request.".into()),
+        401 | 403 => Err("NanoDLP turned the request down · check the API token".into()),
+        404 => Err("NanoDLP does not know that request".into()),
         s => Err(format!("NanoDLP answered {s}.")),
     }
 }
@@ -204,7 +204,7 @@ impl Link for NanoDlp {
             )
             .map_err(|err| {
                 if err.contains("stopped") {
-                    "Stopped sending.".to_string()
+                    "Stopped sending".to_string()
                 } else {
                     err
                 }

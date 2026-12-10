@@ -345,7 +345,7 @@ impl AmberApp {
         self.machine.id = "";
         self.select_printer(&printer.id);
         self.status = format!(
-            "{} is ready: {}×{} pixels, {:.0} mm high.",
+            "Saved {} · {}×{} pixels · {:.0} mm high",
             printer.name, printer.res_x, printer.res_y, printer.size_z
         );
     }

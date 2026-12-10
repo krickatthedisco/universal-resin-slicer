@@ -132,21 +132,21 @@ fn hello(addr: SocketAddr, wait: Duration) -> Result<Value, String> {
             break;
         }
     }
-    Err(format!("The printer at {} did not answer.", addr.ip()))
+    Err(format!("The printer at {} did not answer", addr.ip()))
 }
 
 fn print_problem(code: u64, v1: bool) -> Option<String> {
     let text = match (code, v1) {
         (0, _) => return None,
         (1, false) => "The file failed its MD5 check · send it again",
-        (2, false) => "The printer could not read the file.",
-        (3, false) => "The file was sliced for a different screen resolution.",
-        (4, false) => "The printer does not know this file format.",
-        (5, false) => "The file was sliced for a different printer model.",
-        (1, true) => "The file is not one the printer can print.",
-        (2, true) => "The print failed.",
-        (3, true) => "The file was sliced for a different screen resolution.",
-        (4, true) => "The printer does not take this kind of file.",
+        (2, false) => "The printer could not read the file",
+        (3, false) => "The file was sliced for a different screen resolution",
+        (4, false) => "The printer does not know this file format",
+        (5, false) => "The file was sliced for a different printer model",
+        (1, true) => "The file is not one the printer can print",
+        (2, true) => "The print failed",
+        (3, true) => "The file was sliced for a different screen resolution",
+        (4, true) => "The printer does not take this kind of file",
         _ => return Some(format!("The printer reported error {code}.")),
     };
     Some(text.into())
@@ -154,18 +154,18 @@ fn print_problem(code: u64, v1: bool) -> Option<String> {
 
 fn ack_problem(cmd: u32, ack: u64) -> String {
     match (cmd, ack) {
-        (128, 1) => "The printer is busy.".into(),
-        (128, 2) => "The printer cannot find that file.".into(),
-        (128, 3) => "The file did not pass its MD5 check.".into(),
-        (128, 4) => "The printer could not read the file.".into(),
-        (128, 5) => "The file was sliced for a different screen resolution.".into(),
-        (128, 6) => "The printer does not know this file format.".into(),
-        (128, 7) => "The file was sliced for a different printer model.".into(),
+        (128, 1) => "The printer is busy".into(),
+        (128, 2) => "The printer cannot find that file".into(),
+        (128, 3) => "The file did not pass its MD5 check".into(),
+        (128, 4) => "The printer could not read the file".into(),
+        (128, 5) => "The file was sliced for a different screen resolution".into(),
+        (128, 6) => "The printer does not know this file format".into(),
+        (128, 7) => "The file was sliced for a different printer model".into(),
         (386, 1) => {
             "Camera viewer limit reached · close it in other apps, or restart the printer".into()
         }
-        (386, 2) => "This printer has no camera.".into(),
-        _ => format!("The printer turned the request down (code {ack})."),
+        (386, 2) => "This printer has no camera".into(),
+        _ => format!("The printer turned the request down (code {ack})"),
     }
 }
 
@@ -399,7 +399,7 @@ impl V3 {
             let _ = link.request(1, json!({}));
             link.pump(Duration::from_secs(3), None)?;
             if link.id.is_empty() {
-                return Err("The printer did not say which board it is.".into());
+                return Err("The printer did not say which board it is".into());
             }
         }
         let _ = link.request(1, json!({}));
@@ -431,7 +431,7 @@ impl V3 {
         let request = self.request(cmd, data)?;
         let answer = self
             .pump(Duration::from_secs(10), Some(&request))?
-            .ok_or("The printer did not answer.")?;
+            .ok_or("The printer did not answer")?;
         match number(&answer["Ack"]) {
             Some(0) | None => Ok(answer),
             Some(ack) => Err(ack_problem(cmd, ack)),
@@ -450,7 +450,7 @@ impl V3 {
                         return Ok(Some(answer));
                     }
                 }
-                Ok(Message::Close(_)) => return Err("The printer closed the connection.".into()),
+                Ok(Message::Close(_)) => return Err("The printer closed the connection".into()),
                 Ok(_) => self.heard = Instant::now(),
                 Err(tungstenite::Error::Io(err))
                     if matches!(
@@ -514,8 +514,8 @@ impl V3 {
         } else if topic.starts_with("sdcp/error/") {
             let code = number(&v["Data"]["Data"]["ErrorCode"]).unwrap_or(0);
             self.last.problem = Some(match code {
-                1 => "The file did not pass its MD5 check.".into(),
-                2 => "The file is not in a format the printer reads.".into(),
+                1 => "The file did not pass its MD5 check".into(),
+                2 => "The file is not in a format the printer reads".into(),
                 _ => format!("The printer reported error {code}."),
             });
         } else if topic.starts_with("sdcp/notice/") {
@@ -552,7 +552,7 @@ impl Link for V3 {
         }
         self.pump(Duration::from_millis(700), None)?;
         if self.heard.elapsed() > Duration::from_secs(60) {
-            return Err("The printer has stopped answering.".into());
+            return Err("The printer has stopped answering".into());
         }
         Ok(self.last.clone())
     }
@@ -609,7 +609,7 @@ impl Link for V3 {
             }
             offset += n as u64;
             if !progress(offset, total) {
-                return Err("Stopped sending.".into());
+                return Err("Stopped sending".into());
             }
             self.tend()?;
             let _ = self.pump(Duration::ZERO, None);
@@ -663,7 +663,7 @@ impl Link for V3 {
 pub(super) fn camera_address(url: &str) -> Result<String, String> {
     let url = url.trim();
     if url.is_empty() {
-        return Err("The printer did not give a camera address.".into());
+        return Err("The printer did not give a camera address".into());
     }
     if url.contains("://") {
         return Ok(url.to_string());
@@ -709,7 +709,7 @@ impl V1 {
         let id = [text(&attributes["MainboardID"]), printer.id.clone()]
             .into_iter()
             .find(|s| !s.is_empty())
-            .ok_or("The printer did not say which board it is.")?;
+            .ok_or("The printer did not say which board it is")?;
         let machine = text(&v["Id"]);
         let mut broker = Broker::bind()?;
         let files = Server::start()?;
@@ -719,7 +719,7 @@ impl V1 {
             .map_err(|err| unreachable(&host, &err))?;
         broker.accept(&id, Duration::from_secs(10)).map_err(|err| {
             format!(
-                "{err} The printer has to connect back to this computer on port {}: let Amber through the firewall.",
+                "{err} · the printer connects back to this computer on port {} · allow Amber through the firewall",
                 broker.port()
             )
         })?;
@@ -775,7 +775,7 @@ impl V1 {
         let request = self.request(cmd, data)?;
         let answer = self
             .pump(wait, Some(&request))?
-            .ok_or("The printer did not answer.")?;
+            .ok_or("The printer did not answer")?;
         match number(&answer["Ack"]) {
             Some(0) | None => Ok(answer),
             Some(ack) => Err(ack_problem(cmd, ack)),
@@ -818,7 +818,7 @@ impl Link for V1 {
             self.request(0, Value::Null)?;
             self.pump(Duration::from_secs(3), None)?;
             if self.heard.elapsed() > Duration::from_secs(20) {
-                return Err("The printer has stopped answering.".into());
+                return Err("The printer has stopped answering".into());
             }
         }
         Ok(self.last.clone())
@@ -872,20 +872,18 @@ impl Link for V1 {
                     served_bytes
                 };
                 if !progress(done.min(total), total) {
-                    return Err("Stopped sending.".to_string());
+                    return Err("Stopped sending".to_string());
                 }
                 // A small file can be fetched before the board first
                 // reports on it, so all of it served counts as begun.
                 if ours && (began || served_bytes >= total) {
                     match state {
                         2 => return Ok(()),
-                        3 => return Err("The printer could not take the file.".into()),
+                        3 => return Err("The printer could not take the file".into()),
                         4 => {
-                            return Err(
-                                "The file did not pass its MD5 check on the printer.".into()
-                            );
+                            return Err("The file did not pass its MD5 check on the printer".into());
                         }
-                        5 => return Err("The printer cancelled the transfer.".into()),
+                        5 => return Err("The printer cancelled the transfer".into()),
                         _ => {}
                     }
                 }
@@ -897,7 +895,7 @@ impl Link for V1 {
                     last = done;
                     moved = Instant::now();
                 } else if moved.elapsed() > Duration::from_secs(45) {
-                    return Err("The printer stopped taking the file.".into());
+                    return Err("The printer stopped taking the file".into());
                 }
             }
         })();

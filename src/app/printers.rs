@@ -633,7 +633,7 @@ impl AmberApp {
                 .finding
                 .take()
                 .and_then(|f| f.join().ok())
-                .unwrap_or_else(|| Err("The search stopped unexpectedly.".into()));
+                .unwrap_or_else(|| Err("Search stopped unexpectedly".into()));
             match result {
                 Ok(found) => {
                     let guessed = Printers::printer_from_found(&found);

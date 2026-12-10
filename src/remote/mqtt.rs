@@ -52,7 +52,7 @@ impl Broker {
                 Ok((stream, _)) => break stream,
                 Err(err) if err.kind() == ErrorKind::WouldBlock => {
                     if Instant::now() >= end {
-                        return Err("The printer did not connect back to Amber.".into());
+                        return Err("The printer did not connect back to Amber".into());
                     }
                     std::thread::sleep(Duration::from_millis(20));
                 }
@@ -69,11 +69,11 @@ impl Broker {
         let left = end.saturating_duration_since(Instant::now());
         let (kind, body) = self
             .packet(left.max(Duration::from_millis(500)))?
-            .ok_or("The printer connected but said nothing.")?;
+            .ok_or("The printer connected but said nothing")?;
         if kind >> 4 != CONNECT {
-            return Err("The printer did not start the conversation as expected.".into());
+            return Err("The printer did not start the conversation as expected".into());
         }
-        let id = connect_client(&body).ok_or("The printer's greeting was not understood.")?;
+        let id = connect_client(&body).ok_or("The printer's greeting was not understood")?;
         if !client.is_empty() && id != client {
             return Err(format!(
                 "A different board ({id}) connected instead of {client}."
@@ -84,7 +84,7 @@ impl Broker {
         loop {
             let left = end.saturating_duration_since(Instant::now());
             let Some((kind, body)) = self.packet(left.max(Duration::from_millis(500)))? else {
-                return Err("The printer connected but did not subscribe.".into());
+                return Err("The printer connected but did not subscribe".into());
             };
             if self.handle(kind, &body)?.is_some() {
                 continue;
@@ -130,11 +130,11 @@ impl Broker {
             PUBLISH => {
                 let qos = (kind >> 1) & 3;
                 let (topic, mut at) =
-                    get_str(body, 0).ok_or("A message from the printer was cut short.")?;
+                    get_str(body, 0).ok_or("A message from the printer was cut short")?;
                 if qos > 0 {
                     let id = body
                         .get(at..at + 2)
-                        .ok_or("A message from the printer was cut short.")?;
+                        .ok_or("A message from the printer was cut short")?;
                     let id = [id[0], id[1]];
                     at += 2;
                     let ack = if qos == 1 { 0x40 } else { 0x50 };
@@ -143,7 +143,7 @@ impl Broker {
                 Ok(Some((topic, body[at..].to_vec())))
             }
             SUBSCRIBE => {
-                let id = body.get(..2).ok_or("A subscription was cut short.")?;
+                let id = body.get(..2).ok_or("A subscription was cut short")?;
                 let mut granted = Vec::new();
                 let mut at = 2;
                 while at < body.len() {
@@ -161,7 +161,7 @@ impl Broker {
                 Ok(None)
             }
             UNSUBSCRIBE => {
-                let id = body.get(..2).ok_or("An unsubscription was cut short.")?;
+                let id = body.get(..2).ok_or("An unsubscription was cut short")?;
                 let packet = [0xB0, 0x02, id[0], id[1]];
                 self.write(&packet)?;
                 Ok(None)
@@ -172,7 +172,7 @@ impl Broker {
             }
             DISCONNECT => {
                 self.stream = None;
-                Err("The printer disconnected.".into())
+                Err("The printer disconnected".into())
             }
             PUBACK => Ok(None),
             _ => Ok(None),
@@ -180,10 +180,7 @@ impl Broker {
     }
 
     fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
-        let stream = self
-            .stream
-            .as_mut()
-            .ok_or("The printer is not connected.")?;
+        let stream = self.stream.as_mut().ok_or("The printer is not connected")?;
         stream
             .write_all(bytes)
             .map_err(|err| format!("Lost the printer: {err}"))
@@ -202,10 +199,7 @@ impl Broker {
             if left.is_zero() {
                 return Ok(None);
             }
-            let stream = self
-                .stream
-                .as_mut()
-                .ok_or("The printer is not connected.")?;
+            let stream = self.stream.as_mut().ok_or("The printer is not connected")?;
             stream
                 .set_read_timeout(Some(left.max(Duration::from_millis(1))))
                 .map_err(|err| err.to_string())?;
@@ -213,7 +207,7 @@ impl Broker {
             match stream.read(&mut chunk) {
                 Ok(0) => {
                     self.stream = None;
-                    return Err("The printer closed the connection.".into());
+                    return Err("The printer closed the connection".into());
                 }
                 Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
                 Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {

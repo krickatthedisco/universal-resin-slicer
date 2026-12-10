@@ -174,10 +174,10 @@ impl AmberApp {
     /// Adds what happened to tips to the status line.
     pub(super) fn note_lost_tips(&mut self, gone: usize) {
         if gone > 0 {
-            let s = if gone == 1 { "" } else { "s" };
             self.status = format!(
-                "{} {gone} tip{s} lost the surface they held and went.",
-                self.status
+                "{} · removed {} whose surface changed",
+                self.status,
+                super::plural(gone, "tip", "tips")
             );
         }
     }

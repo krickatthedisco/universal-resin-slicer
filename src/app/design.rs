@@ -251,7 +251,7 @@ impl AmberApp {
             }
         });
         if self.texture_shelf == Category::Mine && patterns.is_empty() {
-            ui.label(egui::RichText::new("No textures of your own yet").weak());
+            ui.label(egui::RichText::new("No custom textures yet").weak());
         }
         if add && let Some(id) = self.add_picture() {
             texture.pattern = Pattern::Custom(id);

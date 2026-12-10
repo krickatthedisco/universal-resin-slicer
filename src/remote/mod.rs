@@ -380,27 +380,27 @@ pub trait Link: Send {
         progress: &mut dyn FnMut(u64, u64) -> bool,
     ) -> Result<(), String> {
         let _ = (path, name, progress);
-        Err("This printer cannot take files over the network.".into())
+        Err("No network uploads on this printer".into())
     }
     /// Starts printing a file on the printer, named as `send` or `files`
     /// named it.
     fn start(&mut self, file: &str) -> Result<(), String> {
         let _ = file;
-        Err("This printer cannot be told to start a print over the network.".into())
+        Err("No network print start on this printer".into())
     }
     fn pause(&mut self) -> Result<(), String>;
     fn resume(&mut self) -> Result<(), String>;
     fn stop(&mut self) -> Result<(), String>;
     fn files(&mut self) -> Result<Vec<RemoteFile>, String> {
-        Err("This printer does not list its files over the network.".into())
+        Err("No file list over the network on this printer".into())
     }
     fn delete(&mut self, file: &RemoteFile) -> Result<(), String> {
         let _ = file;
-        Err("This printer cannot delete files over the network.".into())
+        Err("No file deletion over the network on this printer".into())
     }
     /// Turns its camera on, and says where to watch it.
     fn camera(&mut self) -> Result<String, String> {
-        Err("This printer has no camera Amber can show.".into())
+        Err("No camera Amber can show on this printer".into())
     }
     /// Says the camera is no longer watched.
     fn camera_off(&mut self) -> Result<(), String> {
@@ -445,7 +445,7 @@ pub fn load_saved() -> Vec<Printer> {
 /// Saves the printers, readable by this user alone where the system allows,
 /// as they hold passwords.
 pub fn save_printers(printers: &[Printer]) -> Result<(), String> {
-    let path = saved_path().ok_or("There is no folder to keep settings in.")?;
+    let path = saved_path().ok_or("No folder to keep settings in")?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)
             .map_err(|err| format!("Cannot make {}: {err}", dir.display()))?;
@@ -646,8 +646,8 @@ pub fn identify(host: &str, user: &str, password: &str) -> Result<Found, String>
         }
     }
     Err(format!(
-        "Nothing Amber knows answered at {host}. {}",
-        tried.join(" ")
+        "Nothing Amber knows answered at {host} · {}",
+        tried.join(" · ")
     ))
 }
 
@@ -883,7 +883,7 @@ impl Worker {
                     snapshot
                         .problem
                         .as_deref()
-                        .unwrap_or("an error on the printer.")
+                        .unwrap_or("an error on the printer")
                 )));
             }
         }
@@ -941,19 +941,19 @@ impl Worker {
                 self.working(Some("Pausing…".into()));
                 self.link()
                     .and_then(|l| l.pause())
-                    .map(|()| format!("{name} is pausing."))
+                    .map(|()| format!("{name} pausing"))
             }
             Order::Resume => {
                 self.working(Some("Resuming…".into()));
                 self.link()
                     .and_then(|l| l.resume())
-                    .map(|()| format!("{name} is printing again."))
+                    .map(|()| format!("{name} printing again"))
             }
             Order::Stop => {
                 self.working(Some("Stopping…".into()));
                 self.link()
                     .and_then(|l| l.stop())
-                    .map(|()| format!("{name} is stopping the print."))
+                    .map(|()| format!("{name} stopping the print"))
             }
             Order::Files => {
                 self.working(Some("Reading the file list…".into()));
@@ -965,7 +965,7 @@ impl Worker {
                         }
                         self.working(None);
                         if count == 0 {
-                            self.tell(Event::Done(format!("{name} has no print files.")));
+                            self.tell(Event::Done(format!("No print files on {name}")));
                         }
                         return;
                     }
@@ -1070,7 +1070,7 @@ impl Worker {
         }
         result?;
         let sent = format!(
-            "Sent {file} to {} ({:.1} MB in {}).",
+            "Sent {file} to {} · {:.1} MB in {}",
             self.printer.name,
             total as f64 / 1_048_576.0,
             seconds_words(started.elapsed())
@@ -1082,7 +1082,7 @@ impl Worker {
         let link = self.link()?;
         let as_named = link.sent_as(file);
         link.start(&as_named)
-            .map(|()| format!("{sent} It is printing now."))
+            .map(|()| format!("{sent} · printing now"))
     }
 }
 

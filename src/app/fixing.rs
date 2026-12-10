@@ -209,7 +209,7 @@ impl AmberApp {
                 .map(repair::Row::phrase)
                 .collect();
             self.status = format!(
-                "{} has {}. The Mesh tool in Design shows where, and Fix all mends it; until then Amber slices it as it is.",
+                "{} has {} · Design → Mesh shows where, Fix all mends it",
                 obj.name,
                 listed(&found)
             );
@@ -339,7 +339,7 @@ impl AmberApp {
                     return;
                 }
                 let gone = app.doc.finish_local_edit(id, out);
-                app.status = format!("{}. Undo puts the model back as it was.", done.summary());
+                app.status = done.summary();
                 app.note_lost_tips(gone);
             }) as Finish)
         });

@@ -138,7 +138,7 @@ impl PrusaLink {
             && version.get("server").is_none()
             && version.get("text").is_none()
         {
-            return Err("This is not PrusaLink.".into());
+            return Err("This is not PrusaLink".into());
         }
         let v1 = version["capabilities"]["upload-by-put"].as_bool() == Some(true);
         let mut about = Vec::new();
@@ -269,7 +269,7 @@ impl PrusaLink {
         if s.state == State::Error {
             let why = text(&printer["status_printer"]["message"]);
             s.problem = Some(if why.is_empty() {
-                "The printer reports an error; see its screen.".into()
+                "The printer reports an error · see its screen".into()
             } else {
                 why
             });
@@ -343,7 +343,7 @@ impl PrusaLink {
         check(&reply)?;
         reply.json()?["job"]["id"]
             .as_u64()
-            .ok_or_else(|| "The printer is not printing.".to_string())
+            .ok_or_else(|| "The printer is not printing".to_string())
     }
 
     fn job_order(&mut self, action: &str) -> Result<(), String> {
@@ -419,7 +419,7 @@ impl Link for PrusaLink {
         };
         match reply {
             Ok(reply) => check(&reply),
-            Err(err) if err.contains("stopped") => Err("Stopped sending.".into()),
+            Err(err) if err.contains("stopped") => Err("Stopped sending".into()),
             Err(err) => Err(err),
         }
     }

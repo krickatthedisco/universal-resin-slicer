@@ -243,10 +243,10 @@ fn port_pair(value: &str) -> Option<(u16, u16)> {
 /// Why a camera said no, in words.
 fn refusal(what: &str, response: &Response) -> String {
     match response.status {
-        404 => "The camera has no stream at that address.".into(),
+        404 => "The camera has no stream at that address".into(),
         453 | 503 => "Camera busy · it may be streaming to as many viewers as it allows".into(),
         status => format!(
-            "The camera turned down {what} ({status} {}).",
+            "The camera turned down {what} ({status} {})",
             response.reason.trim()
         ),
     }
@@ -379,7 +379,7 @@ impl Rtsp {
     /// Reads what has come, waiting up to `wait`; false when nothing did.
     fn fill(&mut self, wait: Duration) -> Result<bool, String> {
         if self.closed {
-            return Err("The camera closed the connection.".into());
+            return Err("The camera closed the connection".into());
         }
         let _ = self
             .stream
@@ -388,7 +388,7 @@ impl Rtsp {
         match self.stream.read(&mut chunk) {
             Ok(0) => {
                 self.closed = true;
-                Err("The camera closed the connection.".into())
+                Err("The camera closed the connection".into())
             }
             Ok(n) => {
                 self.buf.extend_from_slice(&chunk[..n]);
@@ -436,7 +436,7 @@ impl Rtsp {
                     self.early.push((channel, data));
                 }
                 Some(_) => {}
-                None => return Err("The camera did not answer.".into()),
+                None => return Err("The camera did not answer".into()),
             }
         }
     }
@@ -461,7 +461,7 @@ impl Rtsp {
                 return Err("Camera needs a user name and password · put them in the address: rtsp://user:password@camera/stream".into());
             };
             if tried || !login.challenge(&challenges) {
-                return Err("The camera turned down the user name and password.".into());
+                return Err("The camera turned down the user name and password".into());
             }
             tried = true;
         }
@@ -753,5 +753,5 @@ fn bind_pair(v6: bool) -> Result<(UdpSocket, UdpSocket, u16), String> {
         rtcp.set_nonblocking(true).map_err(|err| err.to_string())?;
         return Ok((rtp, rtcp, port));
     }
-    Err("Could not open ports for the camera's pictures.".into())
+    Err("Could not open ports for the camera's pictures".into())
 }

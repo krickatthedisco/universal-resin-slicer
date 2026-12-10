@@ -77,7 +77,7 @@ impl Anycubic {
         }
         answer(&reply, name).ok_or_else(|| {
             if reply.is_empty() {
-                format!("The printer at {} did not answer.", self.host)
+                format!("The printer at {} did not answer", self.host)
             } else {
                 format!(
                     "The printer's answer was not understood: {}",
@@ -96,7 +96,7 @@ impl Anycubic {
         } else if word.eq_ignore_ascii_case("error1") {
             Err(not_now.to_string())
         } else {
-            Err(format!("The printer turned it down ({word})."))
+            Err(format!("The printer turned it down ({word})"))
         }
     }
 }
@@ -227,22 +227,22 @@ impl Link for Anycubic {
     fn start(&mut self, file: &str) -> Result<(), String> {
         self.order(
             &format!("goprint,{file}"),
-            "The printer is printing already.",
+            "The printer is printing already",
         )?;
         self.stopped = false;
         Ok(())
     }
 
     fn pause(&mut self) -> Result<(), String> {
-        self.order("gopause", "The printer is not printing.")
+        self.order("gopause", "The printer is not printing")
     }
 
     fn resume(&mut self) -> Result<(), String> {
-        self.order("goresume", "The printer is not paused.")
+        self.order("goresume", "The printer is not paused")
     }
 
     fn stop(&mut self) -> Result<(), String> {
-        self.order("gostop", "The printer is not printing.")?;
+        self.order("gostop", "The printer is not printing")?;
         self.stopped = true;
         Ok(())
     }
@@ -254,7 +254,7 @@ impl Link for Anycubic {
     fn delete(&mut self, file: &RemoteFile) -> Result<(), String> {
         self.order(
             &format!("delfile,{}", file.id),
-            "The printer cannot delete that now.",
+            "The printer cannot delete that now",
         )
     }
 }

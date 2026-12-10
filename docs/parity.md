@@ -66,7 +66,7 @@ those programs; their editions and features change often.
 | Lift by layer area (dynamic lift) | Have |
 | Rest and light-off times | Have |
 | Resin profiles from manufacturers | Have (390 resins, about 1,480 rows) |
-| Your own printers and saved settings | Have |
+| Custom printers and saved settings | Have |
 | Variable layer height | Have (each layer's exposure follows its thickness) |
 | Different exposure for parts of one layer | Have (each model its own time, cured in steps in files that hold them) |
 | Exposure test generator | Have (cards of pins, fins, slits and holes, one per time in one print; numbered cards on Anycubic's RERF zones) |

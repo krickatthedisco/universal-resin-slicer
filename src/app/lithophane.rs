@@ -519,7 +519,7 @@ impl AmberApp {
             self.litho_take(Slot::Side(j), path);
         }
         if paths.len() > panels {
-            self.status = format!("{panels} sides take a picture; the first {panels} were used.");
+            self.status = format!("Used the first {panels} pictures · one per side");
         }
     }
 
@@ -531,8 +531,7 @@ impl AmberApp {
                     || "Picture".to_string(),
                     |n| n.to_string_lossy().into_owned(),
                 );
-                self.status =
-                    format!("{name} is ready. Set the shape and size, then add the lithophane.");
+                self.status = format!("Loaded {name}");
                 self.litho.put(slot, name, picture);
             }
             Err(err) => self.status = format!("Could not read the picture: {err:#}"),
@@ -638,7 +637,7 @@ impl AmberApp {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
                 format!(
-                    "{}  That is more than this printer holds: {:.0} × {:.0} × {:.0} mm. Make it smaller, or lay it on the plate another way.",
+                    "{}  Larger than the build volume ({:.0} × {:.0} × {:.0} mm) · make it smaller or lay it another way",
                     icon::WARNING,
                     plate.x,
                     plate.y,

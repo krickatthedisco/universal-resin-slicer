@@ -175,7 +175,7 @@ impl Notes {
         if self.hanging {
             lines.push("Runs past the edge of the model · slide it or make it smaller".to_string());
         }
-        lines.join(" ")
+        lines.join(" · ")
     }
 }
 

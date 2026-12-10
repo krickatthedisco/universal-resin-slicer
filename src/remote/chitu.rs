@@ -130,13 +130,13 @@ impl ChituUdp {
                     break;
                 }
                 Err(err) if err.kind() == ErrorKind::ConnectionRefused => {
-                    return Err(format!("Nothing answers on {} at that port.", self.host));
+                    return Err(format!("Nothing answers on {} at that port", self.host));
                 }
                 Err(err) => return Err(format!("Lost the printer at {}: {err}", self.host)),
             }
         }
         if lines.is_empty() {
-            return Err(format!("The printer at {} did not answer.", self.host));
+            return Err(format!("The printer at {} did not answer", self.host));
         }
         Ok(lines)
     }
@@ -262,7 +262,7 @@ impl Link for ChituUdp {
     ) -> Result<(), String> {
         let (mut file, total) = open_file(path)?;
         if total > u64::from(u32::MAX) {
-            return Err("The file is too big for this printer to take over the network.".into());
+            return Err("The file is too big for this printer to take over the network".into());
         }
         let opened = self.ask(&format!("M28 {name}"), Duration::from_secs(5), ends_with_ok)?;
         if !opened.iter().any(|l| l.starts_with("ok")) {
@@ -290,7 +290,7 @@ impl Link for ChituUdp {
                 }
             }
             if n == 0 {
-                break Err("The file got shorter while it was being sent.".into());
+                break Err("The file got shorter while it was being sent".into());
             }
             self.drain();
             if let Err(err) = self.socket.send(&piece(&buf[..n], offset as u32)) {
@@ -304,7 +304,7 @@ impl Link for ChituUdp {
                 offset += n as u64;
                 misses = 0;
                 if !progress(offset, total) {
-                    break Err("Stopped sending.".into());
+                    break Err("Stopped sending".into());
                 }
                 continue;
             }
@@ -317,7 +317,7 @@ impl Link for ChituUdp {
                 offset = at.min(total);
             }
             if misses > 5 {
-                break Err("The printer stopped taking the file.".into());
+                break Err("The printer stopped taking the file".into());
             }
         };
         let closed = self.order("M29");

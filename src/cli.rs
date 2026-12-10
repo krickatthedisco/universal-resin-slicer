@@ -1431,7 +1431,7 @@ pub fn list_printers(args: &[String]) -> Result<()> {
     for p in catalog::all() {
         let machine = Machine::from_profile(p);
         let mine = if catalog::is_own(p.id) {
-            "  (yours)"
+            "  (custom)"
         } else {
             ""
         };

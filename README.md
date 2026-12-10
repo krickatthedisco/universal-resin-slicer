@@ -176,8 +176,8 @@ Help → How to print (F1) repeats the steps.
   their own undo. Fill with Dark on an island takes it away; fill a hole
   with Light to close it. Buttons step from one layer with islands to the
   next.
-- Your own printers (screen, build height, image flips, file type) and your
-  own saved print settings, per printer or for all.
+- Custom printers (screen, build height, image flips, file type) and saved
+  print settings, per printer or for all.
 
 ### Print files
 

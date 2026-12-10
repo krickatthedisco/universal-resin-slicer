@@ -247,7 +247,7 @@ impl AmberApp {
                 self.describe.read.clear();
                 self.describe.unknown.clear();
                 self.describe.error = Some(if self.describe.ready() {
-                    format!("{err} Or try Draw with AI.")
+                    format!("{err} · or Draw with AI")
                 } else {
                     err
                 });
@@ -351,7 +351,7 @@ impl AmberApp {
         );
         ui.horizontal_wrapped(|ui| {
             ui.hyperlink_to(format!("{} The program", icon::DOWNLOAD_SIMPLE), ai::PROGRAM_PAGE)
-                .on_hover_text("Pick the build for your system and graphics card · unpack into the ai folder");
+                .on_hover_text("The build for this system and graphics card · unpack into the ai folder");
             ui.hyperlink_to(format!("{} Small, fast models", icon::DOWNLOAD_SIMPLE), ai::MODELS_PAGE)
                 .on_hover_text("SDXS-512: one step, fast even without a GPU · SD-Turbo: four steps · any SD 1.5 model works, slower");
         });

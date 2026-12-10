@@ -499,7 +499,7 @@ fn finish(parts: Parts, extension: &str) -> Result<PrintFile> {
     let mut warnings = Vec::new();
     if misfits > 0 {
         warnings.push(format!(
-            "{misfits} layers did not match the {width}×{height} screen and were cut or filled with black to fit."
+            "{misfits} layers did not match the {width}×{height} screen · cut or padded with black to fit"
         ));
     }
     let cured_ml = layers

@@ -83,7 +83,7 @@ pub fn cannot_hold(slice: &Slice, machine: Machine, format: PrintFormat) -> Opti
     if slice.heights_vary() && !format.keeps_layer_heights() {
         let (thin, thick) = slice.thickness_range();
         return Some(format!(
-            "{} keeps one layer height for the whole print, and these layers run from {thin:.3} to {thick:.3} mm. Turn off variable layer height and slice again, or save in a format that keeps each layer's height.",
+            "{} keeps one layer height for the whole print, and these layers run from {thin:.3} to {thick:.3} mm · turn off variable layer height and slice again, or save in a format that keeps each layer's height",
             format.label()
         ));
     }
