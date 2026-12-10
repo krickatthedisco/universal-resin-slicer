@@ -197,6 +197,9 @@
   grow and shrink a layer by the same distance across and down. They took
   the two pixel sizes' average, which reached about an eighth too short one
   way and too far the other.
+- On Linux and macOS, a command whose output goes to a program that stops
+  reading early (`amber printers | head`) ended with a "Broken pipe"
+  panic. It now ends quietly, as command-line tools do.
 
 ## 1.0.0
 
