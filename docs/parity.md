@@ -52,7 +52,8 @@ those programs; their editions and features change often.
 | --- | --- |
 | Hollow with wall thickness | Have (measured in 3D) |
 | Infill inside the hollow | Have (pillars, lattice) |
-| Drain holes with plug kept as a model | Have |
+| Drain holes with plug kept as a model | Have (plug sized to fit back) |
+| Automatic drain holes at the lowest point | Have |
 | Warning for sealed pockets (suction cups) | Have |
 
 ## Slicing and settings

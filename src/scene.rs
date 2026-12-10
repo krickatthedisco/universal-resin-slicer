@@ -2,6 +2,7 @@
 
 use crate::bvh::Bvh;
 
+mod holes;
 mod modeling;
 #[cfg(test)]
 mod support_report;
@@ -14,6 +15,7 @@ use crate::supports::{self, RaftKind, Support, SupportStyle, TipSize};
 use crate::texture::{self, Texture};
 use anyhow::Result;
 use glam::{EulerRot, Mat3, Mat4, Quat, Vec3};
+pub use holes::Drained;
 pub use modeling::{AssemblyShapes, CutKeep};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -323,6 +325,12 @@ fn default_hole_extend() -> f32 {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct DrainHole {
     pub id: u64,
+    /// The model the hole is in. Its mouth and axis are then in that
+    /// model's own coordinates, so the hole moves, turns and lifts with
+    /// it; without one they are plate coordinates (plates saved before
+    /// 0.3).
+    #[serde(default)]
+    pub object_id: Option<u64>,
     pub origin: Vec3,
     pub axis: Vec3,
     /// Radius at the mouth (D1 / 2).
@@ -430,6 +438,12 @@ pub struct Document {
     pub hole_along_view: bool,
     /// Keep the removed resin as its own model, to print and glue back.
     pub hole_keep: bool,
+    /// How much narrower all round a kept plug is than its hole, so it
+    /// slides back in.
+    pub plug_fit_mm: f32,
+    /// The build plate's size, when known: new pieces such as plugs go
+    /// where they fit on it.
+    pub plate_mm: Option<Vec3>,
     /// Skate-raft wall, measured from vertical. 0 is a straight edge.
     pub raft_angle: f32,
     next_id: u64,
@@ -476,6 +490,8 @@ impl Document {
             drain_depth_mm: 1.5,
             hole_along_view: false,
             hole_keep: false,
+            plug_fit_mm: 0.1,
+            plate_mm: None,
             raft_angle: 30.0,
             next_id: 1,
             undo: Vec::new(),
@@ -1114,7 +1130,7 @@ impl Document {
                     .drains
                     .iter()
                     .copied()
-                    .filter(|drain| drains.contains(&drain.id))
+                    .filter(|drain| drains.contains(&drain.id) || drain.object_id == Some(*id))
                     .collect();
                 Some(Undo::Deleted {
                     object,
@@ -1197,7 +1213,8 @@ impl Document {
             Undo::Added { id, drains } => {
                 self.objects.retain(|o| o.id != id);
                 self.supports.retain(|support| support.object_id != id);
-                self.drains.retain(|drain| !drains.contains(&drain.id));
+                self.drains
+                    .retain(|drain| !drains.contains(&drain.id) && drain.object_id != Some(id));
                 if self.selection == Selection::Object(id) {
                     self.selection = Selection::None;
                 }
@@ -1279,6 +1296,7 @@ impl Document {
         self.touch_xform();
     }
 
+    /// Holes on the plate, in no model, near model `id`.
     fn drain_ids_touching(&self, id: u64) -> Vec<u64> {
         let Some((min, max)) = self.object(id).and_then(Self::display_bounds) else {
             return Vec::new();
@@ -1286,7 +1304,8 @@ impl Document {
         self.drains
             .iter()
             .filter(|drain| {
-                drain.origin.x >= min.x - 2.0
+                drain.object_id.is_none()
+                    && drain.origin.x >= min.x - 2.0
                     && drain.origin.x <= max.x + 2.0
                     && drain.origin.y >= min.y - 2.0
                     && drain.origin.y <= max.y + 2.0
@@ -1328,6 +1347,20 @@ impl Document {
         for mut hole in holes {
             hole.id = self.alloc();
             hole.origin += delta;
+            new_ids.push(hole.id);
+            self.drains.push(hole);
+        }
+        // Holes in the model are in its own frame: the copy takes them as
+        // they are.
+        let own: Vec<DrainHole> = self
+            .drains
+            .iter()
+            .copied()
+            .filter(|drain| drain.object_id == Some(from))
+            .collect();
+        for mut hole in own {
+            hole.id = self.alloc();
+            hole.object_id = Some(to);
             new_ids.push(hole.id);
             self.drains.push(hole);
         }
@@ -1477,6 +1510,7 @@ impl Document {
         }
         self.push_undo(self.plate_snapshot());
         let tips = self.tips_on_plate(&[id]);
+        let holes = self.drains_on_plate(&[id]);
         let old_matrix = Self::matrix(&obj);
         let base = obj
             .name
@@ -1497,6 +1531,7 @@ impl Document {
         self.objects.push(upper);
         self.rebase_labels(id, old_matrix, |p| if p.z > z { added } else { id });
         self.settle_tips(tips, &[id, added]);
+        self.settle_drains(&holes, &[id, added]);
         // Left where it was, the upper piece would print fused to the lower.
         self.stand_at(added, Some(min[2]), false);
         self.set_apart(added, id, Vec3::X, plate);
@@ -1507,14 +1542,29 @@ impl Document {
 
     /// A hollow model with no drain near it. Resin and air need that hole.
     pub fn hollow_without_drain(&self) -> Option<&str> {
+        let id = *self.undrained_hollows().first()?;
+        self.object(id).map(|obj| obj.name.as_str())
+    }
+
+    /// Hollow models with no drain in them or near them, one for each
+    /// assembly.
+    pub fn undrained_hollows(&self) -> Vec<u64> {
+        let mut found: Vec<(u64, u64)> = Vec::new();
         for obj in &self.objects {
             if !obj.hollow {
+                continue;
+            }
+            let group = obj.assembly_id();
+            if found.iter().any(|(g, _)| *g == group) {
                 continue;
             }
             let Some((min, max)) = Self::display_bounds(obj) else {
                 continue;
             };
             let covered = self.drains.iter().any(|drain| {
+                if let Some(on) = drain.object_id {
+                    return self.object(on).is_some_and(|o| o.assembly_id() == group);
+                }
                 drain.origin.x >= min.x - 2.0
                     && drain.origin.x <= max.x + 2.0
                     && drain.origin.y >= min.y - 2.0
@@ -1523,10 +1573,10 @@ impl Document {
                     && drain.origin.z <= max.z + 2.0
             });
             if !covered {
-                return Some(obj.name.as_str());
+                found.push((group, obj.id));
             }
         }
-        None
+        found.into_iter().map(|(_, id)| id).collect()
     }
 
     /// Names of the first two models whose boxes occupy the same space.
@@ -1569,6 +1619,8 @@ impl Document {
                         .retain(|o| o.id != id && !labels.contains(&o.id));
                     self.supports
                         .retain(|s| s.object_id != id && !labels.contains(&s.object_id));
+                    self.drains
+                        .retain(|d| !d.object_id.is_some_and(|o| o == id || labels.contains(&o)));
                     self.selection = Selection::None;
                     self.touch();
                     return;
@@ -1582,10 +1634,18 @@ impl Document {
                         .filter(|s| s.object_id == id)
                         .collect();
                     self.supports.retain(|s| s.object_id != id);
+                    // Its holes go with it, and come back with it.
+                    let drains: Vec<DrainHole> = self
+                        .drains
+                        .iter()
+                        .copied()
+                        .filter(|d| d.object_id == Some(id))
+                        .collect();
+                    self.drains.retain(|d| d.object_id != Some(id));
                     self.push_undo(Undo::Deleted {
                         object: Box::new(object),
                         supports,
-                        drains: Vec::new(),
+                        drains,
                     });
                     self.selection = Selection::None;
                     self.touch();
@@ -2194,6 +2254,19 @@ impl Document {
         let spots = supports::detect::candidates(&topo, &profile.style, 0.0);
         let spots = Self::painted_spots(obj, &bvh, &profile.style, spots);
         let spots = supports::detect::drop_buried(spots, &bvh, BURIED_GAP_MM);
+        // A tip on a hole's mouth would be cut away with the hole.
+        let mouths: Vec<(Vec3, f32)> = self
+            .drains
+            .iter()
+            .map(|drain| {
+                let reach = drain.radius_mm.max(drain.inner_radius()) + holes::TIP_CLEARANCE_MM;
+                (self.drain_world(drain).0, reach)
+            })
+            .collect();
+        let spots: Vec<_> = spots
+            .into_iter()
+            .filter(|spot| mouths.iter().all(|(m, r)| spot.pos.distance(*m) >= *r))
+            .collect();
         let picked = supports::detect::select(&spots, &kept);
         let mat = Self::matrix(obj);
         let mut fresh = Vec::with_capacity(picked.len());
@@ -2848,138 +2921,6 @@ impl Document {
             .collect()
     }
 
-    /// A drain through the bottom center, aimed up into the part.
-    /// Returns true when the removed resin was kept as its own model.
-    pub fn punch_bottom_drain(&mut self, id: u64) -> bool {
-        let Some(obj) = self.object(id) else {
-            return false;
-        };
-        let Some((min, max)) = Self::world_bounds(obj) else {
-            return false;
-        };
-        let origin = Vec3::new((min.x + max.x) * 0.5, (min.y + max.y) * 0.5, min.z);
-        self.commit_hole(origin, Vec3::Z, id)
-    }
-
-    /// Drills a vent up through the floor of each suction cup, from the
-    /// model's underside into the cup, so resin flows in on every lift.
-    /// Each cup is given by a point in the middle of its floor and the top
-    /// of its first layers, as slicing finds them. A vent steps aside from
-    /// a support tip it would cut. A cup with no floor of the model under
-    /// it, or one whose floor rests on the bed, is left alone. Returns how
-    /// many were vented; one undo step covers them all.
-    pub fn vent_floors(&mut self, cups: &[(Vec3, f32)]) -> usize {
-        let (outer, inner, extend, _) = self.hole_dims();
-        let tips: Vec<Vec3> = self
-            .supports
-            .iter()
-            .map(|support| self.support_world(support).0)
-            .collect();
-        // A tip this close to the vent's axis, near the underside, is cut.
-        let clear = outer + 0.6;
-        let blocked = |under: Vec3| {
-            tips.iter().any(|tip| {
-                (tip.z - under.z).abs() < extend + 1.0
-                    && tip.truncate().distance(under.truncate()) < clear
-            })
-        };
-        let mut made = Vec::new();
-        for &(floor, top) in cups {
-            // Just above the floor, inside the cup.
-            let lift = (0.5 * (top - floor.z)).clamp(0.01, 0.2);
-            let start = floor + Vec3::Z * lift;
-            let Some(first) = self.floor_under(start) else {
-                continue;
-            };
-            if first.1.z < 0.05 {
-                continue;
-            }
-            let mut pick = first;
-            if blocked(first.1) {
-                'search: for ring in 1..=6 {
-                    let r = 0.5 * ring as f32;
-                    for step in 0..8 {
-                        let a = step as f32 * std::f32::consts::FRAC_PI_4;
-                        let dir = Vec3::new(a.cos(), a.sin(), 0.0);
-                        // Still inside the cup: no wall between here and there.
-                        if self.ray_hits_model(start, dir, r) {
-                            continue;
-                        }
-                        let Some(found) = self.floor_under(start + dir * r) else {
-                            continue;
-                        };
-                        if (found.0.z - first.0.z).abs() < 0.3
-                            && found.1.z >= 0.05
-                            && !blocked(found.1)
-                        {
-                            pick = found;
-                            break 'search;
-                        }
-                    }
-                }
-            }
-            let (upper, under) = pick;
-            made.push(DrainHole {
-                id: 0,
-                origin: under,
-                axis: Vec3::Z,
-                radius_mm: outer,
-                // Through the floor and a millimetre into the cup.
-                depth_mm: upper.z - under.z + 1.0,
-                inner_radius_mm: inner,
-                extend_mm: extend,
-            });
-        }
-        if made.is_empty() {
-            return 0;
-        }
-        self.push_undo(Undo::Drains(self.drains.clone()));
-        let count = made.len();
-        for mut drain in made {
-            drain.id = self.alloc();
-            self.drains.push(drain);
-        }
-        self.touch();
-        count
-    }
-
-    /// The floor straight under `start`: its upper face and its underside,
-    /// on the model whose floor is highest there.
-    fn floor_under(&self, start: Vec3) -> Option<(Vec3, Vec3)> {
-        let down = Vec3::NEG_Z;
-        let mut best: Option<(Vec3, Vec3)> = None;
-        for obj in &self.objects {
-            if obj.kind == VolumeKind::Negative {
-                continue;
-            }
-            let (_, bvh) = self.shape(obj);
-            let Some(upper) = bvh.raycast(start, down, 1000.0) else {
-                continue;
-            };
-            if upper.normal.z <= 0.0 {
-                continue;
-            }
-            let Some(under) = bvh.raycast(upper.point + down * 1e-3, down, 1000.0) else {
-                continue;
-            };
-            if under.normal.z >= 0.0 {
-                continue;
-            }
-            if best.is_none_or(|(near, _)| upper.point.z > near.z) {
-                best = Some((upper.point, under.point));
-            }
-        }
-        best
-    }
-
-    /// Whether a ray from `origin` meets a model within `reach`.
-    fn ray_hits_model(&self, origin: Vec3, dir: Vec3, reach: f32) -> bool {
-        self.objects
-            .iter()
-            .filter(|obj| obj.kind != VolumeKind::Negative)
-            .any(|obj| self.shape(obj).1.raycast(origin, dir, reach).is_some())
-    }
-
     /// Raise the part until its lowest point is `lift` above the bed.
     /// A second support pass does not stack another lift on top.
     fn raise_bottom(&mut self, id: u64, lift: f32) -> Option<Vec3> {
@@ -2995,78 +2936,6 @@ impl Document {
         let previous = obj.position;
         obj.position.z += gap;
         Some(previous)
-    }
-
-    /// Punch at a clicked point. `outward` is the surface normal facing the camera.
-    /// Returns true when the removed resin was kept as its own model.
-    pub fn add_hole(&mut self, origin: Vec3, outward: Vec3, view_dir: Vec3, source: u64) -> bool {
-        let axis = self.hole_axis(outward, view_dir);
-        self.commit_hole(origin, axis, source)
-    }
-
-    fn commit_hole(&mut self, origin: Vec3, axis: Vec3, source: u64) -> bool {
-        let (outer, inner, extend, depth) = self.hole_dims();
-        let axis = if axis.length_squared() < 0.25 {
-            Vec3::NEG_Z
-        } else {
-            axis.normalize()
-        };
-        if !self.hole_keep {
-            self.push_undo(Undo::Drains(self.drains.clone()));
-        }
-        let drain_id = self.alloc();
-        self.drains.push(DrainHole {
-            id: drain_id,
-            origin,
-            axis,
-            radius_mm: outer,
-            depth_mm: depth,
-            inner_radius_mm: inner,
-            extend_mm: extend,
-        });
-        if self.hole_keep {
-            let mesh = supports::hole_mesh(origin, axis, outer, inner, extend, depth);
-            let plug_id = self.spawn_object("Hole plug".into(), mesh);
-            self.park_plug(plug_id, source, axis);
-            self.push_undo(Undo::Added {
-                id: plug_id,
-                drains: vec![drain_id],
-            });
-            self.selection = Selection::Object(plug_id);
-            self.touch();
-            true
-        } else {
-            self.selection = Selection::Drain(drain_id);
-            self.touch();
-            false
-        }
-    }
-
-    /// Set the plug on the bed, clear of the part it was cut from.
-    fn park_plug(&mut self, plug_id: u64, source: u64, axis: Vec3) {
-        let mut side = axis.cross(Vec3::Z);
-        if side.length_squared() < 1e-4 {
-            side = axis.cross(Vec3::X);
-        }
-        side = side.normalize_or_zero();
-        if side.length_squared() < 0.25 {
-            side = Vec3::Y;
-        }
-        let source_bounds = self.object(source).and_then(Self::world_bounds);
-        let plug_bounds = self.object(plug_id).and_then(Self::world_bounds);
-        if let (Some((smin, smax)), Some((pmin, pmax))) = (source_bounds, plug_bounds) {
-            let source_center = (smin + smax) * 0.5;
-            let plug_center = (pmin + pmax) * 0.5;
-            let half_src = (smax - smin).dot(side).abs() * 0.5;
-            let half_plug = (pmax - pmin).dot(side).abs() * 0.5;
-            let target = source_center + side * (half_src + half_plug + 4.0);
-            let delta = target - plug_center;
-            if let Some(obj) = self.object_mut(plug_id) {
-                obj.position.x += delta.x;
-                obj.position.y += delta.y;
-            }
-        }
-        self.drop_object(plug_id);
     }
 
     pub fn solids(&self) -> Vec<Solid> {
@@ -3165,63 +3034,74 @@ impl Document {
             if !seen.insert(group) {
                 continue;
             }
-            let members: Vec<&Object> = self
+            let exposure = self
                 .objects
                 .iter()
                 .filter(|member| member.assembly_id() == group)
-                .collect();
-            if !want(members.iter().find_map(|m| m.exposure_s)) {
+                .find_map(|m| m.exposure_s);
+            if want(exposure) {
+                solids.extend(self.group_solids(group));
+            }
+        }
+        solids
+    }
+
+    /// The solids slicing makes of one assembly: its parts as one body,
+    /// hollowed when one of them is, then its negative volumes.
+    fn group_solids(&self, group: u64) -> Vec<Solid> {
+        let members: Vec<&Object> = self
+            .objects
+            .iter()
+            .filter(|member| member.assembly_id() == group)
+            .collect();
+        let mut positive = Mesh::empty();
+        let mut hollow_from = None;
+        let mut closed = true;
+        for member in &members {
+            if member.kind == VolumeKind::Negative {
                 continue;
             }
-            let mut positive = Mesh::empty();
-            let mut hollow_from = None;
-            let mut closed = true;
-            for member in &members {
-                if member.kind == VolumeKind::Negative {
-                    continue;
-                }
-                closed &= self.mesh_closed(member);
-                if hollow_from.is_none() && member.hollow {
-                    hollow_from = Some(member);
-                }
-                positive.append(&self.printed_mesh(member));
+            closed &= self.mesh_closed(member);
+            if hollow_from.is_none() && member.hollow {
+                hollow_from = Some(member);
             }
-            if positive.triangle_count() == 0 {
+            positive.append(&self.printed_mesh(member));
+        }
+        if positive.triangle_count() == 0 {
+            return Vec::new();
+        }
+        let (min, max) = positive.bounds().unwrap_or(([0.0; 3], [0.0; 3]));
+        let hollow = hollow_from.map(|member| Hollow {
+            wall_mm: member.wall_mm,
+            bottom_cap_mm: member.bottom_cap_mm,
+            top_cap_mm: member.top_cap_mm,
+            infill_spacing_mm: member.infill_spacing_mm,
+            infill_thickness_mm: member.infill_thickness_mm,
+            pattern: member.infill,
+            z_min: min[2],
+            z_max: max[2],
+        });
+        let mut solids = vec![Solid {
+            vertices: positive.vertices,
+            indices: positive.indices,
+            hollow,
+            negative: false,
+            watertight: closed,
+            support: false,
+        }];
+        for member in &members {
+            if member.kind != VolumeKind::Negative {
                 continue;
             }
-            let (min, max) = positive.bounds().unwrap_or(([0.0; 3], [0.0; 3]));
-            let hollow = hollow_from.map(|member| Hollow {
-                wall_mm: member.wall_mm,
-                bottom_cap_mm: member.bottom_cap_mm,
-                top_cap_mm: member.top_cap_mm,
-                infill_spacing_mm: member.infill_spacing_mm,
-                infill_thickness_mm: member.infill_thickness_mm,
-                pattern: member.infill,
-                z_min: min[2],
-                z_max: max[2],
-            });
+            let world = self.printed_mesh(member);
             solids.push(Solid {
-                vertices: positive.vertices,
-                indices: positive.indices,
-                hollow,
-                negative: false,
-                watertight: closed,
+                vertices: world.vertices,
+                indices: world.indices,
+                hollow: None,
+                negative: true,
+                watertight: self.mesh_closed(member),
                 support: false,
             });
-            for member in &members {
-                if member.kind != VolumeKind::Negative {
-                    continue;
-                }
-                let world = self.printed_mesh(member);
-                solids.push(Solid {
-                    vertices: world.vertices,
-                    indices: world.indices,
-                    hollow: None,
-                    negative: true,
-                    watertight: self.mesh_closed(member),
-                    support: false,
-                });
-            }
         }
         solids
     }
@@ -3305,6 +3185,7 @@ impl Document {
         let count = shells.len();
         self.push_undo(self.plate_snapshot());
         let tips = self.tips_on_plate(&[id]);
+        let holes = self.drains_on_plate(&[id]);
         let old_matrix = Self::matrix(&obj);
         let mut pieces = vec![id];
         let assembly = if as_parts { obj.assembly_id() } else { 0 };
@@ -3351,6 +3232,7 @@ impl Document {
                 .map_or(id, |b| b.0)
         });
         self.settle_tips(tips, &pieces);
+        self.settle_drains(&holes, &pieces);
         self.selection = Selection::Object(id);
         self.touch();
         Ok(count)
@@ -3447,6 +3329,7 @@ impl Document {
             .clamp(0.02, 1.0);
         self.push_undo(self.plate_snapshot());
         self.supports.retain(|support| support.object_id != id);
+        self.drains.retain(|drain| drain.object_id != Some(id));
         let text = self.labels_on(id);
         self.objects.retain(|o| !text.contains(&o.id));
         let base = obj.name.clone();
@@ -3513,15 +3396,103 @@ impl Document {
     pub fn drain_inputs(&self) -> Vec<Drain> {
         self.drains
             .iter()
-            .map(|d| Drain {
-                origin: d.origin.to_array(),
-                axis: d.axis.to_array(),
-                radius_mm: d.radius_mm,
-                inner_radius_mm: d.inner_radius(),
-                extend_mm: d.extend_mm,
-                depth_mm: d.depth_mm,
+            .map(|d| {
+                let (origin, axis) = self.drain_world(d);
+                Drain {
+                    origin: origin.to_array(),
+                    axis: axis.to_array(),
+                    radius_mm: d.radius_mm,
+                    inner_radius_mm: d.inner_radius(),
+                    extend_mm: d.extend_mm,
+                    depth_mm: d.depth_mm,
+                }
             })
             .collect()
+    }
+
+    /// A hole's mouth and the way it runs into the model, in plate
+    /// coordinates.
+    pub fn drain_world(&self, drain: &DrainHole) -> (Vec3, Vec3) {
+        match drain.object_id.and_then(|id| self.object(id)) {
+            Some(obj) => {
+                let m = Self::matrix(obj);
+                (
+                    m.transform_point3(drain.origin),
+                    m.transform_vector3(drain.axis).normalize_or(Vec3::Z),
+                )
+            }
+            None => (drain.origin, drain.axis),
+        }
+    }
+
+    /// `drain`, given in plate coordinates, kept on model `id` from now on.
+    fn on_model(&self, mut drain: DrainHole, id: u64) -> DrainHole {
+        if let Some(obj) = self.object(id) {
+            let inv = Self::matrix(obj).inverse();
+            drain.origin = inv.transform_point3(drain.origin);
+            drain.axis = inv.transform_vector3(drain.axis).normalize_or(Vec3::Z);
+            drain.object_id = Some(id);
+        }
+        drain
+    }
+
+    /// Takes the holes in models `ids` off them, into plate coordinates,
+    /// before those models are rewritten. Returns the holes taken off.
+    pub(super) fn drains_on_plate(&mut self, ids: &[u64]) -> Vec<u64> {
+        let mut taken = Vec::new();
+        for i in 0..self.drains.len() {
+            let drain = self.drains[i];
+            if drain.object_id.is_some_and(|id| ids.contains(&id)) {
+                let (origin, axis) = self.drain_world(&drain);
+                let hole = &mut self.drains[i];
+                hole.origin = origin;
+                hole.axis = axis;
+                hole.object_id = None;
+                taken.push(hole.id);
+            }
+        }
+        taken
+    }
+
+    /// Puts holes taken off by [`Self::drains_on_plate`] back: each goes in
+    /// the model of `onto` nearest its mouth, in that model's frame.
+    pub(super) fn settle_drains(&mut self, holes: &[u64], onto: &[u64]) {
+        for i in 0..self.drains.len() {
+            let drain = self.drains[i];
+            if !holes.contains(&drain.id) {
+                continue;
+            }
+            let near = onto
+                .iter()
+                .filter_map(|&id| {
+                    let obj = self.object(id)?;
+                    let (min, max) = Self::world_bounds(obj)?;
+                    let gap = (drain.origin.clamp(min, max) - drain.origin).length();
+                    (gap <= 2.0).then_some((gap, id))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some((_, id)) = near {
+                self.drains[i] = self.on_model(drain, id);
+            }
+        }
+        // A hole whose piece went goes too.
+        self.drains
+            .retain(|drain| !holes.contains(&drain.id) || drain.object_id.is_some());
+    }
+
+    /// Holes in model `id` after its mesh was rewritten with a new frame:
+    /// `old` maps the frame they were in to where it now is on the plate.
+    pub(super) fn rebase_drains(&mut self, id: u64, old: Mat4) {
+        let Some(new) = self.object(id).map(|obj| Self::matrix(obj).inverse()) else {
+            return;
+        };
+        let to = new * old;
+        for drain in &mut self.drains {
+            if drain.object_id == Some(id) {
+                drain.origin = to.transform_point3(drain.origin);
+                drain.axis = to.transform_vector3(drain.axis).normalize_or(Vec3::Z);
+            }
+        }
     }
 
     /// Closest triangle hit. Returns the object id, the point, and the geometric normal.
@@ -4382,7 +4353,7 @@ mod tests {
         let plug = doc
             .objects
             .iter()
-            .find(|obj| obj.name == "Hole plug")
+            .find(|obj| obj.name == "box plug")
             .unwrap();
         let (pmin, pmax) = Document::world_bounds(plug).unwrap();
         let (smin, smax) = Document::world_bounds(doc.object(id).unwrap()).unwrap();
@@ -5020,13 +4991,14 @@ mod tests {
         assert!((min.z - 3.0).abs() < 1e-3);
         let floor = Vec3::new(60.0, 40.0, 4.6);
         assert_eq!(doc.vent_floors(&[(floor, 18.0)]), 1);
-        let vent = &doc.drains[0];
+        let vent = doc.drains[0];
+        assert_eq!(vent.object_id, Some(id));
+        let (mouth, axis) = doc.drain_world(&vent);
         assert!(
-            (vent.origin - Vec3::new(60.0, 40.0, 3.0)).length() < 0.05,
-            "{:?}",
-            vent.origin
+            (mouth - Vec3::new(60.0, 40.0, 3.0)).length() < 0.05,
+            "{mouth:?}"
         );
-        assert_eq!(vent.axis, Vec3::Z);
+        assert!((axis - Vec3::Z).length() < 1e-5, "{axis:?}");
         assert!((vent.depth_mm - 2.6).abs() < 0.1, "{}", vent.depth_mm);
         assert!(doc.undo());
         assert!(doc.drains.is_empty());
@@ -5036,23 +5008,38 @@ mod tests {
             AddTip::Added(_)
         ));
         assert_eq!(doc.vent_floors(&[(floor, 18.0)]), 1);
-        let aside = doc.drains[0].origin;
+        let aside = doc.drain_world(&doc.drains[0]).0;
         let off = aside.truncate().distance(glam::Vec2::new(60.0, 40.0));
         assert!((1.35..=3.1).contains(&off), "{aside:?}");
         assert!((aside.z - 3.0).abs() < 0.05, "{aside:?}");
-        // A floor on the bed: a hole there opens onto the plate.
+        // A floor on the bed: a hole up through it would open onto the
+        // plate, so the vent comes in level through the 2.5 mm side wall,
+        // its lower edge at the floor.
         let mut doc = Document::new();
         let cup = doc.add_mesh("cup".into(), crate::shapes::drain_cup());
         doc.center_on_plate(cup, 120.0, 80.0);
         doc.drop_object(cup);
-        assert_eq!(doc.vent_floors(&[(Vec3::new(60.0, 40.0, 1.6), 18.0)]), 0);
-        // A tube on the bed has no floor to drill: the bed closes it.
+        assert_eq!(doc.vent_floors(&[(Vec3::new(60.0, 40.0, 1.6), 18.0)]), 1);
+        let vent = doc.drains[0];
+        let (mouth, axis) = doc.drain_world(&vent);
+        assert!(axis.z.abs() < 1e-4, "{axis:?}");
+        let out = mouth.truncate().distance(glam::Vec2::new(60.0, 40.0));
+        assert!((11.7..=12.05).contains(&out), "{mouth:?}");
+        assert!((mouth.z - vent.radius_mm - 1.6).abs() < 0.05, "{mouth:?}");
+        assert!((vent.depth_mm - 3.5).abs() < 0.1, "{}", vent.depth_mm);
+        // A tube on the bed: the bed is its floor, and the vent a notch
+        // in its wall at the bed.
         let mut doc = Document::new();
         let tube = doc.add_mesh("tube".into(), crate::shapes::tube(10.0, 7.0, 20.0, 32));
         doc.center_on_plate(tube, 120.0, 80.0);
         doc.drop_object(tube);
-        assert_eq!(doc.vent_floors(&[(Vec3::new(60.0, 40.0, 0.0), 20.0)]), 0);
-        assert!(doc.drains.is_empty());
+        assert_eq!(doc.vent_floors(&[(Vec3::new(60.0, 40.0, 0.0), 20.0)]), 1);
+        let vent = doc.drains[0];
+        let (mouth, axis) = doc.drain_world(&vent);
+        assert!(axis.z.abs() < 1e-4, "{axis:?}");
+        assert!((mouth.z - vent.radius_mm).abs() < 0.05, "{mouth:?}");
+        // Nothing under a cup that is off the plate: no floor to drill.
+        assert_eq!(doc.vent_floors(&[(Vec3::new(5.0, 5.0, 30.0), 40.0)]), 0);
     }
 
     #[test]

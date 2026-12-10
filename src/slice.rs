@@ -18,6 +18,7 @@ pub mod stack;
 pub use cups::Cup;
 pub use heights::Slab;
 use hollow::Field;
+pub use hollow::{Cavities, cavity_floors};
 
 #[derive(Clone, Debug)]
 pub struct Solid {

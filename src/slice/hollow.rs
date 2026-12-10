@@ -14,14 +14,21 @@
 //! inside face of the wall is smooth rather than stepped, and pixels that
 //! are not square are measured in millimetres like the rest.
 
-use super::{Hollow, Image, InfillPattern, Solid, Sweep, blit_sub, from_px, raster_solid};
+use super::{Drain, Hollow, Image, InfillPattern, Solid, Sweep, blit_sub, from_px, raster_solid};
 use crate::printer::Machine;
 use rayon::prelude::*;
 
 /// Grid cubes across one wall thickness.
 const PER_WALL: f32 = 8.0;
+/// Grid cubes across one wall when looking only for where the hollow is.
+const COARSE_PER_WALL: f32 = 3.0;
+/// The smallest space worth a drain, in cubic millimetres.
+const LEAST_CAVITY_MM3: f32 = 1.0;
 /// The most cubes one grid may hold (four bytes each).
 const MAX_CELLS: usize = 32_000_000;
+/// The most cubes in a grid that only looks for where the hollow is: it
+/// also labels each cube, so it holds eight bytes a cube.
+const COARSE_MAX_CELLS: usize = 8_000_000;
 /// Columns finished per pass along Z before they are written back.
 const Z_BATCH: usize = 4096;
 const FAR: f32 = 1.0e20;
@@ -49,6 +56,19 @@ impl Field {
         hollow: &Hollow,
         machine: Machine,
     ) -> Option<Field> {
+        Self::build_with(body, negatives, hollow, machine, PER_WALL, MAX_CELLS)
+    }
+
+    /// The field with `per_wall` cubes across one wall, coarser when that
+    /// would take more than `max_cells` cubes.
+    fn build_with(
+        body: &Solid,
+        negatives: &[Solid],
+        hollow: &Hollow,
+        machine: Machine,
+        per_wall: f32,
+        max_cells: usize,
+    ) -> Option<Field> {
         let wall = hollow.wall_mm;
         if wall.is_nan() || wall <= 0.0 {
             return None;
@@ -57,7 +77,7 @@ impl Field {
         let open_bottom = hollow.bottom_cap_mm <= 0.0;
         let open_top = hollow.top_cap_mm <= 0.0;
         let size = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
-        let mut cell = (wall / PER_WALL).max(0.01);
+        let mut cell = (wall / per_wall).max(0.01);
         let (nx, ny, nz, below) = loop {
             let reach = wall + 2.0 * cell;
             let below = if open_bottom { reach } else { cell };
@@ -65,7 +85,7 @@ impl Field {
             let nx = (size[0] / cell).ceil() as usize + 2;
             let ny = (size[1] / cell).ceil() as usize + 2;
             let nz = ((size[2] + below + above) / cell).ceil() as usize;
-            if nx.saturating_mul(ny).saturating_mul(nz) <= MAX_CELLS {
+            if nx.saturating_mul(ny).saturating_mul(nz) <= max_cells {
                 break (nx, ny, nz, below);
             }
             cell *= 1.25;
@@ -187,6 +207,169 @@ impl Field {
             nz,
             dist,
         })
+    }
+
+    /// The lowest point of each separate space the hollow leaves, lowest
+    /// first. A space that runs out through an open bottom or top, one a
+    /// hole in `drains` already reaches, and one too small to hold resin
+    /// worth draining are left out.
+    fn floors(&self, hollow: &Hollow, drains: &[Drain]) -> Cavities {
+        let (nx, ny, nz) = (self.nx, self.ny, self.nz);
+        let plane = nx * ny;
+        let wall = hollow.wall_mm;
+        let cell = self.cell;
+        // Layers within a cap are not carved.
+        let low = if hollow.bottom_cap_mm > 0.0 {
+            hollow.z_min + hollow.bottom_cap_mm
+        } else {
+            f32::NEG_INFINITY
+        };
+        let high = if hollow.top_cap_mm > 0.0 {
+            hollow.z_max - hollow.top_cap_mm
+        } else {
+            f32::INFINITY
+        };
+        let centre_z = |k: usize| self.origin[2] + (k as f32 + 0.5) * cell;
+        let carved = |i: usize| {
+            let z = centre_z(i / plane);
+            self.dist[i] >= wall && z > low && z < high
+        };
+        struct Space {
+            open: bool,
+            count: usize,
+            bottom: usize,
+            lowest: Vec<(usize, usize)>,
+        }
+        let mut label = vec![u32::MAX; self.dist.len()];
+        let mut spaces: Vec<Space> = Vec::new();
+        let mut queue = Vec::new();
+        for start in 0..self.dist.len() {
+            if label[start] != u32::MAX || !carved(start) {
+                continue;
+            }
+            // Cubes go bottom up, so the first one met is on the lowest
+            // plane of its space.
+            let id = spaces.len() as u32;
+            let mut space = Space {
+                open: false,
+                count: 0,
+                bottom: start / plane,
+                lowest: Vec::new(),
+            };
+            label[start] = id;
+            queue.push(start);
+            while let Some(i) = queue.pop() {
+                space.count += 1;
+                let k = i / plane;
+                let (j, x) = ((i % plane) / nx, i % nx);
+                space.open |= k == 0 || k + 1 == nz;
+                if k == space.bottom {
+                    space.lowest.push((x, j));
+                }
+                let mut visit = |n: usize| {
+                    if label[n] == u32::MAX && carved(n) {
+                        label[n] = id;
+                        queue.push(n);
+                    }
+                };
+                if x > 0 {
+                    visit(i - 1);
+                }
+                if x + 1 < nx {
+                    visit(i + 1);
+                }
+                if j > 0 {
+                    visit(i - nx);
+                }
+                if j + 1 < ny {
+                    visit(i + nx);
+                }
+                if k > 0 {
+                    visit(i - plane);
+                }
+                if k + 1 < nz {
+                    visit(i + plane);
+                }
+            }
+            spaces.push(space);
+        }
+        // A space a hole already runs into is drained.
+        let mut drained = vec![false; spaces.len()];
+        let at = |p: [f32; 3]| -> Option<usize> {
+            let g = |a: usize, n: usize| {
+                let v = ((p[a] - self.origin[a]) / cell).floor();
+                (v >= 0.0 && (v as usize) < n).then_some(v as usize)
+            };
+            Some(g(2, nz)? * plane + g(1, ny)? * nx + g(0, nx)?)
+        };
+        for drain in drains {
+            let len =
+                (drain.axis[0].powi(2) + drain.axis[1].powi(2) + drain.axis[2].powi(2)).sqrt();
+            if len < 1e-6 || drain.depth_mm <= 0.0 {
+                continue;
+            }
+            let steps = (drain.depth_mm / (0.5 * cell)).ceil() as usize;
+            for s in 0..=steps {
+                let t = (s as f32 * 0.5 * cell).min(drain.depth_mm) / len;
+                let p = [
+                    drain.origin[0] + drain.axis[0] * t,
+                    drain.origin[1] + drain.axis[1] * t,
+                    drain.origin[2] + drain.axis[2] * t,
+                ];
+                if let Some(i) = at(p)
+                    && label[i] != u32::MAX
+                {
+                    drained[label[i] as usize] = true;
+                }
+            }
+        }
+        let mut floors: Vec<[f32; 3]> = Vec::new();
+        let mut reached = 0;
+        for (space, drained) in spaces.iter().zip(drained) {
+            if space.open || (space.count as f32) * cell * cell * cell < LEAST_CAVITY_MM3 {
+                continue;
+            }
+            if drained {
+                reached += 1;
+                continue;
+            }
+            // The cube of the lowest plane nearest its middle, so a flat
+            // floor drains from its centre.
+            let n = space.lowest.len() as f32;
+            let mx = space.lowest.iter().map(|p| p.0 as f32).sum::<f32>() / n;
+            let my = space.lowest.iter().map(|p| p.1 as f32).sum::<f32>() / n;
+            let &(x, j) = space
+                .lowest
+                .iter()
+                .min_by(|a, b| {
+                    let da = (a.0 as f32 - mx).powi(2) + (a.1 as f32 - my).powi(2);
+                    let db = (b.0 as f32 - mx).powi(2) + (b.1 as f32 - my).powi(2);
+                    da.total_cmp(&db)
+                })
+                .unwrap_or(&(0, 0));
+            // Where the field crosses the wall between this cube and the
+            // one under it.
+            let bottom = space.bottom;
+            let here = bottom * plane + j * nx + x;
+            let mut z = centre_z(bottom) - 0.5 * cell;
+            if bottom > 0 {
+                let (d0, d1) = (self.dist[here - plane], self.dist[here]);
+                if d1 > d0 {
+                    let t = ((wall - d0) / (d1 - d0)).clamp(0.0, 1.0);
+                    z = centre_z(bottom - 1) + t * cell;
+                }
+            }
+            floors.push([
+                self.origin[0] + (x as f32 + 0.5) * cell,
+                self.origin[1] + (j as f32 + 0.5) * cell,
+                z.max(low),
+            ]);
+        }
+        floors.sort_by(|a, b| a[2].total_cmp(&b[2]));
+        Cavities {
+            floors,
+            drained: reached,
+        }
     }
 
     /// The field across the plane at height `z`, interpolated between the
@@ -407,6 +590,42 @@ impl Envelope {
     }
 }
 
+/// The closed spaces hollowing leaves inside a model.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Cavities {
+    /// The lowest point of each space no drain reaches yet, lowest first,
+    /// in plate millimetres: where a drain lets the resin out and the air
+    /// in.
+    pub floors: Vec<[f32; 3]>,
+    /// How many spaces a drain already reaches.
+    pub drained: usize,
+}
+
+/// The closed spaces hollowing leaves in `body`. `negatives` are the
+/// volumes cut out of it; a space one of `drains` reaches counts as
+/// drained. Worked out on a coarse field, so a floor is good to about a
+/// third of the wall.
+pub fn cavity_floors(
+    body: &Solid,
+    negatives: &[Solid],
+    drains: &[Drain],
+    machine: Machine,
+) -> Cavities {
+    let Some(hollow) = body.hollow else {
+        return Cavities::default();
+    };
+    Field::build_with(
+        body,
+        negatives,
+        &hollow,
+        machine,
+        COARSE_PER_WALL,
+        COARSE_MAX_CELLS,
+    )
+    .map(|field| field.floors(&hollow, drains))
+    .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -424,6 +643,79 @@ mod tests {
         let mut all_inside = [FAR; 3];
         env.transform(&mut all_inside);
         assert_eq!(all_inside, [FAR; 3]);
+    }
+
+    fn hollow_box(meshes: &[([f32; 3], [f32; 3])], bottom_cap: f32) -> Solid {
+        let mut mesh = crate::mesh::Mesh::empty();
+        for &(min, max) in meshes {
+            mesh.append(&crate::mesh::box_mesh(min, max));
+        }
+        let (min, max) = mesh.bounds().unwrap();
+        Solid {
+            vertices: mesh.vertices,
+            indices: mesh.indices,
+            hollow: Some(Hollow {
+                wall_mm: 2.0,
+                bottom_cap_mm: bottom_cap,
+                top_cap_mm: 1.5,
+                infill_spacing_mm: 8.0,
+                infill_thickness_mm: 1.0,
+                pattern: InfillPattern::None,
+                z_min: min[2],
+                z_max: max[2],
+            }),
+            negative: false,
+            watertight: true,
+            support: false,
+        }
+    }
+
+    #[test]
+    fn each_cavity_drains_from_its_lowest_point() {
+        let machine = Machine::photon_m3_max();
+        // A 20 mm box standing 5 mm up: the hollow's floor is a wall up.
+        let one = hollow_box(&[([40.0, 30.0, 5.0], [60.0, 50.0, 25.0])], 1.5);
+        let found = cavity_floors(&one, &[], &[], machine);
+        assert_eq!(found.drained, 0);
+        let floors = found.floors;
+        assert_eq!(floors.len(), 1, "{floors:?}");
+        let [x, y, z] = floors[0];
+        assert!(
+            (x - 50.0).abs() < 1.0 && (y - 40.0).abs() < 1.0,
+            "{floors:?}"
+        );
+        assert!((z - 7.0).abs() < 0.4, "{floors:?}");
+        // Two boxes apart: two spaces, the lower first.
+        let two = hollow_box(
+            &[
+                ([10.0, 10.0, 8.0], [22.0, 22.0, 20.0]),
+                ([40.0, 10.0, 2.0], [52.0, 22.0, 14.0]),
+            ],
+            1.5,
+        );
+        let floors = cavity_floors(&two, &[], &[], machine).floors;
+        assert_eq!(floors.len(), 2, "{floors:?}");
+        assert!((floors[0][0] - 46.0).abs() < 1.0 && (floors[0][2] - 4.0).abs() < 0.4);
+        assert!((floors[1][0] - 16.0).abs() < 1.0 && (floors[1][2] - 10.0).abs() < 0.4);
+        // A thick cap sets the floor; an open bottom drains by itself.
+        let capped = hollow_box(&[([40.0, 30.0, 5.0], [60.0, 50.0, 25.0])], 4.0);
+        let floors = cavity_floors(&capped, &[], &[], machine).floors;
+        assert!((floors[0][2] - 9.0).abs() < 0.4, "{floors:?}");
+        let open = hollow_box(&[([40.0, 30.0, 5.0], [60.0, 50.0, 25.0])], 0.0);
+        assert_eq!(cavity_floors(&open, &[], &[], machine), Cavities::default());
+        // A hole up through the floor of the lower box drains it.
+        let hole = Drain {
+            origin: [46.0, 16.0, 2.0],
+            axis: [0.0, 0.0, 1.0],
+            radius_mm: 0.75,
+            inner_radius_mm: 0.75,
+            extend_mm: 1.0,
+            depth_mm: 3.0,
+        };
+        let found = cavity_floors(&two, &[], &[hole], machine);
+        assert_eq!(found.drained, 1);
+        assert_eq!(found.floors.len(), 1, "{found:?}");
+        assert!((found.floors[0][0] - 16.0).abs() < 1.0);
     }
 
     #[test]

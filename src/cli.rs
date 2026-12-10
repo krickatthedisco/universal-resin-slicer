@@ -94,16 +94,19 @@ amber slice <model.stl|obj|3mf|ply|plate.amber>... [options]
   --raft-oversize MM       how far each pad reaches past its foot (default 2)
   --raft-angle DEG         how far the raft's edge leans out from upright, so
                            a scraper gets under it (default 30; 0 is straight)
-  --hollow MM              hollow each model with this wall. Not recommended:
-                           the inside of a hollow part is very hard to cure,
-                           so print solid where you can; at your own risk
+  --hollow MM              hollow each model with this wall, drained through
+                           a hole at the lowest point of each space inside.
+                           Not recommended: the inside of a hollow part is
+                           very hard to cure, so print solid where you can;
+                           at your own risk
   --infill KIND            leave rods in the hollow: pillars, or lattice
                            (pillars tied by level rods); the hollow stays
                            one open space that drains
   --infill-spacing MM      the rods' grid step (default 8)
   --orient                 turn each model the way the window's auto-orient does
-  --vent-cups              drill a vent up through the floor of each suction
-                           cup the slice finds, then slice again
+  --vent-cups              drill a vent at the floor of each suction cup the
+                           slice finds, then slice again: up through the
+                           floor, or in through the side on the plate
   --copies N               print N of each model
   --keep-place             keep the models where they are instead of laying them out
   --send PRINTER           then send the file to a printer on the network: a
@@ -767,6 +770,40 @@ fn slice_with(opts: Options) -> Result<()> {
         }
     }
     apply_raft(&opts, &mut doc)?;
+    // Drilled after the supports, so a hole goes up through a floor they
+    // lift off the plate and steps aside from their tips.
+    if opts.hollow.is_some_and(|wall| wall > 0.0) {
+        doc.plate_mm = Some(machine_plate(machine));
+        for id in doc.undrained_hollows() {
+            let name = doc
+                .object(id)
+                .map(|obj| obj.name.clone())
+                .unwrap_or_default();
+            let Some(done) = doc.drain_lowest(id) else {
+                continue;
+            };
+            match (done.spaces, done.holes) {
+                (0, _) => {}
+                (1, 1) => {
+                    println!("Drained {name} through a hole at the lowest point of its hollow.")
+                }
+                (spaces, holes) if holes == spaces => println!(
+                    "Drained {name} through {holes} holes, one at the lowest point of each space inside."
+                ),
+                (spaces, 0) => eprintln!(
+                    "Could not drain {name}: {} no way in from outside.",
+                    if spaces == 1 {
+                        "its hollow has".to_string()
+                    } else {
+                        format!("none of its {spaces} spaces inside has")
+                    }
+                ),
+                (spaces, holes) => eprintln!(
+                    "Drained {holes} of the {spaces} spaces inside {name}; the rest have no way in from outside."
+                ),
+            }
+        }
+    }
     if doc.objects.is_empty() {
         bail!("nothing to slice");
     }
@@ -922,7 +959,7 @@ fn slice_with(opts: Options) -> Result<()> {
     }
     match vented {
         Some((0, all)) => println!(
-            "No floor to vent under {}: a floor on the plate needs --supports first.",
+            "Could not vent {}: there is no way in from outside.",
             if all == 1 {
                 "the suction cup"
             } else {
@@ -930,7 +967,7 @@ fn slice_with(opts: Options) -> Result<()> {
             }
         ),
         Some((made, all)) if made == all => println!(
-            "Vented {} through {}.",
+            "Vented {} at {}.",
             plural(made, "suction cup", "suction cups"),
             if made == 1 {
                 "its floor"
@@ -939,7 +976,7 @@ fn slice_with(opts: Options) -> Result<()> {
             }
         ),
         Some((made, all)) => println!(
-            "Vented {made} of {all} suction cups through their floors; a floor on the plate needs --supports first."
+            "Vented {made} of {all} suction cups at their floors; the rest have no way in from outside."
         ),
         None => {}
     }

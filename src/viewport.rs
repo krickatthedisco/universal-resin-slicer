@@ -323,7 +323,15 @@ impl ViewCache {
         hidden: &HashSet<u64>,
         live: bool,
     ) -> PlateFrame {
-        let world_gen = world_stamp(doc.structure, plate, selection, view);
+        // Holes in models and the chosen tip move with their model.
+        let moving = doc.drains.iter().any(|d| d.object_id.is_some())
+            || matches!(selection, Selection::Support(_));
+        let stamp = if moving {
+            doc.structure ^ doc.changed.rotate_left(32)
+        } else {
+            doc.structure
+        };
+        let world_gen = world_stamp(stamp, plate, selection, view);
         if world_gen != self.world_gen {
             let mut tris = Vec::new();
             let mut lines = Vec::new();
@@ -349,9 +357,10 @@ impl ViewCache {
                 );
             }
             for drain in &doc.drains {
+                let (origin, axis) = doc.drain_world(drain);
                 let mesh = supports::hole_mesh(
-                    drain.origin,
-                    drain.axis,
+                    origin,
+                    axis,
                     drain.radius_mm,
                     drain.inner_radius(),
                     drain.extend_mm,

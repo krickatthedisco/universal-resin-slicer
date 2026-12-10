@@ -39,7 +39,9 @@ const AREA_STRIP: f32 = 20.0;
 const ORIENT_HINT: &str =
     "Way up with the fewest supports at the model's overhang angle · tilts flat faces off the bed";
 /// What venting suction cups does, on hover.
-const VENT_HINT: &str = "A drain up through each cup's floor, from the underside · resin flows in on each lift · steps aside from support tips · a floor on the bed needs supports first";
+const DRAIN_HINT: &str = "A hole into each closed space inside, at its lowest point · up through the floor from the underside, clear of support tips · in from the side when the floor is on the bed";
+const SOLID_NO_DRAIN: &str = "Solid · nothing inside to drain";
+const VENT_HINT: &str = "A drain at each cup's floor · up through it from the underside, or in through the side when the floor is on the bed · resin flows in on each lift · clear of support tips";
 
 /// Said wherever a model can be hollowed or given infill: the inside of a
 /// hollow part is very hard to cure, so solid is the safer print.
@@ -2415,6 +2417,8 @@ impl eframe::App for AmberApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         apply_theme(&ctx, self.theme_mode, self.shown_scheme());
+        // Plugs and other new pieces go where they fit on this plate.
+        self.doc.plate_mm = Some(self.plate());
         self.poll_job(&ctx);
         self.poll_export(&ctx);
         self.poll_opening(&ctx);
@@ -3390,6 +3394,15 @@ impl AmberApp {
             } else {
                 ui.label(line);
             }
+        }
+        let undrained = self.doc.undrained_hollows();
+        if !undrained.is_empty()
+            && ui
+                .button("Drain at the lowest point")
+                .on_hover_text(DRAIN_HINT)
+                .clicked()
+        {
+            self.drain_models(&undrained);
         }
         if self.cups_to_vent() > 0
             && ui
@@ -4608,8 +4621,13 @@ impl AmberApp {
             if button.clicked() {
                 self.toggle_hollow(id);
             }
-            if ui.button("Punch hole").clicked() {
-                self.punch_hole(id);
+            let drain = ui.add_enabled(hollow, egui::Button::new("Drain"));
+            if drain
+                .on_hover_text(DRAIN_HINT)
+                .on_disabled_hover_text(SOLID_NO_DRAIN)
+                .clicked()
+            {
+                self.drain_models(&[id]);
             }
             if ui.button("Add supports").clicked() {
                 self.grow_supports(false);
@@ -4626,23 +4644,52 @@ impl AmberApp {
         self.doc.touch_xform();
         self.invalidate_slice();
         self.status = if on {
-            "Hollowed at your own risk · the inside is very hard to cure · punch a drain hole"
+            "Hollowed at your own risk · the inside is very hard to cure · drain it at the lowest point"
                 .into()
         } else {
             "Set to solid".into()
         };
     }
 
-    fn punch_hole(&mut self, id: u64) {
-        let kept = self.doc.punch_bottom_drain(id);
-        self.tool = Tool::Drain;
-        self.view = View::Prepare;
-        self.invalidate_slice();
-        self.status = if kept {
-            "Hole punched · plug placed beside the model".into()
-        } else {
-            "Hole punched at the bottom · click the shell for more".into()
+    /// Drains each of `ids` that is hollow at the lowest point of every
+    /// closed space inside that no hole reaches yet, and says what it did.
+    pub(super) fn drain_models(&mut self, ids: &[u64]) {
+        let mut done = crate::scene::Drained::default();
+        let mut hollow = 0;
+        for &id in ids {
+            if let Some(drained) = self.doc.drain_lowest(id) {
+                hollow += 1;
+                done.spaces += drained.spaces;
+                done.drained += drained.drained;
+                done.holes += drained.holes;
+                done.plugs += drained.plugs;
+            }
+        }
+        if done.holes > 0 {
+            self.invalidate_slice();
+        }
+        let mut status = match (hollow, done.spaces, done.holes) {
+            (0, ..) => SOLID_NO_DRAIN.to_string(),
+            (_, 0, _) if done.drained > 0 => {
+                "Already drained · each space inside has a hole".into()
+            }
+            (_, 0, _) => "No closed space inside · nothing to drain".into(),
+            (_, _, 0) => "No way in from outside · click the shell to place a hole".into(),
+            (_, spaces, holes) if holes == spaces => format!(
+                "Drained at the lowest point · {}",
+                plural(holes, "hole", "holes")
+            ),
+            (_, spaces, holes) => {
+                format!("Drained {holes} of {spaces} spaces · click the shell for the rest")
+            }
         };
+        if done.plugs > 0 {
+            status += &format!(
+                " · {} beside the model",
+                plural(done.plugs, "plug", "plugs")
+            );
+        }
+        self.status = status;
     }
 
     fn grow_supports(&mut self, platform_only: bool) {
@@ -5058,14 +5105,18 @@ impl AmberApp {
             self.invalidate_slice();
         }
         self.status = match (vented, floors.len()) {
-            (0, 1) => "No floor to vent · a floor on the bed needs supports first".into(),
-            (0, _) => "No floors to vent · a floor on the bed needs supports first".into(),
+            (0, 1) => {
+                "No way in to vent the suction cup · place a hole by clicking the shell".into()
+            }
+            (0, _) => {
+                "No way in to vent the suction cups · place holes by clicking the shell".into()
+            }
             (n, all) if n == all => format!(
                 "Vented {} · slice again to check",
                 plural(n, "suction cup", "suction cups")
             ),
             (n, all) => format!(
-                "Vented {n} of {all} suction cups · a floor on the bed needs supports first · slice again to check"
+                "Vented {n} of {all} suction cups · place the rest by clicking the shell · slice again to check"
             ),
         };
     }
@@ -5287,20 +5338,41 @@ impl AmberApp {
         );
         edited |= hole_field(ui, "Depth L2 (mm)", &mut self.doc.drain_depth_mm, 0.2, 80.0);
         ui.add_space(4.0);
-        ui.checkbox(&mut self.doc.hole_keep, "Keep plug")
-            .on_hover_text(
-                "Save the removed resin as a plug beside the part, to print and glue back in",
-            );
+        ui.checkbox(&mut self.doc.hole_keep, "Keep plug").on_hover_text(
+            "Keep the piece each hole cuts out as a plug beside the model · once the inside is clean, set it back in with a drop of resin and cure",
+        );
+        ui.add_enabled_ui(self.doc.hole_keep, |ui| {
+            ui.label("Plug fit (mm)");
+            ui.add(
+                egui::DragValue::new(&mut self.doc.plug_fit_mm)
+                    .update_while_editing(false)
+                    .speed(0.01)
+                    .range(0.0..=1.0)
+                    .fixed_decimals(2),
+            )
+            .on_hover_text("Gap all round so the plug slides back in");
+        });
         if edited {
             self.write_selected_hole();
         }
         ui.add_space(6.0);
-        if ui.button("Punch hole at the bottom").clicked() {
-            if let Some(id) = self.doc.edit_target() {
-                self.punch_hole(id);
-            } else {
-                self.status = "No model selected".into();
-            }
+        let target = self.doc.edit_target();
+        let hollow = target
+            .and_then(|id| self.doc.object(id))
+            .is_some_and(|obj| obj.hollow);
+        let button = ui.add_enabled(hollow, egui::Button::new("Drain at the lowest point"));
+        let why = if target.is_some() {
+            SOLID_NO_DRAIN
+        } else {
+            "No model selected"
+        };
+        if button
+            .on_hover_text(DRAIN_HINT)
+            .on_disabled_hover_text(why)
+            .clicked()
+            && let Some(id) = target
+        {
+            self.drain_models(&[id]);
         }
     }
 
@@ -5429,10 +5501,6 @@ impl AmberApp {
             ui.weak("No model selected");
             return;
         };
-        if ui.button("Punch hole at the bottom").clicked() {
-            self.punch_hole(id);
-            return;
-        }
         let Some(obj) = self.doc.object_mut(id) else {
             return;
         };
@@ -5491,8 +5559,20 @@ impl AmberApp {
             }
         });
         if changed {
+            // A thicker wall or cap must not leave a hole short of the hollow.
+            self.doc.deepen_drains(id);
             self.doc.touch_xform();
             self.invalidate_slice();
+        }
+        ui.add_space(4.0);
+        let hollow = self.doc.object(id).is_some_and(|obj| obj.hollow);
+        if ui
+            .add_enabled(hollow, egui::Button::new("Drain at the lowest point"))
+            .on_hover_text(DRAIN_HINT)
+            .on_disabled_hover_text(SOLID_NO_DRAIN)
+            .clicked()
+        {
+            self.drain_models(&[id]);
         }
     }
 
@@ -8518,8 +8598,13 @@ impl AmberApp {
             self.toggle_hollow(id);
             close = true;
         }
-        if click(ui, "Punch hole at the bottom") {
-            self.punch_hole(id);
+        if ui
+            .add_enabled(hollow, egui::Button::new("Drain at the lowest point"))
+            .on_hover_text(DRAIN_HINT)
+            .on_disabled_hover_text(SOLID_NO_DRAIN)
+            .clicked()
+        {
+            self.drain_models(&[id]);
             close = true;
         }
         if click(ui, "Place holes by clicking") {

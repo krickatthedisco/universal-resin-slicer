@@ -203,6 +203,7 @@ impl Document {
         let mut touched = vec![keep];
         touched.extend_from_slice(tools);
         let tips = self.tips_on_plate(&touched);
+        let holes = self.drains_on_plate(&touched);
         // Lettering on a tool comes along to the result, where it was.
         let carried: Vec<(u64, Mat4)> = tools
             .iter()
@@ -219,6 +220,7 @@ impl Document {
             self.rebase_one_label(label, matrix, keep);
         }
         let gone = self.settle_tips(tips, &[keep]);
+        self.settle_drains(&holes, &[keep]);
         self.stand_at(keep, floor, true);
         self.selection = Selection::Object(keep);
         self.touch();
@@ -244,6 +246,7 @@ impl Document {
         let floor = self.floor_of(&solid);
         self.push_undo(self.plate_snapshot());
         let tips = self.tips_on_plate(&shapes.members);
+        let holes = self.drains_on_plate(&shapes.members);
         let others: Vec<u64> = shapes
             .members
             .iter()
@@ -260,6 +263,7 @@ impl Document {
             obj.assembly = 0;
         }
         let gone = self.settle_tips(tips, &[root]);
+        self.settle_drains(&holes, &[root]);
         self.stand_at(root, floor, false);
         self.selection = Selection::Object(root);
         self.touch();
@@ -275,8 +279,10 @@ impl Document {
         let floor = self.floor_of(&[id]);
         self.push_undo(self.plate_snapshot());
         let tips = self.tips_on_plate(&[id]);
+        let holes = self.drains_on_plate(&[id]);
         self.put_world_mesh(id, result);
         let gone = self.settle_tips(tips, &[id]);
+        self.settle_drains(&holes, &[id]);
         self.stand_at(id, floor, false);
         self.selection = Selection::Object(id);
         self.touch();
@@ -325,6 +331,7 @@ impl Document {
         };
         self.push_undo(self.plate_snapshot());
         let tips = self.tips_on_plate(&[id]);
+        let holes = self.drains_on_plate(&[id]);
         let old_matrix = Self::matrix(&obj);
         // Where the model stood: a piece left standing stands there too,
         // and pieces laid flat line up around the middle of where it was.
@@ -407,6 +414,7 @@ impl Document {
             .collect();
         self.objects.retain(|o| !gone_text.contains(&o.id));
         self.settle_tips(tips, &out);
+        self.settle_drains(&holes, &out);
         // A piece turned onto its cut face loses its tips: it needs its own.
         for (piece, face) in &flat {
             self.turn_face_down(*piece, *face);
@@ -496,6 +504,7 @@ impl Document {
             set_world_mesh(obj, mesh);
         }
         self.rebase_labels(id, old, |_| id);
+        self.rebase_drains(id, old);
         self.supports.retain(|s| s.object_id != id);
         self.drop_object(id);
     }

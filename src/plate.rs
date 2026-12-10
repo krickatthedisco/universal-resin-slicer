@@ -439,6 +439,8 @@ mod tests {
         assert!(back.supports[0].normal().z < -0.99);
         assert_eq!(back.drains.len(), 1);
         assert!((back.drains[0].radius_mm - drain.radius_mm).abs() < 1e-4);
+        assert_eq!(back.drains[0].object_id, Some(id));
+        assert_eq!(back.drains[0].origin, drain.origin);
         let mut loaded = Document::new();
         loaded.load_plate(back.objects, back.supports, back.drains);
         let fresh = loaded.add_mesh("extra".into(), box_mesh([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]));

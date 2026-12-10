@@ -567,6 +567,20 @@ pub fn tip_preview(pos: Vec3, normal: Vec3, size: TipSize, style: &SupportStyle)
 /// A drain or plug. `into` points from the surface into the model.
 /// The outer radius is at the mouth, `extend` mm outside the surface.
 /// The inner radius is `depth` mm inside the model.
+/// A plug standing on its inner end: `length` tall, `end` in radius at
+/// the bottom and `face` at the top, the face that shows once it is back
+/// in its hole.
+pub fn plug_mesh(face: f32, end: f32, length: f32) -> Mesh {
+    tapered(
+        Vec3::ZERO,
+        end.max(0.05),
+        Vec3::Z * length.max(0.05),
+        face.max(0.05),
+        24,
+        true,
+    )
+}
+
 pub fn hole_mesh(
     origin: Vec3,
     into: Vec3,

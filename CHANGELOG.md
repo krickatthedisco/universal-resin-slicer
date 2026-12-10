@@ -80,6 +80,28 @@ one's firmware reads.
   thickness.
 - Pillars or a lattice can stay inside a hollow, as rods that leave it one
   space that drains.
+- Drain at the lowest point finds each closed space a hollow leaves inside
+  a model and drills a hole into it at its lowest point: up through the
+  floor from the underside when the model stands on supports, stepping
+  aside from their tips, or in level through the nearest side just above
+  the floor when it rests on the plate. It is in the model's menu, the
+  Hollow and Hole panels and the models list, and the plate's checklist
+  offers it for a hollow with no hole. One undo step covers every hole.
+  `amber slice --hollow` drains each model the same way, after its
+  supports.
+- Keep plug keeps the piece each hole cuts out as a model of its own,
+  beside the model on the plate: as long as the wall it came out of,
+  narrower all round by a Plug fit gap (0.1 mm unless set) so it slides
+  back in, and standing on its inner end so its outer face prints clean.
+  Set it back with a drop of resin once the inside is clean.
+- Holes belong to their model. Moving, turning, mirroring or lifting a
+  model onto supports takes its holes along, as do a cut, a split or a
+  boolean, and deleting a model takes its holes with it. They used to stay
+  where they were on the plate, so a model lifted for supports printed
+  with its drain short of it and its hollow sealed.
+- A hole punched into a hollow runs through the wall whatever depth is
+  set, and a thicker wall or cap deepens the model's holes to match.
+  Automatic supports keep their tips off a hole's mouth.
 
 ### Design tab
 
@@ -288,10 +310,11 @@ one's firmware reads.
   resin in, and the command line prints where to put the vent.
 - Vent suction cups, in the plate's checks, the Slice menu and the layer
   view's toolbar, drills a drain up through each cup's floor from the
-  underside, stepping around support tips, as one undo step. A floor
-  resting on the plate is left alone, since the plate would close the
-  hole. `amber slice --vent-cups` does the same and slices again. The
-  layer view's toolbar also steps between suction cups.
+  underside, stepping around support tips, as one undo step. A cup whose
+  floor rests on the plate, or that the plate closes, is vented level
+  through its side just above the floor instead. `amber slice --vent-cups`
+  does the same and slices again. The layer view's toolbar also steps
+  between suction cups.
 - Island marks and suction cup rings are drawn wider and show through the
   model in front of them, so one under an overhang is not missed.
 - Beside the layer slider in Preview, a strip shows each layer's cured

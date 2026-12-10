@@ -58,7 +58,8 @@ or Wayland.
    before a long print.
 3. **Print solid.** Hollowing is not recommended: the inside of a hollow
    part is very hard to cure. If you hollow a part anyway, it is at your own
-   risk, and it needs a drain hole near the bottom.
+   risk, and it needs a drain hole at its lowest point: Drain at the lowest
+   point drills one into each space inside.
 4. **Add supports.** Pick Light, Medium, Heavy or Hairpin and press Add
    supports. Tips that cannot reach the plate show red; press N to visit
    them.
@@ -123,8 +124,17 @@ Amber shows this warning wherever they can be turned on.
   full thickness. Top and bottom caps are set apart from the wall.
 - Leave **pillars** or a **lattice** inside: rods, not walls, so the hollow
   stays one open space that drains.
+- **Drain at the lowest point** drills a hole into each closed space the
+  hollow leaves, at its lowest point: up through the floor when the model
+  stands on supports, clear of their tips, or in through the side just
+  above the floor when it rests on the plate.
 - Drain holes with an outer and inner diameter, depth and stub, square to
-  the surface or to the screen. Keep the plug as its own model to glue back.
+  the surface or to the screen, placed by clicking. A hole into a hollow
+  always runs through the wall.
+- **Keep plug** keeps the piece each hole cuts out as its own model beside
+  the part, a little narrower than the hole (Plug fit) so it slides back
+  in once the inside is clean.
+- Holes move, turn and lift with their model, and supports keep off them.
 - The slice reports layers that seal an interior pocket.
 
 ### Design tab
@@ -185,7 +195,8 @@ Amber shows this warning wherever they can be turned on.
 - **Suction cups:** slicing finds hollows closed toward the plate and open
   toward the film, which each lift pulls on like a plunger, and marks the
   floor of each with a blue ring where a vent lets resin in. One click
-  drills that vent up through each floor, stepping around support tips.
+  drills that vent up through each floor, stepping around support tips,
+  or in through the side of a cup standing on the plate.
   Islands and cups show through the model, so none hides under an
   overhang.
 - **Pixel editing** on any layer, sliced here or opened from a file: a
@@ -256,6 +267,7 @@ amber slice part.stl --supports heavy --two-stage -o part.ctb
 amber slice bust.stl --variable-layers --min-layer 0.02 --max-layer 0.1 --layer-detail 0.7
 amber slice mini.stl --supports medium --raft grid --raft-thickness 1.2
 amber slice cup.stl --supports medium --vent-cups  # drill a vent into each suction cup
+amber slice bust.stl --hollow 2 --supports medium   # hollow, drained at the lowest point
 amber slice plate.amber -o plate.3mf            # the plate and its supports as a mesh
 amber slice model.stl --send "Workshop Saturn" --print
 amber info print.ctb --layers                   # what is in a print file
