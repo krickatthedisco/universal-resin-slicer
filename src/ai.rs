@@ -167,9 +167,19 @@ pub fn find_program(setup: &Setup, folder: Option<&Path>) -> Option<PathBuf> {
         own.push(dir.to_path_buf());
         own.extend(with_subfolders(&dir.join("ai")));
     }
-    let path: Vec<PathBuf> = std::env::var_os("PATH")
+    let mut path: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
         .unwrap_or_default();
+    // An app opened from the Finder gets a short search path without
+    // Homebrew's folders.
+    if cfg!(target_os = "macos") {
+        for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+            let dir = PathBuf::from(dir);
+            if !path.contains(&dir) {
+                path.push(dir);
+            }
+        }
+    }
     let places = own
         .iter()
         .map(|d| (d, true))

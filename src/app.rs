@@ -672,7 +672,10 @@ impl AmberApp {
             .and_then(|gl| match Renderer::new(gl.as_ref()) {
                 Ok(renderer) => Some(Arc::new(Mutex::new(renderer))),
                 Err(err) => {
-                    gpu_note = Some(format!("OpenGL plate view failed to start: {err}"));
+                    let note = format!("OpenGL plate view failed to start: {err}");
+                    // Also on the terminal, where a bug report can copy it.
+                    eprintln!("Amber: {note}");
+                    gpu_note = Some(note);
                     None
                 }
             });
@@ -4746,7 +4749,9 @@ impl AmberApp {
 
     fn rotate_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Rotate");
-        ui.label("Drag to turn. Values are degrees. Hold Ctrl while dragging to snap to 15°.");
+        ui.label(keys(
+            "Drag to turn. Values are degrees. Hold Ctrl while dragging to snap to 15°.",
+        ));
         let Selection::Object(id) = self.doc.selection else {
             ui.label("Select a model first.");
             return;
@@ -7775,16 +7780,16 @@ impl AmberApp {
                 ui.label("3. If the model is hollow, punch a hole at the bottom so resin can drain.");
                 ui.label("4. If a part floats or has a steep underside, add supports. They lift the model off the bed.");
                 ui.label("5. Slice and save. Copy that file onto a USB stick and print it from the printer.");
-                ui.label("File > Save plate keeps the models, supports, and holes in an .amber file. Ctrl+Shift+S saves it again. That is not the file the printer reads.");
+                ui.label(keys("File > Save plate keeps the models, supports, and holes in an .amber file. Ctrl+Shift+S saves it again. That is not the file the printer reads."));
                 ui.separator();
                 ui.label("Simple is the short path. Workshop is every control: rafts, rest times, compensation, and the rest.");
                 ui.label("Right-click a model for the same edits. Right-drag orbits, and you can swing under the bed. The bed turns clear so you can click an underside.");
                 ui.label("The bar on the right of Prepare cuts the model. The top handle starts at the top of the part so you can drag down through it, and the bottom handle cuts up from the base. Each cut is one solid face, the way a model viewer caps a clip, so the opening stays smooth. View > Cut the view is the same pair of heights. The checkbox beside a model hides it in the view. It still prints. Tips only draws the contact points. After a slice, red marks on the plate are islands. Click one with Support to plant a tip there.");
                 ui.label("The Hole tool draws the punch under the pointer. Perpendicular to the model follows the surface. Perpendicular to the screen follows the camera. Keep Hole saves the removed resin as its own model, set beside the part, so you can print it and glue it back.");
                 ui.separator();
-                ui.label("Ctrl+O open    Ctrl+Shift+S save the plate    Ctrl+S save the sliced file");
-                ui.label("Ctrl+Z undo    Ctrl+Y redo    Ctrl+D duplicate    Delete remove");
-                ui.label("Ctrl+Enter slice    Ctrl+S save    F1 this page");
+                ui.label(keys("Ctrl+O open    Ctrl+Shift+S save the plate    Ctrl+S save the sliced file"));
+                ui.label(keys("Ctrl+Z undo    Ctrl+Y redo    Ctrl+D duplicate    Delete remove"));
+                ui.label(keys("Ctrl+Enter slice    Ctrl+S save    F1 this page"));
                 ui.label("On the plate, the arrow keys nudge the selected model by 1 mm (Shift is 0.1 mm). A selected tip moves the same way and stays on the model. F fits the camera. In the layer view, the arrows step through layers.");
                 ui.label("With Support: click an underside to place a tip, drag a tip to slide it, right-click a tip to remove it. 1, 2 and 3 pick Fine, Normal or Strong. E toggles the eraser. N jumps to the next tip that has no way down. Esc lets go of a tip.");
                 ui.separator();
@@ -9160,6 +9165,22 @@ fn rgb(c: [u8; 3]) -> egui::Color32 {
     egui::Color32::from_rgb(c[0], c[1], c[2])
 }
 
+/// Shortcut keys as this system names them: the Command key on a Mac,
+/// where Amber's shortcuts use it, and Ctrl elsewhere.
+pub(crate) fn keys(text: &str) -> String {
+    if cfg!(target_os = "macos") {
+        mac_keys(text)
+    } else {
+        text.to_string()
+    }
+}
+
+fn mac_keys(text: &str) -> String {
+    text.replace("Ctrl+Shift+", "Shift+⌘")
+        .replace("Ctrl+", "⌘")
+        .replace("Hold Ctrl", "Hold ⌘")
+}
+
 fn apply_theme(ctx: &egui::Context, mode: ThemeMode, scheme: Scheme) {
     let mut visuals = if mode == ThemeMode::Light {
         egui::Visuals::light()
@@ -9192,7 +9213,11 @@ pub fn run(files: Vec<PathBuf>) -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([1100.0, 700.0])
-            .with_title(format!("Amber {}", crate::VERSION)),
+            .with_title(format!("Amber {}", crate::VERSION))
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon/amber-256.png"))
+                    .unwrap_or_default(),
+            ),
         renderer: eframe::Renderer::Glow,
         // egui leaves this at 0, which draws every triangle on top of the
         // last one, so you can see through the shell. 24 bits is what the
@@ -9214,4 +9239,27 @@ pub fn run(files: Vec<PathBuf>) -> eframe::Result {
             Ok(Box::new(app))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{keys, mac_keys};
+
+    #[test]
+    fn shortcuts_name_the_command_key_on_a_mac() {
+        assert_eq!(
+            mac_keys("Ctrl+O open    Ctrl+Shift+S save the plate    Delete remove"),
+            "⌘O open    Shift+⌘S save the plate    Delete remove"
+        );
+        assert_eq!(
+            mac_keys("Hold Ctrl while dragging to snap to 15°."),
+            "Hold ⌘ while dragging to snap to 15°."
+        );
+        let undo = keys("Undo the last pixel edit (Ctrl+Z)");
+        if cfg!(target_os = "macos") {
+            assert_eq!(undo, "Undo the last pixel edit (⌘Z)");
+        } else {
+            assert_eq!(undo, "Undo the last pixel edit (Ctrl+Z)");
+        }
+    }
 }

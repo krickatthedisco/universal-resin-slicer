@@ -458,7 +458,12 @@ mod tests {
     }
 
     fn layer(printers: &Printers) -> Option<u32> {
-        printers.watch("Saturn")?.seen().snapshot.layer.map(|(at, _)| at)
+        printers
+            .watch("Saturn")?
+            .seen()
+            .snapshot
+            .layer
+            .map(|(at, _)| at)
     }
 
     #[test]

@@ -50,6 +50,11 @@ services.
 Give the printer a fixed address in your router (a DHCP reservation) so
 it keeps the same one.
 
+On a Mac, allow Amber when macOS asks whether it may find devices on your
+local network. Without that, finding printers, sending and watching all
+fail. If you said no, turn Amber on under System Settings, Privacy &
+Security, Local Network.
+
 ### Notes for each kind
 
 - **SDCP 1**: the printer opens a connection back to Amber, to a port

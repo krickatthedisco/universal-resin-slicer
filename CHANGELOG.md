@@ -161,6 +161,25 @@
 - `amber remote camera PRINTER --picture shot.png` saves one picture, and
   `amber remote add … --camera URL` gives a printer a camera.
 
+### macOS
+
+- Amber runs on Macs. `Amber-macos.dmg` holds one app for Apple silicon
+  and Intel, for macOS 11 or newer. Shortcuts use ⌘, and the help page and
+  tooltips name it. Settings and saved printers live in
+  `~/Library/Application Support/Amber`, the Text tool offers the Mac's
+  installed fonts, and a describe-a-texture program installed with
+  Homebrew is found even when Amber is opened from the Finder.
+- The app is signed ad hoc, not with an Apple Developer ID, so macOS asks
+  once before it opens: the README's Get it section says what to click.
+- Amber has an icon, on the window, in the Dock and taskbar, and on the
+  Windows exe.
+- Every pull request builds Amber for macOS, Linux and Windows and runs the
+  tests on macOS and Linux. Publishing a release attaches the three
+  downloads. The Linux build is made on Ubuntu 22.04, so it runs on systems
+  that old and newer.
+- If the 3D view cannot start, Amber also says why on the terminal, where
+  it can be copied into a bug report.
+
 ### Fixed
 
 - Printers whose screen pixels are not square (most 12K and 16K screens,

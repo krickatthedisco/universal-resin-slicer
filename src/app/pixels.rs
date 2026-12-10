@@ -323,11 +323,11 @@ impl AmberApp {
                     !p.undo.is_empty(),
                     egui::Button::new(icon::ARROW_COUNTER_CLOCKWISE),
                 )
-                .on_hover_text("Undo the last pixel edit (Ctrl+Z)")
+                .on_hover_text(super::keys("Undo the last pixel edit (Ctrl+Z)"))
                 .clicked();
             redo = ui
                 .add_enabled(!p.redo.is_empty(), egui::Button::new(icon::ARROW_CLOCKWISE))
-                .on_hover_text("Redo it (Ctrl+Y)")
+                .on_hover_text(super::keys("Redo it (Ctrl+Y)"))
                 .clicked();
         });
         if p.on {

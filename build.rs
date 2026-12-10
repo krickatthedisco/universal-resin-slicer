@@ -1,4 +1,4 @@
-//! Embed a Windows version resource and application manifest.
+//! Embed a Windows version resource, application manifest and icon.
 //!
 //! The MinGW cross build otherwise has an empty resource directory and
 //! declares the Windows XP subsystem. Defender's machine-learning scan
@@ -11,6 +11,7 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=assets/icon/amber.ico");
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "windows" {
         return;
@@ -57,6 +58,11 @@ fn main() {
     fs::write(&manifest_path, manifest).expect("write manifest");
 
     let manifest_rc = manifest_path.display().to_string().replace('\\', "/");
+    let icon = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"))
+        .join("assets")
+        .join("icon")
+        .join("amber.ico");
+    let icon_rc = icon.display().to_string().replace('\\', "/");
     let rc = format!(
         r#"
 1 VERSIONINFO
@@ -88,6 +94,7 @@ BEGIN
 END
 
 1 24 "{manifest_rc}"
+1 ICON "{icon_rc}"
 "#
     );
     fs::write(&rc_path, rc).expect("write rc");

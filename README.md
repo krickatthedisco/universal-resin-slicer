@@ -7,14 +7,15 @@ kinds of print file**, carries **390 resins** with about 1,480 published
 starting points, and can send a print to printers on your network and watch
 it run.
 
-The window is a native app (Rust, egui, OpenGL) for Windows and Linux. Nothing
-is uploaded anywhere, and no account is needed.
+The window is a native app (Rust, egui, OpenGL) for Windows, macOS and Linux.
+Nothing is uploaded anywhere, and no account is needed.
 
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-krickatthedisco-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/krickatthedisco)
 
 ## Get it
 
-Download `amber.exe` (Windows, 64-bit) or `amber-linux-x86_64.tar.gz` from the
+Download `amber.exe` (Windows, 64-bit), `Amber-macos.dmg` (macOS 11 or newer,
+Apple silicon or Intel) or `amber-linux-x86_64.tar.gz` from the
 [latest release](https://github.com/krickatthedisco/universal-resin-slicer/releases/latest).
 `amber.exe` in this folder is the same Windows build. It needs no installer:
 copy it anywhere and double-click it.
@@ -30,8 +31,20 @@ To get the detection removed for everyone, submit the exe at
 <https://www.microsoft.com/en-us/wdsi/filesubmission> and mark it as
 incorrectly detected.
 
-On Linux, unpack the archive and run `./amber`. It needs OpenGL 3.3 and X11 or
-Wayland.
+On a Mac, open the disk image and drag Amber onto Applications. Amber is not
+signed with an Apple Developer ID, so the first time you open it macOS says
+it could not check it for malware. Click Done, then open System Settings,
+Privacy & Security, and click Open Anyway beside the line about Amber. On
+macOS 14 and earlier you can instead Control-click Amber in Applications and
+choose Open. If macOS says Amber is damaged, run
+`xattr -dr com.apple.quarantine /Applications/Amber.app` in Terminal. When
+Amber asks to find devices on your local network, allow it: that is how it
+finds printers, sends them prints and shows their cameras. Shortcuts use ⌘
+where this README says Ctrl. The command line is inside the app:
+`/Applications/Amber.app/Contents/MacOS/amber`.
+
+On Linux, unpack the archive and run `amber/amber`. It needs OpenGL 3.3 and X11
+or Wayland.
 
 ## A first print
 
@@ -287,6 +300,21 @@ rustup target add x86_64-pc-windows-gnu
 sudo apt install gcc-mingw-w64
 cargo build --release --target x86_64-pc-windows-gnu
 ```
+
+On a Mac with the Xcode command line tools, build for both kinds of Mac and
+pack Amber.app and `dist/Amber-macos.dmg`:
+
+```text
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+cargo build --release --target aarch64-apple-darwin
+cargo build --release --target x86_64-apple-darwin
+packaging/macos/make-app.sh
+```
+
+GitHub builds all three on every pull request
+([.github/workflows/build.yml](.github/workflows/build.yml)), and
+publishing a release attaches `Amber-macos.dmg`,
+`amber-linux-x86_64.tar.gz` and `amber.exe` to it.
 
 `cargo test --release` runs the test suite.
 

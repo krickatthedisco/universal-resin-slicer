@@ -101,8 +101,9 @@ those programs; their editions and features change often.
 | Command line for slicing and conversion | Have |
 | Volume, weight, cost and time estimate | Have |
 | Windows and Linux | Have |
-| macOS | Not yet: no macOS build is published |
+| macOS | Have: one app for Apple silicon and Intel, macOS 11 or newer |
 
 ## What is next
 
-The gap left above: a macOS build.
+No gaps are left in the tables above. Makers' cloud services stay out on
+purpose: Amber talks to printers directly.
