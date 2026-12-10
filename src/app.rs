@@ -7292,13 +7292,7 @@ impl AmberApp {
         let frame = self.frame.clone();
         let camera = self.camera.clone();
         let aspect = (rect.width() / rect.height().max(1.0)).clamp(0.2, 5.0);
-        let overhang = self.show_overhangs.then(|| {
-            self.doc
-                .edit_target()
-                .and_then(|id| self.doc.object(id))
-                .map(|obj| obj.support.style.overhang_deg)
-                .unwrap_or(45.0)
-        });
+        let overhang = self.show_overhangs;
         let clip = self.view_clip();
         let ghost = match self.tool {
             Tool::Drain => self.hole_ghost(&response),

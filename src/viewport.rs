@@ -120,6 +120,9 @@ pub struct ObjectFrame {
     pub z_max: f32,
     pub negative: bool,
     pub assembly: u64,
+    /// The angle the model's support style supports from, for Show
+    /// overhangs.
+    pub overhang_deg: f32,
     /// Paint drawn over the model, in its frame, with its own key.
     pub overlay: Option<(u64, Arc<Vec<f32>>)>,
 }
@@ -439,9 +442,10 @@ impl ViewCache {
                 z_max,
                 negative,
                 assembly: obj.assembly_id(),
+                overhang_deg: obj.support.style.overhang_deg,
                 overlay,
             });
-            if selected && let Some((min, max)) = Document::display_bounds(obj) {
+            if selected && let Some((min, max)) = doc.placed_bounds(obj) {
                 push_box_lines(&mut lines, min, max, [0.89, 0.63, 0.18]);
             }
         }
@@ -1115,6 +1119,7 @@ struct ObjectGpu {
     z_max: f32,
     negative: bool,
     assembly: u64,
+    overhang_deg: f32,
 }
 
 struct SupportGpu {
@@ -1334,6 +1339,7 @@ impl Renderer {
                 gpu.z_max = obj.z_max;
                 gpu.negative = obj.negative;
                 gpu.assembly = obj.assembly;
+                gpu.overhang_deg = obj.overhang_deg;
                 next.push(gpu);
             } else {
                 let mut batches = Vec::new();
@@ -1350,6 +1356,7 @@ impl Renderer {
                     z_max: obj.z_max,
                     negative: obj.negative,
                     assembly: obj.assembly,
+                    overhang_deg: obj.overhang_deg,
                 };
                 sync_overlay(gl, &mut gpu, obj.overlay.as_ref());
                 next.push(gpu);
@@ -1399,7 +1406,7 @@ impl Renderer {
         gl: &glow::Context,
         camera: &Camera,
         aspect: f32,
-        overhang_deg: Option<f32>,
+        show_overhangs: bool,
         clip: Option<(f32, f32)>,
         sheet: Option<&LayerSheet>,
         ghost: &[f32],
@@ -1426,10 +1433,7 @@ impl Renderer {
             gl.uniform_3_f32(self.locs.eye.as_ref(), eye.x, eye.y, eye.z);
             gl.uniform_1_f32(self.locs.show_overhang.as_ref(), 0.0);
             gl.uniform_1_f32(self.locs.depth_bias.as_ref(), 0.0);
-            gl.uniform_1_f32(
-                self.locs.overhang_deg.as_ref(),
-                overhang_deg.unwrap_or(45.0),
-            );
+            gl.uniform_1_f32(self.locs.overhang_deg.as_ref(), 45.0);
             let (clip_lo, clip_hi) = clip.unwrap_or((0.0, 0.0));
             gl.uniform_1_f32(self.locs.clip_on.as_ref(), 0.0);
             gl.uniform_1_f32(self.locs.clip_lo.as_ref(), clip_lo);
@@ -1466,7 +1470,7 @@ impl Renderer {
                     vp,
                 );
             }
-            if overhang_deg.is_some() {
+            if show_overhangs {
                 gl.uniform_1_f32(self.locs.show_overhang.as_ref(), 1.0);
             }
             if clip.is_some() {
@@ -1476,6 +1480,8 @@ impl Renderer {
                 if obj.negative {
                     continue;
                 }
+                // Each model shows the overhangs its own supports would.
+                gl.uniform_1_f32(self.locs.overhang_deg.as_ref(), obj.overhang_deg);
                 self.draw_solid(gl, &obj.batches, obj.model, obj.color, 1.0, 1.0, vp);
             }
             gl.uniform_1_f32(self.locs.show_overhang.as_ref(), 0.0);
