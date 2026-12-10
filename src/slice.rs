@@ -2273,6 +2273,7 @@ struct Region {
 
 /// Group the runs into regions, in the order a row-major scan meets them.
 /// `flag(y, x0, x1)` marks a run; a region is flagged when any run is.
+#[cfg(test)]
 fn regions(
     rows: &[&[(u32, u32)]],
     img: &Image,
