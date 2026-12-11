@@ -13,8 +13,8 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 /// Most corners on a sheet whose plain faces are drawn as strips, and on a
 /// ball, where every cell has its own triangles.
-const MOST_CORNERS: f32 = 1_600_000.0;
-const MOST_CORNERS_BALL: f32 = 800_000.0;
+const MOST_CORNERS: f32 = 2_400_000.0;
+const MOST_CORNERS_BALL: f32 = 1_200_000.0;
 
 /// A sampled sheet: its corners, what is known at each, and how it bends.
 pub(super) struct Body {
@@ -58,6 +58,10 @@ pub(super) struct Built {
     pub parts: Vec<Mesh>,
     /// Pieces printed on their own: the cube's lid, the plate's light box.
     pub pieces: Vec<(&'static str, Mesh)>,
+    /// The u from and to of each flat side that shows a picture, round a
+    /// cube or prism, for a preview that lays them out apart. Empty for
+    /// other shapes and a picture all the way round.
+    pub panels: Vec<[f32; 2]>,
     /// The boxes the parts fill, low and high corners, worked out at any
     /// detail: a preview has no parts, but knows how big they make it.
     pub boxes: Vec<([f32; 3], [f32; 3])>,
@@ -119,15 +123,37 @@ impl Look {
             thick: s.frame_thick_mm,
             style: s.frame_style,
             raise: s.raise_mm,
-            taper: 0.0,
+            // A 45° bevel: a millimetre thinner each millimetre in. With no
+            // frame there is nothing to bevel.
+            taper: if s.bevel && s.frame_mm > 0.0 {
+                1.0
+            } else {
+                0.0
+            },
+        }
+    }
+
+    /// How far in from the frame the bevel reaches before the picture is
+    /// its own thickness everywhere.
+    fn bevel_reach(&self) -> f32 {
+        if self.taper > 0.0 {
+            (self.thick.max(self.thickest) - self.thinnest).max(0.0) / self.taper
+        } else {
+            0.0
         }
     }
 
     /// Tapers the picture in from the frame for a wall that leans out by
-    /// `lean` radians from upright as it prints.
+    /// `lean` radians from upright as it prints: gentler than the bevel
+    /// where it has to be.
     fn lean_out(&mut self, lean: f32) {
         if !self.outside && lean > 1f32.to_radians() {
-            self.taper = 0.8 / lean.tan();
+            let most = 0.8 / lean.tan();
+            self.taper = if self.taper > 0.0 {
+                self.taper.min(most)
+            } else {
+                most
+            };
         }
     }
 
@@ -171,13 +197,16 @@ impl Look {
         match gray {
             Some(g) if inset >= self.frame => {
                 let [front, back] = self.relief(g);
-                if self.taper > 0.0 {
-                    [
-                        front,
-                        back.max(self.thick - (inset - self.frame) * self.taper),
-                    ]
+                if self.taper <= 0.0 {
+                    return [front, back];
+                }
+                // In from the frame, the relief rises from the frame's face
+                // no faster than the taper allows.
+                let reach = (inset - self.frame) * self.taper;
+                if self.outside {
+                    [front.min(reach), back]
                 } else {
-                    [front, back]
+                    [front, back.max(self.thick - reach)]
                 }
             }
             _ => self.frame_at(inset.max(0.0)),
@@ -292,14 +321,27 @@ fn sample(
     region: impl Fn(usize, f32, f32) -> f32 + Sync,
     gray: impl Fn(f32, f32) -> Option<f32> + Sync,
 ) -> Vec<[f32; 3]> {
+    sample_cut(grid, look, region, |_, _| f32::MIN, gray)
+}
+
+/// [`sample`], with holes through the sheet that the frame does not run
+/// round: `cut` is above 0 in a hole. Vents are small and stay out of the
+/// picture.
+fn sample_cut(
+    grid: &Grid,
+    look: &Look,
+    region: impl Fn(usize, f32, f32) -> f32 + Sync,
+    cut: impl Fn(f32, f32) -> f32 + Sync,
+    gray: impl Fn(f32, f32) -> Option<f32> + Sync,
+) -> Vec<[f32; 3]> {
     let (nu, nv) = (grid.nu(), grid.nv());
     let mut out: Vec<[f32; 3]> = (0..nu * nv)
         .into_par_iter()
         .map(|n| {
             let (u, v) = (grid.us[n % nu], grid.vs[n / nu]);
-            let d = region(n, u, v);
-            let [front, back] = look.at(-d, gray(u, v));
-            [d, front, back]
+            let edge = region(n, u, v);
+            let [front, back] = look.at(-edge, gray(u, v));
+            [edge.max(cut(u, v)), front, back]
         })
         .collect();
     // Just outside the edge, carry on the depths from inside, so the cut
@@ -515,7 +557,8 @@ fn plate(s: &Litho, pics: &[Picture], detail: Detail) -> Result<Built> {
         poles: [false; 2],
         straight: true,
     };
-    let field = outline::field(&poly, &grid, fw + 4.0 * step);
+    // Measured far enough in to reach past the frame and its bevel.
+    let field = outline::field(&poly, &grid, fw + look.bevel_reach() + 4.0 * step);
     let canvas = Canvas::new(
         pic,
         [fw, w - fw, fw, h - fw],
@@ -643,6 +686,7 @@ fn plate(s: &Litho, pics: &[Picture], detail: Detail) -> Result<Built> {
         },
         parts,
         pieces,
+        panels: Vec::new(),
         boxes,
         notes,
     })
@@ -1125,7 +1169,14 @@ fn tube(s: &Litho, pics: &[Picture], lid_pic: Option<&Picture>, detail: Detail) 
     let length = wall.length();
     look.frame = fw.min(length * 0.3);
     let fw = look.frame;
-    let step = step_for(s, detail, period, length, MOST_CORNERS);
+    // A preview of separate sides gives each its own share of samples.
+    let step = match (&wall, detail) {
+        (Wall::Panels { at, .. }, Detail::Preview(side)) if !s.panorama => {
+            let widest = at.windows(2).map(|p| p[1] - p[0]).fold(0.0, f32::max);
+            widest.max(length) / side.max(10.0)
+        }
+        _ => step_for(s, detail, period, length, MOST_CORNERS),
+    };
     let m = 2.5 * step;
     let grid = Grid {
         us: wall.columns(step),
@@ -1196,6 +1247,10 @@ fn tube(s: &Litho, pics: &[Picture], lid_pic: Option<&Picture>, detail: Detail) 
     // a slot of its own under the wall.
     let angles = match (&way_in, s.fitting) {
         (Some(_), Fitting::Light | Fitting::Open) => Vec::new(),
+        // Lit through the back with a socket there: two vents near the
+        // back, at the floor.
+        (Some(_), _) if s.vents => vec![back_angle - TAU / 16.0, back_angle + TAU / 16.0],
+        (Some(_), _) => Vec::new(),
         _ => vent_angles(s, back_angle),
     };
     let wall_vents: Vec<f32> = if s.fitting == Fitting::Light && way_in.is_none() {
@@ -1207,15 +1262,17 @@ fn tube(s: &Litho, pics: &[Picture], lid_pic: Option<&Picture>, detail: Detail) 
     let first = &angles[..angles.len().min(1)];
     let region = |_: usize, u: f32, v: f32| {
         let band = (-v).max(v - length);
-        let solid = if let Some(way) = &way_in {
+        if let Some(way) = &way_in {
             band.max(-way.distance([u, v]))
         } else if s.notch && body_notch > 0.5 {
             let cut = notch(u, v, back_u, period, u_scale, notch_w, body_notch, 0.0);
             band.max(-cut)
         } else {
             band
-        };
-        wall_vents.iter().fold(solid, |d, &uc| {
+        }
+    };
+    let vents = |u: f32, v: f32| {
+        wall_vents.iter().fold(f32::MIN, |d, &uc| {
             d.max(-notch(
                 u, v, uc, period, u_scale, VENT_MM[0], VENT_MM[1], vent_v,
             ))
@@ -1292,7 +1349,7 @@ fn tube(s: &Litho, pics: &[Picture], lid_pic: Option<&Picture>, detail: Detail) 
             (canvases, at.clone())
         }
     };
-    let samples = sample(&grid, &look, region, |u, v| {
+    let samples = sample_cut(&grid, &look, region, vents, |u, v| {
         // The bars at the corners between pictures are frame.
         let near_corner = corners.iter().any(|&c| {
             let d = (u - c).rem_euclid(period);
@@ -1432,6 +1489,14 @@ fn tube(s: &Litho, pics: &[Picture], lid_pic: Option<&Picture>, detail: Detail) 
         let d = pts[2][1] - pts[1][1];
         pieces.push(("Lid", cube_lid(s, &look, w, d, lid_pic, step)));
     }
+    // The sides that show a picture, for a preview of each.
+    let panels = match &wall {
+        Wall::Panels { at, .. } if !s.panorama => (0..at.len() - 1)
+            .filter(|&j| !(way_in.is_some() && j == 2))
+            .map(|j| [at[j], at[j + 1]])
+            .collect(),
+        _ => Vec::new(),
+    };
     let place = Box::new(move |u, v, t| wall.place(u, v, t));
     Ok(Built {
         body: Body {
@@ -1441,6 +1506,7 @@ fn tube(s: &Litho, pics: &[Picture], lid_pic: Option<&Picture>, detail: Detail) 
         },
         parts,
         pieces,
+        panels,
         boxes,
         notes,
     })
@@ -1589,14 +1655,16 @@ fn globe(s: &Litho, pics: &[Picture], detail: Detail) -> Result<Built> {
         } else {
             (v_open - v).max(v - v_top)
         };
-        let solid = if s.notch && body_notch > 0.5 {
+        if s.notch && body_notch > 0.5 {
             band.max(-notch(
                 u, v, 0.0, period, rim_scale, notch_w, body_notch, v_open,
             ))
         } else {
             band
-        };
-        shell_vents.iter().fold(solid, |d, &uc| {
+        }
+    };
+    let vents = |u: f32, v: f32| {
+        shell_vents.iter().fold(f32::MIN, |d, &uc| {
             d.max(-notch(
                 u, v, uc, period, rim_scale, VENT_MM[0], VENT_MM[1], v_open,
             ))
@@ -1624,7 +1692,7 @@ fn globe(s: &Litho, pics: &[Picture], detail: Detail) -> Result<Built> {
             step,
         )
     };
-    let samples = sample(&grid, &look, region, |u, v| {
+    let samples = sample_cut(&grid, &look, region, vents, |u, v| {
         let (u, v) = if hangs {
             ((period * 0.5 - u).rem_euclid(period), -v)
         } else {
@@ -1769,6 +1837,7 @@ fn globe(s: &Litho, pics: &[Picture], detail: Detail) -> Result<Built> {
         },
         parts,
         pieces: Vec::new(),
+        panels: Vec::new(),
         boxes,
         notes,
     })

@@ -47,6 +47,8 @@ des = "0.9"
 # build Amber. Its default features would also replace the memory allocator
 # of the whole program, so only the decoder and its SIMD are turned on.
 rusty_h264-decoder = { version = "0.17.4", default-features = false, features = ["std", "asm"] }
+# Delaunay triangulation: splits textured faces into even triangles.
+spade = "2.15"
 
 [target.'cfg(unix)'.dependencies]
 # Lets a command end quietly when the pipe it prints into closes.

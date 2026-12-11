@@ -77,6 +77,7 @@ fn a_flat_plate_is_as_big_as_asked_and_reads_from_the_front() {
     let s = Litho {
         width_mm: 40.0,
         frame_mm: 2.0,
+        bevel: false,
         step_mm: 0.5,
         ..Litho::default()
     };
@@ -850,6 +851,7 @@ fn a_cube_lit_through_its_back_has_a_floor_and_a_way_in() {
     let base = Litho {
         cube_mm: [80.0, 80.0],
         height_mm: 80.0,
+        frame_mm: 3.0,
         lid: true,
         light_back: true,
         fitting: Fitting::Socket,
@@ -1111,4 +1113,58 @@ fn lamps_globes_and_boxes_vent_their_insides_at_the_bed() {
     let cups = suction_cups(&make(&pics, None, &hung).unwrap());
     assert_eq!(cups.len(), 1, "{cups:?}");
     assert!(cups[0].contains("from 0.00 to 2.00"), "{cups:?}");
+}
+
+#[test]
+fn the_bevel_slopes_from_the_frame_and_leaves_the_picture_its_relief() {
+    // At the finest detail, where the edge's distance is measured only a
+    // little way in, the middle of a white plate is still thin.
+    let s = Litho {
+        width_mm: 40.0,
+        height_mm: 40.0,
+        step_mm: 0.1,
+        ..Litho::default()
+    };
+    let white = Picture::from_gray(20, 20, vec![1.0; 400]).unwrap();
+    // How thick a plate standing up is at `x` across, half way up: where
+    // the line through it front to back meets the faces.
+    let thick = |m: &Mesh, x: f32| {
+        let (lo, hi) = m.bounds().unwrap();
+        let (x, z) = (lo[0] + x, (lo[2] + hi[2]) * 0.5 + 0.0137);
+        let (mut a, mut b) = (f32::MAX, f32::MIN);
+        for t in 0..m.triangle_count() {
+            let [p, q, r] = corners(m, t);
+            let d = (q[0] - p[0]) * (r[2] - p[2]) - (q[2] - p[2]) * (r[0] - p[0]);
+            if d.abs() < 1e-9 {
+                continue;
+            }
+            let w1 = ((x - p[0]) * (r[2] - p[2]) - (z - p[2]) * (r[0] - p[0])) / d;
+            let w2 = ((q[0] - p[0]) * (z - p[2]) - (q[2] - p[2]) * (x - p[0])) / d;
+            if w1 >= 0.0 && w2 >= 0.0 && w1 + w2 <= 1.0 {
+                let y = p[1] + w1 * (q[1] - p[1]) + w2 * (r[1] - p[1]);
+                a = a.min(y);
+                b = b.max(y);
+            }
+        }
+        b - a
+    };
+    let m = &make(std::slice::from_ref(&white), None, &s).unwrap().pieces[0].mesh;
+    let middle = thick(m, 20.0);
+    assert!((middle - s.thinnest_mm).abs() < 0.05, "{middle}");
+    // A bevel, not a step: a millimetre in from the frame it is part way
+    // down.
+    let x = s.frame_mm + 1.05;
+    let part = thick(m, x);
+    assert!(
+        part > s.thinnest_mm + 0.5 && part < s.frame_thick_mm - 0.5,
+        "{part}"
+    );
+    // Without it the step is square.
+    let square = Litho { bevel: false, ..s };
+    let m = &make(std::slice::from_ref(&white), None, &square)
+        .unwrap()
+        .pieces[0]
+        .mesh;
+    let flat = thick(m, x);
+    assert!((flat - square.thinnest_mm).abs() < 0.05, "{flat}");
 }

@@ -36,6 +36,41 @@
   slices every lamp, globe, cube and box and finds no suction cups.
   `--no-vents` leaves them out.
 
+### Lithophanes, sharper and more like Lithophane Maker
+
+- The cube is a light box from the start, as Lithophane Maker's four-sided
+  box: pictures on the front and both sides, a lid with a picture of its
+  own, a closed floor, and a hole for an E26 lamp socket in the plain back,
+  100 mm each way with 8 mm frames. Picking a shape now starts from that
+  shape's own design instead of keeping the last shape's sizes, so a cube
+  no longer comes out with no floor and no lid. On the command line a
+  light box takes pictures for its front, right and left and a fourth for
+  the lid, and the lid takes the first picture unless it has its own.
+  `--light-under` stands it open over its light instead; `--no-lid`.
+- Finer by default: samples every 0.15 mm (was 0.2), as Lithophane
+  Maker's flat plates, with room for half again as many on big lamps.
+- Frames are 5 mm wide to start, and their inner edge slopes down to the
+  picture at 45° on the relief's side, like Lithophane Maker's overhang
+  angle: no frame hangs over the picture as it prints. `--no-bevel`.
+- The preview is sharper and larger: about the print's own detail
+  (720 samples, was 360), each side of a cube or prism on its own instead
+  of a thin unrolled strip, the lid's picture after them, and a click
+  shows it large in a window of its own.
+- Vents no longer push the frame into the picture round them, and a light
+  box's vents sit low in its back.
+
+### Textures, even and sharp
+
+- Textured faces are split into even, nearly equilateral triangles: points
+  spaced evenly along every edge and on a lattice inside each face, joined
+  by a Delaunay triangulation (the spade crate). The old way halved long
+  thin faces into slivers, which drew streaks and broken rows and stopped
+  at 4 million triangles before the pattern was fine enough. A 40 mm can
+  now textures in a third of the time with a quarter of the triangles.
+- Each corner reads the pattern averaged over a spot about a triangle wide,
+  so sharp edges in a pattern come out as clean narrow bends instead of
+  saw teeth, and the triangles are half again as fine as before.
+
 ### Plate view and fields
 
 - Scrolling zooms toward what is under the pointer, a model or else the

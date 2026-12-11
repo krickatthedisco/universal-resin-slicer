@@ -7886,13 +7886,13 @@ impl AmberApp {
         {
             self.marquee = ui.input(|i| i.pointer.press_origin());
         }
-        if let Some(start) = self.marquee {
-            if !response.dragged_by(egui::PointerButton::Primary) {
-                if let Some(end) = response.interact_pointer_pos().or(response.hover_pos()) {
-                    self.pick_in_box(&response, egui::Rect::from_two_pos(start, end), shift);
-                }
-                self.marquee = None;
+        if let Some(start) = self.marquee
+            && !response.dragged_by(egui::PointerButton::Primary)
+        {
+            if let Some(end) = response.interact_pointer_pos().or(response.hover_pos()) {
+                self.pick_in_box(&response, egui::Rect::from_two_pos(start, end), shift);
             }
+            self.marquee = None;
         }
         let boxing = self.marquee.is_some();
         let select_move = selecting

@@ -14,7 +14,7 @@ it. The **Design** tab's **Lithophane** tool makes them, and so does
 | Cylinder | A round lamp with the picture all the way round. |
 | Lampshade | A cone, wider at one end, over a light or hanging from a lamp socket. |
 | Prism | A lamp of 3 to 12 flat sides, with a picture on each side or one picture all the way round. |
-| Cube | A box of four pictures, any width and depth, with a lid if you like. The lid can carry a picture of its own. Lit through its back, it has three pictures, a floor and a way in for the light at the back. |
+| Cube | A light box, as Lithophane Maker's four-sided box: pictures on the front and both sides, a lid with a picture of its own, a closed floor, and a hole for a lamp socket in the plain back. It can also stand open underneath over a light, with a fourth picture on the back. |
 | Globe | A ball lit from inside: a moon, a world map, or a picture round the middle. |
 
 Every size is set in millimetres: a plate's width and height, a cylinder's
@@ -48,13 +48,18 @@ A lamp holds its light at the end it stands on:
 A globe takes the same fittings under its opening, and a vent hole, a closed
 top or a hanging loop at the top.
 
-**Light through the back wall** turns a cube into a box that stands on a
-floor of its own, with pictures on the front and sides and a plain back
-that lets the light in: an arched doorway on the floor that a puck or tea
-light slides through, a hole for a lamp socket at the middle of the back
-(with the bulb's width and length, so the notes say when it would not
-fit), or the whole back open inside its frame. The lid's fit can be
-loosened or tightened by tenths of a millimetre.
+A cube starts as a light box: 100 mm each way, with 8 mm frames round its
+sides, a lid, and **Light through the back wall**. It stands on a floor of
+its own, with pictures on the front and sides and a plain back that lets
+the light in: a hole for a lamp socket at the middle of the back (E26 to
+start, with the bulb's width and length, so the notes say when it would
+not fit), an arched doorway on the floor that a puck or tea light slides
+through, or the whole back open inside its frame. Turned off, the cube
+stands open underneath over its light, with a picture on the back too.
+The lid takes the first picture unless it has its own, and its fit can be
+loosened or tightened by tenths of a millimetre. Picking a shape starts
+from that shape's own design and keeps your thickness and picture
+settings.
 
 ## Light boxes
 
@@ -82,9 +87,10 @@ the part you want is the part that is kept.
 - **Thinnest** is where the picture is white, **thickest** where it is
   black. 0.8 and 3 mm suit white resin; gray or tinted resin wants less.
   Under 0.6 mm breaks easily.
-- **Detail** is the distance between samples of the picture. 0.2 mm keeps a
-  photo sharp. Very big lithophanes sample a little more coarsely so they
-  stay quick to slice; finer than the picture's own pixels adds nothing.
+- **Detail** is the distance between samples of the picture. 0.15 mm, the
+  same as Lithophane Maker's flat plates, keeps a photo sharp. Very big
+  lithophanes sample a little more coarsely so they stay quick to slice;
+  finer than the picture's own pixels adds nothing.
 - **Negative** makes it thick where the picture is light.
 - The relief faces the light and the outside is smooth, unless **Relief on
   the outside** is on.
@@ -93,7 +99,10 @@ the part you want is the part that is kept.
   space fills it (cutting off the edges), fits inside it (with blank
   edges) or stretches. A lamp or globe can repeat the picture round it.
 - The **frame** of a plate, or the rims of a lamp, is flat, raised, rounded
-  or beveled, as wide and thick as you set.
+  or beveled, as wide and thick as you set (5 mm wide to start). Its inner
+  edge slopes down to the picture at 45° on the relief's side, as
+  Lithophane Maker's overhang angle does, so it never hangs over the
+  picture as it prints; **Bevel the inner edge** turns that off.
 
 ## How it prints
 
@@ -132,8 +141,11 @@ closed globe would make a sealed hollow that pulls on each layer.
 
 ## The preview and the plate
 
-The panel shows the lithophane lit from behind as the settings change, with
-a lamp unrolled flat, and gives its size as it prints. **Add lithophane**
+The panel shows the lithophane lit from behind as the settings change, at
+about the detail it prints, and gives its size as it prints. A lamp is
+unrolled flat; a cube or prism shows each side that has a picture on its
+own, then the lid. Click the preview to see it large in a window of its
+own. **Add lithophane**
 makes it at full detail in the background and puts it on the plate, where
 it shows in the round. While it is there and unchanged, changes in the panel
 make it again in place, keeping where it stands and how it is turned; undo
@@ -150,11 +162,11 @@ amber lithophane photo.jpg                              # a 100 mm plate
 amber lithophane photo.jpg --preset photo --width 150   # on a foot
 amber lithophane heart.jpg --outline heart --hanger loop --frame-style rounded
 amber lithophane pano.jpg --shape cylinder --diameter 80 --light tealight
-amber lithophane a.jpg b.jpg c.jpg d.jpg --shape cube --cube 90x90 --lid
+amber lithophane front.jpg right.jpg left.jpg top.jpg --shape cube
 amber lithophane moon.jpg --preset moon --diameter 150 --preview moon.png
 amber lithophane shade.jpg --preset pendant --socket e26
 amber lithophane us.jpg --outline heart --width 90 --light-box --keyhole
-amber lithophane a.jpg b.jpg c.jpg --shape cube --lid --light puck --light-back
+amber lithophane a.jpg b.jpg c.jpg d.jpg --shape cube --light-under --light puck
 amber lithophane a.jpg b.jpg --shape cube --turns 0,1 --crop 0,-1
 amber lithophane star.jpg --outline star --points 8 --inner 0.6
 ```

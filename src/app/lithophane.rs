@@ -16,10 +16,11 @@ use crate::litho::{
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
-/// Samples along the preview's longer side.
-const PREVIEW_SAMPLES: u32 = 360;
+/// Samples along the preview's longer side, or along each side of a cube
+/// or prism: about a sample every 0.15 mm on a 100 mm plate.
+const PREVIEW_SAMPLES: u32 = 720;
 /// The preview's height on screen at most, in points.
-const PREVIEW_HEIGHT: f32 = 210.0;
+const PREVIEW_HEIGHT: f32 = 340.0;
 /// The side of a picture's thumbnail, in points.
 const THUMB: f32 = 44.0;
 /// How long the settings stay put before the plate's lithophane is made
@@ -121,6 +122,8 @@ pub(super) struct Lithophane {
     lid: Option<Chosen>,
     next_serial: u64,
     shown: Option<Shown>,
+    /// The preview shown large in a window of its own.
+    enlarged: bool,
     looking: Option<Job<litho::Preview>>,
     /// Why the last preview could not be made.
     trouble: Option<String>,
@@ -150,6 +153,7 @@ impl Lithophane {
             lid: None,
             next_serial: 1,
             shown: None,
+            enlarged: false,
             looking: None,
             trouble: None,
             making: None,
@@ -174,13 +178,15 @@ impl Lithophane {
             .collect()
     }
 
-    /// The lid's picture, when the cube has a lid and one is chosen.
+    /// The lid's picture, when the cube has a lid: its own, or else the
+    /// first chosen, as a side without its own takes.
     fn lid_picture(&self) -> Option<(u64, Arc<Picture>)> {
         if !self.settings.has_lid() {
             return None;
         }
         self.lid
             .as_ref()
+            .or_else(|| self.sides.iter().flatten().next())
             .map(|c| (c.serial, Arc::clone(&c.picture)))
     }
 
@@ -339,7 +345,7 @@ impl AmberApp {
             self.litho_settings(ui);
             return;
         }
-        self.litho_look(ui, &pictures, key);
+        self.litho_look(ui, &pictures, lid.as_ref().map(|(_, p)| Arc::clone(p)), key);
         self.litho_action(ui, key, &pictures, lid.as_ref());
         ui.separator();
         self.litho_settings(ui);
@@ -381,8 +387,11 @@ impl AmberApp {
                     .selectable_label(on, format!("{}  {}", shape_icon(shape), shape.label()))
                     .on_hover_text(shape.about())
                     .clicked()
+                    && !on
                 {
-                    s.shape = shape;
+                    // Each shape starts from its own design: a cube is a
+                    // light box with a lid and a socket in its back.
+                    *s = Litho::for_shape(shape, s);
                 }
             }
         });
@@ -405,8 +414,12 @@ impl AmberApp {
             .enumerate()
             .map(|(j, name)| (Slot::Side(j), name))
             .collect();
+        // Lit through its back, a cube's back is plain.
+        if self.litho.settings.lit_from_back() {
+            rows.retain(|(slot, _)| !matches!(slot, Slot::Side(2)));
+        }
         if self.litho.settings.has_lid() {
-            rows.push((Slot::Lid, "Lid (optional)".to_string()));
+            rows.push((Slot::Lid, "Top · the lid".to_string()));
         }
         let ctx = ui.ctx().clone();
         let mut turn = None;
@@ -456,7 +469,7 @@ impl AmberApp {
                                 .weak(),
                             );
                         }
-                        None if matches!(slot, Slot::Lid) => {
+                        None if matches!(slot, Slot::Lid) && !any => {
                             ui.label(egui::RichText::new("Plain").weak());
                         }
                         None if any && !first => {
@@ -597,7 +610,13 @@ impl AmberApp {
     }
 
     /// The lithophane lit from behind, its size, and anything to watch.
-    fn litho_look(&mut self, ui: &mut egui::Ui, pictures: &Pictures, key: u64) {
+    fn litho_look(
+        &mut self,
+        ui: &mut egui::Ui,
+        pictures: &Pictures,
+        lid: Option<Arc<Picture>>,
+        key: u64,
+    ) {
         use egui_phosphor::regular as icon;
         // A finished preview goes on screen.
         if let Some(job) = &self.litho.looking
@@ -629,7 +648,7 @@ impl AmberApp {
             let sides: Vec<Arc<Picture>> = pictures.iter().map(|(_, p)| Arc::clone(p)).collect();
             let settings = self.litho.settings.clone();
             self.litho.looking = Some(Job::start(key, ui.ctx(), move || {
-                litho::preview(&sides, &settings, PREVIEW_SAMPLES)
+                litho::preview_with_lid(&sides, lid.as_deref(), &settings, PREVIEW_SAMPLES)
             }));
         }
         if self.litho.looking.is_some() {
@@ -647,7 +666,7 @@ impl AmberApp {
         let k = (width / size.x).min(PREVIEW_HEIGHT / size.y);
         let (rect, response) = ui.allocate_exact_size(
             egui::vec2(width, (size.y * k).max(40.0) + 12.0),
-            egui::Sense::hover(),
+            egui::Sense::click(),
         );
         if ui.is_rect_visible(rect) {
             // A light box: dark round the lithophane, as it looks lit in a
@@ -657,11 +676,37 @@ impl AmberApp {
             let image = egui::Rect::from_center_size(rect.center(), size * k);
             egui::Image::new((shown.texture.id(), image.size())).paint_at(ui, image);
         }
-        let about = if self.litho.settings.shape.lamp() {
-            "Backlit, unrolled flat, seen from outside"
-        } else {
-            "Backlit preview"
+        if response.clicked() {
+            self.litho.enlarged = !self.litho.enlarged;
+        }
+        let about = match self.litho.settings.shape {
+            Shape::Cube | Shape::Prism if !self.litho.settings.panorama => {
+                "Backlit, each side with a picture seen from outside, then the lid · click to see it large"
+            }
+            shape if shape.lamp() => {
+                "Backlit, unrolled flat, seen from outside · click to see it large"
+            }
+            _ => "Backlit preview · click to see it large",
         };
+        if self.litho.enlarged {
+            let texture = shown.texture.clone();
+            let mut open = true;
+            egui::Window::new("Lithophane, lit from behind")
+                .open(&mut open)
+                .default_size(egui::vec2(900.0, 640.0))
+                .resizable(true)
+                .show(ui.ctx(), |ui| {
+                    let size = texture.resolution_vec2();
+                    let room = ui.available_size();
+                    let k = (room.x / size.x).min(room.y / size.y).min(2.0);
+                    let (rect, _) = ui.allocate_exact_size(room, egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(rect, 4.0, egui::Color32::from_rgb(28, 24, 20));
+                    let image = egui::Rect::from_center_size(rect.center(), size * k);
+                    egui::Image::new((texture.id(), image.size())).paint_at(ui, image);
+                });
+            self.litho.enlarged = open;
+        }
         response.on_hover_text(about);
         let [x, y, z] = shown.extent;
         let mut size_line = format!("{x:.0} × {y:.0} × {z:.0} mm as printed");
@@ -1374,6 +1419,9 @@ fn litho_frame(ui: &mut egui::Ui, s: &mut Litho) {
             "Height in front of the picture",
         );
     }
+    ui.checkbox(&mut s.bevel, "Bevel the inner edge").on_hover_text(
+        "Slopes the step from the frame down to the picture at 45°, so the frame never hangs over the picture as it prints, and its inner edge looks finished",
+    );
 }
 
 /// What a plate stands on or hangs from.

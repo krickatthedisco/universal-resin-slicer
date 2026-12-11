@@ -269,6 +269,10 @@ pub struct Litho {
     pub frame_style: FrameStyle,
     /// How far a raised frame stands out in front.
     pub raise_mm: f32,
+    /// Slope the step from the frame down to the picture at 45° on the
+    /// relief's side, so the frame never hangs over the picture as it
+    /// prints and its inner edge looks finished.
+    pub bevel: bool,
     pub stand: Stand,
     /// The foot's depth front to back, and its height.
     pub stand_mm: [f32; 2],
@@ -364,16 +368,17 @@ impl Default for Litho {
             whole_sphere: true,
             thinnest_mm: 0.8,
             thickest_mm: 3.0,
-            step_mm: 0.2,
+            step_mm: 0.15,
             negative: false,
             relief_outside: false,
             tone: Tone::default(),
             fit: Fit::Fill,
             repeat: 1,
-            frame_mm: 3.0,
+            frame_mm: 5.0,
             frame_thick_mm: 3.0,
             frame_style: FrameStyle::Flat,
             raise_mm: 1.0,
+            bevel: true,
             stand: Stand::None,
             stand_mm: [30.0, 6.0],
             hanger: Hanger::None,
@@ -471,6 +476,7 @@ impl Litho {
             ),
             frame_style: self.frame_style,
             raise_mm: f(self.raise_mm, d.raise_mm, 0.1, 10.0),
+            bevel: self.bevel,
             stand: self.stand,
             stand_mm: [
                 f(self.stand_mm[0], d.stand_mm[0], 5.0, 200.0),
@@ -623,7 +629,7 @@ impl Litho {
         ("curved", "Curved desk photo"),
         ("tealight", "Tea light lamp"),
         ("night-light", "Hexagon night light for a puck light"),
-        ("box", "Picture box with a lid, over a tea light"),
+        ("box", "Light box: four pictures, a socket in the back"),
         ("pendant", "Lampshade hanging from an E27 socket"),
         ("moon", "Moon lamp over a tea light"),
     ];
@@ -688,15 +694,7 @@ impl Litho {
                 notch: true,
                 ..d
             },
-            "box" => Litho {
-                shape: Shape::Cube,
-                cube_mm: [80.0, 80.0],
-                height_mm: 80.0,
-                lid: true,
-                fitting: Fitting::Light,
-                light: Light::Tealight,
-                ..d
-            },
+            "box" => Litho::for_shape(Shape::Cube, &d),
             "pendant" => Litho {
                 shape: Shape::Lampshade,
                 bottom_mm: 150.0,
@@ -722,6 +720,29 @@ impl Litho {
         })
     }
 
+    /// The design a shape starts from when it is picked: its own sizes and
+    /// fittings, with `look`'s thickness, detail and picture settings.
+    /// A cube is a light box: pictures on the front and sides, a lid with
+    /// a picture of its own, a floor, and a lamp socket through its back.
+    pub fn for_shape(shape: Shape, look: &Litho) -> Litho {
+        let d = Litho::default();
+        match shape {
+            Shape::Cube => Litho {
+                shape,
+                cube_mm: [100.0, 100.0],
+                height_mm: 100.0,
+                frame_mm: 8.0,
+                lid: true,
+                light_back: true,
+                fitting: Fitting::Socket,
+                socket: Socket::E26,
+                ..d
+            },
+            _ => Litho { shape, ..d },
+        }
+        .with_look_of(look)
+    }
+
     /// The same design with `other`'s thickness, detail and picture
     /// settings: picking a preset keeps how the picture was tuned.
     pub fn with_look_of(self, other: &Litho) -> Litho {
@@ -733,6 +754,8 @@ impl Litho {
             relief_outside: other.relief_outside,
             tone: other.tone,
             fit: other.fit,
+            vents: other.vents,
+            bevel: other.bevel,
             ..self
         }
     }
@@ -819,6 +842,19 @@ pub struct Preview {
 /// A quick look at the lithophane, about `side` pixels along the longer
 /// side of the picture, with its size and notes.
 pub fn preview<P: Borrow<Picture>>(sides: &[P], settings: &Litho, side: u32) -> Result<Preview> {
+    preview_with_lid(sides, None, settings, side)
+}
+
+/// [`preview`], with the lid's own picture beside the sides when the
+/// design has a lid. A cube or prism shows each side that has a picture
+/// on its own, laid out in rows, and its lid after them; `side` samples
+/// span each.
+pub fn preview_with_lid<P: Borrow<Picture>>(
+    sides: &[P],
+    lid: Option<&Picture>,
+    settings: &Litho,
+    side: u32,
+) -> Result<Preview> {
     if sides.is_empty() {
         bail!("choose a picture first");
     }
@@ -839,9 +875,72 @@ pub fn preview<P: Borrow<Picture>>(sides: &[P], settings: &Litho, side: u32) -> 
         .collect();
     let built = shapes::build(&s, &toned, None, Detail::Preview(side as f32))?;
     let body = &built.body;
+    let whole = backlit(body, &s);
+    let mut tiles = if built.panels.is_empty() {
+        vec![whole]
+    } else {
+        let us = &body.grid.us;
+        built
+            .panels
+            .iter()
+            .map(|&[u0, u1]| {
+                let first = us.partition_point(|&u| u < u0 - 1e-4);
+                let last = us.partition_point(|&u| u < u1 - 1e-4).min(us.len());
+                whole.columns(first, last.max(first + 1))
+            })
+            .collect()
+    };
+    if let (true, Some(lid)) = (s.has_lid(), lid) {
+        // The lid's picture as a plate the lid's size, at the sides' scale.
+        let [w, d] = s.cube_mm;
+        let plate = Litho {
+            shape: Shape::Flat,
+            outline: Outline::Rectangle,
+            corner_mm: 0.0,
+            width_mm: w,
+            height_mm: d,
+            frame_mm: s.frame_thick_mm + s.lid_fit_mm + 3.0,
+            frame_style: FrameStyle::Flat,
+            stand: Stand::None,
+            hanger: Hanger::None,
+            light_box: false,
+            turns: vec![s.lid_turn],
+            crops: vec![s.lid_crop],
+            ..s.clone()
+        };
+        let lid_pic = small(lid, s.lid_turn);
+        let top = shapes::build(&plate, &[lid_pic], None, Detail::Preview(side as f32))?;
+        let mut tile = backlit(&top.body, &plate);
+        let step = |g: &sheet::Grid| (g.vs[1] - g.vs[0]).max(1e-3);
+        if body.grid.vs.len() > 1 && top.body.grid.vs.len() > 1 {
+            tile = tile.scaled(step(&top.body.grid) / step(&body.grid));
+        }
+        tiles.push(tile);
+    }
+    let (size, rgba) = Tile::arrange(&tiles);
+    let (mut lo, mut hi) = body.extent().unwrap_or(([0.0; 3], [0.0; 3]));
+    let sheet = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+    for (a, b) in &built.boxes {
+        for axis in 0..3 {
+            lo[axis] = lo[axis].min(a[axis]);
+            hi[axis] = hi[axis].max(b[axis]);
+        }
+    }
+    Ok(Preview {
+        size,
+        rgba,
+        extent: [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]],
+        sheet,
+        notes: built.notes,
+    })
+}
+
+/// A sheet as it looks lit from behind, one pixel a sample, top row
+/// highest: light where it is thin, a tenth of the light through the
+/// thickest part, and clear outside it.
+fn backlit(body: &shapes::Body, s: &Litho) -> Tile {
     let (nu, nv) = (body.grid.nu(), body.grid.nv());
     let span = (s.thickest_mm - s.thinnest_mm).max(0.1);
-    // A tenth of the light gets through the thickest part.
     let k = 10f32.ln() / span;
     let mut rgba = vec![0u8; nu * nv * 4];
     for row in 0..nv {
@@ -862,21 +961,99 @@ pub fn preview<P: Borrow<Picture>>(sides: &[P], settings: &Litho, side: u32) -> 
             ]);
         }
     }
-    let (mut lo, mut hi) = body.extent().unwrap_or(([0.0; 3], [0.0; 3]));
-    let sheet = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
-    for (a, b) in &built.boxes {
-        for axis in 0..3 {
-            lo[axis] = lo[axis].min(a[axis]);
-            hi[axis] = hi[axis].max(b[axis]);
+    Tile {
+        width: nu,
+        height: nv,
+        rgba,
+    }
+}
+
+/// A picture in a preview: RGBA rows from the top.
+struct Tile {
+    width: usize,
+    height: usize,
+    rgba: Vec<u8>,
+}
+
+impl Tile {
+    /// Columns `first..last`.
+    fn columns(&self, first: usize, last: usize) -> Tile {
+        let last = last.min(self.width);
+        let width = last.saturating_sub(first).max(1);
+        let mut rgba = Vec::with_capacity(width * self.height * 4);
+        for row in 0..self.height {
+            let start = (row * self.width + first.min(self.width - 1)) * 4;
+            rgba.extend_from_slice(&self.rgba[start..start + width * 4]);
+        }
+        Tile {
+            width,
+            height: self.height,
+            rgba,
         }
     }
-    Ok(Preview {
-        size: [nu, nv],
-        rgba,
-        extent: [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]],
-        sheet,
-        notes: built.notes,
-    })
+
+    /// Resized by `k`, each pixel the average of those it covers.
+    fn scaled(&self, k: f32) -> Tile {
+        let width = ((self.width as f32 * k).round() as usize).max(1);
+        let height = ((self.height as f32 * k).round() as usize).max(1);
+        let mut rgba = vec![0u8; width * height * 4];
+        for y in 0..height {
+            let y0 = ((y as f32 / k) as usize).min(self.height - 1);
+            let y1 = (((y + 1) as f32 / k).ceil() as usize).clamp(y0 + 1, self.height);
+            for x in 0..width {
+                let x0 = ((x as f32 / k) as usize).min(self.width - 1);
+                let x1 = (((x + 1) as f32 / k).ceil() as usize).clamp(x0 + 1, self.width);
+                let mut sum = [0u32; 4];
+                for sy in y0..y1 {
+                    for sx in x0..x1 {
+                        let px = &self.rgba[(sy * self.width + sx) * 4..][..4];
+                        for c in 0..4 {
+                            sum[c] += u32::from(px[c]);
+                        }
+                    }
+                }
+                let n = ((y1 - y0) * (x1 - x0)) as u32;
+                for c in 0..4 {
+                    rgba[(y * width + x) * 4 + c] = (sum[c] / n.max(1)) as u8;
+                }
+            }
+        }
+        Tile {
+            width,
+            height,
+            rgba,
+        }
+    }
+
+    /// The tiles in rows, two or three across, with a gap between them.
+    fn arrange(tiles: &[Tile]) -> ([usize; 2], Vec<u8>) {
+        if let [only] = tiles {
+            return ([only.width, only.height], only.rgba.clone());
+        }
+        let across = match tiles.len() {
+            0..=3 => tiles.len().max(1),
+            4 => 2,
+            _ => 3,
+        };
+        let gap = 12;
+        let cell_w = tiles.iter().map(|t| t.width).max().unwrap_or(1);
+        let cell_h = tiles.iter().map(|t| t.height).max().unwrap_or(1);
+        let rows = tiles.len().div_ceil(across);
+        let width = across * cell_w + (across - 1) * gap;
+        let height = rows * cell_h + (rows - 1) * gap;
+        let mut rgba = vec![0u8; width * height * 4];
+        for (n, t) in tiles.iter().enumerate() {
+            // Each in the middle of its cell.
+            let x0 = (n % across) * (cell_w + gap) + (cell_w - t.width) / 2;
+            let y0 = (n / across) * (cell_h + gap) + (cell_h - t.height) / 2;
+            for row in 0..t.height {
+                let from = row * t.width * 4;
+                let to = ((y0 + row) * width + x0) * 4;
+                rgba[to..to + t.width * 4].copy_from_slice(&t.rgba[from..from + t.width * 4]);
+            }
+        }
+        ([width, height], rgba)
+    }
 }
 
 /// The mesh centred across the bed and standing on it.

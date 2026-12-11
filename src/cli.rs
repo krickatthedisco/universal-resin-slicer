@@ -2312,7 +2312,9 @@ amber lithophane <picture>... [options]    make a lithophane: a picture that
                            picture's name with -lithophane added); a cube's
                            lid goes beside it with -lid added
   --preset NAME            start from a ready-made design: {PRESETS}
-  --shape NAME             {SHAPES} (default flat)
+  --shape NAME             {SHAPES} (default flat); each starts
+                           from its own design: a cube is a light box with
+                           a floor, a lid and a lamp socket in its back
   --preview FILE           also save how it looks lit from behind, as a PNG
 
   Size, in millimetres; frames and rims included
@@ -2328,10 +2330,14 @@ amber lithophane <picture>... [options]    make a lithophane: a picture that
   --bottom MM, --top MM    a lampshade's outside diameter at each end, as
                            it stands in use
   --sides N, --side MM     a prism's sides, 3 to 12, and the width of each
-  --cube WxD               a cube's width and depth (default 80x80)
+  --cube WxD               a cube's width and depth (default 100x100)
   --panorama               one picture all the way round a prism or cube
-  --lid                    a lid for the cube, printed beside it
-  --lid-picture FILE       a lid with a picture of its own
+  --lid, --no-lid          a lid for the cube, printed beside it (a cube
+                           has one unless --no-lid)
+  --lid-picture FILE       a picture of its own on the lid (otherwise the
+                           lid takes the first picture); a light box takes
+                           pictures for its front, right and left side,
+                           and a fourth for the lid
   --lid-turn N, --lid-crop X,Y   turn or crop the lid's picture
   --lid-fit MM             room round the lid's ridge (default 0.3)
   --opening MM             a globe's opening underneath (default 60)
@@ -2343,7 +2349,7 @@ amber lithophane <picture>... [options]    make a lithophane: a picture that
   Relief and picture
   --thinnest MM            where the picture is white (default 0.8)
   --thickest MM            where it is black (default 3)
-  --detail MM              distance between samples (default 0.2)
+  --detail MM              distance between samples (default 0.15)
   --negative               thick where the picture is light
   --relief-outside         the relief outside, the smooth side to the light
   --brightness N, --contrast N   from -1 to 1
@@ -2360,10 +2366,13 @@ amber lithophane <picture>... [options]    make a lithophane: a picture that
   --repeat N               times the picture goes round a lamp or globe
 
   Frame
-  --frame MM               a plate's border, or a lamp's rims (default 3)
+  --frame MM               a plate's border, or a lamp's rims (default 5;
+                           8 round a cube's sides)
   --frame-thickness MM     (default 3)
   --frame-style NAME       {FRAMES}
   --raise MM               how far a raised frame stands out (default 1)
+  --no-bevel               a square step from the frame to the picture
+                           instead of a 45° bevel
 
   Plates
   --stand foot|none        a foot to stand on
@@ -2401,7 +2410,10 @@ amber lithophane <picture>... [options]    make a lithophane: a picture that
                            from pulling like a suction cup as it prints)
   --light-back             a cube's light comes in through its back wall:
                            a hole for the socket, a doorway for a light, or
-                           the whole back open; the floor is closed
+                           the whole back open; the floor is closed (a
+                           cube's own design)
+  --light-under            a cube open underneath, over its light, like a
+                           lamp, with a picture on the back too
   --bulb DxL               the bulb's width and how far it reaches in, to
                            check it fits a cube lit from the back";
 
@@ -2434,10 +2446,16 @@ impl LithoJob {
         }
         let mut job = LithoJob::default();
         // A design first, whatever the order: the other flags change it.
+        // A shape alone starts from its own design, as picking it in the
+        // window does: a cube is a light box.
         if let Some(at) = args.iter().position(|a| a == "--preset") {
             let name = args.get(at + 1).context("--preset needs a value")?;
             let names = Litho::PRESETS.map(|(n, _)| n).join(", ");
             job.settings = named("--preset", name, Litho::preset(name), &names)?;
+        } else if let Some(at) = args.iter().position(|a| a == "--shape") {
+            let name = args.get(at + 1).context("--shape needs a value")?;
+            let shape = named("--shape", name, Shape::from_name(name), &Shape::names())?;
+            job.settings = Litho::for_shape(shape, &job.settings);
         }
         let s = &mut job.settings;
         let mut i = 0;
@@ -2482,6 +2500,7 @@ impl LithoJob {
                 "--cube" => s.cube_mm = two_sizes(arg, value()?)?,
                 "--panorama" => s.panorama = true,
                 "--lid" => s.lid = true,
+                "--no-lid" => s.lid = false,
                 "--lid-picture" => {
                     job.lid = Some(PathBuf::from(value()?));
                     s.lid = true;
@@ -2516,6 +2535,7 @@ impl LithoJob {
                 "--lid-crop" => s.lid_crop = two_sizes(arg, value()?)?,
                 "--lid-fit" => s.lid_fit_mm = number(arg, value()?)?,
                 "--light-back" => s.light_back = true,
+                "--light-under" => s.light_back = false,
                 "--bulb" => s.bulb_mm = two_sizes(arg, value()?)?,
                 "--light-box" => s.light_box = true,
                 "--box-depth" => {
@@ -2539,6 +2559,7 @@ impl LithoJob {
                     s.frame_style = named(arg, v, FrameStyle::from_name(v), &FrameStyle::names())?;
                 }
                 "--raise" => s.raise_mm = number(arg, value()?)?,
+                "--no-bevel" => s.bevel = false,
                 "--stand" => {
                     let v = value()?;
                     s.stand = named(arg, v, Stand::from_name(v), &Stand::names())?;
@@ -2641,12 +2662,27 @@ pub fn lithophane(args: &[String]) -> Result<()> {
         return Ok(());
     }
     let job = LithoJob::parse(args)?;
-    let pictures = job
+    let mut pictures = job
         .pictures
         .iter()
         .map(|path| Picture::open(path))
         .collect::<Result<Vec<_>>>()?;
-    let lid = job.lid.as_deref().map(Picture::open).transpose()?;
+    let mut lid = job.lid.as_deref().map(Picture::open).transpose()?;
+    let s = job.settings.sanitized();
+    // A light box's pictures go round the sides that show one, front,
+    // right and left, and a fourth on the lid; the back lets the light in.
+    if s.lit_from_back() && !s.panorama {
+        if pictures.len() >= 4 && lid.is_none() && s.has_lid() {
+            lid = Some(pictures.remove(3));
+        }
+        if pictures.len() >= 3 {
+            pictures.insert(2, pictures[0].clone());
+        }
+    }
+    // A lid without a picture of its own takes the first, as a side does.
+    if s.has_lid() && lid.is_none() {
+        lid = pictures.first().cloned();
+    }
     let made = litho::make(&pictures, lid.as_ref(), &job.settings)?;
     let output = job.output.clone().unwrap_or_else(|| {
         let first = &job.pictures[0];
@@ -2690,7 +2726,7 @@ pub fn lithophane(args: &[String]) -> Result<()> {
         println!("Note: {note}");
     }
     if let Some(path) = &job.preview {
-        let look = litho::preview(&pictures, &job.settings, 800)?;
+        let look = litho::preview_with_lid(&pictures, lid.as_ref(), &job.settings, 800)?;
         let [w, h] = look.size;
         let image = image::RgbaImage::from_raw(w as u32, h as u32, look.rgba)
             .context("the preview came out the wrong size")?;

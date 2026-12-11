@@ -2227,41 +2227,12 @@ pub fn apply(mesh: &Mesh, paint: &Paint, texture: &Texture, scale: Vec3) -> Opti
             }
             by_face
         });
-    let mut target = (texture.size_mm / texture.pattern.detail()).max(0.04);
-    // Keep the result to a few million triangles.
-    let budget = 3.0e6;
-    let estimate = painted_area / (target * target * 0.43);
-    if estimate > budget {
-        target *= (estimate / budget).sqrt();
-    }
-    let long = |a: Vec3, b: Vec3| (b - a).length_squared() > target * target;
-    for _ in 0..24 {
-        let mut mids: HashMap<(u32, u32), u32> = HashMap::new();
-        for piece in &pieces {
-            if !textured[piece.face as usize] {
-                continue;
-            }
-            for k in 0..3 {
-                let (a, b) = (piece.v[k], piece.v[(k + 1) % 3]);
-                let key = (a.min(b), a.max(b));
-                if !mids.contains_key(&key) && long(points[a as usize], points[b as usize]) {
-                    points.push((points[a as usize] + points[b as usize]) * 0.5);
-                    mids.insert(key, (points.len() - 1) as u32);
-                }
-            }
-        }
-        if mids.is_empty() {
-            break;
-        }
-        let mut next = Vec::with_capacity(pieces.len() * 2);
-        for piece in &pieces {
-            split(piece, &mids, &mut next);
-        }
-        pieces = next;
-        if pieces.len() > 4_000_000 {
-            break;
-        }
-    }
+    // Triangles about this long on every side: fine enough that the
+    // pattern's edges come out straight at a resin printer's pixel size,
+    // and kept to a few million triangles on a big painted area.
+    let fine = (texture.size_mm / (3.0 * texture.pattern.detail())).max(0.04);
+    let target = fine.max((painted_area / (0.433 * TRIANGLE_BUDGET)).sqrt());
+    let pieces = retile(&mut points, &pieces, &textured, target);
     // A corner moves only when every piece around it is painted.
     let mut painted = vec![true; points.len()];
     let mut touched = vec![false; points.len()];
@@ -2303,6 +2274,37 @@ pub fn apply(mesh: &Mesh, paint: &Paint, texture: &Texture, scale: Vec3) -> Opti
         at
     });
     let sign = if texture.sunken { -1.0 } else { 1.0 };
+    // Each corner reads the pattern averaged over a spot a little wider
+    // than a triangle, so a sharp step or crease in it comes out as a
+    // narrow, smooth bend the triangles can follow, rather than a saw tooth
+    // along them. Fuzzy skin moves each corner its own way, and is read
+    // where it is.
+    let spot = if texture.pattern.kind() == Kind::Points {
+        0.0
+    } else {
+        1.1 * target
+    };
+    // Two rings round the corner, filling the spot evenly.
+    const AROUND: [(f32, f32); 18] = [
+        (0.5, 0.0),
+        (0.25, 0.433),
+        (-0.25, 0.433),
+        (-0.5, 0.0),
+        (-0.25, -0.433),
+        (0.25, -0.433),
+        (1.0, 0.0),
+        (0.866, 0.5),
+        (0.5, 0.866),
+        (0.0, 1.0),
+        (-0.5, 0.866),
+        (-0.866, 0.5),
+        (-1.0, 0.0),
+        (-0.866, -0.5),
+        (-0.5, -0.866),
+        (0.0, -1.0),
+        (0.5, -0.866),
+        (0.866, -0.5),
+    ];
     let moved: Vec<Vec3> = points
         .par_iter()
         .enumerate()
@@ -2314,7 +2316,22 @@ pub fn apply(mesh: &Mesh, paint: &Paint, texture: &Texture, scale: Vec3) -> Opti
                 return *q / scale;
             };
             let h = match flat_points.as_ref().and_then(|at| at[i]) {
+                Some(uv) if spot > 0.0 => {
+                    let around: f32 = AROUND
+                        .iter()
+                        .map(|&(x, y)| sampler.at_flat(uv + Vec2::new(x, y) * spot))
+                        .sum();
+                    (sampler.at_flat(uv) + around) / 19.0
+                }
                 Some(uv) => sampler.at_flat(uv),
+                None if spot > 0.0 => {
+                    let (t1, t2) = n.any_orthonormal_pair();
+                    let around: f32 = AROUND
+                        .iter()
+                        .map(|&(x, y)| sampler.at(*q + (t1 * x + t2 * y) * spot, n))
+                        .sum();
+                    (sampler.at(*q, n) + around) / 19.0
+                }
                 None => sampler.at(*q, n),
             };
             // Both ways, mid grey stays on the surface.
@@ -2335,57 +2352,241 @@ pub fn apply(mesh: &Mesh, paint: &Paint, texture: &Texture, scale: Vec3) -> Opti
     })
 }
 
-/// Splits `piece` at the midpoints found on its edges, keeping its winding.
-fn split(piece: &Piece, mids: &HashMap<(u32, u32), u32>, out: &mut Vec<Piece>) {
-    let mid = |k: usize| {
-        let (a, b) = (piece.v[k], piece.v[(k + 1) % 3]);
-        mids.get(&(a.min(b), a.max(b))).copied()
-    };
-    let m = [mid(0), mid(1), mid(2)];
-    let half = |k: usize| {
-        let (p, q) = (piece.bary[k], piece.bary[(k + 1) % 3]);
-        [0, 1, 2].map(|i| (p[i] + q[i]) * 0.5)
-    };
-    let corner = |k: usize| (piece.v[k], piece.bary[k]);
-    let mut push = |a: (u32, [f32; 3]), b: (u32, [f32; 3]), c: (u32, [f32; 3])| {
-        out.push(Piece {
-            v: [a.0, b.0, c.0],
-            face: piece.face,
-            bary: [a.1, b.1, c.1],
-        });
-    };
-    match m {
-        [None, None, None] => out.push(*piece),
-        [Some(m0), Some(m1), Some(m2)] => {
-            let (h0, h1, h2) = ((m0, half(0)), (m1, half(1)), (m2, half(2)));
-            push(corner(0), h0, h2);
-            push(h0, corner(1), h1);
-            push(h2, h1, corner(2));
-            push(h0, h1, h2);
+/// The most triangles a textured model is split into, roughly.
+const TRIANGLE_BUDGET: f32 = 3.0e6;
+
+/// Splits the textured faces into triangles about `target` long on every
+/// side, close to equilateral however long and thin a face was: points
+/// spaced evenly along each edge, shared with the face across it, an even
+/// lattice inside, joined by a Delaunay triangulation of the face. A face
+/// left plain that borders a split edge is joined to the points on it, so
+/// the model stays closed. New points are added to `points`.
+fn retile(points: &mut Vec<Vec3>, pieces: &[Piece], textured: &[bool], target: f32) -> Vec<Piece> {
+    // Points along every edge of a textured face, from its lower corner
+    // to its higher one.
+    let mut along: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+    for piece in pieces {
+        if !textured[piece.face as usize] {
+            continue;
         }
-        _ => {
-            // Rotate so the split edges come first, then fan.
-            let count = m.iter().filter(|x| x.is_some()).count();
-            let start = if count == 1 {
-                m.iter().position(Option::is_some).unwrap_or(0)
-            } else {
-                // Two split edges: start at the edge after the unsplit one.
-                (m.iter().position(Option::is_none).unwrap_or(0) + 1) % 3
-            };
-            let (k0, k1, k2) = (start, (start + 1) % 3, (start + 2) % 3);
-            let h0 = (m[k0].unwrap_or(0), half(k0));
-            if count == 1 {
-                // Edge k0 split: two triangles from its midpoint to the far corner.
-                push(corner(k0), h0, corner(k2));
-                push(h0, corner(k1), corner(k2));
-            } else {
-                // Edges k0 and k1 split, k2 whole.
-                let h1 = (m[k1].unwrap_or(0), half(k1));
-                push(h0, corner(k1), h1);
-                push(corner(k0), h0, h1);
-                push(corner(k0), h1, corner(k2));
+        for k in 0..3 {
+            let (a, b) = (piece.v[k], piece.v[(k + 1) % 3]);
+            let key = (a.min(b), a.max(b));
+            if along.contains_key(&key) {
+                continue;
+            }
+            let (pa, pb) = (points[key.0 as usize], points[key.1 as usize]);
+            let n = ((pb - pa).length() / target).ceil().max(1.0) as usize;
+            let ids = (1..n)
+                .map(|j| {
+                    points.push(pa.lerp(pb, j as f32 / n as f32));
+                    (points.len() - 1) as u32
+                })
+                .collect();
+            along.insert(key, ids);
+        }
+    }
+    let points_now: &[Vec3] = points;
+    let tiled: Vec<Tiled> = pieces
+        .par_iter()
+        .map(|piece| {
+            let edges = [0, 1, 2].map(|k| {
+                let (a, b) = (piece.v[k], piece.v[(k + 1) % 3]);
+                let on = along.get(&(a.min(b), a.max(b)));
+                let mut ids: Vec<u32> = on.cloned().unwrap_or_default();
+                if a > b {
+                    ids.reverse();
+                }
+                ids
+            });
+            let inside = textured[piece.face as usize];
+            if !inside && edges.iter().all(Vec::is_empty) {
+                return Tiled::whole(*piece);
+            }
+            tile_face(piece, &edges, points_now, target, inside)
+        })
+        .collect();
+    let mut out = Vec::with_capacity(tiled.iter().map(|t| t.tris.len()).sum());
+    for t in tiled {
+        let first = points.len() as u32;
+        points.extend(t.inner);
+        for (refs, bary) in t.tris {
+            let v = refs.map(|r| match r {
+                Ref::Old(i) => i,
+                Ref::New(i) => first + i,
+            });
+            out.push(Piece {
+                v,
+                face: t.face,
+                bary,
+            });
+        }
+    }
+    out
+}
+
+/// A corner of a new triangle: a point the mesh had, or one of the face's
+/// own new points inside it.
+#[derive(Clone, Copy)]
+enum Ref {
+    Old(u32),
+    New(u32),
+}
+
+/// One face split: its new points inside, and its triangles with where
+/// each corner sits on the face.
+struct Tiled {
+    face: u32,
+    inner: Vec<Vec3>,
+    tris: Vec<([Ref; 3], [[f32; 3]; 3])>,
+}
+
+impl Tiled {
+    fn whole(piece: Piece) -> Tiled {
+        Tiled {
+            face: piece.face,
+            inner: Vec::new(),
+            tris: vec![(piece.v.map(Ref::Old), piece.bary)],
+        }
+    }
+}
+
+/// Splits one face: the points on its edges, in order round it, and with
+/// `inside` an even lattice `target` apart within it.
+fn tile_face(
+    piece: &Piece,
+    edges: &[Vec<u32>; 3],
+    points: &[Vec3],
+    target: f32,
+    inside: bool,
+) -> Tiled {
+    use spade::{DelaunayTriangulation, Point2, Triangulation};
+    let corners = piece.v.map(|i| points[i as usize]);
+    let [a, b, c] = corners.map(|p| p.as_dvec3());
+    let normal = (b - a).cross(c - a);
+    // Round the face: each corner, then the points on the edge after it.
+    let mut ring: Vec<u32> = Vec::new();
+    for k in 0..3 {
+        ring.push(piece.v[k]);
+        ring.extend(&edges[k]);
+    }
+    let bary_of = |w: [f64; 3]| -> [f32; 3] {
+        [0, 1, 2].map(|i| {
+            (w[0] * f64::from(piece.bary[0][i])
+                + w[1] * f64::from(piece.bary[1][i])
+                + w[2] * f64::from(piece.bary[2][i])) as f32
+        })
+    };
+    if normal.length_squared() < 1e-18 {
+        // A face with no area: a fan from its first corner keeps the
+        // neighbours joined, and covers nothing.
+        let tris = (1..ring.len().saturating_sub(1))
+            .map(|j| {
+                (
+                    [Ref::Old(ring[0]), Ref::Old(ring[j]), Ref::Old(ring[j + 1])],
+                    [piece.bary[0]; 3],
+                )
+            })
+            .collect();
+        return Tiled {
+            face: piece.face,
+            inner: Vec::new(),
+            tris,
+        };
+    }
+    // The face's own flat frame: x along its first edge.
+    let e1 = (b - a).normalize();
+    let e2 = normal.normalize().cross(e1);
+    let flat = |p: glam::DVec3| [(p - a).dot(e1), (p - a).dot(e2)];
+    let [fa, fb, fc] = [a, b, c].map(flat);
+    let area2 = (fb[0] - fa[0]) * (fc[1] - fa[1]) - (fb[1] - fa[1]) * (fc[0] - fa[0]);
+    let weights = |q: [f64; 2]| -> [f64; 3] {
+        let w1 = ((q[0] - fa[0]) * (fc[1] - fa[1]) - (q[1] - fa[1]) * (fc[0] - fa[0])) / area2;
+        let w2 = ((fb[0] - fa[0]) * (q[1] - fa[1]) - (fb[1] - fa[1]) * (q[0] - fa[0])) / area2;
+        [1.0 - w1 - w2, w1, w2]
+    };
+    let mut refs: Vec<Ref> = ring.iter().map(|&i| Ref::Old(i)).collect();
+    let mut at: Vec<[f64; 2]> = ring
+        .iter()
+        .map(|&i| flat(points[i as usize].as_dvec3()))
+        .collect();
+    let mut inner = Vec::new();
+    // Distance from each edge's line, inward.
+    let sides = [(fa, fb), (fb, fc), (fc, fa)];
+    let lengths = sides.map(|(p, q)| (q[0] - p[0]).hypot(q[1] - p[1]));
+    let clear = |q: [f64; 2]| -> f64 {
+        sides
+            .iter()
+            .zip(lengths)
+            .map(|(&(p, r), len)| {
+                ((r[0] - p[0]) * (q[1] - p[1]) - (r[1] - p[1]) * (q[0] - p[0])) / len
+            })
+            .fold(f64::MAX, f64::min)
+    };
+    let step = f64::from(target);
+    if inside {
+        let (lo, hi) = [fa, fb, fc]
+            .iter()
+            .fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), q| {
+                (
+                    [lo[0].min(q[0]), lo[1].min(q[1])],
+                    [hi[0].max(q[0]), hi[1].max(q[1])],
+                )
+            });
+        let row = step * 0.866_025_4;
+        let rows = ((hi[1] - lo[1]) / row).ceil() as i64;
+        for r in 0..=rows {
+            let y = lo[1] + r as f64 * row;
+            let shift = if r % 2 == 0 { 0.0 } else { step * 0.5 };
+            let cols = ((hi[0] - lo[0]) / step).ceil() as i64 + 1;
+            for k in 0..=cols {
+                let q = [lo[0] + shift + k as f64 * step, y];
+                if clear(q) >= step * 0.55 {
+                    let w = weights(q);
+                    let p = a * w[0] + b * w[1] + c * w[2];
+                    refs.push(Ref::New(inner.len() as u32));
+                    inner.push(p.as_vec3());
+                    at.push(q);
+                }
             }
         }
+    }
+    let mut dt: DelaunayTriangulation<Point2<f64>> = DelaunayTriangulation::new();
+    // Which of our points each vertex of the triangulation is.
+    let mut which: Vec<Option<usize>> = Vec::new();
+    for (j, q) in at.iter().enumerate() {
+        if let Ok(handle) = dt.insert(Point2::new(q[0], q[1])) {
+            let index = handle.index();
+            if which.len() <= index {
+                which.resize(index + 1, None);
+            }
+            which[index].get_or_insert(j);
+        }
+    }
+    let mut tris = Vec::with_capacity(dt.num_inner_faces());
+    let n = ring.len();
+    for face in dt.inner_faces() {
+        let corners = face.vertices().map(|v| which[v.fix().index()]);
+        let [Some(i), Some(j), Some(k)] = corners else {
+            continue;
+        };
+        // Points along an edge are rounded off it by a hair. Where one
+        // falls inside the line of its neighbours, the triangulation fills
+        // the sliver of a pocket there: three points of the outline taken
+        // against its direction. It lies outside the face.
+        if i < n && j < n && k < n {
+            let turns = (j + n - i) % n + (k + n - j) % n + (i + n - k) % n;
+            if turns != n {
+                continue;
+            }
+        }
+        let bary = [i, j, k].map(|n| bary_of(weights(at[n])));
+        tris.push(([refs[i], refs[j], refs[k]], bary));
+    }
+    Tiled {
+        face: piece.face,
+        inner,
+        tris,
     }
 }
 
@@ -2654,6 +2855,35 @@ mod tests {
     }
 
     #[test]
+    fn long_thin_faces_split_into_even_triangles_that_join_up() {
+        // A can of 96 long thin sides: every edge shared by two triangles,
+        // and the triangles near even, not slivers down each side.
+        let mesh = cylinder(10.0, 30.0, 96);
+        let mut paint = Paint::new(&mesh);
+        let all: Vec<u32> = (0..mesh.indices.len() as u32 / 3).collect();
+        paint.fill(&mesh, &all, TEXTURE, TEXTURE);
+        let texture = Texture {
+            depth_mm: 0.0,
+            ..Texture::default()
+        };
+        let out = apply(&mesh, &paint, &texture, Vec3::ONE).unwrap().mesh;
+        let health = out.health();
+        assert!(health.closed() && health.flipped == 0, "{health:?}");
+        let mut worst = 0usize;
+        for t in out.indices.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|k| Vec3::from_array(out.vertices[t[k] as usize]));
+            let longest = (b - a).length().max((c - b).length()).max((a - c).length());
+            let area = (b - a).cross(c - a).length() * 0.5;
+            // An equilateral triangle has area 0.43 times its side squared.
+            if area < 0.05 * longest * longest {
+                worst += 1;
+            }
+        }
+        let share = worst as f32 / (out.indices.len() / 3) as f32;
+        assert!(share < 0.02, "{share} of the triangles are slivers");
+    }
+
+    #[test]
     fn a_textured_top_stays_closed_and_only_the_top_moves() {
         for pattern in Pattern::BUILT_IN {
             for sunken in [false, true] {
@@ -2805,19 +3035,27 @@ mod tests {
         };
         let out = apply(&mesh, &paint, &texture, Vec3::ONE).unwrap().mesh;
         assert!(out.health().closed());
-        // Round 10 mm at 2 mm a rib: 31 ribs. Count them on a ring halfway up.
+        // Round 10 mm at 2 mm a rib: 31 ribs. Count them on a band halfway
+        // up: they run straight up, so any height in it reads the same.
         let mut ring: Vec<(f32, f32)> = out
             .vertices
             .iter()
-            .filter(|v| (v[2] - 10.0).abs() < 1e-3)
+            .filter(|v| (v[2] - 10.0).abs() < 0.25)
             .map(|v| (v[1].atan2(v[0]), v[0].hypot(v[1])))
             .collect();
         ring.sort_by(|a, b| a.0.total_cmp(&b.0));
         assert!(ring.len() >= 150, "{}", ring.len());
-        let mid = 10.25;
-        let crossings = (0..ring.len())
-            .filter(|&i| (ring[i].1 > mid) != (ring[(i + 1) % ring.len()].1 > mid))
-            .count();
+        // Up and down past a band round the middle, so a corner on a rib's
+        // smoothed edge is not counted twice.
+        let (low, high) = (10.15, 10.35);
+        let mut up = ring[0].1 > 10.25;
+        let mut crossings = 0;
+        for &(_, r) in ring.iter().chain(ring.first()) {
+            if (up && r < low) || (!up && r > high) {
+                up = !up;
+                crossings += 1;
+            }
+        }
         assert_eq!(crossings, 62, "{} crossings", crossings);
     }
 
@@ -3467,7 +3705,7 @@ mod tests {
         let mut ring: Vec<(f32, f32)> = out
             .vertices
             .iter()
-            .filter(|v| (v[2] - 10.0).abs() < 1e-3)
+            .filter(|v| (v[2] - 10.0).abs() < 0.25)
             .map(|v| (v[1].atan2(v[0]), v[0].hypot(v[1])))
             .filter(|(a, _)| *a > 0.05 && *a < PI - 0.05)
             .collect();
