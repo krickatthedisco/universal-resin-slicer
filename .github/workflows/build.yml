@@ -1,0 +1,193 @@
+# Builds Amber for macOS, Linux and Windows, and runs the tests on macOS
+# and Linux. Publishing a release on GitHub attaches the three downloads
+# the README names: Amber-macos.dmg, amber-linux-x86_64.tar.gz and
+# amber.exe.
+name: Build
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  macos:
+    name: macOS
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      # The same as LSMinimumSystemVersion in packaging/macos/Info.plist.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          rustc --version
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: macos-${{ hashFiles('Cargo.lock') }}
+          restore-keys: macos-
+      - name: Test
+        run: cargo test --release --locked --target aarch64-apple-darwin
+      - name: Build for Apple silicon and Intel
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+      - name: Make Amber.app and the disk image
+        run: packaging/macos/make-app.sh
+      - name: Check the program
+        run: |
+          amber=dist/Amber.app/Contents/MacOS/amber
+          echo "::notice title=Program::$(lipo -archs "$amber"): $("$amber" --version), $(du -h dist/Amber-macos.dmg | cut -f1) disk image"
+          "$amber" printers saturn
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then
+            echo "::notice title=Intel::$(arch -x86_64 "$amber" --version) runs under Rosetta"
+          else
+            echo "::notice title=Intel::Rosetta is not on this runner, so the Intel half was not run."
+          fi
+          hdiutil verify dist/Amber-macos.dmg
+      - name: Open the window
+        # A runner without a usable display says nothing about Amber.
+        continue-on-error: true
+        run: |
+          packaging/macos/check-window.sh "$RUNNER_TEMP/macos-window.png"
+          if [ -f "$RUNNER_TEMP/macos-window.png" ]; then
+            sips -Z 480 "$RUNNER_TEMP/macos-window.png" --out "$RUNNER_TEMP/small.png" >/dev/null
+            python3 packaging/macos/describe-shot.py "$RUNNER_TEMP/small.png"
+          fi
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Amber-macos
+          path: dist/Amber-macos.dmg
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: macos-window
+          path: ${{ runner.temp }}/macos-window.png
+          if-no-files-found: ignore
+
+  linux:
+    name: Linux
+    runs-on: ubuntu-24.04
+    # Built on Ubuntu 22.04, so the program also runs on systems with an
+    # older C library than the runner's.
+    container: ubuntu:22.04
+    timeout-minutes: 120
+    steps:
+      - name: Tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential pkg-config \
+            libx11-dev libxcb1-dev libxkbcommon-dev libgl1-mesa-dev libwayland-dev
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >>"$GITHUB_PATH"
+      - uses: actions/checkout@v5
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: linux-${{ hashFiles('Cargo.lock') }}
+          restore-keys: linux-
+      - name: Test
+        run: cargo test --release --locked
+      - name: Build
+        run: cargo build --release --locked
+      - name: Pack
+        run: |
+          mkdir -p dist/amber
+          cp target/release/amber LICENSE README.md dist/amber/
+          cp assets/licenses.txt dist/amber/licenses.txt
+          dist/amber/amber --version
+          tar -C dist -czf dist/amber-linux-x86_64.tar.gz amber
+      - uses: actions/upload-artifact@v6
+        with:
+          name: amber-linux
+          path: dist/amber-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  windows:
+    name: Windows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add x86_64-pc-windows-gnu
+      - name: Check the license notices are current
+        run: python3 packaging/licenses.py --check
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: windows-${{ hashFiles('Cargo.lock') }}
+          restore-keys: windows-
+      - name: Build
+        run: cargo build --release --locked --target x86_64-pc-windows-gnu
+      - name: Collect
+        run: |
+          mkdir -p dist
+          cp target/x86_64-pc-windows-gnu/release/amber.exe dist/
+      - uses: actions/upload-artifact@v6
+        with:
+          name: amber-windows
+          path: dist/amber.exe
+          if-no-files-found: error
+
+  publish:
+    name: Attach the downloads to the release
+    if: github.event_name == 'release'
+    needs: [macos, linux, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Fetch the builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for name in Amber-macos amber-linux amber-windows; do
+            gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$name" --dir files
+          done
+          ls -l files
+      - name: Attach them
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          gh release upload "$TAG" files/Amber-macos.dmg files/amber-linux-x86_64.tar.gz files/amber.exe \
+            --clobber --repo "$GITHUB_REPOSITORY"

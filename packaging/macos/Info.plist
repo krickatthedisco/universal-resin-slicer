@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleName</key>
+	<string>Amber</string>
+	<key>CFBundleDisplayName</key>
+	<string>Amber</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.krickatthedisco.amber</string>
+	<key>CFBundleExecutable</key>
+	<string>amber</string>
+	<key>CFBundleIconFile</key>
+	<string>Amber</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@VERSION@</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>11.0</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.graphics-design</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Amber finds resin printers on your network, sends them prints, and shows their cameras.</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>Amber is free software under the MIT License.</string>
+</dict>
+</plist>

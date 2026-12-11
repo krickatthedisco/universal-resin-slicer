@@ -1,6 +1,7 @@
 //! Orbit camera and the OpenGL plate view.
 
 use crate::mesh::Mesh;
+use crate::paint;
 use crate::scene::{Document, Selection};
 use crate::supports;
 use glam::{Mat3, Mat4, Vec3};
@@ -39,10 +40,15 @@ impl Camera {
     }
 
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
-        let view = Mat4::look_at_rh(self.eye(), self.target, Vec3::Z);
+        let view = glam::camera::rh::view::look_at_mat4(self.eye(), self.target, Vec3::Z);
         let near = (self.distance * 0.008).clamp(0.15, 40.0);
         let far = near + self.distance * 6.0 + 2000.0;
-        let proj = Mat4::perspective_rh(40.0_f32.to_radians(), aspect.max(0.2), near, far);
+        let proj = glam::camera::rh::proj::opengl::perspective(
+            40.0_f32.to_radians(),
+            aspect.max(0.2),
+            near,
+            far,
+        );
         proj * view
     }
 
@@ -53,6 +59,18 @@ impl Camera {
         let near = inv.project_point3(Vec3::new(ndc_x, ndc_y, -1.0));
         let far = inv.project_point3(Vec3::new(ndc_x, ndc_y, 1.0));
         (near, (far - near).normalize())
+    }
+
+    /// Screen up, on the plate.
+    pub fn up(&self) -> Vec3 {
+        let forward = (self.target - self.eye()).normalize_or_zero();
+        let right = forward.cross(Vec3::Z).normalize_or_zero();
+        let up = right.cross(forward).normalize_or_zero();
+        if up.length_squared() < 0.5 {
+            Vec3::Y
+        } else {
+            up
+        }
     }
 
     /// True when the eye has swung under the plate. The bed is drawn clear
@@ -80,9 +98,14 @@ pub struct PlateFrame {
     pub world: Arc<Vec<f32>>,
     pub bed: Arc<Vec<f32>>,
     pub lines: Vec<f32>,
+    /// Marks that matter wherever they are, such as islands and suction
+    /// cups: drawn wide, and faintly through any model in front. Lines, as
+    /// two ends of position and colour each, uploaded with `lines`.
+    pub pins: Vec<f32>,
     pub line_gen: u64,
     pub objects: Vec<ObjectFrame>,
-    pub rafts: Vec<RaftFrame>,
+    /// One per supported model: its forest, raft, and failed tips.
+    pub supports: Vec<SupportFrame>,
 }
 
 #[derive(Clone)]
@@ -97,10 +120,75 @@ pub struct ObjectFrame {
     pub z_max: f32,
     pub negative: bool,
     pub assembly: u64,
+    /// The angle the model's support style supports from, for Show
+    /// overhangs.
+    pub overhang_deg: f32,
+    /// Paint drawn over the model, in its frame, with its own key.
+    pub overlay: Option<(u64, Arc<Vec<f32>>)>,
 }
 
+/// Problems the mesh check found on one model, drawn over it in its own
+/// frame: coloured faces, and lines along edges and round corners. They
+/// show faintly through the model too, so the far side is not missed.
 #[derive(Clone)]
-pub struct RaftFrame {
+pub struct MarkFrame {
+    /// Changes whenever the marks do; the upload is kept until then.
+    pub key: u64,
+    pub model: Mat4,
+    /// Faces, as three corners of position, normal and colour each.
+    pub tris: Arc<Vec<f32>>,
+    /// Lines, as two ends of position and colour each.
+    pub lines: Arc<Vec<f32>>,
+    /// How wide the lines are drawn, in screen pixels.
+    pub line_px: f32,
+}
+
+/// One marked face, for [`MarkFrame::tris`].
+pub fn push_mark_face(buf: &mut Vec<f32>, corners: [Vec3; 3], color: [f32; 3]) {
+    let n = (corners[1] - corners[0])
+        .cross(corners[2] - corners[0])
+        .normalize_or_zero()
+        .to_array();
+    for p in corners {
+        push_vert(buf, p.to_array(), n, color);
+    }
+}
+
+/// Floats per corner of a wide line: both ends, which end and side, colour.
+const WIDE_FLOATS: i32 = 11;
+
+/// Turns lines (two ends of position and colour) into the corners of
+/// strips for [`WIDE_LINE_VERT`], six to a line.
+fn wide_lines(lines: &[f32]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(lines.len() / 12 * 6 * WIDE_FLOATS as usize);
+    for line in lines.chunks_exact(12) {
+        let (from, to, color) = (&line[0..3], &line[6..9], &line[3..6]);
+        for (end, side) in [
+            (0.0, -1.0),
+            (0.0, 1.0),
+            (1.0, 1.0),
+            (0.0, -1.0),
+            (1.0, 1.0),
+            (1.0, -1.0),
+        ] {
+            out.extend_from_slice(from);
+            out.extend_from_slice(to);
+            out.extend_from_slice(&[end, side]);
+            out.extend_from_slice(color);
+        }
+    }
+    out
+}
+
+/// One marked line, for [`MarkFrame::lines`].
+pub fn push_mark_line(buf: &mut Vec<f32>, a: Vec3, b: Vec3, color: [f32; 3]) {
+    push_line(buf, a.to_array(), b.to_array(), color);
+}
+
+/// A model's supports in plate coordinates from when they were routed.
+/// `model` moves them along while the model is dragged.
+#[derive(Clone)]
+pub struct SupportFrame {
     pub id: u64,
     pub key: u64,
     pub model: Mat4,
@@ -122,6 +210,10 @@ pub struct PlateView {
     pub section_z: f32,
     /// Lower cut. Geometry below this is hidden.
     pub section_lo: f32,
+    /// Paint drawn over the models: support paint, texture paint, or none.
+    pub paint_shown: u8,
+    /// Show painted texture pressed into the surface, as it prints.
+    pub relief: bool,
 }
 
 impl Default for PlateView {
@@ -137,6 +229,8 @@ impl Default for PlateView {
             section: false,
             section_z: 10.0,
             section_lo: 0.0,
+            paint_shown: 0,
+            relief: true,
         }
     }
 }
@@ -195,6 +289,16 @@ pub struct ViewCache {
     bed: Arc<Vec<f32>>,
     grid_lines: Vec<f32>,
     locals: HashMap<(u64, u64), Arc<Vec<f32>>>,
+    /// Coloured support triangles per model, keyed by route and visible pieces.
+    support_tris: HashMap<u64, (u64, Arc<Vec<f32>>)>,
+    /// Paint over each model, keyed by what it was drawn from.
+    overlays: HashMap<u64, (u64, Arc<Vec<f32>>)>,
+}
+
+impl Default for ViewCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ViewCache {
@@ -205,6 +309,8 @@ impl ViewCache {
             bed: Arc::new(Vec::new()),
             grid_lines: Vec::new(),
             locals: HashMap::new(),
+            support_tris: HashMap::new(),
+            overlays: HashMap::new(),
         }
     }
 
@@ -215,55 +321,53 @@ impl ViewCache {
         selection: Selection,
         view: &PlateView,
         hidden: &HashSet<u64>,
+        live: bool,
     ) -> PlateFrame {
-        let world_gen = world_stamp(doc.structure, plate, selection, view);
+        // Holes in models and the chosen tip move with their model.
+        let moving = doc.drains.iter().any(|d| d.object_id.is_some())
+            || matches!(selection, Selection::Support(_));
+        let stamp = if moving {
+            doc.structure ^ doc.changed.rotate_left(32)
+        } else {
+            doc.structure
+        };
+        // A hidden model's holes hide with it.
+        let stamp = hidden.iter().fold(stamp, |h, id| {
+            h ^ id.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        });
+        let world_gen = world_stamp(stamp, plate, selection, view);
         if world_gen != self.world_gen {
             let mut tris = Vec::new();
             let mut lines = Vec::new();
             let mut bed = Vec::new();
             push_bed(&mut bed, plate);
             push_plate_lines(&mut lines, plate);
-            let (rafts, parts) = doc.display_supports();
-            if view.rafts {
-                for raft in &rafts {
-                    push_mesh_flat(&mut tris, raft, [0.45, 0.38, 0.28]);
-                }
-            }
-            if view.contacts {
-                push_mesh_flat(&mut tris, &parts.contacts, [0.93, 0.62, 0.28]);
-            }
-            if view.necks {
-                push_mesh_flat(&mut tris, &parts.necks, [0.36, 0.70, 0.58]);
-            }
-            if view.trunks {
-                push_mesh_flat(&mut tris, &parts.trunks, [0.22, 0.55, 0.52]);
-            }
-            if view.feet {
-                push_mesh_flat(&mut tris, &parts.feet, [0.55, 0.42, 0.30]);
-            }
-            if view.branches {
-                push_mesh_flat(&mut tris, &parts.branches, [0.30, 0.58, 0.46]);
-            }
-            if view.braces {
-                push_mesh_flat(&mut tris, &parts.braces, [0.38, 0.50, 0.68]);
-            }
-            if let Selection::Support(id) = selection {
-                if let Some(support) = doc.supports.iter().find(|s| s.id == id) {
-                    let style = doc
-                        .object(support.object_id)
-                        .map(|obj| obj.support.style)
-                        .unwrap_or(doc.style);
-                    push_mesh_flat(
-                        &mut tris,
-                        &supports::contact_marker(support, &style),
-                        [0.95, 0.78, 0.35],
-                    );
-                }
+            if let Selection::Support(id) = selection
+                && let Some(support) = doc.supports.iter().find(|s| s.id == id)
+            {
+                let style = doc
+                    .object(support.object_id)
+                    .map(|obj| obj.support.style)
+                    .unwrap_or(doc.style);
+                let (pos, normal) = doc.support_world(support);
+                let mut big = style;
+                big.contact_mm *= 1.6;
+                big.tip_upper_mm *= 1.35;
+                big.tip_lower_mm *= 1.35;
+                push_mesh_flat(
+                    &mut tris,
+                    &supports::tip_preview(pos, normal, support.tip, &big),
+                    [0.98, 0.80, 0.30],
+                );
             }
             for drain in &doc.drains {
+                if drain.object_id.is_some_and(|id| hidden.contains(&id)) {
+                    continue;
+                }
+                let (origin, axis) = doc.drain_world(drain);
                 let mesh = supports::hole_mesh(
-                    drain.origin,
-                    drain.axis,
+                    origin,
+                    axis,
                     drain.radius_mm,
                     drain.inner_radius(),
                     drain.extend_mm,
@@ -290,7 +394,7 @@ impl ViewCache {
                 continue;
             }
             let selected = selection == Selection::Object(obj.id);
-            let outside = Document::display_bounds(obj).is_some_and(|(min, max)| {
+            let outside = doc.placed_bounds(obj).is_some_and(|(min, max)| {
                 min.x < -0.2
                     || min.y < -0.2
                     || max.x > plate.x + 0.2
@@ -311,16 +415,36 @@ impl ViewCache {
             } else {
                 [0.76, 0.64, 0.46]
             };
-            let shell = shell_stamp(obj);
+            let painting = doc.painting() == Some(obj.id);
+            // Texture as it prints. Mid-stroke the last one made stays up
+            // instead of being pressed in again for every dab.
+            let relief = if view.relief && obj.paint.is_some() {
+                if painting {
+                    doc.textured_last(obj.id)
+                } else {
+                    doc.textured(obj)
+                        .map(|t| (crate::scene::texture_stamp(obj), t))
+                }
+            } else {
+                None
+            };
+            let mut shell = shell_stamp(obj);
+            if let Some((stamp, _)) = &relief {
+                shell = shell.wrapping_mul(0x100_0000_01B3).wrapping_add(*stamp | 1);
+                // Keep the plain surface too, so the switch back is instant.
+                live_locals.insert((obj.id, shell_stamp(obj)));
+            }
             let local_key = (obj.id, shell);
             live_locals.insert(local_key);
             let local = if let Some(buf) = self.locals.get(&local_key) {
                 buf.clone()
             } else {
-                let buf = Arc::new(local_tris(&view_mesh(obj)));
+                let surface = relief.as_ref().map_or(&obj.mesh, |(_, t)| &t.mesh);
+                let buf = Arc::new(local_tris(&view_mesh(obj, surface)));
                 self.locals.insert(local_key, buf.clone());
                 buf
             };
+            let overlay = self.overlay(obj, view.paint_shown, relief.as_ref(), painting);
             let (z_min, z_max) = Document::display_bounds(obj)
                 .map(|(min, max)| (min.z, max.z))
                 .unwrap_or((1.0, 0.0));
@@ -334,14 +458,46 @@ impl ViewCache {
                 z_max,
                 negative,
                 assembly: obj.assembly_id(),
+                overhang_deg: obj.support.style.overhang_deg,
+                overlay,
             });
-            if selected {
-                if let Some((min, max)) = Document::display_bounds(obj) {
-                    push_box_lines(&mut lines, min, max, [0.89, 0.63, 0.18]);
-                }
+            if selected && let Some((min, max)) = doc.placed_bounds(obj) {
+                push_box_lines(&mut lines, min, max, [0.89, 0.63, 0.18]);
             }
         }
         self.locals.retain(|key, _| live_locals.contains(key));
+        let present: HashSet<u64> = doc.objects.iter().map(|o| o.id).collect();
+        self.overlays.retain(|id, _| present.contains(id));
+        let mut support_frames = Vec::new();
+        let mut supported = HashSet::new();
+        for obj in &doc.objects {
+            if hidden.contains(&obj.id) {
+                continue;
+            }
+            let Some((routed, delta)) = doc.routed_view(obj, live) else {
+                continue;
+            };
+            let key = routed
+                .key
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(view.piece_bits());
+            supported.insert(obj.id);
+            let tris = match self.support_tris.get(&obj.id) {
+                Some((k, tris)) if *k == key => Arc::clone(tris),
+                _ => {
+                    let tris = Arc::new(support_tris(doc, obj, &routed, view));
+                    self.support_tris.insert(obj.id, (key, Arc::clone(&tris)));
+                    tris
+                }
+            };
+            support_frames.push(SupportFrame {
+                id: obj.id,
+                key,
+                model: delta,
+                tris,
+            });
+        }
+        self.support_tris.retain(|id, _| supported.contains(id));
         if view.section {
             let mut lo = view.section_lo;
             let mut hi = view.section_z;
@@ -362,10 +518,76 @@ impl ViewCache {
             world: self.world.clone(),
             bed: self.bed.clone(),
             lines,
+            pins: Vec::new(),
             line_gen: doc.changed,
             objects,
-            rafts: Vec::new(),
+            supports: support_frames,
         }
+    }
+
+    /// The paint on one model as coloured triangles in its frame. Texture
+    /// paint tints the pressed-in faces when the relief is shown.
+    fn overlay(
+        &mut self,
+        obj: &crate::scene::Object,
+        shown: u8,
+        relief: Option<&(u64, Arc<crate::texture::Textured>)>,
+        painting: bool,
+    ) -> Option<(u64, Arc<Vec<f32>>)> {
+        let paint = obj.paint.as_deref().filter(|p| p.fits(&obj.mesh))?;
+        if shown == 0 {
+            return None;
+        }
+        // Mid-stroke the relief is the old one: paint shows on the plain surface.
+        let tint_relief = relief.filter(|_| !painting && shown & paint::TEXTURE != 0);
+        let mut key = obj.paint_rev ^ obj.mesh_rev.rotate_left(21) ^ u64::from(shown) << 56;
+        if let Some((stamp, _)) = tint_relief {
+            key = key.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(*stamp);
+        }
+        key |= 1;
+        if let Some((k, buf)) = self.overlays.get(&obj.id)
+            && *k == key
+        {
+            return Some((key, Arc::clone(buf)));
+        }
+        let mut tris = Vec::new();
+        let flat_mask = if tint_relief.is_some() {
+            shown & paint::SUPPORTS
+        } else {
+            shown
+        };
+        if flat_mask != 0 {
+            paint.pieces(&obj.mesh, flat_mask, |tri, _, state| {
+                let Some(color) = paint_color(state & flat_mask) else {
+                    return;
+                };
+                let n = safe_normal((tri[1] - tri[0]).cross(tri[2] - tri[0]).to_array());
+                for p in tri {
+                    push_vert(&mut tris, p.to_array(), n, color);
+                }
+            });
+        }
+        if let Some((_, textured)) = tint_relief {
+            let mesh = &textured.mesh;
+            for (face, t) in mesh.indices.chunks_exact(3).enumerate() {
+                if !textured.painted.get(face).copied().unwrap_or(false) {
+                    continue;
+                }
+                let [a, b, c] = [0, 1, 2].map(|k| mesh.vertices[t[k] as usize]);
+                let n = safe_normal(crate::mesh::face_normal(a, b, c));
+                let color = TEXTURE_TINT;
+                for p in [a, b, c] {
+                    push_vert(&mut tris, p, n, color);
+                }
+            }
+        }
+        if tris.is_empty() {
+            self.overlays.remove(&obj.id);
+            return None;
+        }
+        let buf = Arc::new(tris);
+        self.overlays.insert(obj.id, (key, Arc::clone(&buf)));
+        Some((key, buf))
     }
 
     fn plane_lines(&self, lines: &mut Vec<f32>, plate: Vec3, z: f32, color: [f32; 3]) {
@@ -382,12 +604,68 @@ impl ViewCache {
     }
 }
 
+/// One model's raft, support pieces and failed tips, coloured, in plate
+/// coordinates from when the forest was routed.
+fn support_tris(
+    doc: &Document,
+    obj: &crate::scene::Object,
+    routed: &crate::scene::Routed,
+    view: &PlateView,
+) -> Vec<f32> {
+    let mut tris = Vec::new();
+    if view.rafts
+        && let Some(raft) = &routed.raft
+    {
+        push_mesh_flat(&mut tris, raft, [0.45, 0.38, 0.28]);
+    }
+    let parts = &routed.parts;
+    if view.contacts {
+        push_mesh_flat(&mut tris, &parts.contacts, [0.93, 0.62, 0.28]);
+    }
+    if view.necks {
+        push_mesh_flat(&mut tris, &parts.necks, [0.36, 0.70, 0.58]);
+    }
+    if view.trunks {
+        push_mesh_flat(&mut tris, &parts.trunks, [0.22, 0.55, 0.52]);
+    }
+    if view.feet {
+        push_mesh_flat(&mut tris, &parts.feet, [0.55, 0.42, 0.30]);
+    }
+    if view.branches {
+        push_mesh_flat(&mut tris, &parts.branches, [0.30, 0.58, 0.46]);
+    }
+    if view.braces {
+        push_mesh_flat(&mut tris, &parts.braces, [0.38, 0.50, 0.68]);
+    }
+    // Tips that found no way down are drawn red so they stand out.
+    let failed: HashSet<u64> = routed.forest.failed.iter().copied().collect();
+    let style = obj.support.style;
+    for support in doc
+        .supports
+        .iter()
+        .filter(|s| s.object_id == obj.id && failed.contains(&s.id))
+    {
+        let (pos, normal) = if support.local {
+            crate::scene::to_world(routed.matrix, support.point(), support.normal())
+        } else {
+            (support.point(), support.normal())
+        };
+        push_mesh_flat(
+            &mut tris,
+            &supports::tip_preview(pos, normal, support.tip, &style),
+            [0.92, 0.22, 0.20],
+        );
+    }
+    tris
+}
+
 fn model_span(doc: &Document, hidden: &HashSet<u64>) -> Option<(f32, f32)> {
     let mut lo = f32::MAX;
     let mut hi = f32::MIN;
     let mut any = false;
     for obj in &doc.objects {
-        if hidden.contains(&obj.id) {
+        // Cut-outs only take material away: the span is the printed parts.
+        if hidden.contains(&obj.id) || obj.kind == crate::scene::VolumeKind::Negative {
             continue;
         }
         if let Some((min, max)) = Document::display_bounds(obj) {
@@ -402,6 +680,11 @@ fn model_span(doc: &Document, hidden: &HashSet<u64>) -> Option<(f32, f32)> {
 impl PlateFrame {
     pub fn add_line(&mut self, a: Vec3, b: Vec3, color: [f32; 3]) {
         push_line(&mut self.lines, a.to_array(), b.to_array(), color);
+    }
+
+    /// A line of a mark that shows through models: see [`Self::pins`].
+    pub fn add_pin(&mut self, a: Vec3, b: Vec3, color: [f32; 3]) {
+        push_line(&mut self.pins, a.to_array(), b.to_array(), color);
     }
 }
 
@@ -428,27 +711,47 @@ fn world_stamp(structure: u64, plate: Vec3, selection: Selection, view: &PlateVi
     h
 }
 
-/// Outside shell, plus the empty inside when the model is hollow.
-fn view_mesh(obj: &crate::scene::Object) -> Mesh {
+/// Supports must go here.
+const ENFORCE_COLOR: [f32; 3] = [0.22, 0.52, 0.96];
+/// No support may touch here.
+const BLOCK_COLOR: [f32; 3] = [0.94, 0.30, 0.24];
+/// Texture is pressed in here.
+const TEXTURE_TINT: [f32; 3] = [0.30, 0.80, 0.64];
+
+fn paint_color(state: u8) -> Option<[f32; 3]> {
+    if state & paint::BLOCK != 0 {
+        Some(BLOCK_COLOR)
+    } else if state & paint::ENFORCE != 0 {
+        Some(ENFORCE_COLOR)
+    } else if state & paint::TEXTURE != 0 {
+        Some(TEXTURE_TINT)
+    } else {
+        None
+    }
+}
+
+/// `surface` (the model's own, or textured), plus the empty inside when the
+/// model is hollow.
+fn view_mesh(obj: &crate::scene::Object, surface: &Mesh) -> Mesh {
     if !obj.hollow || obj.wall_mm < 0.05 {
-        return obj.mesh.clone();
+        return surface.clone();
     }
     let mat = Document::matrix(obj);
     if mat.determinant().abs() < 1e-8 {
-        return obj.mesh.clone();
+        return surface.clone();
     }
     let world = Document::world_mesh(obj);
     let Some((min, max)) = world.bounds() else {
-        return obj.mesh.clone();
+        return surface.clone();
     };
     let z_lo = min[2] + obj.bottom_cap_mm;
     let z_hi = max[2] - obj.top_cap_mm;
     let Some(cavity) = crate::mesh::cavity_shell(&world, obj.wall_mm, z_lo, z_hi) else {
-        return obj.mesh.clone();
+        return surface.clone();
     };
     let inv = mat.inverse();
     let local = cavity.transformed(|p| inv.transform_point3(Vec3::from_array(p)).to_array());
-    let mut mesh = obj.mesh.clone();
+    let mut mesh = surface.clone();
     mesh.append(&local);
     mesh
 }
@@ -665,6 +968,7 @@ uniform mat4 u_model;
 uniform mat4 u_normal;
 uniform vec3 u_color;
 uniform float u_use_color;
+uniform float u_depth_bias;
 out vec3 v_nrm;
 out vec3 v_col;
 out vec3 v_pos;
@@ -673,6 +977,9 @@ void main() {
     v_col = mix(a_col, u_color, u_use_color);
     v_pos = (u_model * vec4(a_pos, 1.0)).xyz;
     gl_Position = u_mvp * vec4(a_pos, 1.0);
+    // Pulls paint a fixed sliver toward the eye, so it wins over the face
+    // it lies on without poking through faces in front at grazing angles.
+    gl_Position.z -= u_depth_bias * gl_Position.w;
 }
 "#;
 
@@ -719,10 +1026,45 @@ const LINE_VERT: &str = r#"
 layout(location = 0) in vec3 a_pos;
 layout(location = 1) in vec3 a_col;
 uniform mat4 u_mvp;
+uniform float u_depth_bias;
 out vec3 v_col;
 void main() {
     v_col = a_col;
     gl_Position = u_mvp * vec4(a_pos, 1.0);
+    gl_Position.z -= u_depth_bias * gl_Position.w;
+}
+"#;
+
+/// Lines drawn as strips a set number of pixels wide: GL lines are one
+/// pixel on most drivers. Each segment is two triangles; every corner
+/// knows both ends, which end it sits at, and which side.
+const WIDE_LINE_VERT: &str = r#"
+layout(location = 0) in vec3 a_from;
+layout(location = 1) in vec3 a_to;
+layout(location = 2) in vec2 a_end;
+layout(location = 3) in vec3 a_col;
+uniform mat4 u_mvp;
+uniform float u_depth_bias;
+uniform vec2 u_px;
+uniform float u_width;
+out vec3 v_col;
+void main() {
+    v_col = a_col;
+    vec4 from = u_mvp * vec4(a_from, 1.0);
+    vec4 to = u_mvp * vec4(a_to, 1.0);
+    from.w = max(from.w, 1e-5);
+    to.w = max(to.w, 1e-5);
+    vec2 dir = to.xy / to.w * u_px - from.xy / from.w * u_px;
+    float len = length(dir);
+    dir = len > 1e-6 ? dir / len : vec2(1.0, 0.0);
+    vec2 across = vec2(-dir.y, dir.x);
+    bool at_to = a_end.x > 0.5;
+    vec4 p = at_to ? to : from;
+    // Half the width to each side, and past each end so corners close.
+    vec2 shift = (across * a_end.y + dir * (at_to ? 1.0 : -1.0)) * u_width / u_px;
+    p.xy += shift * p.w;
+    p.z -= u_depth_bias * p.w;
+    gl_Position = p;
 }
 "#;
 
@@ -784,15 +1126,19 @@ struct ObjectGpu {
     id: u64,
     mesh_rev: u64,
     batches: Vec<Batch>,
+    /// Paint drawn over the model, and the key it was uploaded for.
+    overlay: Vec<Batch>,
+    overlay_key: u64,
     model: Mat4,
     color: [f32; 3],
     z_min: f32,
     z_max: f32,
     negative: bool,
     assembly: u64,
+    overhang_deg: f32,
 }
 
-struct RaftGpu {
+struct SupportGpu {
     id: u64,
     key: u64,
     batches: Vec<Batch>,
@@ -814,6 +1160,7 @@ struct SolidLocs {
     clip_on: Option<glow::UniformLocation>,
     clip_z: Option<glow::UniformLocation>,
     clip_lo: Option<glow::UniformLocation>,
+    depth_bias: Option<glow::UniformLocation>,
 }
 
 pub struct Renderer {
@@ -822,21 +1169,39 @@ pub struct Renderer {
     sheet_program: glow::Program,
     locs: SolidLocs,
     line_mvp: Option<glow::UniformLocation>,
+    line_bias: Option<glow::UniformLocation>,
+    wide_program: glow::Program,
+    wide_mvp: Option<glow::UniformLocation>,
+    wide_bias: Option<glow::UniformLocation>,
+    wide_px: Option<glow::UniformLocation>,
+    wide_width: Option<glow::UniformLocation>,
     sheet_mvp: Option<glow::UniformLocation>,
     world: MeshGpu,
     bed: MeshGpu,
     world_gen: u64,
     objects: Vec<ObjectGpu>,
-    rafts: Vec<RaftGpu>,
+    supports: Vec<SupportGpu>,
     line_vao: glow::VertexArray,
     line_vbo: glow::Buffer,
     line_verts: i32,
     line_gen: u64,
+    /// The frame's pins, as wide strips, uploaded with the lines.
+    pin_vao: glow::VertexArray,
+    pin_vbo: glow::Buffer,
+    pin_verts: i32,
+    /// How wide pins are drawn, in screen pixels.
+    pub pin_px: f32,
     sheet_vao: glow::VertexArray,
     sheet_vbo: glow::Buffer,
     sheet_tex: glow::Texture,
     sheet_key: u64,
     ghost: MeshGpu,
+    /// The mesh check's marks: faces, their lines, and the key uploaded.
+    marks: MeshGpu,
+    mark_vao: glow::VertexArray,
+    mark_vbo: glow::Buffer,
+    mark_verts: i32,
+    marks_key: u64,
     /// One huge quad on Z = 0. A cut draws it where the stencil says the
     /// model was sliced, so the face is a single polygon instead of strips.
     cap_quad: MeshGpu,
@@ -847,6 +1212,7 @@ impl Renderer {
         unsafe {
             let program = link(gl, VERT, FRAG)?;
             let line_program = link(gl, LINE_VERT, LINE_FRAG)?;
+            let wide_program = link(gl, WIDE_LINE_VERT, LINE_FRAG)?;
             let sheet_program = link(gl, SHEET_VERT, SHEET_FRAG)?;
             let locs = SolidLocs {
                 mvp: gl.get_uniform_location(program, "u_mvp"),
@@ -863,11 +1229,21 @@ impl Renderer {
                 clip_on: gl.get_uniform_location(program, "u_clip_on"),
                 clip_z: gl.get_uniform_location(program, "u_clip_z"),
                 clip_lo: gl.get_uniform_location(program, "u_clip_lo"),
+                depth_bias: gl.get_uniform_location(program, "u_depth_bias"),
             };
             let line_mvp = gl.get_uniform_location(line_program, "u_mvp");
+            let line_bias = gl.get_uniform_location(line_program, "u_depth_bias");
+            let wide_mvp = gl.get_uniform_location(wide_program, "u_mvp");
+            let wide_bias = gl.get_uniform_location(wide_program, "u_depth_bias");
+            let wide_px = gl.get_uniform_location(wide_program, "u_px");
+            let wide_width = gl.get_uniform_location(wide_program, "u_width");
+            let mark_vao = gl.create_vertex_array().map_err(|e| e.to_string())?;
+            let mark_vbo = gl.create_buffer().map_err(|e| e.to_string())?;
             let sheet_mvp = gl.get_uniform_location(sheet_program, "u_mvp");
             let line_vao = gl.create_vertex_array().map_err(|e| e.to_string())?;
             let line_vbo = gl.create_buffer().map_err(|e| e.to_string())?;
+            let pin_vao = gl.create_vertex_array().map_err(|e| e.to_string())?;
+            let pin_vbo = gl.create_buffer().map_err(|e| e.to_string())?;
             let sheet_vao = gl.create_vertex_array().map_err(|e| e.to_string())?;
             let sheet_vbo = gl.create_buffer().map_err(|e| e.to_string())?;
             let sheet_tex = gl.create_texture().map_err(|e| e.to_string())?;
@@ -881,6 +1257,12 @@ impl Renderer {
                 sheet_program,
                 locs,
                 line_mvp,
+                line_bias,
+                wide_program,
+                wide_mvp,
+                wide_bias,
+                wide_px,
+                wide_width,
                 sheet_mvp,
                 world: MeshGpu {
                     batches: Vec::new(),
@@ -890,11 +1272,15 @@ impl Renderer {
                 },
                 world_gen: u64::MAX,
                 objects: Vec::new(),
-                rafts: Vec::new(),
+                supports: Vec::new(),
                 line_vao,
                 line_vbo,
                 line_verts: 0,
                 line_gen: u64::MAX,
+                pin_vao,
+                pin_vbo,
+                pin_verts: 0,
+                pin_px: 2.5,
                 sheet_vao,
                 sheet_vbo,
                 sheet_tex,
@@ -902,6 +1288,13 @@ impl Renderer {
                 ghost: MeshGpu {
                     batches: Vec::new(),
                 },
+                marks: MeshGpu {
+                    batches: Vec::new(),
+                },
+                mark_vao,
+                mark_vbo,
+                mark_verts: 0,
+                marks_key: 0,
                 cap_quad,
             })
         }
@@ -925,10 +1318,22 @@ impl Renderer {
                 );
             }
             self.line_verts = (frame.lines.len() / 6) as i32;
+            let strips = wide_lines(&frame.pins);
+            unsafe {
+                upload_attrib(
+                    gl,
+                    self.pin_vao,
+                    self.pin_vbo,
+                    &strips,
+                    WIDE_FLOATS,
+                    &[(0, 3, 0), (1, 3, 3), (2, 2, 6), (3, 3, 8)],
+                );
+            }
+            self.pin_verts = (strips.len() / WIDE_FLOATS as usize) as i32;
             self.line_gen = frame.line_gen;
         }
         self.sync_objects(gl, frame);
-        self.sync_rafts(gl, frame);
+        self.sync_supports(gl, frame);
     }
 
     fn sync_objects(&mut self, gl: &glow::Context, frame: &PlateFrame) {
@@ -943,76 +1348,87 @@ impl Renderer {
                     upload_mesh(gl, &mut gpu.batches, &obj.local);
                     gpu.mesh_rev = obj.mesh_rev;
                 }
+                sync_overlay(gl, &mut gpu, obj.overlay.as_ref());
                 gpu.model = obj.model;
                 gpu.color = obj.color;
                 gpu.z_min = obj.z_min;
                 gpu.z_max = obj.z_max;
                 gpu.negative = obj.negative;
                 gpu.assembly = obj.assembly;
+                gpu.overhang_deg = obj.overhang_deg;
                 next.push(gpu);
             } else {
                 let mut batches = Vec::new();
                 upload_mesh(gl, &mut batches, &obj.local);
-                next.push(ObjectGpu {
+                let mut gpu = ObjectGpu {
                     id: obj.id,
                     mesh_rev: obj.mesh_rev,
                     batches,
+                    overlay: Vec::new(),
+                    overlay_key: 0,
                     model: obj.model,
                     color: obj.color,
                     z_min: obj.z_min,
                     z_max: obj.z_max,
                     negative: obj.negative,
                     assembly: obj.assembly,
-                });
+                    overhang_deg: obj.overhang_deg,
+                };
+                sync_overlay(gl, &mut gpu, obj.overlay.as_ref());
+                next.push(gpu);
             }
         }
         for gpu in &self.objects {
             drop_batches(gl, &gpu.batches);
+            drop_batches(gl, &gpu.overlay);
         }
         self.objects = next;
     }
 
-    fn sync_rafts(&mut self, gl: &glow::Context, frame: &PlateFrame) {
-        let mut next = Vec::with_capacity(frame.rafts.len());
-        for raft in &frame.rafts {
-            if raft.tris.is_empty() {
+    fn sync_supports(&mut self, gl: &glow::Context, frame: &PlateFrame) {
+        let mut next = Vec::with_capacity(frame.supports.len());
+        for piece in &frame.supports {
+            if piece.tris.is_empty() {
                 continue;
             }
-            if let Some(i) = self.rafts.iter().position(|gpu| gpu.id == raft.id) {
-                let mut gpu = self.rafts.swap_remove(i);
-                if gpu.key != raft.key {
-                    upload_mesh(gl, &mut gpu.batches, &raft.tris);
-                    gpu.key = raft.key;
+            if let Some(i) = self.supports.iter().position(|gpu| gpu.id == piece.id) {
+                let mut gpu = self.supports.swap_remove(i);
+                if gpu.key != piece.key {
+                    upload_mesh(gl, &mut gpu.batches, &piece.tris);
+                    gpu.key = piece.key;
                 }
-                gpu.model = raft.model;
+                gpu.model = piece.model;
                 next.push(gpu);
             } else {
                 let mut batches = Vec::new();
-                upload_mesh(gl, &mut batches, &raft.tris);
-                next.push(RaftGpu {
-                    id: raft.id,
-                    key: raft.key,
+                upload_mesh(gl, &mut batches, &piece.tris);
+                next.push(SupportGpu {
+                    id: piece.id,
+                    key: piece.key,
                     batches,
-                    model: raft.model,
+                    model: piece.model,
                 });
             }
         }
-        for gpu in &self.rafts {
+        for gpu in &self.supports {
             drop_batches(gl, &gpu.batches);
         }
-        self.rafts = next;
+        self.supports = next;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn paint(
         &mut self,
         gl: &glow::Context,
         camera: &Camera,
         aspect: f32,
-        overhang_deg: Option<f32>,
+        show_overhangs: bool,
         clip: Option<(f32, f32)>,
         sheet: Option<&LayerSheet>,
         ghost: &[f32],
+        marks: Option<&MarkFrame>,
     ) {
+        self.sync_marks(gl, marks);
         unsafe {
             let vp = camera.view_proj(aspect);
             let eye = camera.eye();
@@ -1032,10 +1448,8 @@ impl Renderer {
             gl.uniform_3_f32(self.locs.fill.as_ref(), -0.4, 0.6, 0.2);
             gl.uniform_3_f32(self.locs.eye.as_ref(), eye.x, eye.y, eye.z);
             gl.uniform_1_f32(self.locs.show_overhang.as_ref(), 0.0);
-            gl.uniform_1_f32(
-                self.locs.overhang_deg.as_ref(),
-                overhang_deg.unwrap_or(45.0),
-            );
+            gl.uniform_1_f32(self.locs.depth_bias.as_ref(), 0.0);
+            gl.uniform_1_f32(self.locs.overhang_deg.as_ref(), 45.0);
             let (clip_lo, clip_hi) = clip.unwrap_or((0.0, 0.0));
             gl.uniform_1_f32(self.locs.clip_on.as_ref(), 0.0);
             gl.uniform_1_f32(self.locs.clip_lo.as_ref(), clip_lo);
@@ -1061,11 +1475,18 @@ impl Renderer {
                 1.0,
                 vp,
             );
-            let raft_color = [0.45, 0.38, 0.28];
-            for raft in &self.rafts {
-                self.draw_solid(gl, &raft.batches, raft.model, raft_color, 0.0, 1.0, vp);
+            for piece in &self.supports {
+                self.draw_solid(
+                    gl,
+                    &piece.batches,
+                    piece.model,
+                    [1.0, 1.0, 1.0],
+                    0.0,
+                    1.0,
+                    vp,
+                );
             }
-            if overhang_deg.is_some() {
+            if show_overhangs {
                 gl.uniform_1_f32(self.locs.show_overhang.as_ref(), 1.0);
             }
             if clip.is_some() {
@@ -1075,9 +1496,52 @@ impl Renderer {
                 if obj.negative {
                     continue;
                 }
+                // Each model shows the overhangs its own supports would.
+                gl.uniform_1_f32(self.locs.overhang_deg.as_ref(), obj.overhang_deg);
                 self.draw_solid(gl, &obj.batches, obj.model, obj.color, 1.0, 1.0, vp);
             }
             gl.uniform_1_f32(self.locs.show_overhang.as_ref(), 0.0);
+            // Paint sits on the surface it was laid on: pulled a hair toward
+            // the eye so it wins the depth test, and blended so the shading
+            // of a pressed-in texture still reads through. The near plane
+            // follows the camera distance, so this bias is about a
+            // thousandth of the view distance wherever the camera is.
+            if self.objects.iter().any(|obj| !obj.overlay.is_empty()) {
+                gl.uniform_1_f32(self.locs.depth_bias.as_ref(), 1.6e-5);
+                gl.enable(glow::BLEND);
+                gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+                for obj in &self.objects {
+                    if !obj.overlay.is_empty() {
+                        self.draw_solid(gl, &obj.overlay, obj.model, obj.color, 0.0, 0.82, vp);
+                    }
+                }
+                gl.disable(glow::BLEND);
+                gl.uniform_1_f32(self.locs.depth_bias.as_ref(), 0.0);
+            }
+            if let Some(marks) = marks
+                && !self.marks.batches.is_empty()
+            {
+                // On the surface, then faintly through whatever is in front.
+                gl.uniform_1_f32(self.locs.depth_bias.as_ref(), 2.4e-5);
+                gl.enable(glow::BLEND);
+                gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+                gl.depth_mask(false);
+                self.draw_solid(
+                    gl,
+                    &self.marks.batches,
+                    marks.model,
+                    [1.0; 3],
+                    0.0,
+                    0.85,
+                    vp,
+                );
+                gl.depth_func(glow::GREATER);
+                self.draw_solid(gl, &self.marks.batches, marks.model, [1.0; 3], 0.0, 0.3, vp);
+                gl.depth_func(glow::LEQUAL);
+                gl.depth_mask(true);
+                gl.disable(glow::BLEND);
+                gl.uniform_1_f32(self.locs.depth_bias.as_ref(), 0.0);
+            }
             let mut any_negative = false;
             for obj in &self.objects {
                 if obj.negative {
@@ -1160,8 +1624,62 @@ impl Renderer {
 
             gl.use_program(Some(self.line_program));
             gl.uniform_matrix_4_f32_slice(self.line_mvp.as_ref(), false, vp.as_ref());
+            gl.uniform_1_f32(self.line_bias.as_ref(), 0.0);
             gl.bind_vertex_array(Some(self.line_vao));
             gl.draw_arrays(glow::LINES, 0, self.line_verts);
+            if self.pin_verts > 0 {
+                let mut view = [0i32; 4];
+                gl.get_parameter_i32_slice(glow::VIEWPORT, &mut view);
+                gl.use_program(Some(self.wide_program));
+                gl.uniform_matrix_4_f32_slice(self.wide_mvp.as_ref(), false, vp.as_ref());
+                gl.uniform_1_f32(self.wide_bias.as_ref(), 4e-5);
+                gl.uniform_2_f32(
+                    self.wide_px.as_ref(),
+                    view[2].max(1) as f32,
+                    view[3].max(1) as f32,
+                );
+                gl.uniform_1_f32(self.wide_width.as_ref(), self.pin_px.max(1.0));
+                gl.bind_vertex_array(Some(self.pin_vao));
+                gl.draw_arrays(glow::TRIANGLES, 0, self.pin_verts);
+                // Behind a model a pin still shows, at a half.
+                gl.enable(glow::BLEND);
+                gl.blend_color(0.0, 0.0, 0.0, 0.5);
+                gl.blend_func(glow::CONSTANT_ALPHA, glow::ONE_MINUS_CONSTANT_ALPHA);
+                gl.depth_mask(false);
+                gl.depth_func(glow::GREATER);
+                gl.draw_arrays(glow::TRIANGLES, 0, self.pin_verts);
+                gl.depth_func(glow::LEQUAL);
+                gl.depth_mask(true);
+                gl.disable(glow::BLEND);
+            }
+            if let Some(marks) = marks
+                && self.mark_verts > 0
+            {
+                let mut view = [0i32; 4];
+                gl.get_parameter_i32_slice(glow::VIEWPORT, &mut view);
+                let mvp = vp * marks.model;
+                gl.use_program(Some(self.wide_program));
+                gl.uniform_matrix_4_f32_slice(self.wide_mvp.as_ref(), false, mvp.as_ref());
+                gl.uniform_1_f32(self.wide_bias.as_ref(), 4e-5);
+                gl.uniform_2_f32(
+                    self.wide_px.as_ref(),
+                    view[2].max(1) as f32,
+                    view[3].max(1) as f32,
+                );
+                gl.uniform_1_f32(self.wide_width.as_ref(), marks.line_px.max(1.0));
+                gl.bind_vertex_array(Some(self.mark_vao));
+                gl.draw_arrays(glow::TRIANGLES, 0, self.mark_verts);
+                // Lines behind the model show through at a third.
+                gl.enable(glow::BLEND);
+                gl.blend_color(0.0, 0.0, 0.0, 0.35);
+                gl.blend_func(glow::CONSTANT_ALPHA, glow::ONE_MINUS_CONSTANT_ALPHA);
+                gl.depth_mask(false);
+                gl.depth_func(glow::GREATER);
+                gl.draw_arrays(glow::TRIANGLES, 0, self.mark_verts);
+                gl.depth_func(glow::LEQUAL);
+                gl.depth_mask(true);
+                gl.disable(glow::BLEND);
+            }
             gl.bind_vertex_array(None);
             gl.disable(glow::DEPTH_TEST);
             gl.disable(glow::STENCIL_TEST);
@@ -1347,6 +1865,37 @@ impl Renderer {
         }
     }
 
+    /// Uploads the marks when they change, and lets them go when gone.
+    fn sync_marks(&mut self, gl: &glow::Context, marks: Option<&MarkFrame>) {
+        match marks {
+            Some(marks) if marks.key != self.marks_key => {
+                upload_mesh(gl, &mut self.marks.batches, &marks.tris);
+                let strips = wide_lines(&marks.lines);
+                unsafe {
+                    upload_attrib(
+                        gl,
+                        self.mark_vao,
+                        self.mark_vbo,
+                        &strips,
+                        WIDE_FLOATS,
+                        &[(0, 3, 0), (1, 3, 3), (2, 2, 6), (3, 3, 8)],
+                    );
+                }
+                self.mark_verts = (strips.len() / WIDE_FLOATS as usize) as i32;
+                self.marks_key = marks.key;
+            }
+            Some(_) => {}
+            None if self.marks_key != 0 => {
+                drop_batches(gl, &self.marks.batches);
+                self.marks.batches.clear();
+                self.mark_verts = 0;
+                self.marks_key = 0;
+            }
+            None => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn draw_solid(
         &self,
         gl: &glow::Context,
@@ -1377,17 +1926,23 @@ impl Renderer {
         unsafe {
             gl.delete_program(self.program);
             gl.delete_program(self.line_program);
+            gl.delete_program(self.wide_program);
             gl.delete_program(self.sheet_program);
             gl.delete_texture(self.sheet_tex);
             gl.delete_vertex_array(self.sheet_vao);
             gl.delete_buffer(self.sheet_vbo);
+            gl.delete_vertex_array(self.mark_vao);
+            gl.delete_buffer(self.mark_vbo);
+            gl.delete_vertex_array(self.pin_vao);
+            gl.delete_buffer(self.pin_vbo);
+            drop_batches(gl, &self.marks.batches);
             drop_batches(gl, &self.world.batches);
             drop_batches(gl, &self.bed.batches);
             for obj in &self.objects {
                 drop_batches(gl, &obj.batches);
             }
-            for raft in &self.rafts {
-                drop_batches(gl, &raft.batches);
+            for piece in &self.supports {
+                drop_batches(gl, &piece.batches);
             }
             drop_batches(gl, &self.ghost.batches);
             drop_batches(gl, &self.cap_quad.batches);
@@ -1406,6 +1961,23 @@ fn normal_matrix(model: Mat4) -> Mat4 {
 }
 
 const CHUNK_VERTS: usize = 600_000;
+
+/// Sends a model's paint to the GPU when it changed, or drops it.
+fn sync_overlay(gl: &glow::Context, gpu: &mut ObjectGpu, overlay: Option<&(u64, Arc<Vec<f32>>)>) {
+    match overlay {
+        Some((key, tris)) if *key != gpu.overlay_key => {
+            upload_mesh(gl, &mut gpu.overlay, tris);
+            gpu.overlay_key = *key;
+        }
+        Some(_) => {}
+        None if gpu.overlay_key != 0 => {
+            drop_batches(gl, &gpu.overlay);
+            gpu.overlay.clear();
+            gpu.overlay_key = 0;
+        }
+        None => {}
+    }
+}
 
 fn upload_mesh(gl: &glow::Context, batches: &mut Vec<Batch>, data: &[f32]) {
     let vert_count = data.len() / 9;
@@ -1464,17 +2036,28 @@ unsafe fn upload_attrib(
     stride_floats: i32,
     attrs: &[(u32, i32, i32)],
 ) {
-    gl.bind_vertex_array(Some(vao));
-    gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-    gl.buffer_data_u8_slice(
-        glow::ARRAY_BUFFER,
-        std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4),
-        glow::DYNAMIC_DRAW,
-    );
-    let stride = stride_floats * 4;
-    for &(index, size, offset_floats) in attrs {
-        gl.enable_vertex_attrib_array(index);
-        gl.vertex_attrib_pointer_f32(index, size, glow::FLOAT, false, stride, offset_floats * 4);
+    // SAFETY: the caller holds a current GL context that owns `vao` and
+    // `vbo`; the byte view covers exactly the f32 slice it is made from.
+    unsafe {
+        gl.bind_vertex_array(Some(vao));
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+        gl.buffer_data_u8_slice(
+            glow::ARRAY_BUFFER,
+            std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4),
+            glow::DYNAMIC_DRAW,
+        );
+        let stride = stride_floats * 4;
+        for &(index, size, offset_floats) in attrs {
+            gl.enable_vertex_attrib_array(index);
+            gl.vertex_attrib_pointer_f32(
+                index,
+                size,
+                glow::FLOAT,
+                false,
+                stride,
+                offset_floats * 4,
+            );
+        }
     }
 }
 
@@ -1511,7 +2094,7 @@ pub type SharedRenderer = Arc<std::sync::Mutex<Renderer>>;
 
 #[cfg(test)]
 mod tests {
-    use super::{local_tris, Camera};
+    use super::{Camera, local_tris};
     use glam::Vec3;
 
     #[test]

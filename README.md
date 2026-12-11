@@ -1,101 +1,332 @@
 # Amber
 
-Amber is a desktop resin slicer. The machine it was built around is the **Anycubic Photon M3 Max** (298.08 × 165.6 × 300 mm, 6480×3600, 46 µm). It also knows the build volume and pixel grid of the other printers in the UVtools printer list. The save dialog defaults to the file that printer reads when Amber can write it: Photon Workshop **v516** (`.pm3m` and the other v516 suffixes), unencrypted Chitubox **`.ctb`**, Prusa **`.sl1`**, or a PNG layer zip (`.cws`, `.zip`, NanoDLP). You can pick any of those four for any printer. Encrypted CTB, GOO, and the other locked containers are not written; those machines default to `.sl1`.
+Amber is a free desktop slicer for resin (MSLA, DLP and LCD) 3D printers. It
+prepares and supports models, slices them, and saves the file your printer
+reads. It knows **167 printers from 21 makers**, writes **23
+kinds of print file**, carries **390 resins** with about 1,480 published
+starting points, and can send a print to printers on your network and watch
+it run.
 
-The window is a native app (Rust, egui, OpenGL), version 0.2.8. The same program builds on Windows and on Linux. It is not a web app.
+The window is a native app (Rust, egui, OpenGL) for Windows, macOS and Linux.
+Nothing is uploaded anywhere, and no account is needed.
 
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-krickatthedisco-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/krickatthedisco)
 
-The window opens in **Simple**. That path is: open a model, pick the printer and resin, hollow and punch a hole if you need to, add supports, then **Slice and save**. **Workshop**, in the top bar, is every control. Help → How to print (F1) is the same five steps. Ctrl+O opens a file, Ctrl+Enter slices, and Ctrl+S saves.
+## Get it
 
-## Run the Windows app
+Download `amber.exe` (Windows, 64-bit), `Amber-macos.dmg` (macOS 11 or newer,
+Apple silicon or Intel) or `amber-linux-x86_64.tar.gz` from the
+[latest release](https://github.com/krickatthedisco/universal-resin-slicer/releases/latest).
+`amber.exe` in this folder is the same Windows build. It needs no installer:
+copy it anywhere and double-click it.
 
-`amber.exe` in this folder is a 64-bit Windows program. Copy it to your PC and double-click it. It does not need Rust or an installer.
+Windows Defender sometimes calls unsigned Rust programs
+`Trojan:Win32/Wacatac.B!ml`. That name is a machine-learning guess that also
+hits a hello-world built the same way. File Properties should show Amber,
+version 0.3.0, and Tyler Krick. If the download is blocked, open Properties
+and check Unblock. If Defender already quarantined it, open Windows Security,
+Protection history, and choose Restore. SmartScreen may say the publisher is
+unrecognized because the file is not code-signed: More info, then Run anyway.
+To get the detection removed for everyone, submit the exe at
+<https://www.microsoft.com/en-us/wdsi/filesubmission> and mark it as
+incorrectly detected.
 
-Windows Defender sometimes calls this file `Trojan:Win32/Wacatac.B!ml`. That name is a machine-learning guess, and it hits unsigned Rust programs, including a hello-world compiled with MinGW. Amber is this slicer and nothing else. The file is not packed. File Properties should show Amber, version 0.2.8, and Tyler Krick.
+On a Mac, open the disk image and drag Amber onto Applications. Amber is not
+signed with an Apple Developer ID, so the first time you open it macOS says
+it could not check it for malware. Click Done, then open System Settings,
+Privacy & Security, and click Open Anyway beside the line about Amber. On
+macOS 14 and earlier you can instead Control-click Amber in Applications and
+choose Open. If macOS says Amber is damaged, run
+`xattr -dr com.apple.quarantine /Applications/Amber.app` in Terminal. When
+Amber asks to find devices on your local network, allow it: that is how it
+finds printers, sends them prints and shows their cameras. Shortcuts use ⌘
+where this README says Ctrl. The command line is inside the app:
+`/Applications/Amber.app/Contents/MacOS/amber`.
 
-If the download is blocked, open Properties on `amber.exe` and check Unblock, then move it out of Downloads. If Defender already quarantined it, open Windows Security, Protection history, and choose Restore. To get the detection removed for everyone, submit the exe at <https://www.microsoft.com/en-us/wdsi/filesubmission> as a software developer, and mark it as incorrectly detected. A signature from Microsoft is what clears that name. The file is not code-signed, so SmartScreen can still say the publisher is unrecognized: More info, then Run anyway.
+On Linux, unpack the archive and run `amber/amber`. It needs OpenGL 3.3 and X11
+or Wayland.
 
-From a terminal in the same folder you can also slice without opening the window:
+## A first print
 
-```text
-amber.exe slice model.stl -o model.pm3m --layer 0.05 --supports medium --printer anycubic-photon-m3-max
-```
+1. **Open a model** (Ctrl+O, or drop STL, OBJ, 3MF or PLY files on the
+   window). Pick or drop several at once and they are arranged on the
+   plate together. File → Add test object has #3DBenchy, a 20 mm cube and
+   other test parts.
+2. **Pick your printer and resin.** Picking a printer sets the plate, the
+   pixel grid, the image orientation and the file it reads. Picking a resin
+   fills the times from the maker's published table for that printer, when
+   there is one. When there is none, the times stay as they are: run a RERF
+   before a long print.
+3. **Print solid.** Hollowing is not recommended: the inside of a hollow
+   part is very hard to cure. If you hollow a part anyway, it is at your own
+   risk, and it needs a drain hole at its lowest point: Drain at the lowest
+   point drills one into each space inside.
+4. **Add supports.** Pick Light, Medium, Heavy or Hairpin and press Add
+   supports. Tips that cannot reach the plate show red; press N to visit
+   them.
+5. **Slice and save** (Ctrl+Enter, then Ctrl+S), copy the file to a USB stick
+   and print, or press **Send** to print over the network.
 
-Amber is not affiliated with Anycubic or Elegoo. A resin row is copied from a manufacturer table, with the source shown in the slice panel. If a printer and resin have no row, the times stay where you left them and the panel says to run a RERF. A range in a table is stored as its middle. The Elegoo sheet does not list a bottom-layer count, so those rows use 5.
+The window opens in **Simple**, which is those five steps. **Workshop** in
+the top bar has every control, and **Design** has the modeling tools.
+Help → How to print (F1) repeats the steps.
 
-## First print on the M3 Max
+## What it does
 
-1. Add the **20 mm cube** (File menu) and export it as a short name such as `cube.pm3m`. The printer skips very long filenames.
-2. Leave **Rotate 180°** on. That matches the orientation Photonic Etcher uses for this machine. If the cube comes out mirrored or spun, flip Rotate 180°, Mirror X, or Mirror Y and print the cube again before a real part.
-3. Run a **RERF** (resin exposure finder) with the resin you actually have. The presets are the Anycubic store guide from November 2023, all at 0.05 mm layers, 2.5 s light-off, and 6 bottom layers:
+### Prepare
 
-   | Resin | Exposure | Bottom | Lift | Lift speed | Retract |
-   | --- | ---: | ---: | ---: | ---: | ---: |
-   | Colored UV | 3 s | 50 s | 10 mm | 2 mm/s | 3 mm/s |
-   | Plant-Based | 3 s | 50 s | 10 mm | 2 mm/s | 3 mm/s |
-   | DLP Craftsman | 2 s | 35 s | 8 mm | 3 mm/s | 4 mm/s |
-   | UV Tough | 3 s | 50 s | 10 mm | 2 mm/s | 3 mm/s |
-   | Water-Wash+ | 3 s | 50 s | 10 mm | 2 mm/s | 3 mm/s |
-   | ABS-Like+ | 3 s | 35 s | 10 mm | 2 mm/s | 2 mm/s |
-   | ABS-Like Pro | 3 s | 35 s | 10 mm | 2 mm/s | 3 mm/s |
-   | High Clear | 4.5 s | 30 s | 10 mm | 2 mm/s | 3 mm/s |
+- Import STL (binary or ASCII), OBJ, 3MF and PLY (text or binary). Each
+  object in a 3MF file comes in as its own model, where the file puts it.
+  Several models per plate, each with its own supports, holes and paint.
+- Move, rotate, scale to a size in millimetres, mirror, lay a face flat,
+  auto-orient (the way up that needs the fewest supports, with flat faces
+  tilted off the bed), drop to the bed, arrange the plate, fill it with
+  copies, or make a set number of copies with a gap. Arrow keys nudge by
+  1 mm (0.1 mm with Shift). Undo and redo cover every edit.
+- Split a model into parts, assemble several into one, mark a part as a
+  negative volume that cuts its siblings, and combine models exactly
+  (union, subtract, intersect).
+- Cut the view at two heights to see inside and to click supports onto the
+  surface that is left. The cut is capped with a solid face.
+- Save the plate as an `.amber` file with everything on it, or export it as
+  3MF (each model and the supports kept apart), STL or OBJ for another
+  program.
+- Amber keeps a copy of the plate as you work. If the window closes before
+  the plate is saved, or Amber stops unexpectedly, the next start offers
+  the plate back with **Restore** (also under File → Restore last plate).
 
-4. The overhang bridge is there to see whether supports hold a span. Do not start with a hollow model until the cube sticks.
+### Supports
 
-## What the window does
+- **Automatic tree supports** found from the mesh itself: islands, ridges,
+  overhang rims and sampled areas get tips at the style's spacing. Tips
+  lean clear of the model, nearby tips share branches and trunks, trunks
+  thicken with their load, and a tip with no way down lands on the model
+  or shows red instead of passing through the part.
+- **Supports by hand:** click to place a tip (a ghost shows it first, red
+  where the face points up), drag a tip, type its position, nudge it, erase
+  tips in a radius, draw a **line** of tips, or fill an **area**. Tip size
+  presets, contact shape and every diameter are adjustable.
+- **Paint** support enforcers (blue) and blockers (red) on the model;
+  automatic supports follow the paint.
+- Diagonal braces, a raft with a lip a scraper can get under (a **skate**
+  of joined pads, a **solid** plate, or a **grid** of crossed bars round open
+  squares that uses less resin and lets it drain), a lift off the plate, and
+  supports only to the platform.
+- Islands from the last slice are marked on the plate; click one to plant a
+  tip.
 
-- Import STL (binary or ASCII), OBJ, and 3MF. Drop files on the plate. File → Save plate writes an `.amber` file with the models, supports, holes, printer, and resin settings. Open plate, or drop that file, puts them back. Ctrl+Shift+S saves it again. Ctrl+S still writes the sliced file the printer reads. The status line says the next step, from opening a model through saving the file. Ctrl+Z undoes. Ctrl+Y redo puts that edit back.
-- Printer list with search. Picking a printer sets the plate, the pixel size, and that machine's lift defaults. It does not invent an exposure.
-- Resin list with search. It starts filtered to resins that have a published profile for the printer you picked; uncheck that to see the whole library. A dot means this printer has a published starting point. Elegoo rows are the 2023-12-11 official sheet (Mars, Saturn, and Jupiter, including color). Anycubic rows are the Photon M3 Max store guide from November 2023. Other bottles are named so you can find them, without a guessed cure time.
-- A Measure tool: click two points and read the distance. Recent files stay in the File menu. Models can be renamed in the list.
-- Several models, with move, rotate, scale to a size in millimetres, quarter turns, mirror, duplicate, a counted row of copies, delete, and undo. A copy keeps that model's supports and drain holes. Cut a model on Z and keep both pieces. Shift-click a second model, then right-click to split shells into objects or parts, assemble them, mark a negative volume, or bake a union, subtraction, or intersection. A negative cuts only the other parts of its object, in the slice and in the cut. The Select tool moves the selected model in X and Y with a left drag. Right-drag still orbits, and Shift-drag or middle-drag pans. Right-click a part for the same edits. Overlapping models are marked, and View → Show overhangs paints faces that need support. The checkbox beside a model hides it in the view. It still prints.
-- File → Add a useful object includes #3DBenchy (public domain, [3dbenchy.com](https://www.3dbenchy.com)), the 20 mm cube, an overhang bridge, and a drain cup. Add a primitive is the cube, sphere, hemisphere, cylinder, cone, pyramid, torus, tube, capsule, wedge, hex prism, and slab. Calibration models opens the download pages for [AmeraLabs Town](https://ameralabs.com/blog/town-calibration-part/), the [Cones of Calibration](https://www.tableflipfoundry.com/3d-printing/the-cones-of-calibration-v3/), and the [Photonsters XP2 Validation Matrix](https://github.com/Photonsters/Resin-exposure-finder-v2/releases). Those files are not included.
-- Right-click → Arrange on the RERF grid places eight copies in a 4 by 2 grid, each one centered in its box. An Anycubic save is named `R_E_R_F` so the printer can step the exposure. Other printers get the same layout at one exposure.
-- View → Theme is light or dark, and each mode remembers its own scheme: Amber, Slate, Pine, or Plum.
-- View → Cut the view hides the model above a height, drawn as an orange line, so you can click the surface that is left and place a support there. The same control is on the Support tool. View can also show only the contact points, or hide necks, trunks, feet, branches, braces, and the raft one piece at a time. That does not change the slice.
-- Drop to the bed, center, put the largest face down, auto-orient one model or all of them, shelf-pack the plate, and fill the bed with copies. Repair flips an inside-out shell and welds duplicate corners. Models that hang off the plate are marked.
-- Hollow with a wall and top and bottom caps. The inside stays empty, and the cut shows that cavity and the wall around it. The Hole tool draws the punch under the pointer before you click. It can stand perpendicular to the surface or to the screen. Outer diameter, inner diameter, how far it sticks out, and how deep it goes are on the Punch panel. Keep Hole turns the removed resin into its own model, set beside the part, so you can print it and glue it back. A hole can also be punched through the bottom.
-- XY offset, an elephant-foot inset on the bottom layers, XY/Z shrink compensation, and an option to heal hairline gaps. A price per litre shows a cost after the slice.
-- The prepare window follows the classic Chitubox layout: a top menu, a left tool rail (Select, Move, Rotate, Scale, Mirror, Hollow, Hole, Support), and a right panel that changes with the tool. Print settings stay in that panel and open with the printer and resin you are using. Arrow keys nudge the selected model by 1 mm, or 0.1 mm with Shift. A selected tip moves the same way and stays on that model. Type X and Y on the Select or Support panel to place the contact. In the layer view the arrows step through layers.
-- Automatic tree supports (Light, Medium, Heavy, Hairpin). Nearby tips share a trunk. Each tip has a point or ball contact, contact diameter and depth, upper and lower diameter, connection length, trunk diameter, branch angle, foot height, and foot diameter. Adding supports lifts the part so its lowest point sits 5 mm above the bed (adjustable, and a second pass does not stack another lift). Diagonal braces join nearby trunks at 45° to the bed, and that angle is adjustable. A skate raft is off until you turn it on, and it only appears under supports that reach the bed: a square pad on each pillar, joined where the pillars are close, with thickness, oversize, and a wall angle. You can also click an underside, drag a tip to a new spot, type its X and Y, nudge it with the arrow keys, erase tips inside a radius, send supports only to the platform, or drop them on islands from the last slice. A nudge seats the tip on the surface again, and a column that misses the model leaves the tip where it was. Tips only leaves the contact points on screen while you place more.
-- Heal hairline gaps closes a one-pixel crack. A hole that is part of the model stays open. A model you hollowed stays empty. Drains are cut after the heal. Rest before the cure and rest after the lift are added to the light-off the Photon file stores, and counted once in the time estimate. Image blur is off until you set it.
-- Layer preview with a vertical bar on the right: step up or down one layer, drag the bar, or type a layer number. The picture matches the top view of the plate, including when the file is rotated or mirrored for the printer. Scroll zooms toward the pointer and drag pans, and Fit or a double-click shows the whole plate again. 1:1 is one printer pixel per screen pixel, so a gap you see there is in the slice. A new slice opens on the last layer. Islands are tinted, and a layer that seals a cavity is called out. The same islands are red marks on the plate. Click a mark with Support to plant a tip there. Marks stay until a model moves. On Prepare, that bar has two handles. The top one starts at the top of the part and the bottom one at its base. Dragging either one hides the model past it and fills the opening with one solid face, the way a model viewer caps a clip plane, so the cut does not band.
-- The plate uses a 24-bit depth buffer and an 8-bit stencil buffer, and smooth shading, the same way PrusaSlicer and OrcaSlicer draw a solid STL, so the front of the shell hides the inside. The stencil is what fills a cut. Dragging right turns the build plate to the right. Moving a model sends a new matrix; the sculpt and the support forest stay on the GPU until the mesh or the supports change.
-- Volume, weight, and a time estimate. Export defaults to the file the selected printer reads. Photon Workshop v516, unencrypted CTB, Prusa SL1, and a PNG layer zip are all in the file-format menu. One layer can also be saved as PNG.
-- Large meshes stay on the CPU path that only clips triangles crossing the current layer, and each scanline only tests the edges that cross it. Layers are rasterized in parallel, several bands of height per core so a wide base does not stall the top. Islands and sealed pockets are finished in order afterwards, because those depend on the previous layer. The island scan keeps one visited mask for the whole height and restamps it, instead of allocating a new one every layer. The slice bar estimates the time left. The layer view splits the print time into light and lifting.
-- Settings persist between launches.
+### Hollow and drain
 
-The slicer keeps empty layers under a floating part. The printer stacks exposures from the bed, so dropping those layers would print the part on the plate.
+**Not recommended.** The inside of a hollow part is very hard to cure, and
+resin left in it can seep out or crack the part later. Print solid where
+you can; hollowing and infill are there for those who accept the risk, and
+Amber shows this warning wherever they can be turned on.
+
+- Hollowing measures the wall in 3D, so sloped roofs and floors keep their
+  full thickness. Top and bottom caps are set apart from the wall.
+- Leave **pillars** or a **lattice** inside: rods, not walls, so the hollow
+  stays one open space that drains.
+- **Drain at the lowest point** drills a hole into each closed space the
+  hollow leaves, at its lowest point: up through the floor when the model
+  stands on supports, clear of their tips, or in through the side just
+  above the floor when it rests on the plate.
+- Drain holes with an outer and inner diameter, depth and stub, square to
+  the surface or to the screen, placed by clicking. A hole into a hollow
+  always runs through the wall.
+- **Keep plug** keeps the piece each hole cuts out as its own model beside
+  the part, a little narrower than the hole (Plug fit) so it slides back
+  in once the inside is clean.
+- Holes move, turn and lift with their model, and supports keep off them.
+- The slice reports layers that seal an interior pocket.
+
+### Design tab
+
+- **Shapes:** boxes, cylinders, spheres, cones, rings, tubes, wedges,
+  pyramids, prisms and capsules, as models, joined parts or cut-outs.
+- **Text:** raised or sunken lettering that follows the surface, with
+  kerning and ligatures, seven bundled fonts or any installed font, weight,
+  spacing, slant, turn and alignment. Text stays editable.
+- **SVG:** raise or sink a logo or drawing, mirrored for stamps if needed.
+- **Texture:** 39 built-in patterns (knurls, tread plate, honeycomb, wood,
+  stone, weaves, fuzzy skin…) and your own pictures, pressed into the
+  surface as real geometry. Mappings include triplanar, box, cylindrical,
+  spherical, planar from any direction and a follow-the-surface unwrap.
+  **Describe a texture** in words ("diamond plate with TK on every other
+  diamond") and Amber draws it, or use a local image model
+  (stable-diffusion.cpp) you install yourself.
+- **Lithophane:** pictures made into plates in eight outlines, curved
+  photos, cylinder, lampshade and prism lamps, picture boxes with lids, and
+  moon globes. Every size is adjustable. Frames, stands and hangers, bases
+  for tea lights and puck lights, socket rings for E12, E14, E26, E27, B22
+  and harp fittings, pendants and cord notches. It shows lit from behind as
+  you tune it, and prints standing up without supports. See
+  [docs/lithophanes.md](docs/lithophanes.md).
+- **Cut** on a plane at any angle with pegs or pins, **Combine**, **Drill**
+  holes for magnets, screws and nut traps, and **Mesh**: check and repair
+  (holes, flipped faces, loose parts, inside walls and more, and fill
+  sealed hollows), simplify,
+  smooth, wrap in a hull, mirror. See [docs/mesh-repair.md](docs/mesh-repair.md)
+  and [docs/textures.md](docs/textures.md).
+
+### Slice and preview
+
+- Layers are sliced in parallel with an oriented non-zero fill, so
+  overlapping supports and models merge cleanly and modeled holes stay
+  open. Anti-aliasing 2×, 4× or 8×, image blur, XY offset, elephant-foot
+  compensation, XY/Z shrink compensation, and healing of hairline gaps.
+- **Variable layer height:** thin layers where a shallow surface would
+  show steps, thick layers on upright walls, and a layer that ends exactly
+  on each flat ledge. Set the thinnest and thickest layer and how much
+  detail you want; at the middle setting no surface steps more than with
+  even layers, and walls print faster. Each layer's exposure follows its
+  thickness, and the layer bar in Preview shows how thick each one is.
+- **Exposure test:** cards of pins, fins, slits and holes, one for each
+  time in a range, all in one print, each labelled with its time (File →
+  Calibration models → Exposure test). Anycubic printers get eight numbered
+  cards on the RERF zones.
+- **Exposure per model:** any model can cure for its own time. Amber cures
+  each layer in steps, every model for the shortest time and the others
+  for the rest, in the files that can hold steps.
+- Exposure for normal, bottom and transition layers; light-off and rest
+  times; **two-stage lift** (slow peel, fast travel, slow approach) and
+  **dynamic lift** (smaller layers lift less and faster), each written into
+  the files that keep them.
+- Layer preview with zoom to single printer pixels, islands tinted, a
+  strip of each layer's cured area beside the layer slider, and a print
+  time split into light and lifting. Volume, weight and cost.
+- **Suction cups:** slicing finds hollows closed toward the plate and open
+  toward the film, which each lift pulls on like a plunger, and marks the
+  floor of each with a blue ring where a vent lets resin in. One click
+  drills that vent up through each floor, stepping around support tips,
+  or in through the side of a cup standing on the plate.
+  Islands and cups show through the model, so none hides under an
+  overhang.
+- **Pixel editing** on any layer, sliced here or opened from a file: a
+  brush, straight strokes, boxes and fills light or darken printer pixels,
+  on one layer or on a run of layers at once, in any of 16 grays, with
+  their own undo. Fill with Dark on an island takes it away; fill a hole
+  with Light to close it. Buttons step from one layer with islands to the
+  next.
+- Custom printers (screen, build height, image flips, file type) and saved
+  print settings, per printer or for all.
+
+### Print files
+
+Amber writes the file each printer's firmware reads, with shaded 3D
+previews:
+
+| File | Suffixes | Printers |
+| --- | --- | --- |
+| Photon Workshop v1, 515–518 | `.pwmx`, `.pm3m`, `.pm5s`, `.pws` and the rest | Anycubic Photon and Photon Mono series |
+| Anycubic zip | `.pm7`, `.pm7m`, `.pwsz`, `.pp1`, `.pp1m`, `.pm4u` | Anycubic M7, M7 Max, M7 Pro, P1, P1 Max, Mono 4 Ultra |
+| Chitubox CTB v2–v5 | `.ctb` | Older Chitu boards: Creality LD, EPAX, Elegoo Mars and Mars 2, Peopoly Phenom, Phrozen 4K, QIDI, UniFormation GKtwo |
+| Encrypted CTB | `.ctb` | Elegoo Saturn 2, 8K and 4 Ultra, Mars 3 and 5 Ultra, Jupiter; Phrozen 8K, 16K and Revo; EPAX 5K and 8K; Nova3D Whale; UniFormation GK3; ApexMaker |
+| Elegoo GOO | `.goo`, `.prz` | Elegoo Saturn 3, 3 Ultra and 4, Mars 4 and 5, Jupiter 2 and SE, Phrozen Sonic Mini 8K S |
+| CBDDLP and Photon | `.cbddlp`, `.photon` | Original Anycubic Photon and early Chitu printers |
+| Creality CXDLP v2/v3 and v4 | `.cxdlp`, `.cxdlpv4` | All HALOT and CT printers |
+| Prusa SL1 | `.sl1` | Prusa SL1 and SL1S Speed |
+| Chitubox zip, Klipper zip | `.zip` | Phrozen Shuffle and Sonic, Wanhao D8 and CGR, Kelant, Uniz IBEE (Klipper) |
+| Phrozen PHZ, Voxelab FDG | `.phz`, `.fdg` | Phrozen Sonic Mini, Voxelab Polaris, Proxima, Ceres |
+| Longer LGS | `.lgs`, `.lgs30`, `.lgs120`, `.lgs4k` | Longer Orange 10, 30, 120, 4K |
+| NanoDLP plate | `.nanodlp` | Concepts3D Athena 8K, 12K, II |
+| NovaMaker / Creation Workshop | `.cws` | Nova3D, Wanhao D7 |
+| Peopoly OSF | `.osf` | Phenom Forge, Phenom XXL V2 |
+| FlashForge SVGX | `.svgx` | Hunter, Explorer MAX, Foto, Focus |
+| Anet | `.n4`, `.n7` | Anet N4, N7 |
+| UniFormation JXS | `.jxs` | UniFormation GKone |
+| Zortrax ZCODEX | `.zcodex` | Zortrax Inkspire |
+| Emake3D QDT | `.qdt` | Emake3D Galaxy 1 |
+| Uniz ZCODE | `.zcode` | Uniz IBEE |
+
+Amber opens every one of these files too, whichever slicer wrote it. They
+show in Preview with their printer and settings, and Amber finds their
+islands. Change their times and lifts, or their pixels, and save them
+again, in any format or for another printer: layers drawn for another
+screen are redrawn at the same size and place.
+
+### Printing over the network
+
+Find printers on your network, watch each print live from the top bar, send
+the slice and start it, pause, resume and stop, and manage the files on the
+printer. Supported: Elegoo and other Chitu WiFi boards (SDCP 1 and 3, and
+the early UDP boards), Anycubic WiFi, Creality HALOT, Prusa SL1/SL1S
+(PrusaLink) and NanoDLP. No cloud service is involved.
+
+Watch a printer's camera live in Amber: the printer's own on an Elegoo
+Saturn 4 Ultra or Mars 5 Ultra, or a camera you point at any printer (an
+RTSP camera sending H.264, or an HTTP camera sending Motion JPEG). See
+[docs/network.md](docs/network.md) for what each kind can do and how to set
+it up.
 
 ## Command line
 
+The same program slices without opening the window. Run `amber --help` for
+every option.
+
 ```text
-amber slice model.stl -o model.pm3m --printer anycubic-photon-m3-max --layer 0.05 --exposure 3 --supports medium --hollow 2.0
+amber slice model.stl --printer elegoo-saturn-3-ultra --resin "elegoo abs-like grey" --supports medium
+amber slice part.stl --supports heavy --two-stage -o part.ctb
+amber slice bust.stl --variable-layers --min-layer 0.02 --max-layer 0.1 --layer-detail 0.7
+amber slice mini.stl --supports medium --raft grid --raft-thickness 1.2
+amber slice cup.stl --supports medium --vent-cups  # drill a vent into each suction cup
+amber slice bust.stl --hollow 2 --supports medium   # hollow, drained at the lowest point
+amber slice plate.amber -o plate.3mf            # the plate and its supports as a mesh
+amber slice model.stl --send "Workshop Saturn" --print
+amber info print.ctb --layers                   # what is in a print file
+amber convert print.pwmx --printer anycubic-photon-mono-m7 --exposure 2.2
+amber printers saturn                           # printer ids
+amber resins --printer prusa-sl1s-speed         # resins with published times
+amber exposure-test --printer elegoo-saturn-4-ultra-12k --from 1.5 --to 4 --cards 8
+amber check model.stl --deep
+amber repair model.stl --smooth -o fixed.stl
+amber texture "hexagons with an eagle in each one" -o hex.png
+amber lithophane moon.jpg --preset moon --diameter 150
+amber remote scan
+amber remote camera "Workshop Saturn" --picture shot.png
 ```
 
-`--printer` is a catalog id such as `anycubic-photon-m3-max` or `elegoo-mars-4`. `--supports` is `none`, `light`, `medium`, `heavy`, or `hairpin`. Layer height is clamped to 0.01–0.20 mm. The CLI uses the Colored UV starting point unless you pass `--exposure`. The output suffix picks the container: `.pm3m` (and the other v516 suffixes), `.ctb`, `.sl1`, `.cws`, or `.zip`. With any other suffix, Amber writes the printer's default format into that path.
+## Limits worth knowing
+
+- SVGX, QDT and Anet files hold no grey, so they open in black and white.
+  Curves in an SVGX file are read as straight lines between their ends;
+  Amber writes only straight lines.
+- Layers opened from a print file keep 16 grey levels, and a file redrawn
+  for another screen is resampled. Slicing the model again is sharper.
+- File formats and network protocols were built from published and
+  open-source descriptions. Every writer is checked by reading its files
+  back, and several against independent readers, but not every printer has
+  been printed on.
+- The print time counts the Z moves in the file. Printers that release by
+  tilting the vat, such as the Saturn 4 Ultra, may finish sooner.
+- Resin rows are manufacturer starting points, copied with their source.
+  Run a RERF with your own bottle before a long print.
+- Variable layers need a file that keeps each layer's height and time.
+  Printers whose files hold one layer height for the whole print (SL1,
+  CXDLP v2 and v3, LGS, NanoDLP, OSF, SVGX, Anet, QDT) say so before
+  slicing. Firmware follows those per-layer values, but print a small test
+  first on a printer you have not used them with.
+- Models with their own exposure need a file that can cure a layer in
+  steps (CTB v3 and up, encrypted CTB, GOO, CXDLP v4, Chitubox and Klipper
+  zip, CWS, JXS, ZCODEX, ZCODE), and print on one layer height. Other
+  printers say so, and their exposure test prints one card at a time.
+- [docs/parity.md](docs/parity.md) lists what Amber covers next to other
+  resin slicers, and what is still missing.
 
 ## Build
 
-Install a recent stable Rust (1.85 or newer).
-
-Windows, from this folder:
+Install Rust 1.90 or newer.
 
 ```text
 cargo build --release
 ```
 
-The executable is `target\release\amber.exe`. A console is hidden in release builds. `amber slice ...` still prints if you run it from a terminal.
-
-Linux (used to check the same window here):
+Linux needs a few system packages first:
 
 ```text
 sudo apt install build-essential pkg-config libgtk-3-dev libx11-dev libxcb1-dev libxkbcommon-dev libgl1-mesa-dev
-cargo build --release
 ```
 
-Cross-compile from Linux (mingw):
+Cross-compile the Windows build from Linux:
 
 ```text
 rustup target add x86_64-pc-windows-gnu
@@ -103,24 +334,42 @@ sudo apt install gcc-mingw-w64
 cargo build --release --target x86_64-pc-windows-gnu
 ```
 
-## File format
+On a Mac with the Xcode command line tools, build for both kinds of Mac and
+pack Amber.app and `dist/Amber-macos.dmg`:
 
-Photon Workshop v516 (`.pm3m` and the other v516 suffixes in the catalog) uses `pw0Img` run-length layers and a 224 × 168 preview. The M3 Max file is 6480 × 3600 at 46 µm. Each layer record stores that layer's thickness, not an absolute Z. Motion in the file is single-stage. Anti-aliasing is 1, 2, 4, or 8 levels. Unencrypted `.ctb` is the Catibo layout (magic `0x12FD0086`, version 2, RLE7 layers, encryption key 0). `.sl1` and the PNG zip are a zip of `config.ini` plus one grayscale PNG per layer.
+```text
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+cargo build --release --target aarch64-apple-darwin
+cargo build --release --target x86_64-apple-darwin
+packaging/macos/make-app.sh
+```
 
-## Not in this version
+GitHub builds all three on every pull request
+([.github/workflows/build.yml](.github/workflows/build.yml)), and
+publishing a release attaches `Amber-macos.dmg`,
+`amber-linux-x86_64.tar.gz` and `amber.exe` to it.
 
-- Encrypted CTB, GOO, and the other locked printer files. Those machines export `.sl1` unless you pick another open format from the menu. CTB version 4 is in that group; the CTB menu item is the unencrypted version 3 container.
-- Mesh-boolean union. Overlapping solids are unioned in the raster.
-- Variable layer height, two-stage lift as its own mode, and a measured exposure for every resin on every printer.
-- Live re-slice while you drag a model.
+`cargo test --release` runs the test suite.
 
 ## Credits
 
-Printer volumes and pixel grids come from the UVtools printer profiles (manufacturer figures). The M3 Max orientation matches Photonic Etcher: rotate 180°, no mirror. The v516 layout follows the Photon Workshop file as documented by UVtools and Photonic Etcher. Elegoo times are from Elegoo's resin sheet dated 2023-12-11. Anycubic M3 Max times are from the November 2023 store guide. Amber's slicer, support generator, and file writers are original. SoulCrafted and UVtools source was not copied.
+Printer screens and build volumes were checked against the makers' figures
+and the UVtools printer list. Resin times come from the makers' published
+tables (Elegoo's sheet of 2023-12-11, Anycubic's store guide, PrusaSlicer's
+SLA material presets and others), each with its source in the app. File
+layouts and network protocols follow their public documentation and the
+open-source projects that describe them; Amber's code is its own. Exact
+booleans use manifold-rust (Apache-2.0). Bundled fonts are under the SIL
+Open Font License ([assets/fonts](assets/fonts)). #3DBenchy is by Creative
+Tools, released to the public domain. Help → Licenses (or `amber --licenses`)
+lists every library and font built into Amber with its license
+([assets/licenses.txt](assets/licenses.txt)); the Linux and macOS downloads
+carry the same file.
 
 ## Buy me a coffee
 
-Amber is free. If it saves a print, [buy Tyler a coffee](https://buymeacoffee.com/krickatthedisco). The same link is in the app under Help.
+Amber is free. If it saves a print, [buy Tyler a coffee](https://buymeacoffee.com/krickatthedisco).
+The same link is in the app under Help.
 
 ## License
 

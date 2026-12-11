@@ -2,3 +2,5 @@
 **/*.pm3m
 /agent-tools
 .DS_Store
+/dist
+__pycache__/

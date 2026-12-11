@@ -1653,12 +1653,42 @@ pub const PROFILES: &[ResinProfile] = &[
     },
 ];
 
-pub fn find(id: &str) -> Option<&'static Resin> {
-    RESINS.iter().find(|r| r.id == id)
+/// Every bottle Amber knows: the hand-made table, the Elegoo sheet and the
+/// PrusaSlicer SLA presets.
+pub fn all_resins() -> impl Iterator<Item = &'static Resin> {
+    RESINS
+        .iter()
+        .chain(crate::community::EXTRA_RESINS.iter())
+        .chain(crate::prusa_sla::RESINS.iter())
 }
 
+/// Every published exposure row from every table.
+pub fn all_profiles() -> impl Iterator<Item = &'static ResinProfile> {
+    PROFILES
+        .iter()
+        .chain(crate::community::PROFILES.iter())
+        .chain(crate::prusa_sla::PROFILES.iter())
+}
+
+pub fn find(id: &str) -> Option<&'static Resin> {
+    all_resins().find(|r| r.id == id)
+}
+
+/// Looks a bottle up by id first, then by "Vendor Name", then by name alone.
+/// Several vendors sell a "Standard Grey", so the id is what settings keep.
 pub fn find_name(name: &str) -> Option<&'static Resin> {
-    RESINS.iter().find(|r| r.name == name)
+    find(name)
+        .or_else(|| all_resins().find(|r| label(r) == name))
+        .or_else(|| all_resins().find(|r| r.name == name))
+}
+
+/// The name shown in lists: vendor and bottle.
+pub fn label(resin: &Resin) -> String {
+    if resin.name.starts_with(resin.vendor) {
+        resin.name.to_string()
+    } else {
+        format!("{} {}", resin.vendor, resin.name)
+    }
 }
 
 /// Published profile for this resin on this printer, nearest layer height.
@@ -1667,14 +1697,70 @@ pub fn profile_for(
     machine_id: &str,
     layer_mm: f32,
 ) -> Option<&'static ResinProfile> {
-    PROFILES
-        .iter()
+    all_profiles()
         .filter(|p| p.resin_id == resin_id && p.machine_id == machine_id)
         .min_by(|a, b| {
             let da = (a.layer_mm - layer_mm).abs();
             let db = (b.layer_mm - layer_mm).abs();
             da.total_cmp(&db)
         })
+}
+
+/// How deep this resin cures per e-fold of light, in mm, fitted to the
+/// rows that list it at more than one layer height: on this printer when
+/// they exist, else the middle of its fits on other printers. A line
+/// through ln(exposure) against height has slope 1 / depth. None when no
+/// table lists two heights, or longer layers do not get more light.
+pub fn cure_depth(resin_id: &str, machine_id: &str) -> Option<f32> {
+    let fit = |machine: &str| -> Option<f32> {
+        let rows: Vec<(f64, f64)> = all_profiles()
+            .filter(|p| p.resin_id == resin_id && p.machine_id == machine)
+            .filter(|p| p.layer_mm > 0.0 && p.exposure_s > 0.0)
+            .map(|p| (p.layer_mm as f64, (p.exposure_s as f64).ln()))
+            .collect();
+        if rows.len() < 2 {
+            return None;
+        }
+        let n = rows.len() as f64;
+        let mean_h = rows.iter().map(|r| r.0).sum::<f64>() / n;
+        let mean_e = rows.iter().map(|r| r.1).sum::<f64>() / n;
+        let var = rows.iter().map(|r| (r.0 - mean_h).powi(2)).sum::<f64>();
+        if var < 1e-8 {
+            return None;
+        }
+        let cov = rows
+            .iter()
+            .map(|r| (r.0 - mean_h) * (r.1 - mean_e))
+            .sum::<f64>();
+        let slope = cov / var;
+        (slope > 0.5).then(|| (1.0 / slope).clamp(0.05, 0.5) as f32)
+    };
+    if let Some(depth) = fit(machine_id) {
+        return Some(depth);
+    }
+    let mut machines: Vec<&str> = all_profiles()
+        .filter(|p| p.resin_id == resin_id)
+        .map(|p| p.machine_id)
+        .collect();
+    machines.sort_unstable();
+    machines.dedup();
+    let mut fits: Vec<f32> = machines.into_iter().filter_map(fit).collect();
+    if fits.is_empty() {
+        return None;
+    }
+    fits.sort_by(f32::total_cmp);
+    Some(fits[fits.len() / 2])
+}
+
+/// Layer heights the tables list for this resin on this printer.
+pub fn layer_heights(resin_id: &str, machine_id: &str) -> Vec<f32> {
+    let mut out: Vec<f32> = all_profiles()
+        .filter(|p| p.resin_id == resin_id && p.machine_id == machine_id)
+        .map(|p| p.layer_mm)
+        .collect();
+    out.sort_by(f32::total_cmp);
+    out.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+    out
 }
 
 #[cfg(test)]
@@ -1688,5 +1774,53 @@ mod tests {
         assert!(profile_for("elegoo-standard-resin", "anycubic-photon-m3-max", 0.05).is_none());
         assert!(RESINS.len() > 80);
         assert!(RESINS.iter().any(|r| r.family == "Dental"));
+    }
+
+    #[test]
+    fn cure_depth_comes_from_the_rows_at_several_heights() {
+        // 1.8 s at 0.025 mm, 2.0 s at 0.05 mm and 3.0 s at 0.1 mm.
+        let depth = cure_depth("prusa-sla-3djake-blue", "prusa-sl1s-speed").unwrap();
+        assert!((0.12..0.17).contains(&depth), "{depth}");
+        // On a printer without rows of its own, the resin's other fits.
+        assert!(cure_depth("prusa-sla-3djake-blue", "no-such-printer").is_some());
+        assert!(cure_depth("no-such-resin", "prusa-sl1s-speed").is_none());
+    }
+
+    #[test]
+    fn every_profile_points_at_a_known_resin_and_printer() {
+        let mut ids = std::collections::HashSet::new();
+        for r in all_resins() {
+            assert!(ids.insert(r.id), "duplicate resin id {}", r.id);
+            assert!(r.density_g_ml > 0.8 && r.density_g_ml < 2.5, "{}", r.id);
+        }
+        for p in all_profiles() {
+            assert!(find(p.resin_id).is_some(), "unknown resin {}", p.resin_id);
+            assert!(
+                crate::catalog::find(p.machine_id).is_some(),
+                "unknown printer {}",
+                p.machine_id
+            );
+            assert!(p.exposure_s > 0.0 && p.exposure_s < 200.0);
+            assert!(p.bottom_exposure_s >= p.exposure_s * 0.5);
+            assert!(p.layer_mm > 0.005 && p.layer_mm <= 0.2);
+        }
+        let p = profile_for(
+            "prusa-sla-prusament-resin-model-plus-rich-black",
+            "prusa-sl1s-speed",
+            0.05,
+        )
+        .unwrap();
+        assert!((p.exposure_s - 2.0).abs() < 1e-4);
+        assert!((p.bottom_exposure_s - 7.0).abs() < 1e-4);
+        assert_eq!(
+            layer_heights(
+                "prusa-sla-prusament-resin-model-plus-rich-black",
+                "prusa-sl1s-speed"
+            ),
+            vec![0.025, 0.05, 0.1]
+        );
+        // A name several vendors share resolves through the vendor label.
+        let grey = find_name("Elegoo Standard Grey").unwrap();
+        assert_eq!(grey.vendor, "Elegoo");
     }
 }

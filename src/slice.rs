@@ -5,11 +5,20 @@
 //! the printer's layer count. Blank layers under a floating part are kept:
 //! the Photon exposes layer 0 on the plate and then steps by the layer height.
 
-use crate::printer::{layer_motion, move_seconds, Machine, PrintSettings};
+use crate::printer::{LiftSupport, Machine, Move, PrintSettings};
 use rayon::prelude::*;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+mod cups;
+pub mod heights;
+mod hollow;
+pub mod stack;
+pub use cups::Cup;
+pub use heights::Slab;
+use hollow::Field;
+pub use hollow::{Cavities, cavity_floors};
 
 #[derive(Clone, Debug)]
 pub struct Solid {
@@ -19,6 +28,14 @@ pub struct Solid {
     /// Cuts pixels out of the positive solid that was just rasterized.
     /// Negatives are stored immediately after that solid.
     pub negative: bool,
+    /// Every shell winds one way, outward, with at most a few cracks:
+    /// supports, rafts, and models that [`crate::mesh::Mesh::orient`] could
+    /// make consistent. These are filled with the non-zero winding rule, so
+    /// overlapping bodies stay solid and only a loop wound the other way is
+    /// a hole. Other meshes keep the forgiving even-odd fill.
+    pub watertight: bool,
+    /// Supports and rafts: their slopes do not steer variable layer heights.
+    pub support: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -28,9 +45,36 @@ pub struct Hollow {
     pub top_cap_mm: f32,
     pub infill_spacing_mm: f32,
     pub infill_thickness_mm: f32,
-    pub gyroid: bool,
+    pub pattern: InfillPattern,
     pub z_min: f32,
     pub z_max: f32,
+}
+
+/// Struts left standing inside a hollow. Rods, not walls: the cavity stays
+/// one open space, so it drains through one hole and keeps no pocket of
+/// resin or air to blow out or suck on the film.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum InfillPattern {
+    #[default]
+    None,
+    /// Upright columns on a square grid, from the bottom cap to the top
+    /// one, which they hold up.
+    Pillars,
+    /// The columns tied by level rods both ways at every grid step: a
+    /// cubic lattice, stiffer than columns alone.
+    Lattice,
+}
+
+impl InfillPattern {
+    pub const ALL: [InfillPattern; 3] = [Self::None, Self::Pillars, Self::Lattice];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "Empty",
+            Self::Pillars => "Pillars",
+            Self::Lattice => "Lattice",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -63,8 +107,10 @@ pub struct Layer {
     pub z_top_mm: f32,
     pub thickness_mm: f32,
     pub exposure_s: f32,
-    pub lift_mm: f32,
-    pub lift_speed: f32,
+    /// The trip up and back down after this layer cures. With dynamic lift
+    /// it follows the layer's area; a file that cannot hold it writes the
+    /// bottom or normal trip instead.
+    pub motion: Move,
     pub rle: Vec<u8>,
     pub nonzero: u32,
     pub coverage: f64,
@@ -82,11 +128,14 @@ pub struct Slice {
     pub seconds: u32,
     pub warnings: Vec<String>,
     /// 224×168 silhouette, row-major gray.
-    pub thumbnail: Vec<u8>,
+    pub thumbnail: crate::thumbs::Picture,
     /// Interior air summed over the slice, in millilitres.
     pub cavity_ml: f32,
     /// Layers that closed over an interior pocket.
     pub sealed_layers: u32,
+    /// Pockets open toward the film and closed below, which pull on every
+    /// lift until vented.
+    pub cups: Vec<Cup>,
 }
 
 pub struct Request<'a> {
@@ -171,35 +220,59 @@ impl Bits {
         }
     }
 
-    fn set(&mut self, x: i32, y: i32) {
-        if x < 0 || y < 0 || x as usize >= self.w || y as usize >= self.h {
+    /// Set pixels `x0..x1` of row `y`, a word at a time.
+    fn set_run(&mut self, x0: i32, x1: i32, y: i32) {
+        let (x0, x1) = (x0.max(0), x1.min(self.w as i32));
+        if x0 >= x1 || y < 0 || y as usize >= self.h {
             return;
         }
-        let i = y as usize * self.w + x as usize;
-        self.data[i / 64] |= 1u64 << (i % 64);
+        let start = y as usize * self.w + x0 as usize;
+        let end = y as usize * self.w + x1 as usize;
+        let (first, last) = (start / 64, (end - 1) / 64);
+        let head = !0u64 << (start % 64);
+        let tail = !0u64 >> (63 - (end - 1) % 64);
+        if first == last {
+            self.data[first] |= head & tail;
+        } else {
+            self.data[first] |= head;
+            for word in &mut self.data[first + 1..last] {
+                *word = !0;
+            }
+            self.data[last] |= tail;
+        }
         self.dirty = Some(match self.dirty {
-            Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
-            None => (x, y, x, y),
+            Some((a, b, c, d)) => (a.min(x0), b.min(y), c.max(x1 - 1), d.max(y)),
+            None => (x0, y, x1 - 1, y),
         });
     }
 
-    fn get(&self, x: i32, y: i32) -> bool {
-        if x < 0 || y < 0 || x as usize >= self.w || y as usize >= self.h {
+    /// True when any pixel `x0..x1` of row `y` is set.
+    fn any_run(&self, x0: i32, x1: i32, y: i32) -> bool {
+        let (x0, x1) = (x0.max(0), x1.min(self.w as i32));
+        if x0 >= x1 || y < 0 || y as usize >= self.h {
             return false;
         }
-        let i = y as usize * self.w + x as usize;
-        (self.data[i / 64] >> (i % 64)) & 1 == 1
+        let start = y as usize * self.w + x0 as usize;
+        let end = y as usize * self.w + x1 as usize;
+        let (first, last) = (start / 64, (end - 1) / 64);
+        let head = !0u64 << (start % 64);
+        let tail = !0u64 >> (63 - (end - 1) % 64);
+        if first == last {
+            return self.data[first] & head & tail != 0;
+        }
+        self.data[first] & head != 0
+            || self.data[first + 1..last].iter().any(|&w| w != 0)
+            || self.data[last] & tail != 0
     }
 }
 
 pub fn slice(req: Request<'_>) -> Result<Slice, String> {
     let settings = req.settings.sanitized();
     let machine = req.machine;
-    let h = settings.layer_mm;
     let scaled = shrink_solids(req.solids, &settings);
     let solids: &[Solid] = scaled.as_deref().unwrap_or(req.solids);
     if solids.is_empty() {
-        return Err("Nothing on the plate to slice.".into());
+        return Err("Nothing to slice".into());
     }
     let mut max_z = 0.0f32;
     let mut min_z = f32::MAX;
@@ -210,12 +283,12 @@ pub fn slice(req: Request<'_>) -> Result<Slice, String> {
         }
     }
     if max_z <= 0.0 {
-        return Err("The parts sit entirely below the bed.".into());
+        return Err("Everything is below the bed".into());
     }
     let mut warnings = Vec::new();
     if max_z > machine.size_z + 0.05 {
         warnings.push(format!(
-            "The scene is {max_z:.1} mm tall and {} stops at {:.0} mm. The slice is clipped.",
+            "Plate is {max_z:.1} mm tall · {} stops at {:.0} mm · slice clipped",
             machine.name, machine.size_z
         ));
         max_z = machine.size_z;
@@ -235,12 +308,13 @@ pub fn slice(req: Request<'_>) -> Result<Slice, String> {
     }
     if outside {
         warnings.push(format!(
-            "Part of a model hangs off the {:.2} × {:.2} mm plate. Those pixels are clipped.",
+            "Part of a model hangs off the {:.2} × {:.2} mm plate · clipped",
             machine.size_x, machine.size_y
         ));
     }
 
-    let layer_count = ((max_z / h).ceil() as u32).max(1);
+    let slabs = heights::plan(solids, &settings, max_z);
+    let layer_count = slabs.len() as u32;
     // Sort each mesh once. Every core then walks its own z range forward,
     // instead of re-sorting or clipping triangles that are already behind it.
     let templates: Vec<Sweep> = solids.iter().map(Sweep::build).collect();
@@ -260,54 +334,72 @@ pub fn slice(req: Request<'_>) -> Result<Slice, String> {
     let cancel = req.cancel.clone();
     let progress = req.progress.clone();
     let drains = req.drains;
+    let fields = hollow_fields(solids, machine);
+    if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err("Slice cancelled".into());
+    }
+    let band = Band {
+        solids,
+        fields: &fields,
+        drains,
+        machine,
+        settings: &settings,
+        slabs: &slabs,
+        cancel: &cancel,
+        progress: &progress,
+    };
     let mut products: Vec<RangeProduct> = ranges
         .into_par_iter()
         .map(|(start, end)| {
             let sweeps: Vec<Sweep> = templates.iter().map(Sweep::fork).collect();
-            raster_range(
-                solids, drains, sweeps, machine, &settings, start, end, h, &cancel, &progress,
-            )
+            raster_range(&band, sweeps, start, end)
         })
         .collect::<Result<Vec<_>, String>>()?;
     // Islands and sealed pockets need the previous layer. Each range already
     // did that for its own layers; only the first layer of a later range is
     // still open, and it is one decode per core.
     let mut carry_bits = Bits::new(machine.res_x as usize, machine.res_y as usize);
-    let mut carry_seen = SeenMask::new();
     let mut carry_enclosed: Vec<(i32, i32, u32)> = Vec::new();
-    let mut thumb = vec![0u8; 224 * 168];
-    let mut cavity_px_layers = 0.0f64;
+    // Enclosed pixels times their layer's thickness.
+    let mut cavity_px_mm = 0.0f64;
     let mut sealed_layers = 0u32;
-    for product in &mut products {
-        if let Some(layer) = product.layers.first_mut() {
-            if layer.boundary {
-                let img = image_from_rle(&layer.rle, machine.res_x as i32, machine.res_y as i32)?;
-                let z = (layer.index as f32 + 0.5) * h;
-                if img.width > 0 {
-                    layer.islands = find_islands(&img, &carry_bits, machine, z, &mut carry_seen);
-                    let mut seals = 0u32;
-                    for (x, y, area) in &carry_enclosed {
-                        if img.get(*x, *y) > 0 {
-                            seals += *area;
-                        }
+    let mut carry_map = cups::DarkMap::bed();
+    for (range, product) in products.iter_mut().enumerate() {
+        if range > 0
+            && let Some(first) = product.links.first_mut()
+        {
+            *first = cups::link(&carry_map, &product.head_map);
+        }
+        carry_map = std::mem::replace(&mut product.tail_map, cups::DarkMap::empty());
+        if let Some(layer) = product.layers.first_mut()
+            && layer.boundary
+        {
+            let img = image_from_rle(&layer.rle, machine.res_x as i32, machine.res_y as i32)?;
+            let z = slabs[layer.index as usize].sample;
+            if img.width > 0 {
+                let spans = lit_spans(&img);
+                layer.islands = find_islands(&img, &spans, &carry_bits, machine, z);
+                let mut seals = 0u32;
+                for (x, y, area) in &carry_enclosed {
+                    if img.get(*x, *y) > 0 {
+                        seals += *area;
                     }
-                    layer.seals = seals;
-                    if seals > 0 {
-                        product.sealed += 1;
-                    }
+                }
+                layer.seals = seals;
+                if seals > 0 {
+                    product.sealed += 1;
                 }
             }
         }
         carry_bits = std::mem::replace(&mut product.tail_bits, Bits::new(1, 1));
         carry_enclosed = std::mem::take(&mut product.tail_enclosed);
-        cavity_px_layers += product.cavity_px;
+        cavity_px_mm += product.cavity_px_mm;
         sealed_layers += product.sealed;
-        for (i, v) in product.thumb.iter().enumerate() {
-            if *v > thumb[i] {
-                thumb[i] = *v;
-            }
-        }
     }
+    let links: Vec<cups::Links> = products
+        .iter_mut()
+        .flat_map(|product| std::mem::take(&mut product.links))
+        .collect();
     let mut last_solid = 0u32;
     let mut raw: Vec<Option<Layer>> = Vec::with_capacity(layer_count as usize);
     for product in products {
@@ -318,10 +410,9 @@ pub fn slice(req: Request<'_>) -> Result<Slice, String> {
             raw.push(Some(Layer {
                 index: layer.index,
                 z_top_mm: layer.z_top_mm,
-                thickness_mm: h,
+                thickness_mm: layer.thickness_mm,
                 exposure_s: layer.exposure_s,
-                lift_mm: layer.lift_mm,
-                lift_speed: layer.lift_speed,
+                motion: settings.layer_move(layer.index),
                 rle: layer.rle,
                 nonzero: layer.nonzero,
                 coverage: layer.coverage,
@@ -336,22 +427,43 @@ pub fn slice(req: Request<'_>) -> Result<Slice, String> {
     }
     let _ = min_z;
     if layers.is_empty() {
-        return Err("The slice produced no exposed pixels. The mesh may be below the bed or inside out. Try Flip normals.".into());
+        return Err(
+            "No lit pixels · the mesh may be below the bed or inside out · try Flip normals".into(),
+        );
     }
 
+    if settings.dynamic_lift {
+        apply_dynamic_lift(&mut layers, &settings);
+    }
     let pixel_area = (machine.pixel_mm() as f64) * (machine.pixel_mm_y() as f64);
     let mut cured_mm3 = 0.0f64;
     let mut seconds = 0.0f32;
+    // Time the trips the printer's own file will hold.
+    let support = machine.lift_support(machine.default_format());
     for layer in &layers {
-        cured_mm3 += layer.coverage * pixel_area * h as f64;
-        let (_, lift, lift_speed, retract) = layer_motion(&settings, layer.index);
-        seconds += layer.exposure_s + move_seconds(lift, lift_speed, retract, settings.wait_s());
+        cured_mm3 += layer.coverage * pixel_area * layer.thickness_mm as f64;
+        let trip = support.written(layer.motion, settings.layer_move(layer.index));
+        seconds += layer.exposure_s + settings.wait_s() + trip.seconds();
     }
     let cured_ml = (cured_mm3 / 1000.0) as f32;
-    let cavity_ml = (cavity_px_layers * pixel_area * h as f64 / 1000.0) as f32;
-    if sealed_layers > 0 {
+    let cavity_ml = (cavity_px_mm * pixel_area / 1000.0) as f32;
+    let (cups, sealed_hollows) = cups::find(
+        &links[..layers.len().min(links.len())],
+        |k| (slabs[k].top - slabs[k].thickness, slabs[k].top),
+        pixel_area as f32,
+        machine,
+    );
+    warnings.extend(cups::warning(&cups));
+    // A layer closing over a pocket only matters when nothing vents it: a
+    // drain near the floor lets resin in and out.
+    if sealed_layers > 0 && sealed_hollows > 0 {
+        let which = if sealed_layers == 1 {
+            "1 layer seals".to_string()
+        } else {
+            format!("{sealed_layers} layers seal")
+        };
         warnings.push(format!(
-            "{sealed_layers} layers seal an interior pocket ({cavity_ml:.2} ml of air in the slice). Add a drain at the bottom of a hollow, or it can suction onto the film."
+            "{which} an interior pocket ({cavity_ml:.2} ml of air) · add a drain near the bottom or it can suction onto the film"
         ));
     }
     Ok(Slice {
@@ -362,18 +474,36 @@ pub fn slice(req: Request<'_>) -> Result<Slice, String> {
         weight_g: cured_ml * settings.density_g_ml,
         seconds: seconds.round() as u32,
         warnings,
-        thumbnail: thumb,
+        thumbnail: crate::thumbs::render(solids),
         cavity_ml,
         sealed_layers,
+        cups,
     })
+}
+
+/// Give each normal layer a trip that follows its cured area: the largest
+/// normal layer keeps the full lift, smaller ones lift less and faster.
+pub fn apply_dynamic_lift(layers: &mut [Layer], settings: &PrintSettings) {
+    let largest = layers
+        .iter()
+        .filter(|l| l.index >= settings.bottom_layers)
+        .map(|l| l.coverage)
+        .fold(0.0f64, f64::max);
+    for layer in layers.iter_mut() {
+        let share = if largest > 0.0 {
+            (layer.coverage / largest) as f32
+        } else {
+            1.0
+        };
+        layer.motion = settings.dynamic_move(layer.index, share);
+    }
 }
 
 struct LayerJob {
     index: u32,
     z_top_mm: f32,
+    thickness_mm: f32,
     exposure_s: f32,
-    lift_mm: f32,
-    lift_speed: f32,
     rle: Vec<u8>,
     nonzero: u32,
     coverage: f64,
@@ -385,38 +515,86 @@ struct LayerJob {
 
 struct RangeProduct {
     layers: Vec<LayerJob>,
-    thumb: Vec<u8>,
-    cavity_px: f64,
+    /// Enclosed pixels times their layer's thickness.
+    cavity_px_mm: f64,
     sealed: u32,
     tail_bits: Bits,
     tail_enclosed: Vec<(i32, i32, u32)>,
+    /// How each layer's pockets meet the layer below. The first layer of a
+    /// later range is linked once the range before it is done.
+    links: Vec<cups::Links>,
+    head_map: cups::DarkMap,
+    tail_map: cups::DarkMap,
+}
+
+/// The distance field of each hollowed solid, less the negatives stored
+/// after it.
+fn hollow_fields(solids: &[Solid], machine: Machine) -> Vec<Option<Field>> {
+    solids
+        .iter()
+        .enumerate()
+        .map(|(i, solid)| {
+            let hollow = solid
+                .hollow
+                .filter(|h| h.wall_mm > 0.0 && !solid.negative)?;
+            let negatives = solids[i + 1..]
+                .iter()
+                .position(|s| !s.negative)
+                .map_or(&solids[i + 1..], |n| &solids[i + 1..i + 1 + n]);
+            Field::build(solid, negatives, &hollow, machine)
+        })
+        .collect()
+}
+
+/// What every band of layers reads while it slices: the models, their
+/// hollowing fields, the drains, the printer and the settings.
+#[derive(Clone, Copy)]
+struct Band<'a> {
+    solids: &'a [Solid],
+    fields: &'a [Option<Field>],
+    drains: &'a [Drain],
+    machine: Machine,
+    settings: &'a PrintSettings,
+    /// Where each layer sits.
+    slabs: &'a [Slab],
+    cancel: &'a Option<Arc<AtomicBool>>,
+    progress: &'a Option<Arc<AtomicU32>>,
 }
 
 fn raster_range(
-    solids: &[Solid],
-    drains: &[Drain],
+    band: &Band,
     mut sweeps: Vec<Sweep>,
-    machine: Machine,
-    settings: &PrintSettings,
     start: u32,
     end: u32,
-    h: f32,
-    cancel: &Option<Arc<AtomicBool>>,
-    progress: &Option<Arc<AtomicU32>>,
 ) -> Result<RangeProduct, String> {
+    let Band {
+        solids,
+        fields,
+        drains,
+        machine,
+        settings,
+        slabs,
+        cancel,
+        progress,
+    } = *band;
     let mut layers = Vec::with_capacity((end - start) as usize);
     let mut prev_solid = Bits::new(machine.res_x as usize, machine.res_y as usize);
-    let mut seen = SeenMask::new();
     let mut prev_enclosed: Vec<(i32, i32, u32)> = Vec::new();
-    let mut thumb = vec![0u8; 224 * 168];
-    let mut cavity_px = 0.0f64;
+    let mut cavity_px_mm = 0.0f64;
     let mut sealed = 0u32;
+    let mut spare = Vec::new();
+    // The bed closes the first layer's pockets. A later range's first
+    // layer is linked to the range before it afterwards.
+    let mut prev_map = cups::DarkMap::bed();
+    let mut head_map = cups::DarkMap::empty();
+    let mut links = Vec::with_capacity((end - start) as usize);
     for index in start..end {
         if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return Err("Slice cancelled.".into());
+            return Err("Slice cancelled".into());
         }
-        let z = (index as f32 + 0.5) * h;
-        let mut image = Image::empty();
+        let slab = slabs[index as usize];
+        let z = slab.sample;
+        let mut parts = Vec::new();
         let mut cursor = 0;
         while cursor < solids.len() {
             if solids[cursor].negative {
@@ -424,6 +602,7 @@ fn raster_range(
                 continue;
             }
             let hollow = solids[cursor].hollow;
+            let field = fields[cursor].as_ref();
             let active = sweeps[cursor].activate(z).to_vec();
             let mut part = raster_solid(&solids[cursor], z, machine, settings.anti_alias, &active);
             // Close a one-pixel crack in a noisy mesh. A wider close, or
@@ -441,13 +620,16 @@ fn raster_range(
                 blit_sub(&mut part, &cut);
                 cursor += 1;
             }
-            if let Some(hollow) = hollow {
+            if let (Some(hollow), Some(field)) = (hollow, field) {
                 let cap = z <= hollow.z_min + hollow.bottom_cap_mm
                     || z >= hollow.z_max - hollow.top_cap_mm;
-                apply_shell(&mut part, hollow, machine, cap, z);
+                if !cap {
+                    field.carve(&mut part, &hollow, machine, z);
+                }
             }
-            blit_max(&mut image, &part);
+            parts.push(part);
         }
+        let mut image = merge_max(parts, &mut spare);
         // Grow or shrink the cured shape, then punch drains so the hole
         // stays the diameter you asked for.
         offset_image(&mut image, settings.xy_offset_mm, machine);
@@ -458,13 +640,14 @@ fn raster_range(
         if settings.image_blur > 0 {
             box_blur(&mut image, settings.image_blur as i32);
         }
-        let (exposure, lift, lift_speed, _) = layer_motion(settings, index);
+        let exposure = settings.exposure_at(index, slab.thickness);
         let boundary = index == start && start > 0 && image.width > 0;
         let mut islands = Vec::new();
         let mut seals = 0u32;
-        if image.width > 0 {
+        let here = if image.width > 0 {
+            let spans = lit_spans(&image);
             if !boundary && index > 0 {
-                islands = find_islands(&image, &prev_solid, machine, z, &mut seen);
+                islands = find_islands(&image, &spans, &prev_solid, machine, z);
                 for (x, y, area) in &prev_enclosed {
                     if image.get(*x, *y) > 0 {
                         seals += *area;
@@ -474,22 +657,31 @@ fn raster_range(
                     sealed += 1;
                 }
             }
-            prev_enclosed = enclosed_centroids(&image);
-            cavity_px += prev_enclosed.iter().map(|p| p.2 as f64).sum::<f64>();
-            paint_bits(&mut prev_solid, &image);
-            splat_thumb(&mut thumb, &image, machine);
-        } else if index > 0 {
-            prev_enclosed.clear();
-            prev_solid.clear();
+            let pockets = cups::pockets(&image, &spans);
+            prev_enclosed = enclosed_of(&pockets);
+            cavity_px_mm +=
+                prev_enclosed.iter().map(|p| p.2 as f64).sum::<f64>() * slab.thickness as f64;
+            paint_bits(&mut prev_solid, &image, &spans);
+            cups::DarkMap::layer(&image, spans, pockets)
+        } else {
+            if index > 0 {
+                prev_enclosed.clear();
+                prev_solid.clear();
+            }
+            cups::DarkMap::empty()
+        };
+        links.push(cups::link(&prev_map, &here));
+        if index == start && start > 0 {
+            head_map = here.clone();
         }
+        prev_map = here;
         let (rle, nonzero, coverage) =
             encode_rle(&image, machine.res_x as i32, machine.res_y as i32);
         layers.push(LayerJob {
             index,
-            z_top_mm: (index as f32 + 1.0) * h,
+            z_top_mm: slab.top,
+            thickness_mm: slab.thickness,
             exposure_s: exposure,
-            lift_mm: lift,
-            lift_speed,
             rle,
             nonzero,
             coverage,
@@ -497,17 +689,20 @@ fn raster_range(
             seals,
             boundary,
         });
+        spare = image.pixels;
         if let Some(p) = progress {
             p.fetch_add(1, Ordering::Relaxed);
         }
     }
     Ok(RangeProduct {
         layers,
-        thumb,
-        cavity_px,
+        cavity_px_mm,
         sealed,
         tail_bits: prev_solid,
         tail_enclosed: prev_enclosed,
+        links,
+        head_map,
+        tail_map: prev_map,
     })
 }
 
@@ -580,6 +775,11 @@ impl Sweep {
 }
 
 fn raster_solid(solid: &Solid, z: f32, machine: Machine, aa: u8, tris: &[u32]) -> Image {
+    if solid.watertight {
+        let mut segs = clip_tris_oriented(solid, z, machine, tris);
+        stitch_oriented(&mut segs);
+        return fill_nonzero(&segs, machine, aa);
+    }
     let mut segs = clip_tris(solid, z, machine, tris);
     stitch_open_ends(&mut segs);
     // Each closed outline is filled on its own. An outline that sits inside
@@ -621,17 +821,13 @@ fn fill_components(segs: &[([f32; 2], [f32; 2])], machine: Machine, aa: u8) -> I
     }
     let mut groups: Vec<Vec<([f32; 2], [f32; 2])>> = Vec::new();
     let mut slot: HashMap<usize, usize> = HashMap::new();
-    for i in 0..n {
+    for (i, &seg) in segs.iter().enumerate() {
         let root = find_seg(&mut parent, i);
-        let index = if let Some(&index) = slot.get(&root) {
-            index
-        } else {
-            let index = groups.len();
-            slot.insert(root, index);
+        let index = *slot.entry(root).or_insert_with(|| {
             groups.push(Vec::new());
-            index
-        };
-        groups[index].push(segs[i]);
+            groups.len() - 1
+        });
+        groups[index].push(seg);
     }
     let parts: Vec<Image> = groups
         .iter()
@@ -782,11 +978,7 @@ fn stitch_open_ends(segs: &mut Vec<([f32; 2], [f32; 2])>) {
                 }
             }
         }
-        if best < f32::MAX {
-            Some(best)
-        } else {
-            None
-        }
+        if best < f32::MAX { Some(best) } else { None }
     };
     let mut open = Vec::new();
     for (id, p) in ends.iter().copied().enumerate() {
@@ -925,7 +1117,7 @@ pub fn orient_bbox_to_plate(bbox: [i32; 4], width: i32, height: i32, machine: Ma
     [x0, y0, x1, y1]
 }
 
-fn to_px(p: [f32; 2], machine: Machine) -> [f32; 2] {
+pub(crate) fn to_px(p: [f32; 2], machine: Machine) -> [f32; 2] {
     let w = machine.res_x as f32;
     let h = machine.res_y as f32;
     let mut x = p[0] / machine.pixel_mm();
@@ -943,7 +1135,7 @@ fn to_px(p: [f32; 2], machine: Machine) -> [f32; 2] {
     [x, y]
 }
 
-fn from_px(x: f32, y: f32, machine: Machine) -> [f32; 2] {
+pub(crate) fn from_px(x: f32, y: f32, machine: Machine) -> [f32; 2] {
     let w = machine.res_x as f32;
     let h = machine.res_y as f32;
     let mut px = x;
@@ -967,15 +1159,259 @@ fn from_px(x: f32, y: f32, machine: Machine) -> [f32; 2] {
 /// a flat face then emits that edge, and the face itself does not emit it a
 /// second time. Treating the hit as "on the plane, drop it" left a missing
 /// scanline whenever a vertex sat on the layer.
+/// Cut segments that keep the triangle's facing: walking from the first
+/// point to the second, the outside of the shell is on the right (in plate
+/// millimetres, before any mirror). A mirror flips every loop the same way,
+/// so the non-zero rule is unaffected.
+fn clip_tris_oriented(
+    solid: &Solid,
+    z: f32,
+    machine: Machine,
+    tris: &[u32],
+) -> Vec<([f32; 2], [f32; 2])> {
+    let verts = &solid.vertices;
+    let indices = &solid.indices;
+    let one = |ti: u32| -> Option<([f32; 2], [f32; 2])> {
+        let base = ti as usize * 3;
+        if base + 2 >= indices.len() {
+            return None;
+        }
+        let a = *verts.get(indices[base] as usize)?;
+        let b = *verts.get(indices[base + 1] as usize)?;
+        let c = *verts.get(indices[base + 2] as usize)?;
+        let (mut p, mut q) = clip_triangle(a, b, c, z)?;
+        // Face normal (x, y) only; z does not matter for the cut direction.
+        let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let nx = e1[1] * e2[2] - e1[2] * e2[1];
+        let ny = e1[2] * e2[0] - e1[0] * e2[2];
+        // Up × n is the direction that keeps the outside on the right.
+        let want = [-ny, nx];
+        if (q[0] - p[0]) * want[0] + (q[1] - p[1]) * want[1] < 0.0 {
+            std::mem::swap(&mut p, &mut q);
+        }
+        let p0 = to_px(p, machine);
+        let p1 = to_px(q, machine);
+        if (p0[0] - p1[0]).abs() + (p0[1] - p1[1]).abs() > 1e-6 {
+            Some((p0, p1))
+        } else {
+            None
+        }
+    };
+    let nested = rayon::current_thread_index().is_some();
+    if !nested && tris.len() >= 4096 {
+        tris.par_iter().copied().filter_map(one).collect()
+    } else {
+        tris.iter().copied().filter_map(one).collect()
+    }
+}
+
+/// Bridge the loose ends of an oriented outline. Where a crack in the mesh
+/// leaves an outline open, the end of one run is joined to the nearest start
+/// of another within a few pixels, keeping the direction of travel, so every
+/// row still winds back to zero.
+fn stitch_oriented(segs: &mut Vec<([f32; 2], [f32; 2])>) {
+    const GAP: f32 = 2.5;
+    if segs.len() < 2 || segs.len() > 2_000_000 {
+        return;
+    }
+    let q = |p: [f32; 2]| ((p[0] * 256.0).round() as i64, (p[1] * 256.0).round() as i64);
+    // Starts minus ends at each point: positive is a start nothing leads
+    // into, negative an end nothing leaves.
+    let mut net: HashMap<(i64, i64), (i32, [f32; 2])> = HashMap::with_capacity(segs.len());
+    for (a, b) in segs.iter() {
+        net.entry(q(*a)).or_insert((0, *a)).0 += 1;
+        net.entry(q(*b)).or_insert((0, *b)).0 -= 1;
+    }
+    let mut ends: Vec<[f32; 2]> = Vec::new();
+    let mut starts: Vec<[f32; 2]> = Vec::new();
+    for (count, p) in net.values() {
+        for _ in 0..count.unsigned_abs().min(4) {
+            if *count < 0 {
+                ends.push(*p);
+            } else {
+                starts.push(*p);
+            }
+        }
+    }
+    if ends.is_empty() || starts.is_empty() || ends.len() > 20_000 {
+        return;
+    }
+    let cell = GAP;
+    let key = |p: [f32; 2]| ((p[0] / cell).floor() as i32, (p[1] / cell).floor() as i32);
+    let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    for (i, p) in starts.iter().enumerate() {
+        grid.entry(key(*p)).or_default().push(i);
+    }
+    // Shortest bridges first, so two cracks next to each other pair up right.
+    let mut pairs: Vec<(f32, usize, usize)> = Vec::new();
+    for (e, p) in ends.iter().enumerate() {
+        let (cx, cy) = key(*p);
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                if let Some(list) = grid.get(&(cx + dx, cy + dy)) {
+                    for &s in list {
+                        let t = starts[s];
+                        let d2 = (p[0] - t[0]).powi(2) + (p[1] - t[1]).powi(2);
+                        if d2 <= GAP * GAP {
+                            pairs.push((d2, e, s));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut end_used = vec![false; ends.len()];
+    let mut start_used = vec![false; starts.len()];
+    for (_, e, s) in pairs {
+        if end_used[e] || start_used[s] {
+            continue;
+        }
+        end_used[e] = true;
+        start_used[s] = true;
+        if ends[e] != starts[s] {
+            segs.push((ends[e], starts[s]));
+        }
+    }
+}
+
+/// Scanline fill by winding number: a pixel is lit when the oriented loops
+/// around it do not cancel out. Shells that overlap stay one solid.
+fn fill_nonzero(segs: &[([f32; 2], [f32; 2])], machine: Machine, aa: u8) -> Image {
+    if segs.len() < 2 {
+        return Image::empty();
+    }
+    let mut min_x = f32::MAX;
+    let mut min_y = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut max_y = f32::MIN;
+    for (a, b) in segs {
+        min_x = min_x.min(a[0]).min(b[0]);
+        min_y = min_y.min(a[1]).min(b[1]);
+        max_x = max_x.max(a[0]).max(b[0]);
+        max_y = max_y.max(a[1]).max(b[1]);
+    }
+    let x0 = (min_x.floor() as i32 - 2).clamp(0, machine.res_x as i32);
+    let y0 = (min_y.floor() as i32 - 2).clamp(0, machine.res_y as i32);
+    let x1 = (max_x.ceil() as i32 + 3).clamp(0, machine.res_x as i32);
+    let y1 = (max_y.ceil() as i32 + 3).clamp(0, machine.res_y as i32);
+    if x1 <= x0 || y1 <= y0 {
+        return Image::empty();
+    }
+    let width = x1 - x0;
+    let height = y1 - y0;
+    let mut pixels = vec![0u8; (width * height) as usize];
+    let aa = match aa {
+        2 => 2,
+        4 => 4,
+        8 => 8,
+        _ => 1,
+    };
+    #[derive(Clone, Copy)]
+    struct Edge {
+        ax: f32,
+        ay: f32,
+        bx: f32,
+        by: f32,
+        y_lo: f32,
+        y_hi: f32,
+        wind: i32,
+    }
+    let y0f = y0 as f32;
+    let mut buckets: Vec<Vec<Edge>> = vec![Vec::new(); height as usize];
+    for (a, b) in segs {
+        let y_lo = a[1].min(b[1]);
+        let y_hi = a[1].max(b[1]);
+        if y_hi - y_lo < 1e-8 {
+            continue;
+        }
+        let mut row = ((y_lo - y0f - 0.5).ceil() as i32).max(0);
+        if row >= height {
+            continue;
+        }
+        if y0f + row as f32 + 0.5 < y_lo {
+            row += 1;
+        }
+        if row >= height || y0f + row as f32 + 0.5 >= y_hi {
+            continue;
+        }
+        buckets[row as usize].push(Edge {
+            ax: a[0],
+            ay: a[1],
+            bx: b[0],
+            by: b[1],
+            y_lo,
+            y_hi,
+            wind: if b[1] > a[1] { 1 } else { -1 },
+        });
+    }
+    let mut active: Vec<Edge> = Vec::new();
+    let mut hits: Vec<(f32, i32)> = Vec::new();
+    for row in 0..height {
+        let y = y0f + row as f32 + 0.5;
+        active.retain(|e| y >= e.y_lo && y < e.y_hi);
+        for edge in &buckets[row as usize] {
+            if y >= edge.y_lo && y < edge.y_hi {
+                active.push(*edge);
+            }
+        }
+        if active.len() < 2 {
+            continue;
+        }
+        hits.clear();
+        for edge in &active {
+            let t = (y - edge.ay) / (edge.by - edge.ay);
+            hits.push((edge.ax + t * (edge.bx - edge.ax), edge.wind));
+        }
+        hits.sort_by(|p, q| p.0.total_cmp(&q.0));
+        let balance: i32 = hits.iter().map(|h| h.1).sum();
+        if balance != 0 {
+            // An outline this row crosses is still open. Pair the crossings
+            // instead, which is what the forgiving fill would do.
+            let mut i = 0;
+            while i + 1 < hits.len() {
+                paint_span(&mut pixels, width, x0, row, hits[i].0, hits[i + 1].0, aa);
+                i += 2;
+            }
+            continue;
+        }
+        let mut winding = 0i32;
+        let mut start = 0.0f32;
+        for &(x, wind) in &hits {
+            let was = winding != 0;
+            winding += wind;
+            let now = winding != 0;
+            if !was && now {
+                start = x;
+            } else if was && !now {
+                paint_span(&mut pixels, width, x0, row, start, x, aa);
+            }
+        }
+    }
+    Image {
+        x0,
+        y0,
+        width,
+        height,
+        pixels,
+    }
+}
+
 fn clip_triangle(v0: [f32; 3], v1: [f32; 3], v2: [f32; 3], z: f32) -> Option<([f32; 2], [f32; 2])> {
     let vs = [v0, v1, v2];
     let above = |v: [f32; 3]| v[2] >= z;
     let mut pts = Vec::with_capacity(3);
     for i in 0..3 {
-        let a = vs[i];
-        let b = vs[(i + 1) % 3];
+        let mut a = vs[i];
+        let mut b = vs[(i + 1) % 3];
         if above(a) == above(b) {
             continue;
+        }
+        // Interpolate from the same end in both faces that share this edge,
+        // so their cut points are bit for bit the same and the outline closes.
+        if (b[2], b[0], b[1]) < (a[2], a[0], a[1]) {
+            std::mem::swap(&mut a, &mut b);
         }
         let denom = b[2] - a[2];
         if denom.abs() < 1e-12 {
@@ -1105,10 +1541,10 @@ fn fill_segments(segs: &[([f32; 2], [f32; 2])], machine: Machine, aa: u8) -> Ima
         // scanline blank.
         let mut crossings: Vec<f32> = Vec::with_capacity(hits.len());
         for (x, _) in hits {
-            if let Some(prev) = crossings.last() {
-                if (x - *prev).abs() < 0.02 {
-                    continue;
-                }
+            if let Some(prev) = crossings.last()
+                && (x - *prev).abs() < 0.02
+            {
+                continue;
             }
             crossings.push(x);
         }
@@ -1249,11 +1685,7 @@ fn paint_span(pixels: &mut [u8], width: i32, x0: i32, row: i32, s: f32, e: f32, 
         let pix_r = pix_l + 1.0;
         let v = if aa == 1 {
             let c = pix_l + 0.5;
-            if c >= s && c < e {
-                255
-            } else {
-                0
-            }
+            if c >= s && c < e { 255 } else { 0 }
         } else {
             let cover = (e.min(pix_r) - s.max(pix_l)).clamp(0.0, 1.0);
             let levels = aa as f32;
@@ -1269,26 +1701,40 @@ fn paint_span(pixels: &mut [u8], width: i32, x0: i32, row: i32, s: f32, e: f32, 
     }
 }
 
+/// Clear `dst` wherever `src` has any light. Only the overlap is visited.
 fn blit_sub(dst: &mut Image, src: &Image) {
-    if dst.width == 0 || src.width == 0 {
+    if dst.width <= 0 || dst.height <= 0 || src.width <= 0 || src.height <= 0 {
         return;
     }
-    for y in 0..dst.height {
-        for x in 0..dst.width {
-            let px = dst.x0 + x;
-            let py = dst.y0 + y;
-            if src.get(px, py) > 0 {
-                dst.pixels[(y * dst.width + x) as usize] = 0;
+    let (x0, x1) = (
+        dst.x0.max(src.x0),
+        (dst.x0 + dst.width).min(src.x0 + src.width),
+    );
+    let (y0, y1) = (
+        dst.y0.max(src.y0),
+        (dst.y0 + dst.height).min(src.y0 + src.height),
+    );
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let w = (x1 - x0) as usize;
+    for y in y0..y1 {
+        let d = ((y - dst.y0) * dst.width + (x0 - dst.x0)) as usize;
+        let s = ((y - src.y0) * src.width + (x0 - src.x0)) as usize;
+        for (a, &b) in dst.pixels[d..d + w].iter_mut().zip(&src.pixels[s..s + w]) {
+            if b > 0 {
+                *a = 0;
             }
         }
     }
 }
 
+/// `dst = max(dst, src)`, growing `dst` to hold `src` when it must.
 fn blit_max(dst: &mut Image, src: &Image) {
-    if src.width == 0 {
+    if src.width <= 0 || src.height <= 0 {
         return;
     }
-    if dst.width == 0 {
+    if dst.width <= 0 || dst.height <= 0 {
         *dst = src.clone();
         return;
     }
@@ -1296,24 +1742,60 @@ fn blit_max(dst: &mut Image, src: &Image) {
     let y0 = dst.y0.min(src.y0);
     let x1 = (dst.x0 + dst.width).max(src.x0 + src.width);
     let y1 = (dst.y0 + dst.height).max(src.y0 + src.height);
-    let width = x1 - x0;
-    let height = y1 - y0;
-    let mut pixels = vec![0u8; (width * height) as usize];
-    for y in 0..height {
-        for x in 0..width {
-            let px = x0 + x;
-            let py = y0 + y;
-            let v = dst.get(px, py).max(src.get(px, py));
-            pixels[(y * width + x) as usize] = v;
-        }
+    if (x0, y0, x1 - x0, y1 - y0) != (dst.x0, dst.y0, dst.width, dst.height) {
+        let mut grown = Image {
+            x0,
+            y0,
+            width: x1 - x0,
+            height: y1 - y0,
+            pixels: vec![0u8; ((x1 - x0) * (y1 - y0)) as usize],
+        };
+        max_into(&mut grown, dst);
+        *dst = grown;
     }
-    *dst = Image {
+    max_into(dst, src);
+}
+
+/// Several parts' rasters as one, sized once to hold them all, each pixel
+/// the brightest any part gives it. `spare` is a buffer from an earlier
+/// layer, reused so a wide plate is not allocated afresh every layer.
+fn merge_max(mut parts: Vec<Image>, spare: &mut Vec<u8>) -> Image {
+    parts.retain(|p| p.width > 0 && p.height > 0);
+    if parts.len() <= 1 {
+        return parts.pop().unwrap_or_else(Image::empty);
+    }
+    let x0 = parts.iter().map(|p| p.x0).min().unwrap_or(0);
+    let y0 = parts.iter().map(|p| p.y0).min().unwrap_or(0);
+    let x1 = parts.iter().map(|p| p.x0 + p.width).max().unwrap_or(0);
+    let y1 = parts.iter().map(|p| p.y0 + p.height).max().unwrap_or(0);
+    let mut pixels = std::mem::take(spare);
+    pixels.clear();
+    pixels.resize(((x1 - x0) * (y1 - y0)) as usize, 0);
+    let mut out = Image {
         x0,
         y0,
-        width,
-        height,
+        width: x1 - x0,
+        height: y1 - y0,
         pixels,
     };
+    for part in &parts {
+        max_into(&mut out, part);
+    }
+    out
+}
+
+/// `dst = max(dst, src)` row by row, where `src` lies inside `dst`.
+fn max_into(dst: &mut Image, src: &Image) {
+    let w = src.width as usize;
+    for y in 0..src.height {
+        let d = ((src.y0 - dst.y0 + y) * dst.width + (src.x0 - dst.x0)) as usize;
+        let s = (y * src.width) as usize;
+        for (a, &b) in dst.pixels[d..d + w].iter_mut().zip(&src.pixels[s..s + w]) {
+            if b > *a {
+                *a = b;
+            }
+        }
+    }
 }
 
 fn shrink_solids(solids: &[Solid], settings: &PrintSettings) -> Option<Vec<Solid>> {
@@ -1358,43 +1840,63 @@ fn shrink_solids(solids: &[Solid], settings: &PrintSettings) -> Option<Vec<Solid
                     indices: solid.indices.clone(),
                     hollow,
                     negative: solid.negative,
+                    watertight: false,
+                    support: false,
                 }
             })
             .collect(),
     )
 }
 
-fn gyroid_wall(x: f32, y: f32, z: f32, spacing: f32, thickness: f32) -> bool {
-    let period = spacing.max(0.4);
-    let freq = std::f32::consts::TAU / period;
-    let g = (freq * x).sin() * (freq * y).cos()
-        + (freq * y).sin() * (freq * z).cos()
-        + (freq * z).sin() * (freq * x).cos();
-    let band = (thickness / period * 3.0).clamp(0.08, 1.2);
-    g.abs() < band
-}
-
 fn offset_image(img: &mut Image, delta_mm: f32, machine: Machine) {
     if img.width == 0 || delta_mm.abs() < 0.001 {
         return;
     }
-    let px = (machine.pixel_mm() + machine.pixel_mm_y()) * 0.5;
-    let radius = delta_mm.abs() / px.max(1e-4);
-    let limit = (radius * 3.0).round().max(1.0) as u32;
+    let steps = Steps::of(machine);
+    let limit = ((delta_mm.abs() * 1000.0 * Steps::PER_UM).round() as u32).max(1);
     if delta_mm > 0.0 {
+        let finest = machine.pixel_mm().min(machine.pixel_mm_y()).max(1e-4);
         dilate_image(
             img,
-            radius.ceil() as i32 + 1,
+            (delta_mm / finest).ceil() as i32 + 1,
             limit,
+            steps,
             machine.res_x as i32,
             machine.res_y as i32,
         );
     } else {
-        erode_image(img, limit);
+        erode_image(img, limit, steps);
     }
 }
 
-fn dilate_image(img: &mut Image, pad: i32, limit: u32, plate_w: i32, plate_h: i32) {
+/// What a step to the next pixel costs in a distance transform, in
+/// hundredths of a micron: across, down, and corner to corner. Screens whose
+/// pixels are taller than wide (most 12K and 16K ones) cost more down than
+/// across, so an offset reaches the same distance in every direction. The
+/// corner step is a third longer than an even step on square pixels, the
+/// 3-4 chamfer, which keeps the round-off within about 6% of true distance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Steps {
+    across: u32,
+    down: u32,
+    corner: u32,
+}
+
+impl Steps {
+    const PER_UM: f32 = 100.0;
+
+    fn of(machine: Machine) -> Steps {
+        let (x, y) = (machine.pixel_um.max(0.01), machine.pixel_um_y.max(0.01));
+        let units = |um: f32| ((um * Self::PER_UM).round() as u32).max(1);
+        Steps {
+            across: units(x),
+            down: units(y),
+            corner: units(x.hypot(y) * (4.0 / 3.0) / std::f32::consts::SQRT_2),
+        }
+    }
+}
+
+fn dilate_image(img: &mut Image, pad: i32, limit: u32, steps: Steps, plate_w: i32, plate_h: i32) {
     let pad = pad.max(1);
     let x0 = (img.x0 - pad).clamp(0, plate_w);
     let y0 = (img.y0 - pad).clamp(0, plate_h);
@@ -1405,7 +1907,7 @@ fn dilate_image(img: &mut Image, pad: i32, limit: u32, plate_w: i32, plate_h: i3
     if w == 0 || h == 0 {
         return;
     }
-    const INF: u32 = 1_000_000;
+    const INF: u32 = u32::MAX / 2;
     let mut dist = vec![INF; w * h];
     let mut gray = vec![0u8; w * h];
     for y in 0..img.height {
@@ -1421,7 +1923,7 @@ fn dilate_image(img: &mut Image, pad: i32, limit: u32, plate_w: i32, plate_h: i3
             gray[i] = v;
         }
     }
-    chamfer(&mut dist, w, h);
+    chamfer(&mut dist, w, h, steps);
     let mut pixels = vec![0u8; w * h];
     for i in 0..w * h {
         if dist[i] == 0 {
@@ -1439,32 +1941,36 @@ fn dilate_image(img: &mut Image, pad: i32, limit: u32, plate_w: i32, plate_h: i3
     };
 }
 
-fn erode_image(img: &mut Image, limit: u32) {
+fn erode_image(img: &mut Image, limit: u32, steps: Steps) {
     let w = img.width as usize;
     let h = img.height as usize;
     if w == 0 || h == 0 {
         return;
     }
-    const INF: u32 = 1_000_000;
-    let mut dist = vec![0u32; w * h];
-    for i in 0..w * h {
-        if img.pixels[i] > 0 {
-            dist[i] = INF;
-        }
-    }
-    chamfer(&mut dist, w, h);
-    for i in 0..w * h {
-        if dist[i] <= limit {
-            img.pixels[i] = 0;
+    const INF: u32 = u32::MAX / 2;
+    let pixels = &mut img.pixels[..w * h];
+    let mut dist: Vec<u32> = pixels
+        .iter()
+        .map(|&p| if p > 0 { INF } else { 0 })
+        .collect();
+    chamfer(&mut dist, w, h, steps);
+    for (p, &d) in pixels.iter_mut().zip(&dist) {
+        if d <= limit {
+            *p = 0;
         }
     }
 }
 
-/// Chamfer distance. Orthogonal steps cost 3, diagonals cost 4.
-fn chamfer(dist: &mut [u32], w: usize, h: usize) {
+/// Chamfer distance, each step costing what [`Steps`] says.
+fn chamfer(dist: &mut [u32], w: usize, h: usize, steps: Steps) {
     if w == 0 || h == 0 {
         return;
     }
+    let Steps {
+        across,
+        down,
+        corner,
+    } = steps;
     for y in 0..h {
         for x in 0..w {
             let i = y * w + x;
@@ -1473,16 +1979,16 @@ fn chamfer(dist: &mut [u32], w: usize, h: usize) {
             }
             let mut d = dist[i];
             if x > 0 {
-                d = d.min(dist[i - 1].saturating_add(3));
+                d = d.min(dist[i - 1].saturating_add(across));
             }
             if y > 0 {
-                d = d.min(dist[i - w].saturating_add(3));
+                d = d.min(dist[i - w].saturating_add(down));
             }
             if x > 0 && y > 0 {
-                d = d.min(dist[i - w - 1].saturating_add(4));
+                d = d.min(dist[i - w - 1].saturating_add(corner));
             }
             if x + 1 < w && y > 0 {
-                d = d.min(dist[i - w + 1].saturating_add(4));
+                d = d.min(dist[i - w + 1].saturating_add(corner));
             }
             dist[i] = d;
         }
@@ -1495,127 +2001,18 @@ fn chamfer(dist: &mut [u32], w: usize, h: usize) {
             }
             let mut d = dist[i];
             if x + 1 < w {
-                d = d.min(dist[i + 1].saturating_add(3));
+                d = d.min(dist[i + 1].saturating_add(across));
             }
             if y + 1 < h {
-                d = d.min(dist[i + w].saturating_add(3));
+                d = d.min(dist[i + w].saturating_add(down));
             }
             if x + 1 < w && y + 1 < h {
-                d = d.min(dist[i + w + 1].saturating_add(4));
+                d = d.min(dist[i + w + 1].saturating_add(corner));
             }
             if x > 0 && y + 1 < h {
-                d = d.min(dist[i + w - 1].saturating_add(4));
+                d = d.min(dist[i + w - 1].saturating_add(corner));
             }
             dist[i] = d;
-        }
-    }
-}
-
-fn apply_shell(img: &mut Image, hollow: Hollow, machine: Machine, cap: bool, z: f32) {
-    if img.width == 0 || cap || hollow.wall_mm <= 0.0 {
-        return;
-    }
-    let w = img.width as usize;
-    let h = img.height as usize;
-    let n = w * h;
-    let mut dist = vec![0u32; n];
-    const INF: u32 = 1_000_000;
-    for i in 0..n {
-        if img.pixels[i] > 0 {
-            dist[i] = INF;
-        }
-    }
-    // Chamfer 3-4. Outside pixels stay 0, so this is distance-to-air.
-    for y in 0..h {
-        for x in 0..w {
-            let i = y * w + x;
-            if dist[i] == 0 {
-                continue;
-            }
-            let mut d = dist[i];
-            if x > 0 {
-                d = d.min(dist[i - 1].saturating_add(3));
-            }
-            if y > 0 {
-                d = d.min(dist[i - w].saturating_add(3));
-            }
-            if x > 0 && y > 0 {
-                d = d.min(dist[i - w - 1].saturating_add(4));
-            }
-            if x + 1 < w && y > 0 {
-                d = d.min(dist[i - w + 1].saturating_add(4));
-            }
-            dist[i] = d;
-        }
-    }
-    for y in (0..h).rev() {
-        for x in (0..w).rev() {
-            let i = y * w + x;
-            if dist[i] == 0 {
-                continue;
-            }
-            let mut d = dist[i];
-            if x + 1 < w {
-                d = d.min(dist[i + 1].saturating_add(3));
-            }
-            if y + 1 < h {
-                d = d.min(dist[i + w].saturating_add(3));
-            }
-            if x + 1 < w && y + 1 < h {
-                d = d.min(dist[i + w + 1].saturating_add(4));
-            }
-            if x > 0 && y + 1 < h {
-                d = d.min(dist[i + w - 1].saturating_add(4));
-            }
-            dist[i] = d;
-        }
-    }
-    let wall_px = hollow.wall_mm / machine.pixel_mm();
-    let threshold = (wall_px * 3.0).round().max(3.0) as u32;
-    let period = if hollow.infill_spacing_mm > 0.2 {
-        (hollow.infill_spacing_mm / machine.pixel_mm())
-            .round()
-            .max(2.0) as i32
-    } else {
-        0
-    };
-    let thick = (hollow.infill_thickness_mm / machine.pixel_mm())
-        .round()
-        .max(1.0) as i32;
-    for y in 0..h as i32 {
-        for x in 0..w as i32 {
-            let i = (y as usize) * w + x as usize;
-            if img.pixels[i] == 0 {
-                continue;
-            }
-            if dist[i] <= threshold {
-                continue;
-            }
-            let keep_infill = if period > 0 && hollow.gyroid {
-                let mm = from_px(
-                    (img.x0 + x) as f32 + 0.5,
-                    (img.y0 + y) as f32 + 0.5,
-                    machine,
-                );
-                gyroid_wall(
-                    mm[0],
-                    mm[1],
-                    z,
-                    hollow.infill_spacing_mm,
-                    hollow.infill_thickness_mm,
-                )
-            } else if period > 0 {
-                let gx = img.x0 + x;
-                let gy = img.y0 + y;
-                gx.rem_euclid(period) < thick || gy.rem_euclid(period) < thick
-            } else {
-                false
-            };
-            if keep_infill {
-                img.pixels[i] = 255;
-            } else {
-                img.pixels[i] = 0;
-            }
         }
     }
 }
@@ -1696,131 +2093,261 @@ fn normalize(v: [f32; 3]) -> [f32; 3] {
     }
 }
 
-fn paint_bits(bits: &mut Bits, img: &Image) {
+fn paint_bits(bits: &mut Bits, img: &Image, spans: &RowSpans) {
     bits.clear();
     for y in 0..img.height {
-        for x in 0..img.width {
-            if img.pixels[(y * img.width + x) as usize] > 0 {
-                bits.set(img.x0 + x, img.y0 + y);
+        for &(x0, x1) in spans.row(y) {
+            bits.set_run(img.x0 + x0 as i32, img.x0 + x1 as i32, img.y0 + y);
+        }
+    }
+}
+
+/// The lit runs of each row of an image, `x0..x1` in image columns.
+#[derive(Clone)]
+struct RowSpans {
+    runs: Vec<(u32, u32)>,
+    /// Row `y` holds `runs[starts[y]..starts[y + 1]]`.
+    starts: Vec<u32>,
+}
+
+impl RowSpans {
+    fn row(&self, y: i32) -> &[(u32, u32)] {
+        let y = y as usize;
+        &self.runs[self.starts[y] as usize..self.starts[y + 1] as usize]
+    }
+}
+
+/// Where the next pixel at or after `from` is lit, or `row.len()`. Eight
+/// dark pixels are skipped at a time.
+fn next_lit(row: &[u8], mut from: usize) -> usize {
+    while from + 8 <= row.len() {
+        let word = u64::from_le_bytes(row[from..from + 8].try_into().unwrap_or([0; 8]));
+        if word != 0 {
+            return from + (word.trailing_zeros() / 8) as usize;
+        }
+        from += 8;
+    }
+    row[from.min(row.len())..]
+        .iter()
+        .position(|&p| p != 0)
+        .map_or(row.len(), |i| from + i)
+}
+
+/// Where the next dark pixel at or after `from` is, or `row.len()`.
+fn next_dark(row: &[u8], mut from: usize) -> usize {
+    const LOW: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    while from + 8 <= row.len() {
+        let word = u64::from_le_bytes(row[from..from + 8].try_into().unwrap_or([0; 8]));
+        // The lowest flagged byte is the first zero byte.
+        let zero = word.wrapping_sub(LOW) & !word & HIGH;
+        if zero != 0 {
+            return from + (zero.trailing_zeros() / 8) as usize;
+        }
+        from += 8;
+    }
+    row[from.min(row.len())..]
+        .iter()
+        .position(|&p| p == 0)
+        .map_or(row.len(), |i| from + i)
+}
+
+/// Where the next pixel at or after `from` is not fully lit, or `row.len()`.
+fn next_unfull(row: &[u8], mut from: usize) -> usize {
+    while from + 8 <= row.len() {
+        let word = u64::from_le_bytes(row[from..from + 8].try_into().unwrap_or([0; 8]));
+        if word != u64::MAX {
+            return from + ((!word).trailing_zeros() / 8) as usize;
+        }
+        from += 8;
+    }
+    row[from.min(row.len())..]
+        .iter()
+        .position(|&p| p != 255)
+        .map_or(row.len(), |i| from + i)
+}
+
+fn lit_spans(img: &Image) -> RowSpans {
+    let (w, h) = (img.width.max(0) as usize, img.height.max(0) as usize);
+    let mut runs = Vec::new();
+    let mut starts = Vec::with_capacity(h + 1);
+    for y in 0..h {
+        starts.push(runs.len() as u32);
+        let row = &img.pixels[y * w..(y + 1) * w];
+        let mut x = next_lit(row, 0);
+        while x < w {
+            let end = next_dark(row, x);
+            runs.push((x as u32, end as u32));
+            x = next_lit(row, end);
+        }
+    }
+    starts.push(runs.len() as u32);
+    RowSpans { runs, starts }
+}
+
+/// Union-find over run indices.
+fn find_root(parent: &mut [u32], mut i: u32) -> u32 {
+    while parent[i as usize] != i {
+        let up = parent[parent[i as usize] as usize];
+        parent[i as usize] = up;
+        i = up;
+    }
+    i
+}
+
+/// Join runs on neighbouring rows that share a column, so each root names
+/// one 4-connected region. `rows` gives each row's runs, sorted by `x0`.
+fn join_rows(rows: &[&[(u32, u32)]], offsets: &[usize], parent: &mut [u32]) {
+    for y in 1..rows.len() {
+        let (above, here) = (rows[y - 1], rows[y]);
+        let (base_above, base_here) = (offsets[y - 1], offsets[y]);
+        let (mut i, mut j) = (0, 0);
+        while i < above.len() && j < here.len() {
+            let (a, b) = (above[i], here[j]);
+            if a.0 < b.1 && b.0 < a.1 {
+                let ra = find_root(parent, (base_above + i) as u32);
+                let rb = find_root(parent, (base_here + j) as u32);
+                if ra != rb {
+                    let (lo, hi) = (ra.min(rb), ra.max(rb));
+                    parent[hi as usize] = lo;
+                }
+            }
+            if a.1 <= b.1 {
+                i += 1;
+            } else {
+                j += 1;
             }
         }
     }
 }
 
-/// Visited pixels for one island scan. The same buffer is restamped each
-/// layer, so a tall part does not allocate and wipe a fresh mask every time.
-struct SeenMask {
-    data: Vec<u8>,
-    gen: u8,
+/// One 4-connected region of runs: its size, centre sums and bounds.
+#[derive(Clone, Copy)]
+struct Region {
+    area: u32,
+    sum_x: i64,
+    sum_y: i64,
+    min_x: i32,
+    max_x: i32,
+    min_y: i32,
+    max_y: i32,
+    /// Lit on the layer below (islands) or open to the outside (pockets).
+    flag: bool,
+    first: usize,
 }
 
-impl SeenMask {
-    fn new() -> Self {
-        Self {
-            data: Vec::new(),
-            gen: 0,
+/// Group the runs into regions, in the order a row-major scan meets them.
+/// `flag(y, x0, x1)` marks a run; a region is flagged when any run is.
+fn regions(
+    rows: &[&[(u32, u32)]],
+    img: &Image,
+    mut flag: impl FnMut(i32, u32, u32) -> bool,
+) -> Vec<Region> {
+    let mut offsets = Vec::with_capacity(rows.len() + 1);
+    let mut total = 0usize;
+    for row in rows {
+        offsets.push(total);
+        total += row.len();
+    }
+    let mut parent: Vec<u32> = (0..total as u32).collect();
+    join_rows(rows, &offsets, &mut parent);
+    let mut slot = vec![u32::MAX; total];
+    let mut out: Vec<Region> = Vec::new();
+    for (y, row) in rows.iter().enumerate() {
+        for (k, &(x0, x1)) in row.iter().enumerate() {
+            let index = offsets[y] + k;
+            let root = find_root(&mut parent, index as u32) as usize;
+            if slot[root] == u32::MAX {
+                slot[root] = out.len() as u32;
+                out.push(Region {
+                    area: 0,
+                    sum_x: 0,
+                    sum_y: 0,
+                    min_x: i32::MAX,
+                    max_x: i32::MIN,
+                    min_y: i32::MAX,
+                    max_y: i32::MIN,
+                    flag: false,
+                    first: index,
+                });
+            }
+            let r = &mut out[slot[root] as usize];
+            let len = (x1 - x0) as i64;
+            let (gx0, gy) = (img.x0 as i64 + x0 as i64, img.y0 as i64 + y as i64);
+            r.area += len as u32;
+            r.sum_x += len * gx0 + len * (len - 1) / 2;
+            r.sum_y += len * gy;
+            r.min_x = r.min_x.min(x0 as i32);
+            r.max_x = r.max_x.max(x1 as i32 - 1);
+            r.min_y = r.min_y.min(y as i32);
+            r.max_y = r.max_y.max(y as i32);
+            if !r.flag {
+                r.flag = flag(y as i32, x0, x1);
+            }
         }
     }
-
-    fn begin(&mut self, n: usize) {
-        if self.data.len() < n {
-            self.data.resize(n, 0);
-        }
-        if self.gen == u8::MAX {
-            self.data[..n].fill(0);
-            self.gen = 1;
-        } else {
-            self.gen += 1;
-        }
-    }
-
-    fn seen(&self, i: usize) -> bool {
-        self.data[i] == self.gen
-    }
-
-    fn mark(&mut self, i: usize) {
-        self.data[i] = self.gen;
-    }
+    out.sort_by_key(|r| r.first);
+    out
 }
 
 fn find_islands(
     img: &Image,
+    spans: &RowSpans,
     prev: &Bits,
     machine: Machine,
     z: f32,
-    seen: &mut SeenMask,
 ) -> Vec<Island> {
-    let n = (img.width as usize).saturating_mul(img.height as usize);
-    if n == 0 {
+    if img.width <= 0 || img.height <= 0 {
         return Vec::new();
     }
-    seen.begin(n);
-    let mut islands = Vec::new();
-    let dirs = [(1, 0), (-1, 0), (0, 1), (0, -1)];
-    for sy in 0..img.height {
-        for sx in 0..img.width {
-            let start = (sy * img.width + sx) as usize;
-            if img.pixels[start] == 0 || seen.seen(start) {
-                continue;
-            }
-            let mut stack = VecDeque::new();
-            stack.push_back((sx, sy));
-            seen.mark(start);
-            let mut area = 0u32;
-            let mut touches = false;
-            let mut sx_sum = 0i64;
-            let mut sy_sum = 0i64;
-            let mut min_x = sx;
-            let mut max_x = sx;
-            let mut min_y = sy;
-            let mut max_y = sy;
-            while let Some((x, y)) = stack.pop_front() {
-                area += 1;
-                let px = img.x0 + x;
-                let py = img.y0 + y;
-                sx_sum += px as i64;
-                sy_sum += py as i64;
-                min_x = min_x.min(x);
-                max_x = max_x.max(x);
-                min_y = min_y.min(y);
-                max_y = max_y.max(y);
-                if prev.get(px, py) {
-                    touches = true;
-                }
-                for (dx, dy) in dirs {
-                    let nx = x + dx;
-                    let ny = y + dy;
-                    if nx < 0 || ny < 0 || nx >= img.width || ny >= img.height {
-                        continue;
-                    }
-                    let ni = (ny * img.width + nx) as usize;
-                    if img.pixels[ni] == 0 || seen.seen(ni) {
-                        continue;
-                    }
-                    seen.mark(ni);
-                    stack.push_back((nx, ny));
-                }
-            }
-            if !touches && area >= 8 {
-                let cx = sx_sum as f32 / area as f32 + 0.5;
-                let cy = sy_sum as f32 / area as f32 + 0.5;
-                let mm = from_px(cx, cy, machine);
-                islands.push(Island {
-                    x_mm: mm[0],
-                    y_mm: mm[1],
-                    z_mm: z,
-                    area_px: area,
-                    bbox: [
-                        img.x0 + min_x,
-                        img.y0 + min_y,
-                        img.x0 + max_x,
-                        img.y0 + max_y,
-                    ],
-                });
-            }
+    let rows: Vec<&[(u32, u32)]> = (0..img.height).map(|y| spans.row(y)).collect();
+    regions(&rows, img, |y, x0, x1| {
+        prev.any_run(img.x0 + x0 as i32, img.x0 + x1 as i32, img.y0 + y)
+    })
+    .into_iter()
+    .filter(|r| !r.flag && r.area >= 8)
+    .map(|r| {
+        let cx = r.sum_x as f32 / r.area as f32 + 0.5;
+        let cy = r.sum_y as f32 / r.area as f32 + 0.5;
+        let mm = from_px(cx, cy, machine);
+        Island {
+            x_mm: mm[0],
+            y_mm: mm[1],
+            z_mm: z,
+            area_px: r.area,
+            bbox: [
+                img.x0 + r.min_x,
+                img.y0 + r.min_y,
+                img.x0 + r.max_x,
+                img.y0 + r.max_y,
+            ],
         }
+    })
+    .collect()
+}
+
+/// The islands of one layer, as slicing marks them: lit areas of `rle`, at
+/// least 8 pixels, that touch nothing lit in `below`, the layer under it.
+/// Both are `width` × `height` runs; `z` is the layer's height.
+pub fn islands_in(
+    rle: &[u8],
+    below: &[u8],
+    width: u32,
+    height: u32,
+    machine: Machine,
+    z: f32,
+) -> Result<Vec<Island>, String> {
+    let (w, h) = (width as i32, height as i32);
+    let img = image_from_rle(rle, w, h)?;
+    if img.width <= 0 {
+        return Ok(Vec::new());
     }
-    islands
+    let under = image_from_rle(below, w, h)?;
+    let mut bits = Bits::new(width as usize, height as usize);
+    if under.width > 0 {
+        paint_bits(&mut bits, &under, &lit_spans(&under));
+    }
+    Ok(find_islands(&img, &lit_spans(&img), &bits, machine, z))
 }
 
 /// Close small gaps, then paint the interior solid. Gray speckles and
@@ -1884,7 +2411,7 @@ fn window_any(solid: &[bool], w: usize, h: usize, radius: i32, any: bool) -> Vec
         }
     }
     let mut out = vec![false; w * h];
-    let r = radius.max(0) as i32;
+    let r = radius.max(0);
     let full = (r as u32 * 2) + 1;
     let full_area = full * full;
     for y in 0..h as i32 {
@@ -1989,104 +2516,60 @@ fn fill_pinholes(img: &mut Image, max_area: u32) {
     }
 }
 
-fn enclosed_centroids(img: &Image) -> Vec<(i32, i32, u32)> {
-    if img.width == 0 {
-        return Vec::new();
-    }
-    let w = img.width;
-    let h = img.height;
-    let mut reach = vec![false; (w * h) as usize];
-    let mut q = VecDeque::new();
-    let push_empty = |x: i32, y: i32, reach: &mut [bool], q: &mut VecDeque<(i32, i32)>| {
-        if x < 0 || y < 0 || x >= w || y >= h {
-            return;
-        }
-        let i = (y * w + x) as usize;
-        if reach[i] || img.pixels[i] > 0 {
-            return;
-        }
-        reach[i] = true;
-        q.push_back((x, y));
-    };
-    for x in 0..w {
-        push_empty(x, 0, &mut reach, &mut q);
-        push_empty(x, h - 1, &mut reach, &mut q);
-    }
-    for y in 0..h {
-        push_empty(0, y, &mut reach, &mut q);
-        push_empty(w - 1, y, &mut reach, &mut q);
-    }
-    let dirs = [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)];
-    while let Some((x, y)) = q.pop_front() {
-        for (dx, dy) in dirs {
-            push_empty(x + dx, y + dy, &mut reach, &mut q);
-        }
-    }
-    let mut out = Vec::new();
-    let mut seen = reach;
-    for sy in 0..h {
-        for sx in 0..w {
-            let si = (sy * w + sx) as usize;
-            if seen[si] || img.pixels[si] > 0 {
-                continue;
-            }
-            let mut stack = VecDeque::new();
-            stack.push_back((sx, sy));
-            seen[si] = true;
-            let mut area = 0u32;
-            let mut sx_sum = 0i64;
-            let mut sy_sum = 0i64;
-            while let Some((x, y)) = stack.pop_front() {
-                area += 1;
-                sx_sum += (img.x0 + x) as i64;
-                sy_sum += (img.y0 + y) as i64;
-                for (dx, dy) in dirs {
-                    let nx = x + dx;
-                    let ny = y + dy;
-                    if nx < 0 || ny < 0 || nx >= w || ny >= h {
-                        continue;
-                    }
-                    let ni = (ny * w + nx) as usize;
-                    if seen[ni] || img.pixels[ni] > 0 {
-                        continue;
-                    }
-                    seen[ni] = true;
-                    stack.push_back((nx, ny));
-                }
-            }
-            if area >= 20 {
-                out.push((
-                    (sx_sum / area as i64) as i32,
-                    (sy_sum / area as i64) as i32,
-                    area,
-                ));
-            }
-        }
-    }
-    out
+/// Each pocket's centre and size in pixels, for pockets of 20 pixels or
+/// more.
+fn enclosed_of(pockets: &[cups::Pocket]) -> Vec<(i32, i32, u32)> {
+    pockets
+        .iter()
+        .filter(|p| p.area >= 20)
+        .map(|p| {
+            let (x, y) = p.centre();
+            (x, y, p.area)
+        })
+        .collect()
 }
 
-fn splat_thumb(thumb: &mut [u8], img: &Image, machine: Machine) {
-    let tw = 224f32;
-    let th = 168f32;
-    for y in 0..img.height {
-        for x in 0..img.width {
-            let v = img.pixels[(y * img.width + x) as usize];
-            if v == 0 {
-                continue;
+/// Dark pockets the layer closes all round: each one's centre and size in
+/// pixels, for pockets of 20 pixels or more. Dark that reaches the edge of
+/// the layer's box is open to the outside.
+#[cfg(test)]
+fn enclosed_centroids(img: &Image, spans: &RowSpans) -> Vec<(i32, i32, u32)> {
+    if img.width <= 0 || img.height <= 0 {
+        return Vec::new();
+    }
+    let (w, h) = (img.width as u32, img.height);
+    let mut gaps: Vec<(u32, u32)> = Vec::new();
+    let mut starts = Vec::with_capacity(h as usize + 1);
+    for y in 0..h {
+        starts.push(gaps.len());
+        let mut x = 0u32;
+        for &(x0, x1) in spans.row(y) {
+            if x0 > x {
+                gaps.push((x, x0));
             }
-            let px = img.x0 + x;
-            let py = img.y0 + y;
-            let tx = ((px as f32 / machine.res_x as f32) * tw) as i32;
-            let ty = ((py as f32 / machine.res_y as f32) * th) as i32;
-            if (0..224).contains(&tx) && (0..168).contains(&ty) {
-                let i = (ty * 224 + tx) as usize;
-                if v > thumb[i] {
-                    thumb[i] = v;
-                }
-            }
+            x = x1;
+        }
+        if x < w {
+            gaps.push((x, w));
         }
     }
+    starts.push(gaps.len());
+    let rows: Vec<&[(u32, u32)]> = (0..h as usize)
+        .map(|y| &gaps[starts[y]..starts[y + 1]])
+        .collect();
+    regions(&rows, img, |y, x0, x1| {
+        y == 0 || y == h - 1 || x0 == 0 || x1 == w
+    })
+    .into_iter()
+    .filter(|r| !r.flag && r.area >= 20)
+    .map(|r| {
+        (
+            (r.sum_x / r.area as i64) as i32,
+            (r.sum_y / r.area as i64) as i32,
+            r.area,
+        )
+    })
+    .collect()
 }
 
 pub(crate) fn encode_rle(img: &Image, plate_w: i32, plate_h: i32) -> (Vec<u8>, u32, f64) {
@@ -2305,14 +2788,10 @@ fn encode_rle_serial(img: &Image, plate_w: i32, plate_h: i32) -> (Vec<u8>, u32, 
         let right = (img.x0 + img.width).clamp(0, plate_w);
         emit(&mut out, &mut run_color, &mut run_len, 0, left);
         let row = (y - img.y0) as usize * img.width as usize;
-        for x in left..right {
-            let v = img.pixels[row + (x - img.x0) as usize];
-            if v > 0 {
-                nonzero += 1;
-                coverage += v as f64 / 255.0;
-            }
-            emit(&mut out, &mut run_color, &mut run_len, (v >> 4) as i32, 1);
-        }
+        let pixels = &img.pixels[row + (left - img.x0) as usize..row + (right - img.x0) as usize];
+        row_runs(pixels, &mut nonzero, &mut coverage, |color, len| {
+            emit(&mut out, &mut run_color, &mut run_len, color, len)
+        });
         emit(&mut out, &mut run_color, &mut run_len, 0, plate_w - right);
     }
     if run_color >= 0 && run_len > 0 {
@@ -2374,14 +2853,10 @@ fn encode_one_row(img: &Image, plate_w: i32, y: i32) -> (Vec<u8>, u32, f64) {
     emit(&mut out, &mut run_color, &mut run_len, 0, left);
     if img.height > 0 && y >= img.y0 && y < img.y0 + img.height {
         let row = (y - img.y0) as usize * img.width as usize;
-        for x in left..right {
-            let v = img.pixels[row + (x - img.x0) as usize];
-            if v > 0 {
-                nonzero += 1;
-                coverage += v as f64 / 255.0;
-            }
-            emit(&mut out, &mut run_color, &mut run_len, (v >> 4) as i32, 1);
-        }
+        let pixels = &img.pixels[row + (left - img.x0) as usize..row + (right - img.x0) as usize];
+        row_runs(pixels, &mut nonzero, &mut coverage, |color, len| {
+            emit(&mut out, &mut run_color, &mut run_len, color, len)
+        });
     } else if right > left {
         emit(&mut out, &mut run_color, &mut run_len, 0, right - left);
     }
@@ -2390,6 +2865,28 @@ fn encode_one_row(img: &Image, plate_w: i32, y: i32) -> (Vec<u8>, u32, f64) {
         push_pw0(&mut out, run_color as u8, run_len as usize);
     }
     (out, nonzero, coverage)
+}
+
+/// Hand one row's pixels to `emit` as runs of the same 4-bit level, and
+/// count the lit pixels and their coverage. Dark and full runs are skipped
+/// eight pixels at a time; only the soft edge goes pixel by pixel.
+fn row_runs(row: &[u8], nonzero: &mut u32, coverage: &mut f64, mut emit: impl FnMut(i32, i32)) {
+    let mut x = 0;
+    while x < row.len() {
+        let v = row[x];
+        let end = match v {
+            0 => next_lit(row, x),
+            255 => next_unfull(row, x),
+            _ => x + 1,
+        };
+        let len = end - x;
+        if v > 0 {
+            *nonzero += len as u32;
+            *coverage += v as f64 / 255.0 * len as f64;
+        }
+        emit((v >> 4) as i32, len as i32);
+        x = end;
+    }
 }
 
 fn push_pw0(out: &mut Vec<u8>, color: u8, mut len: usize) {
@@ -2405,6 +2902,378 @@ fn push_pw0(out: &mut Vec<u8>, color: u8, mut len: usize) {
             let done = len.min(0xf);
             out.push((done as u8) | (color << 4));
             len -= done;
+        }
+    }
+}
+
+/// Call `f(y, row)` for every row of a layer, rebuilding one row at a time
+/// from the runs. A short stream ends in black; extra runs are ignored.
+pub fn for_each_row(rle: &[u8], width: u32, height: u32, mut f: impl FnMut(u32, &[u8])) {
+    let w = width as usize;
+    if w == 0 {
+        return;
+    }
+    let mut row = vec![0u8; w];
+    let mut filled = 0usize;
+    let mut y = 0u32;
+    for (gray, mut len) in rle_runs(rle) {
+        while len > 0 && y < height {
+            let take = len.min(w - filled);
+            row[filled..filled + take].fill(gray);
+            filled += take;
+            len -= take;
+            if filled == w {
+                f(y, &row);
+                y += 1;
+                filled = 0;
+            }
+        }
+        if y >= height {
+            return;
+        }
+    }
+    if y < height {
+        row[filled..].fill(0);
+        f(y, &row);
+        y += 1;
+        row.fill(0);
+        while y < height {
+            f(y, &row);
+            y += 1;
+        }
+    }
+}
+
+/// The separate lit parts of one layer: parts touch at an edge or a corner.
+/// Areas are gray-weighted pixels, so a half-lit edge pixel counts a half.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Parts {
+    pub count: u32,
+    pub largest_px: f64,
+    pub smallest_px: f64,
+    pub lit_px: f64,
+}
+
+/// Count a layer's parts and measure them, as stored in its runs.
+///
+/// Works on the runs, never on pixels: each row's lit spans are joined to
+/// the spans they touch in the row above with a union-find.
+pub fn rle_parts(rle: &[u8], width: u32) -> Parts {
+    let w = width.max(1) as usize;
+    let mut parent: Vec<u32> = Vec::new();
+    // Summed gray of each part, kept at its root.
+    let mut size: Vec<u64> = Vec::new();
+    // Lit spans of the row above and of this row: start, end (exclusive), label.
+    let mut above: Vec<(usize, usize, u32)> = Vec::new();
+    let mut here: Vec<(usize, usize, u32)> = Vec::new();
+    let mut row = 0usize;
+    let mut first = 0usize; // first span above that can still touch
+    let mut pos = 0usize;
+
+    fn root(parent: &mut [u32], mut a: u32) -> u32 {
+        while parent[a as usize] != a {
+            let up = parent[parent[a as usize] as usize];
+            parent[a as usize] = up;
+            a = up;
+        }
+        a
+    }
+
+    for (gray, len) in rle_runs(rle) {
+        if gray == 0 {
+            pos += len;
+            continue;
+        }
+        let end = pos + len;
+        let mut start = pos;
+        while start < end {
+            let r = start / w;
+            if r != row {
+                if r == row + 1 {
+                    std::mem::swap(&mut above, &mut here);
+                } else {
+                    above.clear();
+                }
+                here.clear();
+                row = r;
+                first = 0;
+            }
+            let x0 = start - r * w;
+            let x1 = (end - r * w).min(w);
+            start = r * w + x1;
+            let weight = (x1 - x0) as u64 * gray as u64;
+            let label = match here.last_mut() {
+                // Touches the span just before it in this row: grow that one.
+                Some(last) if last.1 == x0 => {
+                    last.1 = x1;
+                    let top = root(&mut parent, last.2);
+                    size[top as usize] += weight;
+                    last.2
+                }
+                _ => {
+                    let label = parent.len() as u32;
+                    parent.push(label);
+                    size.push(weight);
+                    here.push((x0, x1, label));
+                    label
+                }
+            };
+            while first < above.len() && above[first].1 < x0 {
+                first += 1;
+            }
+            let mut k = first;
+            while k < above.len() && above[k].0 <= x1 {
+                let a = root(&mut parent, label);
+                let b = root(&mut parent, above[k].2);
+                if a != b {
+                    let (big, small) = if size[a as usize] >= size[b as usize] {
+                        (a, b)
+                    } else {
+                        (b, a)
+                    };
+                    parent[small as usize] = big;
+                    size[big as usize] += size[small as usize];
+                }
+                k += 1;
+            }
+        }
+        pos = end;
+    }
+    let mut count = 0;
+    let mut largest = 0;
+    let mut smallest = u64::MAX;
+    let mut lit = 0;
+    for i in 0..parent.len() {
+        if parent[i] == i as u32 {
+            count += 1;
+            largest = largest.max(size[i]);
+            smallest = smallest.min(size[i]);
+            lit += size[i];
+        }
+    }
+    Parts {
+        count,
+        largest_px: largest as f64 / 255.0,
+        smallest_px: if count == 0 {
+            0.0
+        } else {
+            smallest as f64 / 255.0
+        },
+        lit_px: lit as f64 / 255.0,
+    }
+}
+
+/// The lit pixel rectangle of one RLE layer, `[x0, y0, x1, y1]` inclusive.
+pub fn rle_bounds(rle: &[u8], width: u32) -> Option<[u32; 4]> {
+    rle_bounds_from(rle, width, 1)
+}
+
+/// The rectangle of pixels at least `min_gray`, `[x0, y0, x1, y1]`
+/// inclusive: what a writer without gray prints.
+pub fn rle_bounds_from(rle: &[u8], width: u32, min_gray: u8) -> Option<[u32; 4]> {
+    let w = width as usize;
+    if w == 0 {
+        return None;
+    }
+    let mut bounds: Option<[usize; 4]> = None;
+    let mut p = 0usize;
+    for (gray, len) in rle_runs(rle) {
+        if gray >= min_gray.max(1) && len > 0 {
+            let (y0, y1) = (p / w, (p + len - 1) / w);
+            let (x0, x1) = if y0 == y1 {
+                (p % w, (p + len - 1) % w)
+            } else {
+                (0, w - 1)
+            };
+            let b = bounds.get_or_insert([x0, y0, x1, y1]);
+            b[0] = b[0].min(x0);
+            b[1] = b[1].min(y0);
+            b[2] = b[2].max(x1);
+            b[3] = b[3].max(y1);
+        }
+        p += len;
+    }
+    bounds.map(|b| b.map(|v| v as u32))
+}
+
+impl Slice {
+    /// The lit pixel rectangle over every layer, `[x0, y0, x1, y1]` inclusive.
+    pub fn lit_bounds(&self) -> Option<[u32; 4]> {
+        self.layers
+            .iter()
+            .filter_map(|layer| rle_bounds(&layer.rle, self.width))
+            .reduce(|a, b| {
+                [
+                    a[0].min(b[0]),
+                    a[1].min(b[1]),
+                    a[2].max(b[2]),
+                    a[3].max(b[3]),
+                ]
+            })
+    }
+
+    /// True when some layer's trip, as a file with `support` keeps it, is
+    /// not its bottom or normal one, so the file has to mark its layers as
+    /// carrying their own.
+    pub fn moves_vary(&self, s: &PrintSettings, support: LiftSupport) -> bool {
+        self.layers.iter().any(|layer| {
+            let global = s.layer_move(layer.index);
+            support.written(layer.motion, global) != support.global(global)
+        })
+    }
+
+    /// True when some layer cures for longer or shorter than the bottom,
+    /// transition and normal times of `s` give it, as in a file another tool
+    /// edited layer by layer. Such a file has to mark its layers as carrying
+    /// their own values.
+    pub fn exposures_vary(&self, s: &PrintSettings) -> bool {
+        self.layers
+            .iter()
+            .any(|layer| (layer.exposure_s - s.layer_exposure(layer.index)).abs() > 1e-3)
+    }
+
+    /// True when a file with `support` must mark its layers as carrying
+    /// their own exposure and trip.
+    pub fn layers_vary(&self, s: &PrintSettings, support: LiftSupport) -> bool {
+        s.transition_layers > 0
+            || self.moves_vary(s, support)
+            || self.exposures_vary(s)
+            || self.heights_vary()
+    }
+
+    /// True when the layers are not all one thickness, as with variable
+    /// layer height. Only a file that gives each layer its own height or
+    /// position can hold such a slice.
+    pub fn heights_vary(&self) -> bool {
+        let (thin, thick) = self.thickness_range();
+        thick - thin > 1e-4
+    }
+
+    /// The thinnest and thickest layer, in mm. The later steps of a layer
+    /// cured in steps add no height and do not count.
+    pub fn thickness_range(&self) -> (f32, f32) {
+        let range = self
+            .layers
+            .iter()
+            .filter(|l| l.thickness_mm > 0.0)
+            .fold((f32::MAX, 0.0f32), |(lo, hi), l| {
+                (lo.min(l.thickness_mm), hi.max(l.thickness_mm))
+            });
+        if range.0 > range.1 { (0.0, 0.0) } else { range }
+    }
+
+    /// Give every layer the exposure `s` sets for it: the bottom time, the
+    /// transition ramp, then the normal time, scaled for a layer thicker or
+    /// thinner than the layer height.
+    pub fn apply_exposures(&mut self, s: &PrintSettings) {
+        for layer in &mut self.layers {
+            layer.exposure_s = s.exposure_at(layer.index, layer.thickness_mm);
+        }
+    }
+
+    /// Give every layer the trip `s` sets for it, as a fresh slice would,
+    /// dynamic lift included.
+    pub fn apply_moves(&mut self, s: &PrintSettings) {
+        for layer in &mut self.layers {
+            layer.motion = s.layer_move(layer.index);
+        }
+        if s.dynamic_lift {
+            apply_dynamic_lift(&mut self.layers, s);
+        }
+    }
+
+    /// The trip a layer gets in a file with `support` that runs it `at`
+    /// the layer's cure.
+    pub fn written_move(
+        &self,
+        layer: &Layer,
+        s: &PrintSettings,
+        support: LiftSupport,
+        at: TripAt,
+    ) -> Move {
+        let trip = self.trip_at(layer, at);
+        let global = s.layer_move(layer.index);
+        // A step that stays put stays put, even where the file keeps the
+        // trip's second stage only once for the whole print.
+        if support.per_layer && trip.lift_mm <= 0.0 {
+            let stay = global.stay();
+            return support.written(stay, stay);
+        }
+        support.written(trip, global)
+    }
+
+    /// The trip `layer` keeps in a file that runs it `at` the cure. A
+    /// layer cured in steps trips once: before its first step, or after
+    /// its last, with the trip whichever of its steps kept it.
+    pub fn trip_at(&self, layer: &Layer, at: TripAt) -> Move {
+        let i = layer.index as usize;
+        let same = |l: &Layer| (l.z_top_mm - layer.z_top_mm).abs() < 1e-5;
+        if self.layers.get(i).is_none_or(|l| !same(l)) {
+            return layer.motion;
+        }
+        let first = (0..i)
+            .rev()
+            .take_while(|&j| same(&self.layers[j]))
+            .last()
+            .unwrap_or(i);
+        let last = (i + 1..self.layers.len())
+            .take_while(|&j| same(&self.layers[j]))
+            .last()
+            .unwrap_or(i);
+        if first == last {
+            return layer.motion;
+        }
+        let runs = match at {
+            TripAt::Before => i == first,
+            TripAt::After => i == last,
+        };
+        if !runs {
+            return layer.motion.stay();
+        }
+        self.layers[first..=last]
+            .iter()
+            .map(|l| l.motion)
+            .max_by(|a, b| a.lift_mm.total_cmp(&b.lift_mm))
+            .unwrap_or(layer.motion)
+    }
+}
+
+/// When a file runs the trip between layers: before the next layer's cure,
+/// as layer scripts move, or after the layer's own cure, as the binary
+/// files' lift does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TripAt {
+    Before,
+    After,
+}
+
+/// Walk a layer's runs as `(gray, length)` without building the bitmap.
+/// Writers for other containers re-encode from this, so a 16K layer never
+/// needs a full-size buffer. A truncated stream simply ends.
+pub fn rle_runs(rle: &[u8]) -> RleRuns<'_> {
+    RleRuns { rle, i: 0 }
+}
+
+pub struct RleRuns<'a> {
+    rle: &'a [u8],
+    i: usize,
+}
+
+impl Iterator for RleRuns<'_> {
+    type Item = (u8, usize);
+
+    fn next(&mut self) -> Option<(u8, usize)> {
+        let b = *self.rle.get(self.i)?;
+        let code = b >> 4;
+        let low = b & 0x0f;
+        if code == 0 || code == 0x0f {
+            let next = *self.rle.get(self.i + 1)?;
+            self.i += 2;
+            let reps = ((low as usize) << 8) | next as usize;
+            Some((if code == 0 { 0 } else { 255 }, reps))
+        } else {
+            self.i += 1;
+            Some(((code << 4) | code, low as usize))
         }
     }
 }
@@ -2519,13 +3388,26 @@ pub fn preview_rgba(
     Ok((dw, dh, rgba))
 }
 
-/// How many screen pixels one printer pixel gets when the whole plate fits.
-pub fn preview_fit_zoom(src_w: u32, src_h: u32, out_w: u32, out_h: u32) -> f32 {
+/// How much taller than wide a printer pixel is. Most screens have square
+/// pixels; many 12K and 16K screens have pixels a quarter taller than they
+/// are wide. The preview draws them that shape, so a round hole shows round.
+pub fn pixel_aspect(machine: Machine) -> f32 {
+    let aspect = machine.pixel_um_y / machine.pixel_um;
+    if aspect.is_finite() && aspect > 0.0 {
+        aspect.clamp(0.05, 20.0)
+    } else {
+        1.0
+    }
+}
+
+/// How many screen pixels one printer pixel gets across when the whole
+/// plate fits. A printer pixel is `aspect` times as tall as it is wide.
+pub fn preview_fit_zoom(src_w: u32, src_h: u32, out_w: u32, out_h: u32, aspect: f32) -> f32 {
     if src_w == 0 || src_h == 0 || out_w == 0 || out_h == 0 {
         return 1.0;
     }
     (out_w as f32 / src_w as f32)
-        .min(out_h as f32 / src_h as f32)
+        .min(out_h as f32 / (src_h as f32 * aspect.max(1e-4)))
         .max(1e-4)
 }
 
@@ -2537,10 +3419,12 @@ pub fn clamp_preview_zoom(zoom: f32, fit: f32) -> f32 {
 }
 
 /// Source-pixel position under a point in the preview image.
-/// `tx` and `ty` are texture pixels, origin at the top left.
+/// `tx` and `ty` are texture pixels, origin at the top left; `zoom` is
+/// screen pixels across a printer pixel, `aspect` its height over width.
 pub fn source_at(
     center: [f32; 2],
     zoom: f32,
+    aspect: f32,
     out_w: u32,
     out_h: u32,
     tx: f32,
@@ -2549,7 +3433,7 @@ pub fn source_at(
     let zoom = zoom.max(1e-4);
     [
         center[0] + (tx - out_w as f32 * 0.5) / zoom,
-        center[1] + (ty - out_h as f32 * 0.5) / zoom,
+        center[1] + (ty - out_h as f32 * 0.5) / (zoom * aspect.max(1e-4)),
     ]
 }
 
@@ -2557,6 +3441,7 @@ pub fn source_at(
 pub fn center_keeping(
     src: [f32; 2],
     zoom: f32,
+    aspect: f32,
     out_w: u32,
     out_h: u32,
     tx: f32,
@@ -2565,7 +3450,7 @@ pub fn center_keeping(
     let zoom = zoom.max(1e-4);
     [
         src[0] - (tx - out_w as f32 * 0.5) / zoom,
-        src[1] - (ty - out_h as f32 * 0.5) / zoom,
+        src[1] - (ty - out_h as f32 * 0.5) / (zoom * aspect.max(1e-4)),
     ]
 }
 
@@ -2574,6 +3459,7 @@ pub fn center_keeping(
 pub fn clamp_preview_center(
     center: [f32; 2],
     zoom: f32,
+    aspect: f32,
     src_w: u32,
     src_h: u32,
     out_w: u32,
@@ -2581,7 +3467,7 @@ pub fn clamp_preview_center(
 ) -> [f32; 2] {
     let zoom = zoom.max(1e-4);
     let half_x = out_w as f32 * 0.5 / zoom;
-    let half_y = out_h as f32 * 0.5 / zoom;
+    let half_y = out_h as f32 * 0.5 / (zoom * aspect.max(1e-4));
     let cx = if half_x * 2.0 >= src_w as f32 {
         src_w as f32 * 0.5
     } else {
@@ -2597,11 +3483,13 @@ pub fn clamp_preview_center(
 
 /// Draw the visible window of a decoded layer.
 ///
-/// `zoom` is screen pixels per printer pixel, and `center` is the printer
-/// pixel in the middle of the window. Below 1:1 a texel covers several
+/// `zoom` is screen pixels across a printer pixel, `aspect` how much taller
+/// than wide a printer pixel is, and `center` is the printer pixel in the
+/// middle of the window. Below 1:1 a texel covers several
 /// printer pixels and keeps any exposed one, so a thin gap is not dropped
 /// the way a single point sample drops it. At 1:1 and closer, each texel is
 /// the printer pixel under it.
+#[allow(clippy::too_many_arguments)]
 pub fn preview_window(
     src: &[u8],
     src_w: u32,
@@ -2610,6 +3498,7 @@ pub fn preview_window(
     out_h: u32,
     center: [f32; 2],
     zoom: f32,
+    aspect: f32,
     islands: &[Island],
     out: &mut Vec<u8>,
 ) {
@@ -2627,11 +3516,12 @@ pub fn preview_window(
         return;
     }
     let zoom = zoom.max(1e-4);
+    let zoom_y = zoom * aspect.max(1e-4);
     let sw = src_w as i32;
     let sh = src_h as i32;
     for y in 0..out_h {
-        let sy0 = center[1] + (y as f32 - out_h as f32 * 0.5) / zoom;
-        let sy1 = sy0 + 1.0 / zoom;
+        let sy0 = center[1] + (y as f32 - out_h as f32 * 0.5) / zoom_y;
+        let sy1 = sy0 + 1.0 / zoom_y;
         for x in 0..out_w {
             let sx0 = center[0] + (x as f32 - out_w as f32 * 0.5) / zoom;
             let sx1 = sx0 + 1.0 / zoom;
@@ -2748,12 +3638,104 @@ pub fn layer_on_plate(
 mod tests {
     use super::*;
     use crate::mesh::box_mesh;
-    use crate::printer::PrintSettings;
+    use crate::printer::{PrintFormat, PrintSettings};
 
     fn machine_no_flip() -> Machine {
         let mut m = Machine::photon_m3_max();
         m.rotate_180 = false;
         m
+    }
+
+    /// Parts by flood fill over pixels, 8-connected, with the largest one's
+    /// summed gray.
+    fn parts_by_flood(img: &[u8], w: usize, h: usize) -> (u32, u64, u64) {
+        let mut seen = vec![false; w * h];
+        let (mut count, mut largest, mut smallest) = (0, 0, u64::MAX);
+        for start in 0..w * h {
+            if img[start] == 0 || seen[start] {
+                continue;
+            }
+            count += 1;
+            let mut size = 0;
+            let mut stack = vec![start];
+            seen[start] = true;
+            while let Some(p) = stack.pop() {
+                size += img[p] as u64;
+                let (x, y) = ((p % w) as i32, (p / w) as i32);
+                for (dx, dy) in [
+                    (-1, -1),
+                    (0, -1),
+                    (1, -1),
+                    (-1, 0),
+                    (1, 0),
+                    (-1, 1),
+                    (0, 1),
+                    (1, 1),
+                ] {
+                    let (nx, ny) = (x + dx, y + dy);
+                    if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                        continue;
+                    }
+                    let q = ny as usize * w + nx as usize;
+                    if img[q] != 0 && !seen[q] {
+                        seen[q] = true;
+                        stack.push(q);
+                    }
+                }
+            }
+            largest = largest.max(size);
+            smallest = smallest.min(size);
+        }
+        (count, largest, if count == 0 { 0 } else { smallest })
+    }
+
+    #[test]
+    fn parts_from_runs_match_a_flood_fill() {
+        let (w, h) = (37usize, 23usize);
+        let mut seed = 12345u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 8
+        };
+        for round in 0..300 {
+            let density = (round % 9) * 10 + 5;
+            let img: Vec<u8> = (0..w * h)
+                .map(|_| {
+                    if next() % 100 < density {
+                        [255u8, 0x88, 0x11][next() as usize % 3]
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+            let rle = crate::ctb::tests::pw0(&img);
+            let (count, largest, smallest) = parts_by_flood(&img, w, h);
+            let lit = img.iter().map(|&g| g as u64).sum::<u64>() as f64 / 255.0;
+            let parts = rle_parts(&rle, w as u32);
+            assert_eq!(
+                (
+                    parts.count,
+                    parts.largest_px,
+                    parts.smallest_px,
+                    parts.lit_px
+                ),
+                (count, largest as f64 / 255.0, smallest as f64 / 255.0, lit),
+                "round {round}"
+            );
+        }
+        // Whole rows lit in one run, a gap, and an empty layer.
+        let mut img = vec![0u8; w * h];
+        img[2 * w..5 * w].fill(255);
+        img[9 * w + 3] = 255;
+        let rle = crate::ctb::tests::pw0(&img);
+        let parts = rle_parts(&rle, w as u32);
+        assert_eq!(
+            (parts.count, parts.largest_px, parts.smallest_px),
+            (2, 3.0 * w as f64, 1.0)
+        );
+        assert_eq!(parts.lit_px, 3.0 * w as f64 + 1.0);
+        let empty = rle_parts(&crate::ctb::tests::pw0(&vec![0; w * h]), w as u32);
+        assert_eq!((empty.count, empty.largest_px, empty.lit_px), (0, 0.0, 0.0));
     }
 
     fn tiny_machine() -> Machine {
@@ -2823,6 +3805,123 @@ mod tests {
         assert_eq!(img.get(68, 25), 0, "filled the gap past the stray edge");
     }
 
+    fn solid_of(mesh: crate::mesh::Mesh) -> Solid {
+        Solid {
+            vertices: mesh.vertices,
+            indices: mesh.indices,
+            hollow: None,
+            negative: false,
+            watertight: true,
+            support: false,
+        }
+    }
+
+    /// The suction cups of meshes on the Photon M3 Max, at 0.25 mm layers.
+    fn cups_of(meshes: Vec<crate::mesh::Mesh>, drains: &[Drain]) -> Vec<Cup> {
+        cups_on(machine_no_flip(), meshes, drains)
+    }
+
+    fn cups_on(machine: Machine, meshes: Vec<crate::mesh::Mesh>, drains: &[Drain]) -> Vec<Cup> {
+        let settings = PrintSettings {
+            layer_mm: 0.25,
+            ..Default::default()
+        };
+        let solids: Vec<Solid> = meshes.into_iter().map(solid_of).collect();
+        let sliced = slice(Request {
+            solids: &solids,
+            drains,
+            machine,
+            settings: &settings,
+            cancel: None,
+            progress: None,
+        })
+        .unwrap();
+        if !sliced.cups.is_empty() {
+            assert!(
+                sliced.warnings.iter().any(|w| w.contains("uction cup")),
+                "{:?}",
+                sliced.warnings
+            );
+        }
+        sliced.cups
+    }
+
+    /// The drain cup: 24 mm across, 18 mm tall, a 1.6 mm floor and a
+    /// 19 mm opening at the top.
+    fn cup_at(x: f32, y: f32, z: f32) -> crate::mesh::Mesh {
+        let mut cup = crate::shapes::drain_cup();
+        cup.translate([x, y, z]);
+        cup
+    }
+
+    #[test]
+    fn a_cup_standing_on_its_floor_is_a_suction_cup() {
+        let cups = cups_of(vec![cup_at(60.0, 40.0, 0.0)], &[]);
+        assert_eq!(cups.len(), 1, "{cups:?}");
+        let cup = &cups[0];
+        assert!((cup.z_mm - 1.6).abs() < 0.3, "floor {cup:?}");
+        assert!((cup.top_mm - 18.0).abs() < 0.3, "top {cup:?}");
+        // The opening: a 32-sided 9.5 mm circle, about 282 mm².
+        assert!((cup.area_mm2 - 282.0).abs() < 12.0, "area {cup:?}");
+        assert!((cup.x_mm - 60.0).abs() < 0.5 && (cup.y_mm - 40.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn the_bed_closes_a_tube_and_raising_it_opens_it() {
+        let tube = |z: f32| {
+            let mut tube = crate::shapes::tube(10.0, 7.0, 20.0, 32);
+            tube.translate([60.0, 40.0, z]);
+            tube
+        };
+        let on_bed = cups_of(vec![tube(0.0)], &[]);
+        assert_eq!(on_bed.len(), 1, "{on_bed:?}");
+        assert!(on_bed[0].z_mm < 0.3, "{on_bed:?}");
+        assert!(cups_of(vec![tube(3.0)], &[]).is_empty());
+    }
+
+    #[test]
+    fn a_cup_turned_over_above_the_bed_is_open() {
+        // Upside down with its rim 2 mm up: its inside opens to the resin
+        // below.
+        let flipped = cup_at(0.0, 0.0, 0.0).transformed(|[x, y, z]| [x + 60.0, 40.0 - y, 20.0 - z]);
+        assert!(cups_of(vec![flipped], &[]).is_empty());
+    }
+
+    #[test]
+    fn a_vent_through_the_floor_lets_resin_in() {
+        let raised = || vec![cup_at(60.0, 40.0, 3.0)];
+        assert_eq!(cups_of(raised(), &[]).len(), 1, "raised, still closed");
+        let vent = Drain {
+            origin: [60.0, 40.0, 3.0],
+            axis: [0.0, 0.0, 1.0],
+            radius_mm: 1.5,
+            inner_radius_mm: 0.0,
+            extend_mm: 1.0,
+            depth_mm: 3.0,
+        };
+        let vented = cups_of(raised(), &[vent]);
+        assert!(vented.is_empty(), "{vented:?}");
+    }
+
+    #[test]
+    fn two_cups_side_by_side_are_two() {
+        let cups = cups_of(vec![cup_at(40.0, 40.0, 0.0), cup_at(90.0, 40.0, 0.0)], &[]);
+        assert_eq!(cups.len(), 2, "{cups:?}");
+    }
+
+    #[test]
+    fn a_cup_reads_back_where_it_stands_on_a_turned_screen() {
+        // The M3 Max turns its image 180°: the floor still reads in plate
+        // millimetres, where the vent goes.
+        let cups = cups_on(Machine::photon_m3_max(), vec![cup_at(60.0, 40.0, 0.0)], &[]);
+        assert_eq!(cups.len(), 1, "{cups:?}");
+        let cup = &cups[0];
+        assert!(
+            (cup.x_mm - 60.0).abs() < 0.5 && (cup.y_mm - 40.0).abs() < 0.5,
+            "{cup:?}"
+        );
+    }
+
     #[test]
     fn a_tapered_hole_is_wide_at_the_mouth_and_narrow_inside() {
         let drain = Drain {
@@ -2842,6 +3941,110 @@ mod tests {
         );
     }
 
+    /// A wide block under a thin post.
+    fn block_and_post() -> Solid {
+        let mut mesh = box_mesh([10.0, 10.0, 0.0], [40.0, 40.0, 1.0]);
+        mesh.append(&box_mesh([24.0, 24.0, 1.0], [26.0, 26.0, 2.0]));
+        Solid {
+            vertices: mesh.vertices,
+            indices: mesh.indices,
+            hollow: None,
+            negative: false,
+            watertight: true,
+            support: false,
+        }
+    }
+
+    fn slice_with(settings: &PrintSettings) -> Slice {
+        slice(Request {
+            solids: &[block_and_post()],
+            drains: &[],
+            machine: machine_no_flip(),
+            settings,
+            cancel: None,
+            progress: None,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn dynamic_lift_shortens_the_trip_over_a_small_layer() {
+        let plain = PrintSettings {
+            layer_mm: 0.1,
+            bottom_layers: 2,
+            lift_mm: 8.0,
+            lift_speed: 1.0,
+            retract_speed: 3.0,
+            ..PrintSettings::default()
+        };
+        let still = slice_with(&plain);
+        assert!(
+            still
+                .layers
+                .iter()
+                .all(|l| l.motion == plain.layer_move(l.index))
+        );
+        let dynamic = PrintSettings {
+            dynamic_lift: true,
+            small_lift_mm: 2.0,
+            small_lift_speed: 4.0,
+            ..plain.clone()
+        };
+        let moved = slice_with(&dynamic);
+        let block = &moved.layers[5];
+        let post = &moved.layers[15];
+        assert_eq!(
+            block.motion,
+            dynamic.layer_move(5),
+            "the largest layer lifts in full"
+        );
+        assert_eq!(
+            moved.layers[0].motion,
+            dynamic.layer_move(0),
+            "bottom layers too"
+        );
+        // The post is under 1 % of the block: nearly the small lift.
+        assert!(
+            post.motion.lift_mm < 2.1 && post.motion.lift_speed > 3.9,
+            "{:?}",
+            post.motion
+        );
+        // The time estimate counts the shorter trips.
+        assert!(
+            moved.seconds + 20 < still.seconds,
+            "{} vs {}",
+            moved.seconds,
+            still.seconds
+        );
+    }
+
+    #[test]
+    fn two_stage_time_counts_both_stages() {
+        let one = PrintSettings {
+            layer_mm: 0.1,
+            bottom_layers: 2,
+            ..PrintSettings::default()
+        };
+        let mut two = one.clone();
+        two.set_two_stage(true);
+        let a = slice_with(&one);
+        let b = slice_with(&two);
+        // The M3 Max file keeps two stages; the fast middle saves time.
+        assert!(
+            Machine::photon_m3_max()
+                .lift_support(PrintFormat::Photon)
+                .two_stage
+        );
+        assert!(b.seconds < a.seconds, "{} vs {}", b.seconds, a.seconds);
+        let trip = |s: &PrintSettings, i: u32| s.layer_move(i).seconds();
+        let want: f32 = b
+            .layers
+            .iter()
+            .map(|l| l.exposure_s + two.wait_s() + trip(&two, l.index))
+            .sum();
+        assert_eq!(b.seconds, want.round() as u32);
+    }
+
     #[test]
     fn overlapping_supports_stay_solid_where_they_cross() {
         let machine = machine_no_flip();
@@ -2852,6 +4055,8 @@ mod tests {
             indices: mesh.indices,
             hollow: None,
             negative: false,
+            watertight: false,
+            support: false,
         };
         let sweep = Sweep::build(&solid);
         let mut sweep = sweep;
@@ -2880,6 +4085,8 @@ mod tests {
             indices: mesh.indices,
             hollow: None,
             negative: false,
+            watertight: false,
+            support: false,
         };
         let sweep = Sweep::build(&solid);
         let mut sweep = sweep;
@@ -2905,10 +4112,14 @@ mod tests {
             indices: mesh.indices,
             hollow: None,
             negative: false,
+            watertight: false,
+            support: false,
         };
-        let mut settings = PrintSettings::default();
-        settings.layer_mm = 0.5;
-        settings.anti_alias = 1;
+        let settings = PrintSettings {
+            layer_mm: 0.5,
+            anti_alias: 1,
+            ..Default::default()
+        };
         let slice = slice(Request {
             solids: &[solid],
             drains: &[],
@@ -2943,10 +4154,14 @@ mod tests {
             indices: mesh.indices,
             hollow: None,
             negative: false,
+            watertight: false,
+            support: false,
         };
-        let mut settings = PrintSettings::default();
-        settings.layer_mm = 0.5;
-        settings.anti_alias = 1;
+        let settings = PrintSettings {
+            layer_mm: 0.5,
+            anti_alias: 1,
+            ..Default::default()
+        };
         let slice = slice(Request {
             solids: &[solid],
             drains: &[],
@@ -2999,10 +4214,14 @@ mod tests {
             indices: mesh.indices,
             hollow: None,
             negative: false,
+            watertight: false,
+            support: false,
         };
-        let mut settings = PrintSettings::default();
-        settings.layer_mm = h;
-        settings.anti_alias = 1;
+        let settings = PrintSettings {
+            layer_mm: h,
+            anti_alias: 1,
+            ..Default::default()
+        };
         let slice = slice(Request {
             solids: &[solid],
             drains: &[],
@@ -3062,10 +4281,14 @@ mod tests {
             indices,
             hollow: None,
             negative: false,
+            watertight: false,
+            support: false,
         };
-        let mut settings = PrintSettings::default();
-        settings.layer_mm = 0.05;
-        settings.anti_alias = 1;
+        let settings = PrintSettings {
+            layer_mm: 0.05,
+            anti_alias: 1,
+            ..Default::default()
+        };
         let slice = slice(Request {
             solids: &[solid],
             drains: &[],
@@ -3093,6 +4316,8 @@ mod tests {
             indices: mesh.indices.clone(),
             hollow: None,
             negative: false,
+            watertight: false,
+            support: false,
         };
         let hollowed = Solid {
             vertices: mesh.vertices,
@@ -3103,15 +4328,19 @@ mod tests {
                 top_cap_mm: 0.0,
                 infill_spacing_mm: 0.0,
                 infill_thickness_mm: 0.4,
-                gyroid: false,
+                pattern: InfillPattern::None,
                 z_min: 0.0,
                 z_max: 10.0,
             }),
             negative: false,
+            watertight: false,
+            support: false,
         };
-        let mut settings = PrintSettings::default();
-        settings.layer_mm = 1.0;
-        settings.anti_alias = 1;
+        let settings = PrintSettings {
+            layer_mm: 1.0,
+            anti_alias: 1,
+            ..Default::default()
+        };
         let full = slice(Request {
             solids: &[solid],
             drains: &[],
@@ -3136,6 +4365,266 @@ mod tests {
         assert!(shell_px > 1000, "shell collapsed: {shell_px}");
     }
 
+    /// A 60 x 40 mm plate of 0.1 mm square pixels, unmirrored.
+    fn tenth_mm_machine() -> Machine {
+        let mut m = Machine::photon_m3_max();
+        (m.res_x, m.res_y, m.size_x, m.size_y) = (600, 400, 60.0, 40.0);
+        (m.pixel_um, m.pixel_um_y) = (100.0, 100.0);
+        (m.mirror_x, m.mirror_y, m.rotate_180) = (false, false, false);
+        m
+    }
+
+    #[test]
+    fn variable_layers_slice_a_dome_on_a_block() {
+        // A 20 mm block under a half ball: upright walls, then a dome.
+        let mut mesh = box_mesh([20.0, 10.0, 0.0], [40.0, 30.0, 6.0]);
+        let ball = crate::shapes::uv_sphere([30.0, 20.0, 6.0], 8.0, 48, 64);
+        mesh.append(&ball);
+        let solid = Solid {
+            vertices: mesh.vertices,
+            indices: mesh.indices,
+            hollow: None,
+            negative: false,
+            watertight: true,
+            support: false,
+        };
+        let even = PrintSettings {
+            layer_mm: 0.05,
+            exposure_s: 2.0,
+            bottom_layers: 3,
+            anti_alias: 1,
+            ..Default::default()
+        };
+        let variable = PrintSettings {
+            variable_layers: true,
+            ..even.clone()
+        };
+        let run = |settings: &PrintSettings| {
+            slice(Request {
+                solids: std::slice::from_ref(&solid),
+                drains: &[],
+                machine: tenth_mm_machine(),
+                settings,
+                cancel: None,
+                progress: None,
+            })
+            .unwrap()
+        };
+        let (a, b) = (run(&even), run(&variable));
+        assert!(!a.heights_vary());
+        assert!(b.heights_vary());
+        assert!(
+            b.layers.len() < a.layers.len(),
+            "{} vs {}",
+            b.layers.len(),
+            a.layers.len()
+        );
+        let top = |s: &Slice| s.layers.last().unwrap().z_top_mm;
+        assert!(
+            (top(&a) - top(&b)).abs() < 0.03,
+            "{} vs {}",
+            top(&a),
+            top(&b)
+        );
+        // The same resin, within the stair steps of either.
+        let ratio = b.cured_ml / a.cured_ml;
+        assert!(
+            (0.97..1.03).contains(&ratio),
+            "{} vs {} ml",
+            b.cured_ml,
+            a.cured_ml
+        );
+        let mut below = 0.0;
+        for layer in &b.layers {
+            assert!((layer.z_top_mm - below - layer.thickness_mm).abs() < 1e-4);
+            below = layer.z_top_mm;
+            let want = variable.exposure_at(layer.index, layer.thickness_mm);
+            assert!((layer.exposure_s - want).abs() < 1e-5);
+        }
+        // Thick layers up the block's walls and the dome's steep sides, the
+        // layer height over its shallow top.
+        let at = |z: f32| {
+            b.layers
+                .iter()
+                .find(|l| l.z_top_mm >= z)
+                .unwrap()
+                .thickness_mm
+        };
+        assert!(at(4.0) > 0.09, "{}", at(4.0));
+        assert!(at(8.0) > 0.09, "{}", at(8.0));
+        assert!(at(13.9) <= 0.0501, "{}", at(13.9));
+        // A thick layer gets more light than a thin one.
+        let thick = b.layers.iter().find(|l| l.thickness_mm > 0.09).unwrap();
+        assert!(thick.exposure_s > 2.0);
+    }
+
+    fn hollow_solid(mesh: crate::mesh::Mesh, wall: f32, bottom: f32, top: f32) -> Solid {
+        let (min, max) = mesh.bounds().unwrap();
+        Solid {
+            vertices: mesh.vertices,
+            indices: mesh.indices,
+            hollow: Some(Hollow {
+                wall_mm: wall,
+                bottom_cap_mm: bottom,
+                top_cap_mm: top,
+                infill_spacing_mm: 0.0,
+                infill_thickness_mm: 0.0,
+                pattern: InfillPattern::None,
+                z_min: min[2],
+                z_max: max[2],
+            }),
+            negative: false,
+            watertight: true,
+            support: false,
+        }
+    }
+
+    fn slice_binary(solid: Solid, layer_mm: f32) -> Slice {
+        let settings = PrintSettings {
+            layer_mm,
+            anti_alias: 1,
+            ..Default::default()
+        };
+        slice(Request {
+            solids: &[solid],
+            drains: &[],
+            machine: tenth_mm_machine(),
+            settings: &settings,
+            cancel: None,
+            progress: None,
+        })
+        .unwrap()
+    }
+
+    /// Compare each layer with the distance to the surface: pixels deeper
+    /// than the wall are empty, shallower ones cured. `depth` is `None`
+    /// outside the solid.
+    fn check_wall(
+        shell: &Slice,
+        layer_mm: f32,
+        wall: f32,
+        z_range: (f32, f32),
+        depth: impl Fn(f32, f32, f32) -> Option<f32>,
+    ) -> (u32, u32) {
+        let tol = 0.4;
+        let (mut hollowed, mut kept) = (0, 0);
+        for layer in &shell.layers {
+            let z = (layer.index as f32 + 0.5) * layer_mm;
+            if z <= z_range.0 || z >= z_range.1 {
+                continue;
+            }
+            let px = decode_rle(&layer.rle, shell.width, shell.height).unwrap();
+            for y in 0..shell.height {
+                for x in 0..shell.width {
+                    let (mx, my) = ((x as f32 + 0.5) * 0.1, (y as f32 + 0.5) * 0.1);
+                    let Some(d) = depth(mx, my, z) else {
+                        continue;
+                    };
+                    let lit = px[(y * shell.width + x) as usize] > 0;
+                    if d > wall + tol {
+                        assert!(!lit, "({mx}, {my}, {z}) is {d} mm deep and still cured");
+                        hollowed += 1;
+                    } else if d < wall - tol {
+                        assert!(lit, "({mx}, {my}, {z}) is {d} mm deep and was hollowed");
+                        kept += 1;
+                    }
+                }
+            }
+        }
+        (hollowed, kept)
+    }
+
+    #[test]
+    fn a_gently_sloped_roof_keeps_the_whole_wall() {
+        // A block 40 x 20 mm whose roof climbs 10 degrees along X. Peeling
+        // each layer sideways left that roof about 0.35 mm thick.
+        let slope = 10f32.to_radians();
+        let (x0, x1, y0, y1, h0) = (10.0f32, 50.0f32, 10.0f32, 30.0f32, 5.0f32);
+        let h1 = h0 + (x1 - x0) * slope.tan();
+        let vertices = vec![
+            [x0, y0, 0.0],
+            [x1, y0, 0.0],
+            [x1, y1, 0.0],
+            [x0, y1, 0.0],
+            [x0, y0, h0],
+            [x1, y0, h1],
+            [x1, y1, h1],
+            [x0, y1, h0],
+        ];
+        #[rustfmt::skip]
+        let indices = vec![
+            0, 2, 1, 0, 3, 2, // bottom
+            4, 5, 6, 4, 6, 7, // roof
+            0, 1, 5, 0, 5, 4, // front
+            3, 7, 6, 3, 6, 2, // back
+            0, 4, 7, 0, 7, 3, // left
+            1, 2, 6, 1, 6, 5, // right
+        ];
+        let mesh = crate::mesh::Mesh { vertices, indices };
+        let wall = 2.0;
+        let shell = slice_binary(hollow_solid(mesh, wall, 0.5, 0.5), 0.1);
+        let roof = |x: f32| h0 + (x - x0) * slope.tan();
+        let (hollowed, kept) = check_wall(&shell, 0.1, wall, (0.5, h1 - 0.5), |x, y, z| {
+            let inside = x > x0 && x < x1 && y > y0 && y < y1 && z < roof(x);
+            inside.then(|| {
+                let under_roof = (roof(x) - z) * slope.cos();
+                (x - x0)
+                    .min(x1 - x)
+                    .min(y - y0)
+                    .min(y1 - y)
+                    .min(z)
+                    .min(under_roof)
+            })
+        });
+        assert!(hollowed > 100_000 && kept > 100_000, "{hollowed} {kept}");
+    }
+
+    #[test]
+    fn a_hollow_sphere_has_a_concentric_cavity() {
+        let (c, r, wall) = ([30.0f32, 20.0, 10.5], 10.0f32, 2.0f32);
+        let mesh = crate::shapes::uv_sphere(c, r, 64, 128);
+        let shell = slice_binary(hollow_solid(mesh, wall, 0.5, 0.5), 0.2);
+        let (hollowed, kept) = check_wall(
+            &shell,
+            0.2,
+            wall,
+            (c[2] - r + 0.6, c[2] + r - 0.6),
+            |x, y, z| {
+                let d = r - ((x - c[0]).powi(2) + (y - c[1]).powi(2) + (z - c[2]).powi(2)).sqrt();
+                // Facets sit up to 0.02 mm inside the true sphere.
+                (d > 0.05).then_some(d)
+            },
+        );
+        assert!(hollowed > 50_000 && kept > 50_000, "{hollowed} {kept}");
+    }
+
+    #[test]
+    fn a_zero_bottom_cap_leaves_the_floor_open() {
+        // The pixel at the middle of the block, on the layer holding `z_mm`.
+        let centre = |shell: &Slice, z_mm: f32| {
+            let layer = &shell.layers[(z_mm / 0.2) as usize];
+            let px = decode_rle(&layer.rle, shell.width, shell.height).unwrap();
+            px[(200 * shell.width + 300) as usize]
+        };
+        let block = || box_mesh([20.0, 10.0, 0.0], [40.0, 30.0, 10.0]);
+        let open = slice_binary(hollow_solid(block(), 2.0, 0.0, 1.0), 0.2);
+        assert_eq!(open.layers.len(), 50);
+        assert_eq!(centre(&open, 0.1), 0, "the floor is open");
+        assert_eq!(centre(&open, 5.0), 0);
+        assert_eq!(centre(&open, 7.7), 0);
+        assert!(centre(&open, 8.3) > 0, "the roof stays a wall thick");
+        let closed = slice_binary(hollow_solid(block(), 2.0, 0.5, 1.0), 0.2);
+        assert!(centre(&closed, 0.1) > 0);
+        assert!(
+            centre(&closed, 1.7) > 0,
+            "the floor is a wall thick, not the 0.5 mm cap"
+        );
+        assert_eq!(centre(&closed, 2.3), 0);
+        let open_top = slice_binary(hollow_solid(block(), 2.0, 1.0, 0.0), 0.2);
+        assert_eq!(centre(&open_top, 9.9), 0, "the roof is open");
+        assert!(centre(&open_top, 1.7) > 0);
+    }
+
     #[test]
     fn heal_speckles_fills_noise_and_leaves_a_large_hole() {
         let mut pixels = vec![0u8; 48 * 48];
@@ -3143,11 +4632,7 @@ mod tests {
             for x in 8..40 {
                 let noisy = (15..28).contains(&x) && (15..28).contains(&y);
                 pixels[(y * 48 + x) as usize] = if noisy {
-                    if (x + y) % 3 == 0 {
-                        0
-                    } else {
-                        40
-                    }
+                    if (x + y) % 3 == 0 { 0 } else { 40 }
                 } else {
                     255
                 };
@@ -3174,6 +4659,60 @@ mod tests {
     }
 
     #[test]
+    fn a_drained_hollow_is_not_sealed() {
+        let hollow_box = || {
+            let mesh = box_mesh([40.0, 40.0, 2.0], [60.0, 60.0, 12.0]);
+            Solid {
+                vertices: mesh.vertices,
+                indices: mesh.indices,
+                hollow: Some(Hollow {
+                    wall_mm: 1.5,
+                    bottom_cap_mm: 2.0,
+                    top_cap_mm: 2.0,
+                    infill_spacing_mm: 0.0,
+                    infill_thickness_mm: 0.4,
+                    pattern: InfillPattern::None,
+                    z_min: 2.0,
+                    z_max: 12.0,
+                }),
+                negative: false,
+                watertight: true,
+                support: false,
+            }
+        };
+        let settings = PrintSettings {
+            layer_mm: 0.2,
+            anti_alias: 1,
+            ..Default::default()
+        };
+        let slice_with = |drains: &[Drain]| {
+            slice(Request {
+                solids: &[hollow_box()],
+                drains,
+                machine: machine_no_flip(),
+                settings: &settings,
+                cancel: None,
+                progress: None,
+            })
+            .unwrap()
+        };
+        let sealed = |slice: &Slice| slice.warnings.iter().any(|w| w.contains("interior pocket"));
+        let shut = slice_with(&[]);
+        assert!(sealed(&shut), "{:?}", shut.warnings);
+        // A drain up through the floor, which stands clear of the bed.
+        let drain = Drain {
+            origin: [50.0, 50.0, 2.0],
+            axis: [0.0, 0.0, 1.0],
+            radius_mm: 1.5,
+            inner_radius_mm: 0.0,
+            extend_mm: 1.0,
+            depth_mm: 3.0,
+        };
+        let drained = slice_with(&[drain]);
+        assert!(!sealed(&drained), "{:?}", drained.warnings);
+    }
+
+    #[test]
     fn fill_voids_keeps_a_hollow_empty() {
         let mesh = box_mesh([40.0, 40.0, 0.0], [60.0, 60.0, 10.0]);
         let hollowed = Solid {
@@ -3185,21 +4724,25 @@ mod tests {
                 top_cap_mm: 2.0,
                 infill_spacing_mm: 0.0,
                 infill_thickness_mm: 0.4,
-                gyroid: false,
+                pattern: InfillPattern::None,
                 z_min: 0.0,
                 z_max: 10.0,
             }),
             negative: false,
+            watertight: false,
+            support: false,
         };
-        let mut open = PrintSettings::default();
-        open.layer_mm = 0.2;
-        open.anti_alias = 1;
-        open.fill_voids = false;
+        let open = PrintSettings {
+            layer_mm: 0.2,
+            anti_alias: 1,
+            fill_voids: false,
+            ..Default::default()
+        };
         let mut shut = open.clone();
         shut.fill_voids = true;
         let slice_of = |settings: &PrintSettings| {
             slice(Request {
-                solids: &[hollowed.clone()],
+                solids: std::slice::from_ref(&hollowed),
                 drains: &[],
                 machine: machine_no_flip(),
                 settings,
@@ -3242,6 +4785,96 @@ mod tests {
         );
     }
 
+    fn generated(mesh: crate::mesh::Mesh) -> Solid {
+        assert!(mesh.signed_volume_mm3() > 0.0, "test shell is inside out");
+        Solid {
+            vertices: mesh.vertices,
+            indices: mesh.indices,
+            hollow: None,
+            negative: false,
+            watertight: true,
+            support: false,
+        }
+    }
+
+    fn layer_at(slice: &Slice, z: f32) -> &Layer {
+        slice
+            .layers
+            .iter()
+            .find(|l| l.z_top_mm - l.thickness_mm <= z && z < l.z_top_mm)
+            .unwrap()
+    }
+
+    #[test]
+    fn overlapping_generated_shells_stay_solid() {
+        // A pillar standing in a wider foot and a bar crossing the foot. The
+        // even-odd fill punched every overlap out of a support forest.
+        let mut mesh = box_mesh([0.0, 0.0, 0.0], [10.0, 10.0, 4.0]);
+        mesh.append(&box_mesh([3.0, 3.0, 0.0], [7.0, 7.0, 8.0]));
+        mesh.append(&box_mesh([5.0, 1.0, 1.0], [15.0, 4.0, 3.0]));
+        let settings = PrintSettings {
+            layer_mm: 0.5,
+            anti_alias: 1,
+            ..Default::default()
+        };
+        let machine = machine_no_flip();
+        let sliced = slice(Request {
+            solids: &[generated(mesh)],
+            drains: &[],
+            machine,
+            settings: &settings,
+            cancel: None,
+            progress: None,
+        })
+        .unwrap();
+        let px = machine.pixel_mm() * machine.pixel_mm_y();
+        for (z, area) in [(2.1, 100.0 + 15.0), (6.1, 16.0)] {
+            let got = layer_at(&sliced, z).nonzero as f32 * px;
+            assert!(
+                (got - area).abs() / area < 0.03,
+                "z {z}: {got} mm² vs {area}"
+            );
+        }
+        let islands: usize = sliced.layers.iter().map(|l| l.islands.len()).sum();
+        assert_eq!(islands, 0);
+    }
+
+    #[test]
+    fn a_reversed_inner_shell_is_a_hole_in_a_generated_solid() {
+        let mut mesh = box_mesh([0.0, 0.0, 0.0], [10.0, 10.0, 4.0]);
+        let mut inner = box_mesh([3.0, 3.0, 1.0], [7.0, 7.0, 3.0]);
+        inner.flip_winding();
+        mesh.append(&inner);
+        let solid = Solid {
+            vertices: mesh.vertices,
+            indices: mesh.indices,
+            hollow: None,
+            negative: false,
+            watertight: true,
+            support: false,
+        };
+        let settings = PrintSettings {
+            layer_mm: 0.5,
+            anti_alias: 1,
+            ..Default::default()
+        };
+        let machine = machine_no_flip();
+        let sliced = slice(Request {
+            solids: &[solid],
+            drains: &[],
+            machine,
+            settings: &settings,
+            cancel: None,
+            progress: None,
+        })
+        .unwrap();
+        let px = machine.pixel_mm() * machine.pixel_mm_y();
+        let got = layer_at(&sliced, 2.1).nonzero as f32 * px;
+        assert!((got - 84.0).abs() < 2.5, "{got} mm²");
+        let got = layer_at(&sliced, 0.5).nonzero as f32 * px;
+        assert!((got - 100.0).abs() < 2.5, "{got} mm²");
+    }
+
     #[test]
     fn floating_block_is_an_island_and_a_bed_block_is_not() {
         let bed = box_mesh([0.0, 0.0, 0.0], [8.0, 8.0, 2.0]);
@@ -3253,10 +4886,14 @@ mod tests {
             indices: mesh.indices,
             hollow: None,
             negative: false,
+            watertight: false,
+            support: false,
         };
-        let mut settings = PrintSettings::default();
-        settings.layer_mm = 1.0;
-        settings.anti_alias = 1;
+        let settings = PrintSettings {
+            layer_mm: 1.0,
+            anti_alias: 1,
+            ..Default::default()
+        };
         let slice = slice(Request {
             solids: &[solid],
             drains: &[],
@@ -3296,10 +4933,14 @@ mod tests {
             indices,
             hollow: None,
             negative: false,
+            watertight: false,
+            support: false,
         };
-        let mut settings = PrintSettings::default();
-        settings.layer_mm = 0.2;
-        settings.anti_alias = 1;
+        let settings = PrintSettings {
+            layer_mm: 0.2,
+            anti_alias: 1,
+            ..Default::default()
+        };
         let slice = slice(Request {
             solids: &[solid],
             drains: &[],
@@ -3389,16 +5030,20 @@ mod tests {
             indices: mesh.indices,
             hollow: None,
             negative: false,
+            watertight: false,
+            support: false,
         };
-        let mut plain = PrintSettings::default();
-        plain.layer_mm = 0.5;
-        plain.anti_alias = 1;
+        let plain = PrintSettings {
+            layer_mm: 0.5,
+            anti_alias: 1,
+            ..Default::default()
+        };
         let mut rested = plain.clone();
         rested.rest_before_s = 1.0;
         rested.rest_after_lift_s = 0.5;
         let run = |settings: &PrintSettings| {
             slice(Request {
-                solids: &[solid.clone()],
+                solids: std::slice::from_ref(&solid),
                 drains: &[],
                 machine: machine_no_flip(),
                 settings,
@@ -3422,19 +5067,159 @@ mod tests {
     #[test]
     fn bits_clear_forgets_only_the_pixels_that_were_set() {
         let mut bits = Bits::new(100, 40);
-        bits.set(10, 3);
-        bits.set(90, 20);
-        assert!(bits.get(10, 3));
-        assert!(bits.get(90, 20));
+        let get = |bits: &Bits, x: i32, y: i32| bits.any_run(x, x + 1, y);
+        bits.set_run(10, 11, 3);
+        bits.set_run(90, 91, 20);
+        assert!(get(&bits, 10, 3));
+        assert!(get(&bits, 90, 20));
+        assert!(!get(&bits, 11, 3) && !get(&bits, 9, 3));
         bits.clear();
-        assert!(!bits.get(10, 3));
-        assert!(!bits.get(90, 20));
-        bits.set(4, 4);
-        assert!(bits.get(4, 4));
-        assert!(!bits.get(10, 3));
-        assert!(!bits.get(90, 20));
+        assert!(!get(&bits, 10, 3));
+        assert!(!get(&bits, 90, 20));
+        bits.set_run(4, 5, 4);
+        assert!(get(&bits, 4, 4));
+        assert!(!get(&bits, 10, 3));
+        assert!(!get(&bits, 90, 20));
         bits.clear();
-        assert!(!bits.get(4, 4));
+        assert!(!get(&bits, 4, 4));
+        // A run across several words, clipped to the row.
+        bits.set_run(-5, 300, 7);
+        for x in 0..100 {
+            assert!(get(&bits, x, 7), "{x}");
+        }
+        assert!(!get(&bits, 0, 8) && !get(&bits, 99, 6));
+        assert!(bits.any_run(30, 230, 7) && !bits.any_run(30, 230, 8));
+        bits.clear();
+        assert!(!bits.any_run(0, 100, 7));
+        bits.set_run(63, 65, 0);
+        assert!(get(&bits, 63, 0) && get(&bits, 64, 0) && !get(&bits, 62, 0) && !get(&bits, 65, 0));
+    }
+
+    /// The span scans agree with a plain pixel walk on a busy picture.
+    #[test]
+    fn runs_and_regions_match_a_pixel_walk() {
+        let (w, h) = (53usize, 31usize);
+        let mut pixels = vec![0u8; w * h];
+        let mut seed = 7u32;
+        for p in pixels.iter_mut() {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            *p = match (seed >> 16) % 7 {
+                0..=2 => 0,
+                3 => 255,
+                4 | 5 => 255,
+                _ => (seed >> 8) as u8,
+            };
+        }
+        let img = Image {
+            x0: 5,
+            y0: 9,
+            width: w as i32,
+            height: h as i32,
+            pixels: pixels.clone(),
+        };
+        let spans = lit_spans(&img);
+        for y in 0..h {
+            let mut lit = vec![false; w];
+            for &(x0, x1) in spans.row(y as i32) {
+                for flag in &mut lit[x0 as usize..x1 as usize] {
+                    *flag = true;
+                }
+            }
+            for x in 0..w {
+                assert_eq!(lit[x], pixels[y * w + x] > 0, "({x},{y})");
+            }
+        }
+        let row = &pixels[..w];
+        for from in 0..w {
+            let walk = |f: &dyn Fn(u8) -> bool| (from..w).find(|&x| f(row[x])).unwrap_or(w);
+            assert_eq!(next_lit(row, from), walk(&|p| p != 0));
+            assert_eq!(next_dark(row, from), walk(&|p| p == 0));
+            assert_eq!(next_unfull(row, from), walk(&|p| p != 255));
+        }
+        // Regions: label lit pixels with a flood fill and compare areas.
+        let mut label = vec![usize::MAX; w * h];
+        let mut areas = Vec::new();
+        for start in 0..w * h {
+            if pixels[start] == 0 || label[start] != usize::MAX {
+                continue;
+            }
+            let id = areas.len();
+            let mut stack = vec![start];
+            label[start] = id;
+            let mut area = 0u32;
+            while let Some(i) = stack.pop() {
+                area += 1;
+                let (x, y) = (i % w, i / w);
+                let mut near = Vec::new();
+                if x > 0 {
+                    near.push(i - 1);
+                }
+                if x + 1 < w {
+                    near.push(i + 1);
+                }
+                if y > 0 {
+                    near.push(i - w);
+                }
+                if y + 1 < h {
+                    near.push(i + w);
+                }
+                for n in near {
+                    if pixels[n] > 0 && label[n] == usize::MAX {
+                        label[n] = id;
+                        stack.push(n);
+                    }
+                }
+            }
+            areas.push(area);
+        }
+        let rows: Vec<&[(u32, u32)]> = (0..h as i32).map(|y| spans.row(y)).collect();
+        let found: Vec<u32> = regions(&rows, &img, |_, _, _| false)
+            .iter()
+            .map(|r| r.area)
+            .collect();
+        assert_eq!(found, areas, "same regions in the same scan order");
+    }
+
+    #[test]
+    fn pockets_and_islands_come_from_the_runs() {
+        let machine = machine_no_flip();
+        // A 12×12 ring, two pixels thick, around an 8×8 pocket; and a block
+        // that the layer below already holds.
+        let (w, h) = (40usize, 16usize);
+        let mut pixels = vec![0u8; w * h];
+        for y in 2..14 {
+            for x in 2..14 {
+                let edge = !(4..12).contains(&x) || !(4..12).contains(&y);
+                if edge {
+                    pixels[y * w + x] = 255;
+                }
+            }
+        }
+        for y in 4..10 {
+            for x in 24..34 {
+                pixels[y * w + x] = 255;
+            }
+        }
+        let img = Image {
+            x0: 100,
+            y0: 50,
+            width: w as i32,
+            height: h as i32,
+            pixels,
+        };
+        let spans = lit_spans(&img);
+        let pockets = enclosed_centroids(&img, &spans);
+        assert_eq!(pockets, vec![(100 + 7, 50 + 7, 64)]);
+        let mut below = Bits::new(machine.res_x as usize, machine.res_y as usize);
+        below.set_run(100 + 30, 100 + 31, 50 + 6);
+        let islands = find_islands(&img, &spans, &below, machine, 1.0);
+        assert_eq!(islands.len(), 1, "the ring floats; the block rests");
+        assert_eq!(islands[0].area_px, 144 - 64);
+        assert_eq!(islands[0].bbox, [102, 52, 113, 63]);
+        let mut painted = Bits::new(machine.res_x as usize, machine.res_y as usize);
+        paint_bits(&mut painted, &img, &spans);
+        assert!(painted.any_run(102, 103, 52) && !painted.any_run(104, 112, 57));
+        assert!(painted.any_run(124, 125, 54) && !painted.any_run(124, 125, 53));
     }
 
     #[test]
@@ -3444,53 +5229,6 @@ mod tests {
         let low = marks.iter().find(|point| point.0 < 3.0).unwrap();
         assert!((low.2 - 2.0).abs() < 0.01, "lowest z {}", low.2);
         assert!(marks.windows(2).all(|pair| pair[0].2 <= pair[1].2));
-    }
-
-    #[test]
-    fn a_reused_island_mask_does_not_hide_the_next_layer() {
-        let machine = machine_no_flip();
-        let prev = Bits::new(machine.res_x as usize, machine.res_y as usize);
-        let mut block = vec![0u8; 16 * 16];
-        for y in 1..5 {
-            for x in 1..5 {
-                block[y * 16 + x] = 255;
-            }
-        }
-        let first = Image {
-            x0: 0,
-            y0: 0,
-            width: 16,
-            height: 16,
-            pixels: block,
-        };
-        let mut later = vec![0u8; 10 * 10];
-        for y in 2..6 {
-            for x in 4..8 {
-                later[y * 10 + x] = 255;
-            }
-        }
-        let second = Image {
-            x0: 40,
-            y0: 40,
-            width: 10,
-            height: 10,
-            pixels: later,
-        };
-        let mut fresh_a = SeenMask::new();
-        let mut fresh_b = SeenMask::new();
-        let mut reused = SeenMask::new();
-        let a = find_islands(&first, &prev, machine, 3.0, &mut fresh_a);
-        let b = find_islands(&second, &prev, machine, 4.0, &mut fresh_b);
-        let again_a = find_islands(&first, &prev, machine, 3.0, &mut reused);
-        reused.gen = u8::MAX;
-        let again_b = find_islands(&second, &prev, machine, 4.0, &mut reused);
-        assert_eq!(a.len(), 1, "first island count {}", a.len());
-        assert_eq!(b.len(), 1, "second island count {}", b.len());
-        assert_eq!(again_a.len(), a.len());
-        assert_eq!(again_a[0].area_px, a[0].area_px);
-        assert_eq!(again_b.len(), b.len());
-        assert_eq!(again_b[0].area_px, b[0].area_px);
-        assert!((again_b[0].z_mm - 4.0).abs() < 0.01);
     }
 
     #[test]
@@ -3534,9 +5272,9 @@ mod tests {
     #[test]
     fn a_zoomed_out_preview_keeps_a_single_white_pixel() {
         let mut src = vec![0u8; 8 * 8];
-        src[1 * 8 + 1] = 255;
+        src[8 + 1] = 255;
         let mut out = Vec::new();
-        preview_window(&src, 8, 8, 2, 2, [4.0, 4.0], 0.25, &[], &mut out);
+        preview_window(&src, 8, 8, 2, 2, [4.0, 4.0], 0.25, 1.0, &[], &mut out);
         assert_eq!(
             &out[0..4],
             &[255, 255, 255, 255],
@@ -3548,9 +5286,9 @@ mod tests {
     #[test]
     fn a_one_to_one_preview_does_not_bleed_into_the_next_pixel() {
         let mut src = vec![0u8; 8 * 8];
-        src[1 * 8 + 1] = 255;
+        src[8 + 1] = 255;
         let mut out = Vec::new();
-        preview_window(&src, 8, 8, 8, 8, [4.0, 4.0], 1.0, &[], &mut out);
+        preview_window(&src, 8, 8, 8, 8, [4.0, 4.0], 1.0, 1.0, &[], &mut out);
         let at = |x: u32, y: u32| out[((y * 8 + x) * 4) as usize];
         assert_eq!(at(1, 1), 255);
         assert_eq!(at(2, 1), 0);
@@ -3563,13 +5301,158 @@ mod tests {
         let zoom = 0.5;
         let tx = 40.0;
         let ty = 70.0;
-        let src = source_at(center, zoom, 200, 100, tx, ty);
-        let next = center_keeping(src, 2.0, 200, 100, tx, ty);
-        let again = source_at(next, 2.0, 200, 100, tx, ty);
-        assert!((again[0] - src[0]).abs() < 1e-3);
-        assert!((again[1] - src[1]).abs() < 1e-3);
-        let parked = clamp_preview_center([-500.0, 4_000.0], 1.0, 200, 100, 40, 20);
+        for aspect in [1.0, 24.0 / 19.0, 10.5 / 31.5] {
+            let src = source_at(center, zoom, aspect, 200, 100, tx, ty);
+            let next = center_keeping(src, 2.0, aspect, 200, 100, tx, ty);
+            let again = source_at(next, 2.0, aspect, 200, 100, tx, ty);
+            assert!((again[0] - src[0]).abs() < 1e-3);
+            assert!((again[1] - src[1]).abs() < 1e-3);
+        }
+        let parked = clamp_preview_center([-500.0, 4_000.0], 1.0, 1.0, 200, 100, 40, 20);
         assert!(parked[0] >= 20.0 && parked[0] <= 180.0);
         assert!(parked[1] >= 10.0 && parked[1] <= 90.0);
+    }
+
+    /// Growing or shrinking a layer reaches the same distance across and
+    /// down, also on screens whose pixels are taller than wide.
+    #[test]
+    fn xy_offsets_reach_as_far_across_as_down() {
+        let mut machine = Machine::photon_m3_max();
+        (machine.res_x, machine.res_y) = (800, 700);
+        (machine.pixel_um, machine.pixel_um_y) = (19.0, 24.0);
+        (machine.size_x, machine.size_y) = (800.0 * 0.019, 700.0 * 0.024);
+        // A lit block with dark pixels round it, as the rasterizer draws.
+        let block = || {
+            let (w, h, margin) = (640, 540, 20);
+            let pixels = (0..w * h)
+                .map(|i| {
+                    let (x, y) = (i % w, i / w);
+                    let inside =
+                        (margin..w - margin).contains(&x) && (margin..h - margin).contains(&y);
+                    if inside { 255 } else { 0 }
+                })
+                .collect();
+            Image {
+                x0: 80,
+                y0: 80,
+                width: w,
+                height: h,
+                pixels,
+            }
+        };
+        // The lit box's size in millimetres, across and down.
+        let size = |img: &Image| {
+            let (mut x0, mut x1, mut y0, mut y1) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+            for y in 0..img.height {
+                for x in 0..img.width {
+                    if img.pixels[(y * img.width + x) as usize] > 127 {
+                        (x0, x1) = (x0.min(x), x1.max(x));
+                        (y0, y1) = (y0.min(y), y1.max(y));
+                    }
+                }
+            }
+            ((x1 - x0 + 1) as f32 * 0.019, (y1 - y0 + 1) as f32 * 0.024)
+        };
+        let (w, h) = size(&block());
+        for delta in [-0.3f32, -0.12, 0.12, 0.3] {
+            let mut img = block();
+            offset_image(&mut img, delta, machine);
+            let (nw, nh) = size(&img);
+            let (moved_x, moved_y) = ((nw - w) * 0.5, (nh - h) * 0.5);
+            // Within a pixel of the distance asked, both ways.
+            assert!(
+                (moved_x - delta).abs() <= 0.019 + 1e-4,
+                "{delta}: {moved_x} across"
+            );
+            assert!(
+                (moved_y - delta).abs() <= 0.024 + 1e-4,
+                "{delta}: {moved_y} down"
+            );
+        }
+        // Square pixels keep the 3-4 chamfer.
+        let square = Steps::of(Machine::photon_m3_max());
+        assert_eq!(square.across, square.down);
+        assert!((square.corner as f32 / square.across as f32 - 4.0 / 3.0).abs() < 1e-3);
+    }
+
+    /// A round column sliced for a 12K screen, whose pixels are 19 µm wide
+    /// and 24 µm tall, comes out round in the file and in the preview.
+    #[test]
+    fn round_stays_round_on_screens_with_tall_pixels() {
+        let mut machine = Machine::photon_m3_max();
+        (machine.res_x, machine.res_y) = (1200, 1000);
+        (machine.pixel_um, machine.pixel_um_y) = (19.0, 24.0);
+        (machine.size_x, machine.size_y) = (1200.0 * 0.019, 1000.0 * 0.024);
+        (machine.rotate_180, machine.mirror_x, machine.mirror_y) = (false, false, false);
+        let mut column = crate::solids::Shape::of(crate::solids::ShapeKind::Cylinder);
+        column.size = glam::Vec3::new(10.0, 10.0, 2.0);
+        let mut mesh = column.mesh();
+        mesh.translate([machine.size_x * 0.5, machine.size_y * 0.5, 0.0]);
+        let settings = PrintSettings {
+            layer_mm: 0.05,
+            anti_alias: 1,
+            ..PrintSettings::default()
+        };
+        let solid = Solid {
+            vertices: mesh.vertices,
+            indices: mesh.indices,
+            hollow: None,
+            negative: false,
+            watertight: true,
+            support: false,
+        };
+        let slice = slice(Request {
+            solids: &[solid],
+            drains: &[],
+            machine,
+            settings: &settings,
+            cancel: None,
+            progress: None,
+        })
+        .expect("slices");
+        let layer = &slice.layers[slice.layers.len() / 2];
+        let gray = decode_rle(&layer.rle, slice.width, slice.height).unwrap();
+        let (w, h) = (slice.width as usize, slice.height as usize);
+        let lit = |x: usize, y: usize| gray[y * w + x] > 127;
+        let span = |along_x: bool| {
+            let (n, other) = if along_x { (w, h) } else { (h, w) };
+            let mid = other / 2;
+            (0..n)
+                .filter(|&i| if along_x { lit(i, mid) } else { lit(mid, i) })
+                .count()
+        };
+        // In the file: 10 mm across both ways, so fewer pixels down.
+        let (across, down) = (span(true), span(false));
+        let mm = |px: usize, um: f32| px as f32 * um / 1000.0;
+        assert!((mm(across, 19.0) - 10.0).abs() < 0.1, "{across} px across");
+        assert!((mm(down, 24.0) - 10.0).abs() < 0.1, "{down} px down");
+        // On screen: as many screen pixels across as down.
+        let aspect = pixel_aspect(machine);
+        let (tw, th) = (300u32, 300u32);
+        let zoom = preview_fit_zoom(slice.width, slice.height, tw, th, aspect);
+        let mut out = Vec::new();
+        let centre = [w as f32 * 0.5, h as f32 * 0.5];
+        preview_window(
+            &gray,
+            slice.width,
+            slice.height,
+            tw,
+            th,
+            centre,
+            zoom,
+            aspect,
+            &[],
+            &mut out,
+        );
+        let shown = |x: u32, y: u32| out[((y * tw + x) * 4) as usize] > 127;
+        let wide = (0..tw).filter(|&x| shown(x, th / 2)).count() as f32;
+        let tall = (0..th).filter(|&y| shown(tw / 2, y)).count() as f32;
+        assert!(
+            (wide / tall - 1.0).abs() < 0.04,
+            "{wide} wide and {tall} tall on screen"
+        );
+        // The whole plate still fits the window.
+        assert!(w as f32 * zoom <= tw as f32 + 0.5);
+        assert!(h as f32 * zoom * aspect <= th as f32 + 0.5);
     }
 }

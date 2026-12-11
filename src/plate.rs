@@ -4,14 +4,18 @@
 //! Each mesh is a little-endian `AMSH` blob so a round trip does not
 //! move a vertex.
 
+use crate::label::Label;
 use crate::mesh::Mesh;
+use crate::paint::Paint;
 use crate::printer::PrintSettings;
-use crate::scene::{DrainHole, ModelSupport, Object, VolumeKind};
+use crate::scene::{DrainHole, InfillPattern, ModelSupport, Object, VolumeKind, next_mesh_rev};
 use crate::supports::Support;
-use anyhow::{anyhow, Context, Result};
+use crate::texture::Texture;
+use anyhow::{Context, Result, anyhow};
 use glam::Vec3;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
@@ -33,6 +37,14 @@ struct PlateJson {
     drains: Vec<DrainHole>,
 }
 
+fn default_infill_spacing() -> f32 {
+    crate::scene::DEFAULT_INFILL_SPACING_MM
+}
+
+fn default_infill_thickness() -> f32 {
+    crate::scene::DEFAULT_INFILL_THICKNESS_MM
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct ObjectJson {
     id: u64,
@@ -48,8 +60,25 @@ struct ObjectJson {
     wall_mm: f32,
     bottom_cap_mm: f32,
     top_cap_mm: f32,
+    #[serde(default)]
+    infill: InfillPattern,
+    #[serde(default = "default_infill_spacing")]
+    infill_spacing_mm: f32,
+    #[serde(default = "default_infill_thickness")]
+    infill_thickness_mm: f32,
     support: ModelSupport,
     mesh: String,
+    /// Text settings, so the lettering can be edited after a reload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label: Option<Label>,
+    /// The zip entry holding the support and texture paint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    paint: Option<String>,
+    #[serde(default)]
+    texture: Texture,
+    /// The model's own normal exposure, if it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exposure_s: Option<f32>,
 }
 
 pub struct PlateData {
@@ -63,16 +92,82 @@ pub struct PlateData {
     pub drains: Vec<DrainHole>,
 }
 
+/// Where a plate's copy recalls it came from, when it was opened from or
+/// saved to a file.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct Note {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    from: Option<PathBuf>,
+}
+
+/// What a plate holds, read without its meshes.
+#[derive(Clone, Debug)]
+pub struct Summary {
+    pub names: Vec<String>,
+    pub supports: usize,
+    /// For a copy kept while Amber ran: the file the plate was opened from
+    /// or last saved to.
+    pub from: Option<PathBuf>,
+}
+
 pub fn write_plate(path: &Path, plate: &PlateData) -> Result<()> {
+    write_whole(path, plate, None)
+}
+
+/// Writes a copy of the plate that also notes the file it came from.
+pub fn write_copy(path: &Path, plate: &PlateData, from: Option<&Path>) -> Result<()> {
+    let note = Note {
+        from: from.map(Path::to_path_buf),
+    };
+    write_whole(path, plate, Some(&note))
+}
+
+/// The plate is written beside the file and moved over it once whole, so a
+/// crash or a full disk never leaves half a plate where the old one was.
+fn write_whole(path: &Path, plate: &PlateData, note: Option<&Note>) -> Result<()> {
+    let mut part = path.as_os_str().to_owned();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    let written = write_zip(&part, plate, note).and_then(|()| {
+        std::fs::rename(&part, path).with_context(|| format!("could not write {}", path.display()))
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    written
+}
+
+fn write_zip(path: &Path, plate: &PlateData, note: Option<&Note>) -> Result<()> {
     let file = std::fs::File::create(path)
         .with_context(|| format!("could not create {}", path.display()))?;
     let mut zip = ZipWriter::new(file);
     let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     let mut objects = Vec::new();
+    // Pictures used as textures travel with the plate.
+    let mut pictures = std::collections::BTreeSet::new();
     for obj in &plate.objects {
+        if let crate::texture::Pattern::Custom(id) = obj.texture.pattern
+            && pictures.insert(id)
+            && let Some(map) = crate::texture::picture(id)
+        {
+            zip.start_file(
+                format!("textures/{id:016x}.png"),
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+            )?;
+            zip.write_all(&map.to_png())?;
+        }
         let name = format!("meshes/{}.amsh", obj.id);
         zip.start_file(&name, opts)?;
         zip.write_all(&encode_mesh(&obj.mesh))?;
+        let paint = match obj.paint.as_deref() {
+            Some(paint) if paint.fits(&obj.mesh) && !paint.is_empty() => {
+                let entry = format!("paint/{}.bin", obj.id);
+                zip.start_file(&entry, opts)?;
+                zip.write_all(&paint.to_bytes())?;
+                Some(entry)
+            }
+            _ => None,
+        };
         objects.push(ObjectJson {
             id: obj.id,
             name: obj.name.clone(),
@@ -85,8 +180,15 @@ pub fn write_plate(path: &Path, plate: &PlateData) -> Result<()> {
             wall_mm: obj.wall_mm,
             bottom_cap_mm: obj.bottom_cap_mm,
             top_cap_mm: obj.top_cap_mm,
+            infill: obj.infill,
+            infill_spacing_mm: obj.infill_spacing_mm,
+            infill_thickness_mm: obj.infill_thickness_mm,
             support: obj.support,
             mesh: name,
+            label: obj.label.as_deref().cloned(),
+            paint,
+            texture: obj.texture,
+            exposure_s: obj.exposure_s,
         });
     }
     let json = PlateJson {
@@ -102,11 +204,15 @@ pub fn write_plate(path: &Path, plate: &PlateData) -> Result<()> {
     };
     zip.start_file("plate.json", opts)?;
     zip.write_all(&serde_json::to_vec_pretty(&json)?)?;
+    if let Some(note) = note {
+        zip.start_file("note.json", opts)?;
+        zip.write_all(&serde_json::to_vec_pretty(note)?)?;
+    }
     zip.finish()?;
     Ok(())
 }
 
-pub fn read_plate(path: &Path) -> Result<PlateData> {
+fn open_zip(path: &Path) -> Result<(ZipArchive<std::fs::File>, PlateJson)> {
     let file =
         std::fs::File::open(path).with_context(|| format!("could not open {}", path.display()))?;
     let mut zip = ZipArchive::new(file).context("that file is not an Amber plate")?;
@@ -120,9 +226,50 @@ pub fn read_plate(path: &Path) -> Result<PlateData> {
     };
     if json.version != VERSION {
         return Err(anyhow!(
-            "This plate was written by a newer Amber (version {}). This copy reads version {VERSION}.",
+            "Plate from a newer Amber (plate version {}) · this one reads version {VERSION}",
             json.version
         ));
+    }
+    Ok((zip, json))
+}
+
+/// The models' names and the number of tips, without reading the meshes.
+pub fn summary(path: &Path) -> Result<Summary> {
+    let (mut zip, json) = open_zip(path)?;
+    let note: Note = zip
+        .by_name("note.json")
+        .ok()
+        .and_then(|mut entry| {
+            let mut raw = String::new();
+            entry.read_to_string(&mut raw).ok()?;
+            serde_json::from_str(&raw).ok()
+        })
+        .unwrap_or_default();
+    Ok(Summary {
+        names: json.objects.into_iter().map(|obj| obj.name).collect(),
+        supports: json.supports.len(),
+        from: note.from,
+    })
+}
+
+pub fn read_plate(path: &Path) -> Result<PlateData> {
+    let (mut zip, json) = open_zip(path)?;
+    // Pictures the textures use. One that cannot be read leaves its texture
+    // flat rather than failing the plate.
+    let names: Vec<String> = zip
+        .file_names()
+        .filter_map(Result::ok)
+        .filter(|n| n.starts_with("textures/") && n.ends_with(".png"))
+        .map(|n| n.into_owned())
+        .collect();
+    for name in names {
+        let mut raw = Vec::new();
+        if let Ok(mut entry) = zip.by_name(&name)
+            && entry.read_to_end(&mut raw).is_ok()
+            && let Ok(map) = crate::texture::Heightmap::from_png(&raw)
+        {
+            crate::texture::add_picture(map);
+        }
     }
     let mut objects = Vec::with_capacity(json.objects.len());
     for saved in json.objects {
@@ -134,6 +281,13 @@ pub fn read_plate(path: &Path) -> Result<PlateData> {
             entry.read_to_end(&mut raw)?;
             decode_mesh(&raw).with_context(|| format!("bad mesh {}", saved.mesh))?
         };
+        // Paint that cannot be read, or no longer fits its mesh, is left
+        // off rather than failing the whole plate.
+        let paint = saved.paint.as_ref().and_then(|entry| {
+            let mut raw = Vec::new();
+            zip.by_name(entry).ok()?.read_to_end(&mut raw).ok()?;
+            Paint::from_bytes(&raw).filter(|paint| paint.fits(&mesh))
+        });
         objects.push(Object {
             id: saved.id,
             name: saved.name,
@@ -147,10 +301,18 @@ pub fn read_plate(path: &Path) -> Result<PlateData> {
             wall_mm: saved.wall_mm,
             bottom_cap_mm: saved.bottom_cap_mm,
             top_cap_mm: saved.top_cap_mm,
+            infill: saved.infill,
+            infill_spacing_mm: saved.infill_spacing_mm,
+            infill_thickness_mm: saved.infill_thickness_mm,
             support: saved.support,
             mesh_rev: 1,
             bounds_min: [0.0; 3],
             bounds_max: [0.0; 3],
+            label: saved.label.map(Box::new),
+            paint: paint.map(Arc::new),
+            paint_rev: next_mesh_rev(),
+            texture: saved.texture,
+            exposure_s: saved.exposure_s,
         });
     }
     Ok(PlateData {
@@ -208,10 +370,12 @@ fn decode_mesh(raw: &[u8]) -> Result<Mesh> {
         ));
         cursor += 4;
     }
-    Ok(Mesh {
+    let mesh = Mesh {
         vertices,
         indices: index,
-    })
+    };
+    mesh.ensure_sound()?;
+    Ok(mesh)
 }
 
 #[cfg(test)]
@@ -224,10 +388,16 @@ mod tests {
     fn a_plate_round_trips_the_model_support_and_hole() {
         let mut doc = Document::new();
         let id = doc.add_mesh("cup".into(), box_mesh([0.0, 0.0, 0.0], [10.0, 12.0, 8.0]));
-        doc.object_mut(id).unwrap().position = Vec3::new(30.0, 4.0, 0.0);
+        doc.object_mut(id).unwrap().position = Vec3::new(30.0, 4.0, 5.0);
         doc.object_mut(id).unwrap().hollow = true;
         doc.object_mut(id).unwrap().wall_mm = 1.6;
-        doc.add_support_at(Vec3::new(32.0, 6.0, 8.0), id);
+        doc.object_mut(id).unwrap().support.raft = true;
+        doc.object_mut(id).unwrap().support.raft_kind = crate::supports::RaftKind::Grid;
+        doc.tip_size = crate::supports::TipSize::Strong;
+        assert!(matches!(
+            doc.add_support_at(Vec3::new(32.0, 6.0, 5.0), id),
+            crate::scene::AddTip::Added(_)
+        ));
         doc.punch_bottom_drain(id);
         let support = doc.supports[0];
         let drain = doc.drains[0];
@@ -252,6 +422,11 @@ mod tests {
         assert_eq!(back.objects[0].name, "cup");
         assert!(back.objects[0].hollow);
         assert!((back.objects[0].wall_mm - 1.6).abs() < 1e-4);
+        assert!(back.objects[0].support.raft);
+        assert_eq!(
+            back.objects[0].support.raft_kind,
+            crate::supports::RaftKind::Grid
+        );
         assert!((back.objects[0].position.x - 30.0).abs() < 1e-4);
         assert_eq!(
             back.objects[0].mesh.triangle_count(),
@@ -261,13 +436,265 @@ mod tests {
         assert_eq!(back.supports.len(), 1);
         assert_eq!(back.supports[0].object_id, id);
         assert!((back.supports[0].x - support.x).abs() < 1e-3);
+        assert!(back.supports[0].local);
+        assert_eq!(back.supports[0].tip, crate::supports::TipSize::Strong);
+        assert!(back.supports[0].normal().z < -0.99);
         assert_eq!(back.drains.len(), 1);
         assert!((back.drains[0].radius_mm - drain.radius_mm).abs() < 1e-4);
+        assert_eq!(back.drains[0].object_id, Some(id));
+        assert_eq!(back.drains[0].origin, drain.origin);
         let mut loaded = Document::new();
         loaded.load_plate(back.objects, back.supports, back.drains);
         let fresh = loaded.add_mesh("extra".into(), box_mesh([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]));
         assert_ne!(fresh, id);
         assert_ne!(fresh, support.id);
         assert_ne!(fresh, drain.id);
+    }
+
+    #[test]
+    fn an_old_plates_holes_join_their_model() {
+        let mut doc = Document::new();
+        let id = doc.add_mesh("cup".into(), box_mesh([0.0, 0.0, 0.0], [10.0, 12.0, 8.0]));
+        doc.object_mut(id).unwrap().position = Vec3::new(30.0, 4.0, 5.0);
+        // Before 0.3 a hole was kept in plate coordinates.
+        let on_floor = crate::scene::DrainHole {
+            id: 90,
+            object_id: None,
+            origin: Vec3::new(35.0, 10.0, 5.0),
+            axis: Vec3::Z,
+            radius_mm: 0.75,
+            depth_mm: 2.0,
+            inner_radius_mm: 0.75,
+            extend_mm: 1.0,
+        };
+        let astray = crate::scene::DrainHole {
+            id: 91,
+            origin: Vec3::new(80.0, 60.0, 0.0),
+            ..on_floor
+        };
+        let mut loaded = Document::new();
+        loaded.load_plate(doc.objects.clone(), Vec::new(), vec![on_floor, astray]);
+        let hole = loaded.drains[0];
+        assert_eq!(hole.object_id, Some(id));
+        assert!((loaded.drain_world(&hole).0 - on_floor.origin).length() < 1e-4);
+        assert_eq!(loaded.drains[1].object_id, None);
+        assert_eq!(loaded.drains[1].origin, astray.origin);
+        // From now on it lifts with the model.
+        loaded.object_mut(id).unwrap().position.z += 3.0;
+        let lifted = loaded.drain_world(&loaded.drains[0]).0;
+        assert!((lifted - on_floor.origin - Vec3::Z * 3.0).length() < 1e-4);
+    }
+
+    #[test]
+    fn a_copy_notes_its_file_and_reads_back_without_meshes() {
+        let mut doc = Document::new();
+        let id = doc.add_mesh("cup".into(), box_mesh([0.0, 0.0, 0.0], [10.0, 12.0, 8.0]));
+        doc.add_mesh("lid".into(), box_mesh([0.0, 0.0, 0.0], [10.0, 12.0, 2.0]));
+        assert!(matches!(
+            doc.add_support_at(Vec3::new(2.0, 2.0, 0.0), id),
+            crate::scene::AddTip::Added(_)
+        ));
+        let data = PlateData {
+            machine_id: "anycubic-photon-m3-max".into(),
+            rotate_180: false,
+            mirror_x: false,
+            mirror_y: false,
+            settings: PrintSettings::default(),
+            objects: doc.objects.clone(),
+            supports: doc.supports.clone(),
+            drains: Vec::new(),
+        };
+        let dir = std::env::temp_dir().join(format!("amber-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let copy = dir.join("copy.amber");
+        let from = dir.join("boat.amber");
+        // Written twice: the second replaces the first whole.
+        write_copy(&copy, &data, Some(&from)).unwrap();
+        write_copy(&copy, &data, Some(&from)).unwrap();
+        let summary = summary(&copy).unwrap();
+        assert_eq!(summary.names, ["cup", "lid"]);
+        assert_eq!(summary.supports, doc.supports.len());
+        assert_eq!(summary.from.as_deref(), Some(from.as_path()));
+        assert_eq!(read_plate(&copy).unwrap().objects.len(), 2);
+        // A plain save notes nothing, and leaves nothing half-written beside it.
+        write_plate(&from, &data).unwrap();
+        assert!(super::summary(&from).unwrap().from.is_none());
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(left, ["boat.amber", "copy.amber"]);
+    }
+
+    #[test]
+    fn a_damaged_mesh_is_refused() {
+        let mesh = box_mesh([0.0; 3], [10.0; 3]);
+        let good = encode_mesh(&mesh);
+        assert!(decode_mesh(&good).is_ok());
+        // A triangle on a corner the mesh does not have.
+        let mut bad = good.clone();
+        let last = bad.len() - 4;
+        bad[last..].copy_from_slice(&999u32.to_le_bytes());
+        assert!(decode_mesh(&bad).is_err());
+        // A position that is not a number.
+        let mut bad = good.clone();
+        bad[12..16].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(decode_mesh(&bad).is_err());
+        // Part of a triangle.
+        let mut bad = good.clone();
+        bad[8..12].copy_from_slice(&(mesh.indices.len() as u32 - 1).to_le_bytes());
+        assert!(decode_mesh(&bad).is_err());
+    }
+
+    #[test]
+    fn plates_saved_before_raft_kinds_open_with_skates() {
+        let doc = {
+            let mut doc = Document::new();
+            doc.add_mesh("cup".into(), box_mesh([0.0, 0.0, 0.0], [10.0, 12.0, 8.0]));
+            doc
+        };
+        let mut json = serde_json::to_value(doc.objects[0].support).unwrap();
+        json.as_object_mut().unwrap().remove("raft_kind").unwrap();
+        let old: crate::scene::ModelSupport = serde_json::from_value(json).unwrap();
+        assert_eq!(old.raft_kind, crate::supports::RaftKind::Skate);
+    }
+
+    #[test]
+    fn a_picture_texture_travels_with_the_plate() {
+        use crate::texture::{Heightmap, Pattern, Texture};
+        let mut doc = Document::new();
+        let id = doc.add_mesh("knob".into(), box_mesh([0.0, 0.0, 0.0], [20.0, 20.0, 10.0]));
+        assert!(doc.paint_all(id, crate::paint::TEXTURE, crate::paint::TEXTURE));
+        // A small picture of stripes, as someone would add it.
+        let mut png = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png, 16, 16);
+            encoder.set_color(png::ColorType::Grayscale);
+            let mut writer = encoder.write_header().unwrap();
+            let data: Vec<u8> = (0..256)
+                .map(|i| if (i % 16) < 8 { 30 } else { 220 })
+                .collect();
+            writer.write_image_data(&data).unwrap();
+        }
+        let map = Heightmap::from_picture(&png, "stripes.png").unwrap();
+        let picture = crate::texture::add_picture(map);
+        let texture = Texture {
+            pattern: Pattern::Custom(picture),
+            depth_mm: 0.5,
+            size_mm: 3.0,
+            ..Texture::default()
+        };
+        assert!(doc.set_texture(id, texture));
+        let path = std::env::temp_dir().join(format!("amber-picture-{}.amber", std::process::id()));
+        let data = PlateData {
+            machine_id: "anycubic-photon-m3-max".into(),
+            rotate_180: false,
+            mirror_x: false,
+            mirror_y: false,
+            settings: PrintSettings::default(),
+            objects: doc.objects.clone(),
+            supports: Vec::new(),
+            drains: Vec::new(),
+        };
+        write_plate(&path, &data).unwrap();
+        // Opened on another computer: the picture is not in its library.
+        crate::texture::forget_picture(picture);
+        assert!(crate::texture::picture(picture).is_none());
+        let back = read_plate(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(back.objects[0].texture, texture);
+        let found = crate::texture::picture(picture).expect("the picture came back");
+        assert_eq!(found.name, "stripes");
+        assert!(back.objects[0].paint.is_some());
+    }
+
+    #[test]
+    fn a_drawing_comes_back_with_its_svg() {
+        let mut doc = Document::new();
+        let id = doc.add_mesh("tag".into(), box_mesh([0.0, 0.0, 0.0], [40.0, 20.0, 5.0]));
+        let label = crate::label::Label {
+            art: Some(crate::art::Art {
+                name: "dot.svg".into(),
+                svg: r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle cx="5" cy="5" r="5"/></svg>"#
+                    .into(),
+                width_mm: 8.0,
+                mirror: true,
+            }),
+            ..crate::label::Label::default()
+        };
+        let (art, _) = doc
+            .add_label(
+                id,
+                Vec3::new(20.0, 10.0, 5.0),
+                Vec3::Z,
+                Vec3::Y,
+                &label,
+                false,
+            )
+            .unwrap();
+        let path = std::env::temp_dir().join(format!("amber-art-{}.amber", std::process::id()));
+        let data = PlateData {
+            machine_id: "anycubic-photon-m3-max".into(),
+            rotate_180: false,
+            mirror_x: false,
+            mirror_y: false,
+            settings: PrintSettings::default(),
+            objects: doc.objects.clone(),
+            supports: Vec::new(),
+            drains: Vec::new(),
+        };
+        write_plate(&path, &data).unwrap();
+        let back = read_plate(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let saved = back.objects.iter().find(|o| o.id == art).unwrap();
+        assert_eq!(
+            saved.label.as_deref(),
+            doc.object(art).unwrap().label.as_deref()
+        );
+        assert_eq!(saved.name, "SVG \"dot.svg\"");
+    }
+
+    #[test]
+    fn text_comes_back_editable() {
+        let mut doc = Document::new();
+        let id = doc.add_mesh("tag".into(), box_mesh([0.0, 0.0, 0.0], [40.0, 20.0, 5.0]));
+        let label = crate::label::Label {
+            text: "Two\nlines".into(),
+            ..crate::label::Label::default()
+        };
+        let (text, _) = doc
+            .add_label(
+                id,
+                Vec3::new(20.0, 10.0, 5.0),
+                Vec3::Z,
+                Vec3::Y,
+                &label,
+                true,
+            )
+            .unwrap();
+        let path = std::env::temp_dir().join(format!("amber-text-{}.amber", std::process::id()));
+        let data = PlateData {
+            machine_id: "anycubic-photon-m3-max".into(),
+            rotate_180: false,
+            mirror_x: false,
+            mirror_y: false,
+            settings: PrintSettings::default(),
+            objects: doc.objects.clone(),
+            supports: Vec::new(),
+            drains: Vec::new(),
+        };
+        write_plate(&path, &data).unwrap();
+        let back = read_plate(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let saved = back.objects.iter().find(|o| o.id == text).unwrap();
+        assert_eq!(saved.kind, VolumeKind::Negative);
+        assert_eq!(
+            saved.label.as_deref(),
+            doc.object(text).unwrap().label.as_deref()
+        );
+        let plain = back.objects.iter().find(|o| o.id == id).unwrap();
+        assert!(plain.label.is_none());
     }
 }

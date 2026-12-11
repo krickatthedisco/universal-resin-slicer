@@ -1,13 +1,187 @@
 //! The plate: models, supports, drain holes, and the edits the prepare view applies.
 
-use crate::mesh::{face_normal, load_mesh, mesh_boolean, BooleanOp, Mesh};
+use crate::bvh::Bvh;
+
+mod holes;
+mod modeling;
+#[cfg(test)]
+mod support_report;
+use crate::label::{self, Label};
+use crate::mesh::{BooleanOp, Mesh, face_normal, load_meshes};
+use crate::paint::{self, Paint};
+pub use crate::slice::InfillPattern;
 use crate::slice::{Drain, Hollow, Solid};
-use crate::supports::{self, Support, SupportStyle};
+use crate::supports::{self, RaftKind, Support, SupportStyle, TipSize};
+use crate::texture::{self, Texture};
 use anyhow::Result;
-use glam::{EulerRot, Mat4, Quat, Vec3};
+use glam::{EulerRot, Mat3, Mat4, Quat, Vec3};
+pub use holes::Drained;
+pub use modeling::{AssemblyShapes, CutKeep};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static MESH_REV: AtomicU64 = AtomicU64::new(1);
+
+/// A revision number no other mesh has had, so caches keyed on it can
+/// never mistake one mesh for another, even across undo.
+pub fn next_mesh_rev() -> u64 {
+    MESH_REV.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Faces whose normal points up more than this are tops: a tip from below
+/// cannot reach them.
+pub const UP_FACING: f32 = 0.35;
+
+/// A face with another surface this close beneath it is inside the model
+/// (two bodies of one file touching) or in a slot no tip fits into.
+const BURIED_GAP_MM: f32 = 0.1;
+
+/// What happened when a tip was placed by hand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddTip {
+    Added(u64),
+    /// The surface there faces up.
+    FacesUp,
+    /// No model surface near the point.
+    Missed,
+}
+
+struct Shape {
+    key: u64,
+    mesh: Arc<Mesh>,
+    bvh: Arc<Bvh>,
+    topo: Option<Arc<supports::detect::Topology>>,
+}
+
+/// A model's support forest, routed and meshed.
+pub struct Routed {
+    pub key: u64,
+    /// The tips and settings, without the model's place on the plate.
+    pub tips_key: u64,
+    /// Model to plate when this forest was routed. A live drag moves the
+    /// old forest by `now * matrix⁻¹` instead of routing it every frame.
+    pub matrix: Mat4,
+    pub forest: supports::Forest,
+    pub parts: supports::SupportParts,
+    pub raft: Option<Mesh>,
+}
+
+/// Counts for the support panel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SupportStats {
+    pub tips: usize,
+    pub manual: usize,
+    /// Tips with no way down to the plate. They print nothing.
+    pub failed: usize,
+    /// Tips whose trunk stands on the model.
+    pub on_model: usize,
+}
+
+#[derive(Default)]
+struct Caches {
+    shapes: HashMap<u64, Shape>,
+    routes: HashMap<u64, Arc<Routed>>,
+    /// Whether each object's mesh is closed, keyed by `mesh_rev`.
+    closed: HashMap<u64, (u64, bool)>,
+    /// Each model with its painted texture pressed in, keyed by
+    /// [`texture_stamp`].
+    textured: HashMap<u64, (u64, Option<Arc<texture::Textured>>)>,
+    /// Face neighbours for smart fill, keyed by `mesh_rev`.
+    links: HashMap<u64, (u64, Arc<paint::Links>)>,
+    /// Each model's exact box on the plate, keyed by [`placed_key`].
+    placed: HashMap<u64, (PlacedKey, Vec3, Vec3)>,
+    /// Each model's unscaled volume in mm³, keyed by `mesh_rev`.
+    volumes: HashMap<u64, (u64, f32)>,
+}
+
+/// The mesh and the placement a model's box on the plate depends on.
+type PlacedKey = (u64, [u32; 9]);
+
+fn placed_key(obj: &Object) -> PlacedKey {
+    let (p, r, s) = (obj.position, obj.rotation_deg, obj.scale);
+    (
+        obj.mesh_rev,
+        [p.x, p.y, p.z, r.x, r.y, r.z, s.x, s.y, s.z].map(f32::to_bits),
+    )
+}
+
+/// Everything the textured mesh depends on.
+pub fn texture_stamp(obj: &Object) -> u64 {
+    let mut h = supports::Fnv::new();
+    h.u64(obj.mesh_rev);
+    h.u64(obj.paint_rev);
+    h.u64(obj.texture.key());
+    h.vec3(obj.scale);
+    h.finish()
+}
+
+fn shape_key(obj: &Object) -> u64 {
+    let mut h = supports::Fnv::new();
+    h.u64(obj.id);
+    h.u64(obj.mesh_rev);
+    h.vec3(obj.position);
+    h.vec3(obj.rotation_deg);
+    h.vec3(obj.scale);
+    h.finish()
+}
+
+/// Model coordinates to plate coordinates, for a point and a normal.
+pub fn to_world(mat: Mat4, p: Vec3, n: Vec3) -> (Vec3, Vec3) {
+    let normal_mat = Mat3::from_mat4(mat).inverse().transpose();
+    (
+        mat.transform_point3(p),
+        (normal_mat * n).normalize_or(-Vec3::Z),
+    )
+}
+
+/// Plate coordinates to model coordinates, for a point and a normal.
+/// How a model's tips are routed: its support style, and the plate or the
+/// raft top its pillars stand on.
+fn route_params(profile: &ModelSupport) -> supports::RouteParams {
+    let bed_z = if profile.raft {
+        profile.raft_mm.clamp(0.2, 5.0) - 0.1
+    } else {
+        0.0
+    };
+    supports::RouteParams {
+        style: profile.style.sanitized(),
+        bed_z,
+        platform_only: profile.platform_only,
+        braces: profile.braces_on,
+        brace_dist: profile.brace_dist,
+        brace_angle: profile.brace_angle,
+    }
+}
+
+pub fn to_local(mat: Mat4, p: Vec3, n: Vec3) -> (Vec3, Vec3) {
+    let inv = mat.inverse();
+    (
+        inv.transform_point3(p),
+        (Mat3::from_mat4(mat).transpose() * n).normalize_or(-Vec3::Z),
+    )
+}
+
+/// Points spread over a triangle about `step` apart: the middles of the
+/// pieces it splits into.
+fn sample_triangle(tri: [Vec3; 3], step: f32, depth: u8, out: &mut impl FnMut(Vec3)) {
+    let [a, b, c] = tri;
+    let longest = (a - b)
+        .length_squared()
+        .max((b - c).length_squared())
+        .max((c - a).length_squared());
+    if longest <= step * step || depth >= 14 {
+        out((a + b + c) / 3.0);
+        return;
+    }
+    let (ab, bc, ca) = ((a + b) * 0.5, (b + c) * 0.5, (c + a) * 0.5);
+    for child in [[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]] {
+        sample_triangle(child, step, depth + 1, out);
+    }
+}
 
 /// Support and raft settings that belong to one model. Changing them does
 /// not reshape the supports on any other model.
@@ -18,6 +192,9 @@ pub struct ModelSupport {
     pub platform_only: bool,
     pub lift_mm: f32,
     pub raft: bool,
+    /// Older projects had only skates.
+    #[serde(default)]
+    pub raft_kind: RaftKind,
     pub raft_mm: f32,
     pub raft_margin: f32,
     pub raft_angle: f32,
@@ -28,16 +205,11 @@ pub struct ModelSupport {
 
 /// A part adds resin. A negative volume cuts it back out of the other parts
 /// in the same assembly, at the printer's own pixel size.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum VolumeKind {
+    #[default]
     Part,
     Negative,
-}
-
-impl Default for VolumeKind {
-    fn default() -> Self {
-        Self::Part
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -56,6 +228,10 @@ pub struct Object {
     pub wall_mm: f32,
     pub bottom_cap_mm: f32,
     pub top_cap_mm: f32,
+    /// Rods left inside the hollow, their grid step and width.
+    pub infill: InfillPattern,
+    pub infill_spacing_mm: f32,
+    pub infill_thickness_mm: f32,
     pub support: ModelSupport,
     /// Bumped when the mesh data itself changes, so the plate view can keep
     /// the vertex buffer and only resend it then.
@@ -63,6 +239,20 @@ pub struct Object {
     /// Local-space bounding box, cached so a move does not scan the sculpt.
     pub bounds_min: [f32; 3],
     pub bounds_max: [f32; 3],
+    /// Lettering: this object is text, built from these settings. On a
+    /// host it takes the host's place and its mesh is in the host's frame.
+    pub label: Option<Box<Label>>,
+    /// Support and texture paint on the surface, laid on `mesh`. Shared
+    /// with undo copies until it changes.
+    pub paint: Option<Arc<Paint>>,
+    /// Bumped whenever the paint changes, for the view and the texture.
+    pub paint_rev: u64,
+    /// How the painted texture looks.
+    pub texture: Texture,
+    /// Its own normal exposure in seconds, for an exposure test or a model
+    /// that wants more or less light than the rest of the plate. `None`
+    /// cures it for the plate's time.
+    pub exposure_s: Option<f32>,
 }
 
 impl Object {
@@ -74,7 +264,79 @@ impl Object {
             self.assembly
         }
     }
+
+    /// The model this text sits on, if it is text on a model.
+    pub fn label_host(&self) -> Option<u64> {
+        self.label.as_ref().map(|l| l.host).filter(|&h| h != 0)
+    }
+
+    /// Paint that belongs to this mesh and carries any of the bits `mask`.
+    pub fn painted(&self, mask: u8) -> Option<&Paint> {
+        self.paint
+            .as_deref()
+            .filter(|p| p.fits(&self.mesh) && p.has(mask))
+    }
+
+    /// The mesh changed under the paint: it no longer lines up.
+    pub fn drop_paint(&mut self) {
+        if self.paint.take().is_some() {
+            self.paint_rev = next_mesh_rev();
+        }
+    }
 }
+
+/// One model of the plate, ready to bake into a mesh.
+pub struct PlateModel {
+    pub name: String,
+    pub parts: Vec<Mesh>,
+    pub cuts: Vec<Mesh>,
+    pub hollow: bool,
+}
+
+pub struct PlatePieces {
+    pub models: Vec<PlateModel>,
+    pub supports: Mesh,
+}
+
+/// Each model's parts joined and its engraving cut, then the supports.
+pub fn bake_plate(pieces: PlatePieces) -> (Vec<(String, Mesh)>, Vec<String>) {
+    let mut parts = Vec::new();
+    let mut notes = Vec::new();
+    for model in pieces.models {
+        let mut mesh = Mesh::empty();
+        for part in &model.parts {
+            mesh.append(part);
+        }
+        if mesh.triangle_count() == 0 {
+            continue;
+        }
+        if !model.cuts.is_empty() {
+            match crate::csg::combine(&model.parts, &model.cuts, None) {
+                Ok(baked) => mesh = baked,
+                Err(_) => notes.push(format!(
+                    "{}: engraving could not be cut into the mesh · left out",
+                    model.name
+                )),
+            }
+        }
+        if model.hollow {
+            notes.push(format!(
+                "{}: exported solid · hollowing happens at slicing",
+                model.name
+            ));
+        }
+        parts.push((model.name, mesh));
+    }
+    if pieces.supports.triangle_count() > 0 {
+        parts.push(("Supports".to_string(), pieces.supports));
+    }
+    (parts, notes)
+}
+
+/// Grid step of the rods left in a hollow, and their width: a step a
+/// little over a centimetre holds up a cap without much resin.
+pub const DEFAULT_INFILL_SPACING_MM: f32 = 8.0;
+pub const DEFAULT_INFILL_THICKNESS_MM: f32 = 1.2;
 
 fn default_hole_extend() -> f32 {
     0.8
@@ -83,6 +345,12 @@ fn default_hole_extend() -> f32 {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct DrainHole {
     pub id: u64,
+    /// The model the hole is in. Its mouth and axis are then in that
+    /// model's own coordinates, so the hole moves, turns and lifts with
+    /// it; without one they are plate coordinates (plates saved before
+    /// 0.3).
+    #[serde(default)]
+    pub object_id: Option<u64>,
     pub origin: Vec3,
     pub axis: Vec3,
     /// Radius at the mouth (D1 / 2).
@@ -129,7 +397,7 @@ enum Undo {
     },
     Drains(Vec<DrainHole>),
     Deleted {
-        object: Object,
+        object: Box<Object>,
         supports: Vec<Support>,
         drains: Vec<DrainHole>,
     },
@@ -137,15 +405,19 @@ enum Undo {
         id: u64,
         drains: Vec<u64>,
     },
-    Cut {
-        original: Object,
-        added: u64,
+    /// One model as it was, such as text before an edit.
+    Object(Box<Object>),
+    /// A model's paint and texture before a stroke or a texture change.
+    Paint {
+        id: u64,
+        paint: Option<Arc<Paint>>,
+        texture: Texture,
     },
-    /// Both pieces of a cut, so redo can put them back.
-    RestoreCut {
-        lower: Object,
-        upper: Object,
-    },
+    /// Where several models stood, turned and scaled, as one step: a
+    /// layout moves them all at once.
+    Placed(Vec<(u64, [Vec3; 3])>),
+    /// The own exposure of each part of a model before it changed.
+    Times(Vec<(u64, Option<f32>)>),
     /// A split, an assemble, a boolean, or a RERF layout. The whole plate
     /// goes back, because those edits add and remove several models at once.
     Plate {
@@ -162,6 +434,7 @@ pub struct Document {
     pub drains: Vec<DrainHole>,
     pub selection: Selection,
     pub raft: bool,
+    pub raft_kind: RaftKind,
     pub raft_mm: f32,
     pub raft_margin: f32,
     pub braces_on: bool,
@@ -185,6 +458,12 @@ pub struct Document {
     pub hole_along_view: bool,
     /// Keep the removed resin as its own model, to print and glue back.
     pub hole_keep: bool,
+    /// How much narrower all round a kept plug is than its hole, so it
+    /// slides back in.
+    pub plug_fit_mm: f32,
+    /// The build plate's size, when known: new pieces such as plugs go
+    /// where they fit on it.
+    pub plate_mm: Option<Vec3>,
     /// Skate-raft wall, measured from vertical. 0 is a straight edge.
     pub raft_angle: f32,
     next_id: u64,
@@ -193,6 +472,18 @@ pub struct Document {
     pub changed: u64,
     /// Bumped for supports, meshes, and raft settings. A plain move does not.
     pub structure: u64,
+    /// Size of the next tip placed by hand.
+    pub tip_size: TipSize,
+    /// The paint stroke under way, which undoes as one step.
+    stroke: Option<PaintStroke>,
+    cache: RefCell<Caches>,
+}
+
+/// A paint stroke in progress: the model, and its paint from before the
+/// stroke until the first dab lands and the undo step is written.
+struct PaintStroke {
+    id: u64,
+    before: Option<Undo>,
 }
 
 impl Document {
@@ -203,6 +494,7 @@ impl Document {
             drains: Vec::new(),
             selection: Selection::None,
             raft: false,
+            raft_kind: RaftKind::Skate,
             raft_mm: 1.0,
             raft_margin: 2.0,
             braces_on: true,
@@ -218,22 +510,36 @@ impl Document {
             drain_depth_mm: 1.5,
             hole_along_view: false,
             hole_keep: false,
+            plug_fit_mm: 0.1,
+            plate_mm: None,
             raft_angle: 30.0,
             next_id: 1,
             undo: Vec::new(),
             redo: Vec::new(),
             changed: 1,
             structure: 1,
+            tip_size: TipSize::Normal,
+            stroke: None,
+            cache: RefCell::new(Caches::default()),
         }
     }
 
     pub fn touch(&mut self) {
+        self.sync_labels();
         self.changed = self.changed.wrapping_add(1);
         self.structure = self.structure.wrapping_add(1);
+        let live: HashSet<u64> = self.objects.iter().map(|o| o.id).collect();
+        let mut cache = self.cache.borrow_mut();
+        cache.shapes.retain(|id, _| live.contains(id));
+        cache.routes.retain(|id, _| live.contains(id));
+        cache.closed.retain(|id, _| live.contains(id));
+        cache.textured.retain(|id, _| live.contains(id));
+        cache.links.retain(|id, _| live.contains(id));
     }
 
     /// A move, rotate, or scale. The sculpt's vertex buffer can stay put.
     pub fn touch_xform(&mut self) {
+        self.sync_labels();
         self.changed = self.changed.wrapping_add(1);
     }
 
@@ -248,11 +554,11 @@ impl Document {
         self.style = supports::PRESETS[self.preset].style;
         let preset = self.preset;
         let style = self.style;
-        if let Some(id) = self.edit_target() {
-            if let Some(obj) = self.object_mut(id) {
-                obj.support.preset = preset;
-                obj.support.style = style;
-            }
+        if let Some(id) = self.edit_target()
+            && let Some(obj) = self.object_mut(id)
+        {
+            obj.support.preset = preset;
+            obj.support.style = style;
         }
         self.touch();
     }
@@ -264,6 +570,7 @@ impl Document {
             platform_only: self.platform_only,
             lift_mm: self.support_lift_mm,
             raft: self.raft,
+            raft_kind: self.raft_kind,
             raft_mm: self.raft_mm,
             raft_margin: self.raft_margin,
             raft_angle: self.raft_angle,
@@ -283,6 +590,7 @@ impl Document {
         self.platform_only = support.platform_only;
         self.support_lift_mm = support.lift_mm;
         self.raft = support.raft;
+        self.raft_kind = support.raft_kind;
         self.raft_mm = support.raft_mm;
         self.raft_margin = support.raft_margin;
         self.raft_angle = support.raft_angle;
@@ -317,7 +625,96 @@ impl Document {
         id
     }
 
+    /// Puts `models` on the plate as one step that one undo takes back.
+    /// With `clear`, the models, supports and holes on the plate go first.
+    /// Returns the new models' ids, in order.
+    pub fn add_models(&mut self, models: Vec<NewModel>, clear: bool) -> Vec<u64> {
+        self.push_undo(self.plate_snapshot());
+        if clear {
+            self.objects.clear();
+            self.supports.clear();
+            self.drains.clear();
+        }
+        let mut ids = Vec::with_capacity(models.len());
+        for model in models {
+            let id = self.spawn_object(model.name, model.mesh);
+            if let Some(obj) = self.object_mut(id) {
+                obj.position = model.at;
+                obj.rotation_deg = Vec3::new(0.0, 0.0, model.turn_deg);
+                obj.exposure_s = model.exposure_s;
+            }
+            ids.push(id);
+        }
+        self.selection = ids
+            .first()
+            .map_or(Selection::None, |&id| Selection::Object(id));
+        self.touch();
+        ids
+    }
+
+    /// Adds a solid at `at` on the plate. Joined to a host, it becomes
+    /// another part of the host's object: one that adds resin, or a
+    /// negative that cuts the other parts.
+    pub fn add_solid(
+        &mut self,
+        name: String,
+        mesh: Mesh,
+        at: Vec3,
+        join: Option<(u64, VolumeKind)>,
+    ) -> u64 {
+        let id = self.spawn_object(name, mesh);
+        let assembly = join
+            .and_then(|(host, _)| self.object(host))
+            .map(|host| host.assembly_id());
+        if let Some(obj) = self.object_mut(id) {
+            obj.position = at;
+            if let (Some(assembly), Some((_, kind))) = (assembly, join) {
+                obj.assembly = assembly;
+                obj.kind = kind;
+            }
+        }
+        self.push_undo(Undo::Added {
+            id,
+            drains: Vec::new(),
+        });
+        self.selection = Selection::Object(id);
+        self.touch();
+        id
+    }
+
     /// Place a model without an undo step or a selection change.
+    /// Moves model `id`'s own origin to the middle of its box without
+    /// moving the model, so turning and scaling work about its middle.
+    /// Its tips and lettering stay where they are on it.
+    pub fn centre_pivot(&mut self, id: u64) {
+        let Some(obj) = self.object(id) else {
+            return;
+        };
+        let centre = box_centre(&obj.mesh);
+        if centre.length() < 1e-4 {
+            return;
+        }
+        let old = Self::matrix(obj);
+        if let Some(obj) = self.object_mut(id) {
+            obj.mesh = obj
+                .mesh
+                .transformed(|p| (Vec3::from_array(p) - centre).to_array());
+            obj.position += old.transform_vector3(centre);
+            obj.mesh_rev = next_mesh_rev();
+            cache_bounds(obj);
+        }
+        for s in self
+            .supports
+            .iter_mut()
+            .filter(|s| s.object_id == id && s.local)
+        {
+            s.x -= centre.x;
+            s.y -= centre.y;
+            s.z_top -= centre.z;
+        }
+        self.rebase_labels(id, old, |_| id);
+    }
+
     fn spawn_object(&mut self, name: String, mesh: Mesh) -> u64 {
         let id = self.alloc();
         let support = self.profile();
@@ -334,10 +731,18 @@ impl Document {
             wall_mm: 2.0,
             bottom_cap_mm: 1.5,
             top_cap_mm: 1.5,
+            infill: InfillPattern::None,
+            infill_spacing_mm: DEFAULT_INFILL_SPACING_MM,
+            infill_thickness_mm: DEFAULT_INFILL_THICKNESS_MM,
             support,
-            mesh_rev: 1,
+            mesh_rev: next_mesh_rev(),
             bounds_min: [0.0; 3],
             bounds_max: [0.0; 3],
+            label: None,
+            paint: None,
+            paint_rev: next_mesh_rev(),
+            texture: Texture::default(),
+            exposure_s: None,
         });
         if let Some(obj) = self.objects.last_mut() {
             cache_bounds(obj);
@@ -370,17 +775,69 @@ impl Document {
         }
     }
 
-    pub fn import(&mut self, path: &Path) -> Result<u64> {
-        let mesh = load_mesh(path)?;
-        let name = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("model")
-            .to_string();
-        let id = self.add_mesh(name, mesh);
-        self.center_object(id);
-        self.drop_object(id);
-        Ok(id)
+    /// Adds a file's models: one for each object a 3MF file builds, placed
+    /// as the file places them, or the one model any other file holds.
+    /// Each is set down on the plate, and one undo takes them all back.
+    pub fn import(&mut self, path: &Path) -> Result<Vec<u64>> {
+        Ok(self.add_imported(load_meshes(path)?))
+    }
+
+    /// Adds the models of a file as [`crate::mesh::load_meshes`] read them,
+    /// as [`Self::import`] does.
+    pub fn add_imported(&mut self, mut parts: Vec<(String, Mesh)>) -> Vec<u64> {
+        if parts.is_empty() {
+            return Vec::new();
+        }
+        if parts.len() == 1 {
+            let (name, mesh) = parts.remove(0);
+            let id = self.add_mesh(name, mesh);
+            // Files often keep their origin far from the model: turning and
+            // scaling work about its middle instead.
+            self.centre_pivot(id);
+            self.drop_object(id);
+            return vec![id];
+        }
+        let models = parts
+            .into_iter()
+            .map(|(name, mesh)| {
+                let centre = box_centre(&mesh);
+                NewModel {
+                    name,
+                    mesh: mesh.transformed(|p| (Vec3::from_array(p) - centre).to_array()),
+                    at: centre,
+                    turn_deg: 0.0,
+                    exposure_s: None,
+                }
+            })
+            .collect();
+        let ids = self.add_models(models, false);
+        for &id in &ids {
+            self.drop_object(id);
+        }
+        ids
+    }
+
+    /// Moves models `ids` together, as they stand to one another, until the
+    /// middle of the box around them all is the middle of the plate. Whether
+    /// that box fits on the plate.
+    pub fn center_group_on_plate(&mut self, ids: &[u64], plate_x: f32, plate_y: f32) -> bool {
+        let Some((min, max)) = ids
+            .iter()
+            .filter_map(|&id| self.object(id).and_then(Self::world_bounds))
+            .reduce(|(a, b), (c, d)| (a.min(c), b.max(d)))
+        else {
+            return true;
+        };
+        let dx = plate_x * 0.5 - (min.x + max.x) * 0.5;
+        let dy = plate_y * 0.5 - (min.y + max.y) * 0.5;
+        for &id in ids {
+            if let Some(obj) = self.object_mut(id) {
+                obj.position.x += dx;
+                obj.position.y += dy;
+            }
+        }
+        self.touch_xform();
+        max.x - min.x <= plate_x && max.y - min.y <= plate_y
     }
 
     /// Replace the plate with a saved one. Undo history starts over.
@@ -393,7 +850,7 @@ impl Document {
         let mut next = 1u64;
         for obj in &mut objects {
             cache_bounds(obj);
-            obj.mesh_rev = obj.mesh_rev.max(1);
+            obj.mesh_rev = next_mesh_rev();
             next = next.max(obj.id.saturating_add(1));
         }
         for support in &supports {
@@ -402,9 +859,26 @@ impl Document {
         for drain in &drains {
             next = next.max(drain.id.saturating_add(1));
         }
+        // Plates saved before 1.0 kept tips in plate coordinates.
+        let mut converted = Vec::with_capacity(supports.len());
+        for mut support in supports {
+            if !support.local {
+                let Some(obj) = objects.iter().find(|o| o.id == support.object_id) else {
+                    continue;
+                };
+                let (p, n) = to_local(Self::matrix(obj), support.point(), support.normal());
+                support.x = p.x;
+                support.y = p.y;
+                support.z_top = p.z;
+                support.normal = n.to_array();
+                support.local = true;
+            }
+            converted.push(support);
+        }
         self.objects = objects;
-        self.supports = supports;
+        self.supports = converted;
         self.drains = drains;
+        self.adopt_plate_drains();
         self.selection = if self.objects.len() == 1 {
             Selection::Object(self.objects[0].id)
         } else {
@@ -450,15 +924,172 @@ impl Document {
     }
 
     pub fn world_mesh(obj: &Object) -> Mesh {
-        let mat = Self::matrix(obj);
-        obj.mesh
-            .transformed(|p| mat.transform_point3(Vec3::from_array(p)).to_array())
+        Self::placed(obj, &obj.mesh)
     }
 
+    /// `mesh`, given in the model's own frame, where the model sits on the plate.
+    pub fn placed(obj: &Object, mesh: &Mesh) -> Mesh {
+        let mat = Self::matrix(obj);
+        let mut mesh = mesh.transformed(|p| mat.transform_point3(Vec3::from_array(p)).to_array());
+        // A mirror turns the shell inside out; wind it back so faces still
+        // point away from the resin.
+        if mat.determinant() < 0.0 {
+            mesh.flip_winding();
+        }
+        mesh
+    }
+
+    /// The model with its painted texture pressed in, in its own frame, or
+    /// `None` when nothing on it is painted with texture.
+    pub fn textured(&self, obj: &Object) -> Option<Arc<texture::Textured>> {
+        obj.paint.as_ref()?;
+        let stamp = texture_stamp(obj);
+        if let Some((made_for, made)) = self.cache.borrow().textured.get(&obj.id)
+            && *made_for == stamp
+        {
+            return made.clone();
+        }
+        let made = obj
+            .painted(paint::TEXTURE)
+            .and_then(|paint| texture::apply(&obj.mesh, paint, &obj.texture, obj.scale))
+            .map(Arc::new);
+        self.cache
+            .borrow_mut()
+            .textured
+            .insert(obj.id, (stamp, made.clone()));
+        made
+    }
+
+    /// The last texture made for a model, even if its paint has changed
+    /// since, with the stamp it was made for. The view shows it during a
+    /// stroke instead of pressing the texture in again on every dab.
+    pub fn textured_last(&self, id: u64) -> Option<(u64, Arc<texture::Textured>)> {
+        let cache = self.cache.borrow();
+        let (stamp, made) = cache.textured.get(&id)?;
+        Some((*stamp, Arc::clone(made.as_ref()?)))
+    }
+
+    /// The model as it prints, on the plate: textured where it is painted.
+    pub fn printed_mesh(&self, obj: &Object) -> Mesh {
+        match self.textured(obj) {
+            Some(textured) => Self::placed(obj, &textured.mesh),
+            None => Self::world_mesh(obj),
+        }
+    }
+
+    /// The model's mesh winds one way with at most a few cracks, so the
+    /// slicer can use the exact non-zero fill for it.
+    pub fn mesh_closed(&self, obj: &Object) -> bool {
+        let mut cache = self.cache.borrow_mut();
+        if let Some(&(rev, closed)) = cache.closed.get(&obj.id)
+            && rev == obj.mesh_rev
+        {
+            return closed;
+        }
+        let edges = obj.mesh.indices.len() / 2;
+        let closed = obj.mesh.health().fills_by_winding(edges);
+        cache.closed.insert(obj.id, (obj.mesh_rev, closed));
+        closed
+    }
+
+    /// The box around the model's points where it sits on the plate.
     pub fn world_bounds(obj: &Object) -> Option<(Vec3, Vec3)> {
-        let mesh = Self::world_mesh(obj);
-        let (min, max) = mesh.bounds()?;
-        Some((Vec3::from_array(min), Vec3::from_array(max)))
+        use rayon::prelude::*;
+        if obj.mesh.vertices.is_empty() {
+            return None;
+        }
+        let mat = Self::matrix(obj);
+        let empty = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        let grow = |(lo, hi): (Vec3, Vec3), p: &[f32; 3]| {
+            let w = mat.transform_point3(Vec3::from_array(*p));
+            (lo.min(w), hi.max(w))
+        };
+        let both = |a: (Vec3, Vec3), b: (Vec3, Vec3)| (a.0.min(b.0), a.1.max(b.1));
+        Some(if obj.mesh.vertices.len() > 50_000 {
+            obj.mesh
+                .vertices
+                .par_iter()
+                .fold(|| empty, grow)
+                .reduce(|| empty, both)
+        } else {
+            obj.mesh.vertices.iter().fold(empty, grow)
+        })
+    }
+
+    /// [`Self::world_bounds`], kept until the model moves or changes. Once
+    /// a model is turned off its axes this is much tighter than
+    /// [`Self::display_bounds`], whose turned corners reach past the model:
+    /// a tilted model on the bed would seem to sink below it.
+    pub fn placed_bounds(&self, obj: &Object) -> Option<(Vec3, Vec3)> {
+        let key = placed_key(obj);
+        if let Some(&(made, lo, hi)) = self.cache.borrow().placed.get(&obj.id)
+            && made == key
+        {
+            return Some((lo, hi));
+        }
+        let (lo, hi) = Self::world_bounds(obj)?;
+        self.cache.borrow_mut().placed.insert(obj.id, (key, lo, hi));
+        Some((lo, hi))
+    }
+
+    /// The resin model `obj` takes printed solid, in millilitres: the
+    /// volume its surface closes, as scaled. Worked out again only when its
+    /// mesh changes.
+    pub fn solid_ml(&self, obj: &Object) -> f32 {
+        let known = self
+            .cache
+            .borrow()
+            .volumes
+            .get(&obj.id)
+            .filter(|(rev, _)| *rev == obj.mesh_rev)
+            .map(|&(_, mm3)| mm3);
+        let mm3 = known.unwrap_or_else(|| {
+            let mm3 = obj.mesh.volume_mm3();
+            self.cache
+                .borrow_mut()
+                .volumes
+                .insert(obj.id, (obj.mesh_rev, mm3));
+            mm3
+        });
+        mm3 * (obj.scale.x * obj.scale.y * obj.scale.z).abs() / 1000.0
+    }
+
+    /// Height of the model's lowest point on the plate. Reads the corners
+    /// through the transform without building the turned mesh, so it is
+    /// cheap enough to run on every frame of a drag.
+    pub fn floor_z(obj: &Object) -> Option<f32> {
+        use rayon::prelude::*;
+        let row = Self::matrix(obj).row(2);
+        let height = |p: &[f32; 3]| row.x * p[0] + row.y * p[1] + row.z * p[2] + row.w;
+        let floor = if obj.mesh.vertices.len() > 50_000 {
+            obj.mesh
+                .vertices
+                .par_iter()
+                .map(height)
+                .reduce(|| f32::INFINITY, f32::min)
+        } else {
+            obj.mesh
+                .vertices
+                .iter()
+                .map(height)
+                .fold(f32::INFINITY, f32::min)
+        };
+        floor.is_finite().then_some(floor)
+    }
+
+    /// Makes `change` to model `id`, then sets its lowest point back where
+    /// it was: turning or resizing a model on the plate keeps it on the
+    /// plate, and one raised for supports keeps its height. Its middle
+    /// stays put across the plate.
+    pub fn keep_floor(&mut self, id: u64, change: impl FnOnce(&mut Object)) {
+        let Some(obj) = self.object_mut(id) else {
+            return;
+        };
+        let before = Self::floor_z(obj);
+        change(obj);
+        if let (Some(before), Some(after)) = (before, Self::floor_z(obj)) {
+            obj.position.z += before - after;
+        }
     }
 
     /// Eight corners of the cached local bounds, after the transform.
@@ -545,6 +1176,19 @@ impl Document {
 
     fn capture_inverse(&self, edit: &Undo) -> Option<Undo> {
         match edit {
+            Undo::Placed(list) => Some(Undo::Placed(
+                list.iter()
+                    .filter_map(|(id, _)| {
+                        self.object(*id)
+                            .map(|o| (*id, [o.position, o.rotation_deg, o.scale]))
+                    })
+                    .collect(),
+            )),
+            Undo::Times(list) => Some(Undo::Times(
+                list.iter()
+                    .filter_map(|(id, _)| self.object(*id).map(|o| (*id, o.exposure_s)))
+                    .collect(),
+            )),
             Undo::Xform { id, .. } => {
                 let obj = self.object(*id)?;
                 Some(Undo::Xform {
@@ -568,7 +1212,7 @@ impl Document {
             }
             Undo::Drains(_) => Some(Undo::Drains(self.drains.clone())),
             Undo::Added { id, drains } => {
-                let object = self.object(*id)?.clone();
+                let object = Box::new(self.object(*id)?.clone());
                 let supports = self
                     .supports
                     .iter()
@@ -579,7 +1223,7 @@ impl Document {
                     .drains
                     .iter()
                     .copied()
-                    .filter(|drain| drains.contains(&drain.id))
+                    .filter(|drain| drains.contains(&drain.id) || drain.object_id == Some(*id))
                     .collect();
                 Some(Undo::Deleted {
                     object,
@@ -591,24 +1235,43 @@ impl Document {
                 id: object.id,
                 drains: drains.iter().map(|drain| drain.id).collect(),
             }),
-            Undo::Cut { original, added } => {
-                let lower = self.object(original.id)?.clone();
-                let upper = self.object(*added)?.clone();
-                Some(Undo::RestoreCut { lower, upper })
-            }
-            Undo::RestoreCut { lower, upper } => {
-                let original = self.object(lower.id)?.clone();
-                Some(Undo::Cut {
-                    original,
-                    added: upper.id,
+            Undo::Object(before) => match self.object(before.id) {
+                Some(now) => Some(Undo::Object(Box::new(now.clone()))),
+                None => Some(Undo::Added {
+                    id: before.id,
+                    drains: Vec::new(),
+                }),
+            },
+            Undo::Plate { .. } => Some(self.plate_snapshot()),
+            Undo::Paint { id, .. } => {
+                let obj = self.object(*id)?;
+                Some(Undo::Paint {
+                    id: *id,
+                    paint: obj.paint.clone(),
+                    texture: obj.texture,
                 })
             }
-            Undo::Plate { .. } => Some(self.plate_snapshot()),
         }
     }
 
     fn apply_history(&mut self, edit: Undo) {
         match edit {
+            Undo::Placed(list) => {
+                for (id, [position, rotation_deg, scale]) in list {
+                    if let Some(obj) = self.object_mut(id) {
+                        obj.position = position;
+                        obj.rotation_deg = rotation_deg;
+                        obj.scale = scale;
+                    }
+                }
+            }
+            Undo::Times(list) => {
+                for (id, time) in list {
+                    if let Some(obj) = self.object_mut(id) {
+                        obj.exposure_s = time;
+                    }
+                }
+            }
             Undo::Xform {
                 id,
                 position,
@@ -638,40 +1301,25 @@ impl Document {
                 self.selection = Selection::Object(object.id);
                 self.supports.extend(supports);
                 self.drains.extend(drains);
-                self.objects.push(object);
+                self.objects.push(*object);
             }
             Undo::Added { id, drains } => {
                 self.objects.retain(|o| o.id != id);
                 self.supports.retain(|support| support.object_id != id);
-                self.drains.retain(|drain| !drains.contains(&drain.id));
+                self.drains
+                    .retain(|drain| !drains.contains(&drain.id) && drain.object_id != Some(id));
                 if self.selection == Selection::Object(id) {
                     self.selection = Selection::None;
                 }
             }
-            Undo::Cut { original, added } => {
-                self.objects.retain(|o| o.id != added);
-                let id = original.id;
+            Undo::Object(before) => {
+                let id = before.id;
                 if let Some(pos) = self.objects.iter().position(|o| o.id == id) {
-                    self.objects[pos] = original;
+                    self.objects[pos] = *before;
                 } else {
-                    self.objects.push(original);
+                    self.objects.push(*before);
                 }
                 self.selection = Selection::Object(id);
-            }
-            Undo::RestoreCut { lower, upper } => {
-                let lower_id = lower.id;
-                let upper_id = upper.id;
-                if let Some(pos) = self.objects.iter().position(|o| o.id == lower_id) {
-                    self.objects[pos] = lower;
-                } else {
-                    self.objects.push(lower);
-                }
-                if let Some(pos) = self.objects.iter().position(|o| o.id == upper_id) {
-                    self.objects[pos] = upper;
-                } else {
-                    self.objects.push(upper);
-                }
-                self.selection = Selection::Object(upper_id);
             }
             Undo::Plate {
                 objects,
@@ -684,6 +1332,13 @@ impl Document {
                 self.drains = drains;
                 self.selection = selection;
                 self.lift_next_id();
+            }
+            Undo::Paint { id, paint, texture } => {
+                if let Some(obj) = self.object_mut(id) {
+                    obj.paint = paint;
+                    obj.texture = texture;
+                    obj.paint_rev = next_mesh_rev();
+                }
             }
         }
     }
@@ -721,15 +1376,6 @@ impl Document {
         self.touch_xform();
     }
 
-    pub fn center_object(&mut self, id: u64) {
-        let Some((min, max)) = self.object(id).and_then(Self::world_bounds) else {
-            return;
-        };
-        // Centering uses the machine later; here we center on the mesh's own XY
-        // relative to a caller-supplied plate via `center_on_plate`.
-        let _ = (min, max);
-    }
-
     pub fn center_on_plate(&mut self, id: u64, plate_x: f32, plate_y: f32) {
         let Some((min, max)) = self.object(id).and_then(Self::world_bounds) else {
             return;
@@ -743,6 +1389,7 @@ impl Document {
         self.touch_xform();
     }
 
+    /// Holes on the plate, in no model, near model `id`.
     fn drain_ids_touching(&self, id: u64) -> Vec<u64> {
         let Some((min, max)) = self.object(id).and_then(Self::display_bounds) else {
             return Vec::new();
@@ -750,7 +1397,8 @@ impl Document {
         self.drains
             .iter()
             .filter(|drain| {
-                drain.origin.x >= min.x - 2.0
+                drain.object_id.is_none()
+                    && drain.origin.x >= min.x - 2.0
                     && drain.origin.x <= max.x + 2.0
                     && drain.origin.y >= min.y - 2.0
                     && drain.origin.y <= max.y + 2.0
@@ -773,10 +1421,11 @@ impl Document {
         for mut tip in tips {
             tip.id = self.alloc();
             tip.object_id = to;
-            tip.x += delta.x;
-            tip.y += delta.y;
-            tip.z_top += delta.z;
-            tip.z_base = (tip.z_base + delta.z).max(0.0);
+            if !tip.local {
+                tip.x += delta.x;
+                tip.y += delta.y;
+                tip.z_top += delta.z;
+            }
             self.supports.push(tip);
         }
         let holes: Vec<DrainHole> = {
@@ -794,16 +1443,30 @@ impl Document {
             new_ids.push(hole.id);
             self.drains.push(hole);
         }
+        // Holes in the model are in its own frame: the copy takes them as
+        // they are.
+        let own: Vec<DrainHole> = self
+            .drains
+            .iter()
+            .copied()
+            .filter(|drain| drain.object_id == Some(from))
+            .collect();
+        for mut hole in own {
+            hole.id = self.alloc();
+            hole.object_id = Some(to);
+            new_ids.push(hole.id);
+            self.drains.push(hole);
+        }
         new_ids
     }
 
     fn shift_attachments(&mut self, id: u64, delta: Vec3, holes: &[u64]) {
+        // Tips in model coordinates ride along with the model.
         for support in &mut self.supports {
-            if support.object_id == id {
+            if support.object_id == id && !support.local {
                 support.x += delta.x;
                 support.y += delta.y;
                 support.z_top += delta.z;
-                support.z_base = (support.z_base + delta.z).max(0.0);
             }
         }
         for drain in &mut self.drains {
@@ -825,6 +1488,8 @@ impl Document {
 
     fn duplicate_from(&mut self, id: u64, attachments: bool) -> Option<u64> {
         let obj = self.object(id)?.clone();
+        let with_text = attachments && !self.labels_on(id).is_empty();
+        let snapshot = with_text.then(|| self.plate_snapshot());
         let new_id = self.alloc();
         let mut copy = obj;
         copy.id = new_id;
@@ -838,7 +1503,13 @@ impl Document {
         } else {
             Vec::new()
         };
-        self.push_undo(Undo::Added { id: new_id, drains });
+        match snapshot {
+            Some(snapshot) => {
+                self.copy_labels(id, new_id);
+                self.push_undo(snapshot);
+            }
+            None => self.push_undo(Undo::Added { id: new_id, drains }),
+        }
         self.selection = Selection::Object(new_id);
         self.touch();
         Some(new_id)
@@ -856,11 +1527,15 @@ impl Document {
         let extra = extra.clamp(1, 40) as usize;
         let gap = gap.clamp(0.0, 40.0);
         let Some((min, max)) = self.object(id).and_then(Self::world_bounds) else {
-            return Err("That model has no triangles.");
+            return Err("Model has no triangles");
         };
         let Some(origin) = self.object(id).cloned() else {
-            return Err("That model is gone.");
+            return Err("Model no longer exists");
         };
+        let with_text = !self.labels_on(id).is_empty();
+        if with_text {
+            self.push_undo(self.plate_snapshot());
+        }
         let w = (max.x - min.x).max(0.1);
         let d = (max.y - min.y).max(0.1);
         let step_x = w + gap;
@@ -879,7 +1554,7 @@ impl Document {
             }
             if x + w > plate_x + 0.5 || y + d > plate_y + 0.5 {
                 return if added == 0 {
-                    Err("Those copies do not fit on the plate. Use a smaller gap or fewer copies.")
+                    Err("Copies do not fit on the plate · use a smaller gap or fewer copies")
                 } else {
                     Ok(added)
                 };
@@ -893,7 +1568,11 @@ impl Document {
             copy.position += delta;
             self.objects.push(copy);
             let drains = self.copy_attachments(id, new_id, delta);
-            self.push_undo(Undo::Added { id: new_id, drains });
+            if with_text {
+                self.copy_labels(id, new_id);
+            } else {
+                self.push_undo(Undo::Added { id: new_id, drains });
+            }
             added += 1;
             col += 1;
         }
@@ -903,50 +1582,52 @@ impl Document {
     }
 
     /// Split the selected model on a horizontal plane and keep both pieces.
-    pub fn cut_at_z(&mut self, id: u64, z: f32) -> Result<u64, &'static str> {
+    /// The upper piece comes down beside the lower one, on the plate when
+    /// `plate` is given, so they print apart. Tips stay on the piece under
+    /// them.
+    pub fn cut_at_z(&mut self, id: u64, z: f32, plate: Option<Vec3>) -> Result<u64, &'static str> {
         let Some(obj) = self.object(id).cloned() else {
-            return Err("Select a model first.");
+            return Err("No model selected");
         };
-        let world = Self::world_mesh(&obj);
+        // A painted texture is pressed in for good: the pieces keep it.
+        let world = self.printed_mesh(&obj);
         let Some((min, max)) = world.bounds() else {
-            return Err("That model has no triangles.");
+            return Err("Model has no triangles");
         };
         if z <= min[2] + 0.05 || z >= max[2] - 0.05 {
-            return Err(
-                "The cut sits outside the model. Pick a height between its bottom and its top.",
-            );
+            return Err("Cut is outside the model · pick a height between its bottom and top");
         }
         let (below, above) = world.split_at_z(z);
         if below.triangle_count() == 0 || above.triangle_count() == 0 {
-            return Err("The cut did not produce two pieces.");
+            return Err("Cut did not make two pieces");
         }
+        self.push_undo(self.plate_snapshot());
+        let tips = self.tips_on_plate(&[id]);
+        let holes = self.drains_on_plate(&[id]);
+        let old_matrix = Self::matrix(&obj);
+        let base = obj
+            .name
+            .trim_end_matches(" upper")
+            .trim_end_matches(" lower")
+            .to_string();
         let added = self.alloc();
         if let Some(lower) = self.object_mut(id) {
-            lower.mesh = below;
-            lower.position = Vec3::ZERO;
-            lower.rotation_deg = Vec3::ZERO;
-            lower.scale = Vec3::ONE;
-            lower.mesh_rev = lower.mesh_rev.wrapping_add(1);
-            if !lower.name.ends_with(" lower") {
-                lower.name = format!("{} lower", lower.name);
-            }
-            cache_bounds(lower);
+            set_world_mesh(lower, below);
+            lower.name = format!("{base} lower");
         }
         let mut upper = obj.clone();
         upper.id = added;
-        upper.mesh = above;
-        upper.position = Vec3::ZERO;
-        upper.rotation_deg = Vec3::ZERO;
-        upper.scale = Vec3::ONE;
-        upper.mesh_rev = 1;
         upper.assembly = 0;
-        upper.name = format!("{} upper", obj.name);
-        cache_bounds(&mut upper);
+        upper.label = None;
+        upper.name = format!("{base} upper");
+        set_world_mesh(&mut upper, above);
         self.objects.push(upper);
-        self.push_undo(Undo::Cut {
-            original: obj,
-            added,
-        });
+        self.rebase_labels(id, old_matrix, |p| if p.z > z { added } else { id });
+        self.settle_tips(tips, &[id, added]);
+        self.settle_drains(&holes, &[id, added]);
+        // Left where it was, the upper piece would print fused to the lower.
+        self.stand_at(added, Some(min[2]), false);
+        self.set_apart(added, id, Vec3::X, plate);
         self.selection = Selection::Object(added);
         self.touch();
         Ok(added)
@@ -954,14 +1635,29 @@ impl Document {
 
     /// A hollow model with no drain near it. Resin and air need that hole.
     pub fn hollow_without_drain(&self) -> Option<&str> {
+        let id = *self.undrained_hollows().first()?;
+        self.object(id).map(|obj| obj.name.as_str())
+    }
+
+    /// Hollow models with no drain in them or near them, one for each
+    /// assembly.
+    pub fn undrained_hollows(&self) -> Vec<u64> {
+        let mut found: Vec<(u64, u64)> = Vec::new();
         for obj in &self.objects {
             if !obj.hollow {
+                continue;
+            }
+            let group = obj.assembly_id();
+            if found.iter().any(|(g, _)| *g == group) {
                 continue;
             }
             let Some((min, max)) = Self::display_bounds(obj) else {
                 continue;
             };
             let covered = self.drains.iter().any(|drain| {
+                if let Some(on) = drain.object_id {
+                    return self.object(on).is_some_and(|o| o.assembly_id() == group);
+                }
                 drain.origin.x >= min.x - 2.0
                     && drain.origin.x <= max.x + 2.0
                     && drain.origin.y >= min.y - 2.0
@@ -970,10 +1666,10 @@ impl Document {
                     && drain.origin.z <= max.z + 2.0
             });
             if !covered {
-                return Some(obj.name.as_str());
+                found.push((group, obj.id));
             }
         }
-        None
+        found.into_iter().map(|(_, id)| id).collect()
     }
 
     /// Names of the first two models whose boxes occupy the same space.
@@ -1008,6 +1704,20 @@ impl Document {
     pub fn delete_selection(&mut self) {
         match self.selection {
             Selection::Object(id) => {
+                let labels = self.labels_on(id);
+                if !labels.is_empty() && self.object(id).is_some() {
+                    // Text goes with the model it sits on, and comes back with it.
+                    self.push_undo(self.plate_snapshot());
+                    self.objects
+                        .retain(|o| o.id != id && !labels.contains(&o.id));
+                    self.supports
+                        .retain(|s| s.object_id != id && !labels.contains(&s.object_id));
+                    self.drains
+                        .retain(|d| !d.object_id.is_some_and(|o| o == id || labels.contains(&o)));
+                    self.selection = Selection::None;
+                    self.touch();
+                    return;
+                }
                 if let Some(i) = self.objects.iter().position(|o| o.id == id) {
                     let object = self.objects.remove(i);
                     let supports: Vec<Support> = self
@@ -1017,23 +1727,25 @@ impl Document {
                         .filter(|s| s.object_id == id)
                         .collect();
                     self.supports.retain(|s| s.object_id != id);
+                    // Its holes go with it, and come back with it.
+                    let drains: Vec<DrainHole> = self
+                        .drains
+                        .iter()
+                        .copied()
+                        .filter(|d| d.object_id == Some(id))
+                        .collect();
+                    self.drains.retain(|d| d.object_id != Some(id));
                     self.push_undo(Undo::Deleted {
-                        object,
+                        object: Box::new(object),
                         supports,
-                        drains: Vec::new(),
+                        drains,
                     });
                     self.selection = Selection::None;
                     self.touch();
                 }
             }
             Selection::Support(id) => {
-                self.push_undo(Undo::Supports {
-                    list: self.supports.clone(),
-                    lifted: Vec::new(),
-                });
-                self.supports.retain(|s| s.id != id);
-                self.selection = Selection::None;
-                self.touch();
+                self.delete_support(id);
             }
             Selection::Drain(id) => {
                 self.push_undo(Undo::Drains(self.drains.clone()));
@@ -1046,15 +1758,25 @@ impl Document {
     }
 
     pub fn flip_normals(&mut self, id: u64) {
+        let Some(before) = self.object(id).cloned() else {
+            return;
+        };
         if let Some(obj) = self.object_mut(id) {
             obj.mesh.flip_winding();
-            obj.mesh_rev = obj.mesh_rev.wrapping_add(1);
+            obj.mesh_rev = next_mesh_rev();
+            obj.drop_paint();
         }
+        self.push_undo(Undo::Object(Box::new(before)));
         self.touch();
     }
 
     pub fn mirror(&mut self, id: u64, axis: usize) {
-        self.push_xform_undo(id);
+        let with_text = !self.labels_on(id).is_empty();
+        if with_text {
+            self.push_undo(self.plate_snapshot());
+        } else {
+            self.push_xform_undo(id);
+        }
         if let Some(obj) = self.object_mut(id) {
             match axis {
                 0 => obj.scale.x = -obj.scale.x,
@@ -1063,6 +1785,22 @@ impl Document {
             }
         }
         self.touch_xform();
+        if with_text {
+            // The model mirrors; its lettering is rebuilt to read forwards.
+            self.rebuild_labels_on(id);
+            self.touch();
+        }
+    }
+
+    /// Turns a model so the face with this outward normal (in plate
+    /// coordinates) rests on the plate.
+    pub fn lay_on_face(&mut self, id: u64, normal: Vec3) {
+        if self.object(id).is_none() {
+            return;
+        }
+        self.push_xform_undo(id);
+        self.rotate_world_normal_down(id, normal);
+        self.drop_object(id);
     }
 
     pub fn place_on_largest_face(&mut self, id: u64) {
@@ -1078,13 +1816,35 @@ impl Document {
         self.drop_object(id);
     }
 
-    pub fn repair(&mut self, id: u64) {
-        if let Some(obj) = self.object_mut(id) {
-            obj.mesh.repair();
-            obj.mesh_rev = obj.mesh_rev.wrapping_add(1);
-            cache_bounds(obj);
-        }
+    pub fn repair(&mut self, id: u64) -> Option<crate::mesh::Health> {
+        let before = self.object(id)?.clone();
+        let obj = self.object_mut(id)?;
+        let health = obj.mesh.repair();
+        obj.mesh_rev = next_mesh_rev();
+        obj.drop_paint();
+        cache_bounds(obj);
+        self.push_undo(Undo::Object(Box::new(before)));
         self.touch();
+        Some(health)
+    }
+
+    /// Gives model `id` a new mesh in its own frame: one a tool made again
+    /// with other settings. Where the model is, how it is turned and its
+    /// size stay as they were, and its lowest point stays at the same
+    /// height. One undo step. False when the model is gone.
+    pub fn replace_mesh(&mut self, id: u64, mesh: Mesh) -> bool {
+        let Some(before) = self.object(id).cloned() else {
+            return false;
+        };
+        self.keep_floor(id, |obj| {
+            obj.mesh = mesh;
+            obj.mesh_rev = next_mesh_rev();
+            obj.drop_paint();
+            cache_bounds(obj);
+        });
+        self.push_undo(Undo::Object(Box::new(before)));
+        self.touch();
+        true
     }
 
     pub fn auto_orient_all(&mut self) {
@@ -1102,25 +1862,27 @@ impl Document {
         plate_y: f32,
     ) -> std::result::Result<usize, &'static str> {
         let Some((min, max)) = self.object(id).and_then(Self::world_bounds) else {
-            return Err("That model has no triangles.");
+            return Err("Model has no triangles");
         };
         let gap = 3.0f32;
         let w = (max.x - min.x).max(0.1);
         let d = (max.y - min.y).max(0.1);
         if w + gap > plate_x || d + gap > plate_y {
-            return Err(
-                "That model is larger than the plate, so it cannot be copied across the bed.",
-            );
+            return Err("Model larger than the plate · cannot fill the bed");
         }
         let cols = ((plate_x - gap) / (w + gap)).floor().max(1.0) as i32;
         let rows = ((plate_y - gap) / (d + gap)).floor().max(1.0) as i32;
         let total = (cols * rows) as usize;
         if total <= 1 {
-            return Err("Only one copy fits. Scale it down or use Layout if several models are already on the plate.");
+            return Err("Only one copy fits · scale it down, or use Layout for several models");
         }
         let Some(origin) = self.object(id).cloned() else {
-            return Err("That model is gone.");
+            return Err("Model no longer exists");
         };
+        let with_text = !self.labels_on(id).is_empty();
+        if with_text {
+            self.push_undo(self.plate_snapshot());
+        }
         self.push_xform_undo(id);
         let hole_ids = self.drain_ids_touching(id);
         if self.supports.iter().any(|support| support.object_id == id) {
@@ -1151,8 +1913,18 @@ impl Document {
                 self.objects.push(copy);
                 let delta = Vec3::new(col as f32 * (w + gap), row as f32 * (d + gap), 0.0);
                 let drains = self.copy_attachments(id, new_id, delta);
-                self.push_undo(Undo::Added { id: new_id, drains });
+                if with_text {
+                    self.copy_labels(id, new_id);
+                } else {
+                    self.push_undo(Undo::Added { id: new_id, drains });
+                }
                 added += 1;
+            }
+        }
+        if with_text {
+            // One undo step: the snapshot taken first puts everything back.
+            while self.undo.len() > 1 && !matches!(self.undo.last(), Some(Undo::Plate { .. })) {
+                self.undo.pop();
             }
         }
         self.selection = Selection::Object(id);
@@ -1160,36 +1932,27 @@ impl Document {
         Ok(added)
     }
 
-    pub fn auto_orient(&mut self, id: u64) {
+    /// Turns a model the way up that needs the fewest supports at its
+    /// support style, and drops it to the bed. Says what changed; `None`
+    /// for a model that is gone or has no faces.
+    pub fn auto_orient(&mut self, id: u64) -> Option<crate::orient::Orientation> {
+        let obj = self.object(id)?;
+        let style = obj.support.style;
+        let found =
+            crate::orient::best_down(&Self::world_mesh(obj), style.overhang_deg, style.spacing_mm)?;
         self.push_xform_undo(id);
-        let Some(obj) = self.object(id) else {
-            return;
-        };
-        let world = Self::world_mesh(obj);
-        let mut faces = face_areas(&world);
-        faces.sort_by(|a, b| b.1.total_cmp(&a.1));
-        faces.truncate(10);
-        let mut best: Option<(Vec3, f32)> = None;
-        for (normal, _) in faces {
-            if normal.z > 0.2 {
-                continue;
-            }
-            let q = Quat::from_rotation_arc(normal, Vec3::NEG_Z);
-            let score = overhang_score(&world, q, 45.0);
-            if best.map(|(_, s)| score < s).unwrap_or(true) {
-                best = Some((normal, score));
-            }
+        if found.turned {
+            self.rotate_world_normal_down(id, found.down);
         }
-        if let Some((normal, _)) = best {
-            self.rotate_world_normal_down(id, normal);
-            self.drop_object(id);
-        }
+        self.drop_object(id);
+        Some(found)
     }
 
     fn rotate_world_normal_down(&mut self, id: u64, normal: Vec3) {
         let Some(obj) = self.object(id) else {
             return;
         };
+        let before = Self::world_bounds(obj);
         let current = Quat::from_euler(
             EulerRot::XYZ,
             obj.rotation_deg.x.to_radians(),
@@ -1201,27 +1964,39 @@ impl Document {
         if let Some(obj) = self.object_mut(id) {
             obj.rotation_deg = Vec3::new(x.to_degrees(), y.to_degrees(), z.to_degrees());
         }
+        // Turned about its own origin, a model swings aside, even off the
+        // plate. The middle of its footprint stays where it was.
+        let after = self.object(id).and_then(Self::world_bounds);
+        if let (Some((min0, max0)), Some((min1, max1))) = (before, after)
+            && let Some(obj) = self.object_mut(id)
+        {
+            let shift = (min0 + max0 - min1 - max1) * 0.5;
+            obj.position.x += shift.x;
+            obj.position.y += shift.y;
+        }
         self.touch_xform();
     }
 
     pub fn auto_layout(&mut self, plate_x: f32, plate_y: f32) {
-        let prior: Vec<Undo> = self
+        // One undo step puts every model back.
+        let prior = self
             .objects
             .iter()
-            .map(|obj| Undo::Xform {
-                id: obj.id,
-                position: obj.position,
-                rotation_deg: obj.rotation_deg,
-                scale: obj.scale,
-            })
+            .map(|obj| (obj.id, [obj.position, obj.rotation_deg, obj.scale]))
             .collect();
-        for edit in prior {
-            self.push_undo(edit);
-        }
+        self.push_undo(Undo::Placed(prior));
+        // An assembly (a model with its parts and text) moves as one.
         let mut boxes: Vec<(u64, Vec3, Vec3)> = Vec::new();
         for obj in &self.objects {
             if let Some((min, max)) = Self::world_bounds(obj) {
-                boxes.push((obj.id, min, max));
+                let group = obj.assembly_id();
+                match boxes.iter_mut().find(|b| b.0 == group) {
+                    Some(b) => {
+                        b.1 = b.1.min(min);
+                        b.2 = b.2.max(max);
+                    }
+                    None => boxes.push((group, min, max)),
+                }
             }
         }
         boxes.sort_by(|a, b| {
@@ -1233,6 +2008,8 @@ impl Document {
         let mut cursor_x = gap;
         let mut cursor_y = gap;
         let mut row_h = 0.0f32;
+        let mut moves: Vec<(u64, f32, f32)> = Vec::new();
+        let mut used = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
         for (id, min, max) in boxes {
             let w = max.x - min.x;
             let h = max.y - min.y;
@@ -1241,76 +2018,453 @@ impl Document {
                 cursor_y += row_h + gap;
                 row_h = 0.0;
             }
-            let dx = cursor_x - min.x;
-            let dy = cursor_y - min.y;
-            if let Some(obj) = self.object_mut(id) {
-                obj.position.x += dx;
-                obj.position.y += dy;
-            }
+            moves.push((id, cursor_x - min.x, cursor_y - min.y));
+            used.0 = used.0.min(Vec3::new(cursor_x, cursor_y, 0.0));
+            used.1 = used.1.max(Vec3::new(cursor_x + w, cursor_y + h, 0.0));
             cursor_x += w + gap;
             row_h = row_h.max(h);
-            let _ = plate_y;
+        }
+        // The rows go in the middle of the plate, as far as they fit.
+        let centre = |lo: f32, hi: f32, size: f32| {
+            ((size - (hi - lo)) * 0.5 - lo)
+                .max(gap - lo)
+                .min(0.0f32.max(size - hi))
+        };
+        let (sx, sy) = if moves.is_empty() {
+            (0.0, 0.0)
+        } else {
+            (
+                centre(used.0.x, used.1.x, plate_x),
+                centre(used.0.y, used.1.y, plate_y),
+            )
+        };
+        for (id, dx, dy) in moves {
+            for obj in &mut self.objects {
+                if obj.assembly_id() == id {
+                    obj.position.x += dx + sx;
+                    obj.position.y += dy + sy;
+                }
+            }
         }
         self.touch_xform();
     }
 
+    /// Whether a printed part reaches past the plate or above the build
+    /// height. A cut-out only takes material away, so it may poke out.
     pub fn outside_plate(&self, plate: Vec3) -> bool {
         self.objects.iter().any(|obj| {
-            Self::display_bounds(obj).is_some_and(|(min, max)| {
-                min.x < -0.05
-                    || min.y < -0.05
-                    || max.x > plate.x + 0.05
-                    || max.y > plate.y + 0.05
-                    || max.z > plate.z + 0.05
-                    || min.z < -0.05
-            })
+            obj.kind != VolumeKind::Negative
+                && self.placed_bounds(obj).is_some_and(|(min, max)| {
+                    min.x < -0.05
+                        || min.y < -0.05
+                        || max.x > plate.x + 0.05
+                        || max.y > plate.y + 0.05
+                        || max.z > plate.z + 0.05
+                        || min.z < -0.05
+                })
         })
     }
 
-    /// Grow supports on the selected model only. Returns false when nothing
-    /// is selected, so another model on the plate is left alone.
+    /// Grow supports on the selected model only. Hand-placed tips stay and
+    /// the automatic ones fill around them. Returns false when nothing is
+    /// selected or the model needs no support.
     pub fn add_auto_supports(&mut self) -> bool {
-        let Some(id) = self.edit_target() else {
+        self.grow_supports(false) > 0
+    }
+
+    /// Add tips only where the selected model is still unsupported, keeping
+    /// every tip that is already there. Returns how many were added.
+    pub fn fill_support_gaps(&mut self) -> usize {
+        self.grow_supports(true)
+    }
+
+    /// Starts a paint stroke on a model, so the whole stroke undoes in one step.
+    pub fn begin_paint(&mut self, id: u64) {
+        let Some(obj) = self.object(id) else {
+            return;
+        };
+        let before = Undo::Paint {
+            id,
+            paint: obj.paint.clone(),
+            texture: obj.texture,
+        };
+        self.stroke = Some(PaintStroke {
+            id,
+            before: Some(before),
+        });
+    }
+
+    /// Ends the paint stroke. One that changed nothing leaves no undo step.
+    pub fn end_paint(&mut self) {
+        if self.stroke.take().is_some() {
+            self.changed = self.changed.wrapping_add(1);
+        }
+    }
+
+    /// The model being painted, while a stroke is under way.
+    pub fn painting(&self) -> Option<u64> {
+        self.stroke.as_ref().map(|s| s.id)
+    }
+
+    /// Runs one change to a model's paint or texture. A change inside a
+    /// stroke shares the stroke's undo step; any other gets its own.
+    fn edit_paint(&mut self, id: u64, change: impl FnOnce(&mut Object) -> bool) -> bool {
+        let in_stroke = self.stroke.as_ref().is_some_and(|s| s.id == id);
+        // Outside a stroke the copy for undo is taken first. Inside one the
+        // stroke already holds it, so the paint is not copied on every dab.
+        let before = if in_stroke {
+            None
+        } else {
+            let Some(obj) = self.object(id) else {
+                return false;
+            };
+            Some(Undo::Paint {
+                id,
+                paint: obj.paint.clone(),
+                texture: obj.texture,
+            })
+        };
+        let Some(obj) = self.object_mut(id) else {
             return false;
         };
-        let Some(profile) = self.object(id).map(|obj| obj.support) else {
+        let changed = change(obj);
+        if obj.paint.as_ref().is_some_and(|p| p.is_empty()) {
+            obj.paint = None;
+        }
+        if !changed {
             return false;
+        }
+        obj.paint_rev = next_mesh_rev();
+        let step = match &mut self.stroke {
+            Some(stroke) if stroke.id == id => stroke.before.take(),
+            _ => before,
         };
-        let list = self.supports.clone();
-        let mut lifted = Vec::new();
-        let previous = self.raise_bottom(id, profile.lift_mm.max(0.0));
+        if let Some(step) = step {
+            self.push_undo(step);
+        }
+        self.changed = self.changed.wrapping_add(1);
+        true
+    }
+
+    /// Paints a round dab `radius` millimetres across, centred at `center`
+    /// on the plate, setting the paint bits `mask` to `value`.
+    pub fn paint_dab(&mut self, id: u64, center: Vec3, radius: f32, mask: u8, value: u8) -> bool {
         let Some(obj) = self.object(id) else {
             return false;
         };
-        let world = Self::world_mesh(obj);
-        let mut id_gen = self.next_id;
-        let mut found = supports::auto_supports(
-            &world.vertices,
-            &world.indices,
-            &profile.style,
-            profile.platform_only,
-            &mut id_gen,
-        );
-        self.next_id = id_gen;
-        if found.is_empty() {
-            if let Some(position) = previous {
-                if let Some(obj) = self.object_mut(id) {
-                    obj.position = position;
-                }
-            }
+        let place = Self::matrix(obj);
+        let (_, bvh) = self.shape(obj);
+        let mut near = Vec::new();
+        bvh.triangles_near(center, radius, &mut near);
+        let Some((_, _, seed, _)) = bvh.closest_point(center, radius) else {
+            return false;
+        };
+        // Only the surface joined to the spot under the brush, so a dab on
+        // a thin wall does not come through on its far side.
+        let near = paint::joined(&obj.mesh, &near, seed);
+        self.edit_paint(id, |obj| {
+            let mesh = &obj.mesh;
+            let paint = Arc::make_mut(obj.paint.get_or_insert_with(|| Arc::new(Paint::new(mesh))));
+            paint.brush_faces(mesh, &near, place, center, radius, mask, value)
+        })
+    }
+
+    /// Paints the smooth patch around `face`: every face joined to it whose
+    /// normal turns less than `angle_deg` from its own.
+    pub fn paint_fill(&mut self, id: u64, face: u32, angle_deg: f32, mask: u8, value: u8) -> bool {
+        let Some(obj) = self.object(id) else {
+            return false;
+        };
+        let links = self.links(obj);
+        let faces = paint::similar_faces(&obj.mesh, &links, face, angle_deg);
+        self.paint_faces(id, &faces, mask, value)
+    }
+
+    /// The faces a smart fill from `face` would paint.
+    pub fn fill_patch(&self, id: u64, face: u32, angle_deg: f32) -> Vec<u32> {
+        let Some(obj) = self.object(id) else {
+            return Vec::new();
+        };
+        paint::similar_faces(&obj.mesh, &self.links(obj), face, angle_deg)
+    }
+
+    fn links(&self, obj: &Object) -> Arc<paint::Links> {
+        if let Some((rev, links)) = self.cache.borrow().links.get(&obj.id)
+            && *rev == obj.mesh_rev
+        {
+            return Arc::clone(links);
+        }
+        let links = Arc::new(paint::Links::build(&obj.mesh));
+        self.cache
+            .borrow_mut()
+            .links
+            .insert(obj.id, (obj.mesh_rev, Arc::clone(&links)));
+        links
+    }
+
+    /// Paints the whole model.
+    pub fn paint_all(&mut self, id: u64, mask: u8, value: u8) -> bool {
+        let Some(obj) = self.object(id) else {
+            return false;
+        };
+        let faces: Vec<u32> = (0..obj.mesh.triangle_count() as u32).collect();
+        self.paint_faces(id, &faces, mask, value)
+    }
+
+    /// Paints whole faces of a model.
+    pub fn paint_faces(&mut self, id: u64, faces: &[u32], mask: u8, value: u8) -> bool {
+        self.edit_paint(id, |obj| {
+            let mesh = &obj.mesh;
+            let paint = Arc::make_mut(obj.paint.get_or_insert_with(|| Arc::new(Paint::new(mesh))));
+            paint.fill(mesh, faces, mask, value)
+        })
+    }
+
+    /// Takes the paint bits `mask` off a whole model.
+    pub fn clear_paint(&mut self, id: u64, mask: u8) -> bool {
+        self.edit_paint(id, |obj| match obj.paint.as_mut() {
+            Some(paint) => Arc::make_mut(paint).clear(mask),
+            None => false,
+        })
+    }
+
+    /// Changes how a model's painted texture looks. A slider drag calls
+    /// [`Document::remember_paint`] once first, so the drag undoes in one step.
+    pub fn set_texture(&mut self, id: u64, texture: Texture) -> bool {
+        let Some(obj) = self.object_mut(id) else {
+            return false;
+        };
+        if obj.texture == texture {
             return false;
         }
-        for support in &mut found {
-            support.object_id = id;
+        obj.texture = texture;
+        self.changed = self.changed.wrapping_add(1);
+        true
+    }
+
+    /// An undo step for a model's paint and texture as they are now.
+    pub fn remember_paint(&mut self, id: u64) {
+        if let Some(obj) = self.object(id) {
+            let step = Undo::Paint {
+                id,
+                paint: obj.paint.clone(),
+                texture: obj.texture,
+            };
+            self.push_undo(step);
         }
+    }
+
+    /// The paint on the model at plate point `p`, which lies on its surface.
+    fn paint_at(obj: &Object, paint: &Paint, bvh: &crate::bvh::Bvh, inverse: Mat4, p: Vec3) -> u8 {
+        let Some((_, q, face, _)) = bvh.closest_point(p, 0.5) else {
+            return 0;
+        };
+        let Some(t) = obj
+            .mesh
+            .indices
+            .get(face as usize * 3..face as usize * 3 + 3)
+        else {
+            return 0;
+        };
+        let tri = [0, 1, 2].map(|k| Vec3::from_array(obj.mesh.vertices[t[k] as usize]));
+        paint.state_at(face, tri, inverse.transform_point3(q))
+    }
+
+    /// Tip candidates after the model's support paint: none on blocked
+    /// areas, and extra ones over the areas painted to need support.
+    fn painted_spots(
+        obj: &Object,
+        bvh: &crate::bvh::Bvh,
+        style: &SupportStyle,
+        spots: Vec<supports::detect::Spot>,
+    ) -> Vec<supports::detect::Spot> {
+        use supports::detect::{Reason, Spot, face_spacing};
+        let Some(paint) = obj.painted(paint::SUPPORTS) else {
+            return spots;
+        };
+        let place = Self::matrix(obj);
+        let inverse = place.inverse();
+        let mut out: Vec<Spot> = if paint.has(paint::BLOCK) {
+            spots
+                .into_iter()
+                .filter(|s| Self::paint_at(obj, paint, bvh, inverse, s.pos) & paint::BLOCK == 0)
+                .collect()
+        } else {
+            spots
+        };
+        let mirrored = place.determinant() < 0.0;
+        let style = style.sanitized();
+        paint.pieces(&obj.mesh, paint::ENFORCE, |tri, _, _| {
+            let w = tri.map(|p| place.transform_point3(p));
+            let mut n = (w[1] - w[0]).cross(w[2] - w[0]);
+            if mirrored {
+                n = -n;
+            }
+            let Some(n) = n.try_normalize() else {
+                return;
+            };
+            // A tip comes from below: a face turned up cannot take one.
+            if n.z > 0.1 {
+                return;
+            }
+            let spacing = face_spacing(n, &style);
+            sample_triangle(w, spacing * 0.5, 0, &mut |pos| {
+                out.push(Spot {
+                    pos,
+                    normal: n,
+                    reason: Reason::Painted,
+                    radius: spacing,
+                });
+            });
+        });
+        out
+    }
+
+    fn grow_supports(&mut self, keep_auto: bool) -> usize {
+        let Some(id) = self.edit_target() else {
+            return 0;
+        };
+        let id = self.owner(id);
+        let Some(profile) = self.object(id).map(|obj| obj.support) else {
+            return 0;
+        };
+        if self.object(id).map(|o| o.kind) == Some(VolumeKind::Negative) {
+            return 0;
+        }
+        let list = self.supports.clone();
+        let previous = self.raise_bottom(id, profile.lift_mm.max(0.0));
+        let Some(obj) = self.object(id) else {
+            return 0;
+        };
+        let kept: Vec<Vec3> = self
+            .supports
+            .iter()
+            .filter(|s| s.object_id == id && (keep_auto || s.manual))
+            .map(|s| self.support_world(s).0)
+            .collect();
+        let topo = self.topology(obj);
+        let (_, bvh) = self.shape(obj);
+        let spots = supports::detect::candidates(&topo, &profile.style, 0.0);
+        let spots = Self::painted_spots(obj, &bvh, &profile.style, spots);
+        let spots = supports::detect::drop_buried(spots, &bvh, BURIED_GAP_MM);
+        // A tip on a hole's mouth would be cut away with the hole.
+        let mouths: Vec<(Vec3, f32)> = self
+            .drains
+            .iter()
+            .map(|drain| {
+                let reach = drain.radius_mm.max(drain.inner_radius()) + holes::TIP_CLEARANCE_MM;
+                (self.drain_world(drain).0, reach)
+            })
+            .collect();
+        let spots: Vec<_> = spots
+            .into_iter()
+            .filter(|spot| mouths.iter().all(|(m, r)| spot.pos.distance(*m) >= *r))
+            .collect();
+        let picked = supports::detect::select(&spots, &kept);
+        let mat = Self::matrix(obj);
+        let mut fresh = Vec::with_capacity(picked.len());
+        for spot in &picked {
+            let (p, n) = to_local(mat, spot.pos, spot.normal);
+            let sid = self.alloc();
+            fresh.push(Support::new_local(sid, id, p, n, TipSize::Normal, false));
+        }
+        let had_auto = self.supports.iter().any(|s| s.object_id == id && !s.manual);
+        if fresh.is_empty() && (keep_auto || !had_auto) {
+            if let Some(position) = previous
+                && let Some(obj) = self.object_mut(id)
+            {
+                obj.position = position;
+            }
+            return 0;
+        }
+        let mut lifted = Vec::new();
         if let Some(position) = previous {
             lifted.push((id, position));
         }
-        self.supports.retain(|s| s.object_id != id);
-        self.supports.extend(found);
+        if !keep_auto {
+            self.supports.retain(|s| s.object_id != id || s.manual);
+        }
+        let added = fresh.len();
+        let fresh_ids: HashSet<u64> = fresh.iter().map(|s| s.id).collect();
+        self.supports.extend(fresh);
+        self.move_stuck_tips(id, &spots, &fresh_ids);
         self.push_undo(Undo::Supports { list, lifted });
         self.touch();
-        true
+        added.max(1)
+    }
+
+    /// New tips that found no way down move to the nearest spot on offer
+    /// that has one, and that keeps clear of the other tips, so a fresh set
+    /// of supports needs no clean-up by hand. A tip with nowhere better to
+    /// go stays, drawn red.
+    fn move_stuck_tips(&mut self, id: u64, spots: &[supports::detect::Spot], fresh: &HashSet<u64>) {
+        let Some(obj) = self.object(id) else {
+            return;
+        };
+        let stuck: Vec<u64> = self
+            .routed(obj)
+            .forest
+            .failed
+            .iter()
+            .copied()
+            .filter(|sid| fresh.contains(sid))
+            .collect();
+        if stuck.is_empty() {
+            return;
+        }
+        let (_, bvh) = self.shape(obj);
+        let params = route_params(&obj.support);
+        let mat = Self::matrix(obj);
+        // Up to two spacings away: a tip that moves that far still holds
+        // more than one that prints nothing.
+        let reach = (params.style.spacing_mm * 2.0).clamp(1.0, 6.0);
+        let mut others: Vec<Vec3> = self
+            .supports
+            .iter()
+            .filter(|s| s.object_id == id && !stuck.contains(&s.id))
+            .map(|s| self.support_world(s).0)
+            .collect();
+        let mut moves = Vec::new();
+        for sid in stuck {
+            let Some(tip) = self.supports.iter().find(|s| s.id == sid).copied() else {
+                continue;
+            };
+            let at = self.support_world(&tip).0;
+            let mut near: Vec<&supports::detect::Spot> = spots
+                .iter()
+                .filter(|spot| {
+                    let d = spot.pos.distance(at);
+                    d > 1e-3 && d <= reach
+                })
+                .collect();
+            near.sort_by(|a, b| a.pos.distance(at).total_cmp(&b.pos.distance(at)));
+            let found = near.into_iter().take(64).find(|spot| {
+                others
+                    .iter()
+                    .all(|o| o.distance(spot.pos) >= spot.radius * 0.5)
+                    && supports::route::route(
+                        &[supports::TipIn {
+                            id: sid,
+                            pos: spot.pos,
+                            normal: spot.normal,
+                            size: tip.tip,
+                        }],
+                        &bvh,
+                        &params,
+                    )
+                    .failed
+                    .is_empty()
+            });
+            if let Some(spot) = found {
+                others.push(spot.pos);
+                moves.push((sid, to_local(mat, spot.pos, spot.normal)));
+            }
+        }
+        for (sid, (p, n)) in moves {
+            if let Some(slot) = self.supports.iter_mut().find(|s| s.id == sid) {
+                *slot = Support::new_local(sid, id, p, n, slot.tip, false);
+            }
+        }
     }
 
     /// Remember the support list once, so a drag can move many times and still undo in one step.
@@ -1321,12 +2475,23 @@ impl Document {
         });
     }
 
+    /// A tip's contact point and outward normal on the plate.
+    pub fn support_world(&self, support: &Support) -> (Vec3, Vec3) {
+        if !support.local {
+            return (support.point(), support.normal());
+        }
+        match self.object(support.object_id) {
+            Some(obj) => to_world(Self::matrix(obj), support.point(), support.normal()),
+            None => (support.point(), support.normal()),
+        }
+    }
+
     /// The support tip closest to the ray, when it is within `radius` millimetres.
     pub fn support_near_ray(&self, origin: Vec3, dir: Vec3, radius: f32) -> Option<u64> {
         let mut best: Option<(f32, u64)> = None;
         let limit = radius.max(0.0) * radius.max(0.0);
         for support in &self.supports {
-            let tip = Vec3::new(support.x, support.y, support.z_top);
+            let (tip, _) = self.support_world(support);
             let along = (tip - origin).dot(dir);
             if along < 0.0 {
                 continue;
@@ -1340,120 +2505,184 @@ impl Document {
         best.map(|(_, id)| id)
     }
 
-    fn seated_support(&self, id: u64, x: f32, y: f32) -> Option<Support> {
-        let current = self.supports.iter().find(|s| s.id == id).copied()?;
+    /// Where a tip would land on its model if moved to this plate column:
+    /// the underside surface nearest its current height.
+    fn seat_in_column(&self, id: u64, x: f32, y: f32) -> Option<(Vec3, Vec3)> {
+        let current = self.supports.iter().find(|s| s.id == id)?;
         let obj = self.object(current.object_id)?;
-        let platform_only = obj.support.platform_only;
-        let world = Self::world_mesh(obj);
-        let mut next = supports::seat_on_mesh(
-            x,
-            y,
-            current.z_top,
-            &world.vertices,
-            &world.indices,
-            platform_only,
-            id,
-        )?;
-        next.object_id = current.object_id;
-        Some(next)
+        let (now, _) = self.support_world(current);
+        let (_, bvh) = self.shape(obj);
+        let (_, hi) = bvh.bounds()?;
+        let mut hits = Vec::new();
+        bvh.ray_all(
+            Vec3::new(x, y, hi.z + 1.0),
+            -Vec3::Z,
+            hi.z + 1.0 - (bvh.bounds()?.0.z - 1.0),
+            &mut hits,
+        );
+        hits.into_iter()
+            .filter(|h| h.normal.z < UP_FACING)
+            .min_by(|a, b| {
+                (a.point.z - now.z)
+                    .abs()
+                    .total_cmp(&(b.point.z - now.z).abs())
+            })
+            .map(|h| (h.point, h.normal))
     }
 
-    /// True when this column hits the tip's own model.
+    /// True when this plate column has an underside of the tip's own model.
     pub fn tip_can_land(&self, id: u64, x: f32, y: f32) -> bool {
-        self.seated_support(id, x, y).is_some()
+        self.seat_in_column(id, x, y).is_some()
     }
 
-    /// Move one tip to a new column and seat it on the nearest surface.
+    /// Move one tip to a new plate column and seat it on the underside there.
     /// The caller records undo. A miss leaves the tip where it was.
     pub fn reseat_support(&mut self, id: u64, x: f32, y: f32) -> bool {
-        let Some(next) = self.seated_support(id, x, y) else {
+        let Some((p, n)) = self.seat_in_column(id, x, y) else {
             return false;
         };
-        if let Some(slot) = self.supports.iter_mut().find(|s| s.id == id) {
-            *slot = next;
-        }
-        self.selection = Selection::Support(id);
-        self.touch();
-        true
+        self.place_existing(id, p, n)
     }
 
-    /// Move one tip onto a new point on its own model. The caller records undo.
-    pub fn relocate_support(&mut self, id: u64, point: Vec3) -> bool {
+    fn place_existing(&mut self, id: u64, p: Vec3, n: Vec3) -> bool {
         let Some(current) = self.supports.iter().find(|s| s.id == id).copied() else {
             return false;
         };
         let Some(obj) = self.object(current.object_id) else {
             return false;
         };
-        let platform_only = obj.support.platform_only;
-        let world = Self::world_mesh(obj);
-        let mut next = supports::manual_support(
-            point.x,
-            point.y,
-            point.z,
-            &world.vertices,
-            &world.indices,
-            platform_only,
-            id,
-        );
-        next.object_id = current.object_id;
+        let (lp, ln) = to_local(Self::matrix(obj), p, n);
         if let Some(slot) = self.supports.iter_mut().find(|s| s.id == id) {
-            *slot = next;
+            *slot = Support::new_local(id, current.object_id, lp, ln, current.tip, true);
         }
         self.selection = Selection::Support(id);
         self.touch();
         true
     }
 
+    /// The model surface under a clicked point: the closest point on the
+    /// model and the outward normal there.
+    fn surface_at(&self, object_id: u64, point: Vec3) -> Option<(Vec3, Vec3)> {
+        let obj = self.object(object_id)?;
+        let (_, bvh) = self.shape(obj);
+        let (_, q, _, n) = bvh.closest_point(point, 2.0)?;
+        Some((q, n))
+    }
+
+    /// Move one tip onto a new point on its own model. The caller records undo.
+    /// Returns false when the point faces up, where a tip cannot reach from below.
+    pub fn relocate_support(&mut self, id: u64, point: Vec3) -> bool {
+        let Some(object_id) = self
+            .supports
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.object_id)
+        else {
+            return false;
+        };
+        let Some((p, n)) = self.surface_at(object_id, point) else {
+            return false;
+        };
+        if n.z >= UP_FACING {
+            return false;
+        }
+        self.place_existing(id, p, n)
+    }
+
     /// Remove tips on one model that sit within `radius` of `point`.
     /// Returns how many were removed. The caller records undo.
     pub fn erase_supports_near(&mut self, object_id: u64, point: Vec3, radius: f32) -> usize {
         let limit = radius.max(0.0) * radius.max(0.0);
-        let before = self.supports.len();
-        self.supports.retain(|support| {
-            if support.object_id != object_id {
-                return true;
-            }
-            let tip = Vec3::new(support.x, support.y, support.z_top);
-            (tip - point).length_squared() > limit
-        });
-        let removed = before - self.supports.len();
-        if removed == 0 {
+        let doomed: HashSet<u64> = self
+            .supports
+            .iter()
+            .filter(|s| s.object_id == object_id)
+            .filter(|s| (self.support_world(s).0 - point).length_squared() <= limit)
+            .map(|s| s.id)
+            .collect();
+        if doomed.is_empty() {
             return 0;
         }
-        if let Selection::Support(id) = self.selection {
-            if !self.supports.iter().any(|s| s.id == id) {
-                self.selection = Selection::Object(object_id);
-            }
+        self.supports.retain(|s| !doomed.contains(&s.id));
+        if let Selection::Support(id) = self.selection
+            && doomed.contains(&id)
+        {
+            self.selection = Selection::Object(object_id);
         }
         self.touch();
-        removed
+        doomed.len()
     }
 
-    pub fn add_support_at(&mut self, point: Vec3, object_id: u64) {
-        let Some(obj) = self.object(object_id) else {
-            return;
+    /// Place a tip by hand where the pointer hit the model.
+    pub fn add_support_at(&mut self, point: Vec3, object_id: u64) -> AddTip {
+        let Some((p, n)) = self.surface_at(object_id, point) else {
+            return AddTip::Missed;
         };
-        let platform_only = obj.support.platform_only;
-        let world = Self::world_mesh(obj);
+        if n.z >= UP_FACING {
+            return AddTip::FacesUp;
+        }
+        let Some(obj) = self.object(object_id) else {
+            return AddTip::Missed;
+        };
+        let (lp, ln) = to_local(Self::matrix(obj), p, n);
         self.push_undo(Undo::Supports {
             list: self.supports.clone(),
             lifted: Vec::new(),
         });
         let id = self.alloc();
-        let mut support = supports::manual_support(
-            point.x,
-            point.y,
-            point.z,
-            &world.vertices,
-            &world.indices,
-            platform_only,
+        self.supports.push(Support::new_local(
             id,
-        );
-        support.object_id = object_id;
-        self.supports.push(support);
+            object_id,
+            lp,
+            ln,
+            self.tip_size,
+            true,
+        ));
         self.selection = Selection::Support(id);
         self.touch();
+        AddTip::Added(id)
+    }
+
+    /// Tips at many spots at once, as one step to undo. Spots on surfaces
+    /// that face up, or off any model, are skipped. Returns how many were
+    /// placed and how many skipped.
+    pub fn add_supports_at(&mut self, spots: &[(Vec3, u64)]) -> (usize, usize) {
+        let mut placed = Vec::new();
+        for &(point, object_id) in spots {
+            let Some((p, n)) = self.surface_at(object_id, point) else {
+                continue;
+            };
+            if n.z >= UP_FACING {
+                continue;
+            }
+            let Some(obj) = self.object(object_id) else {
+                continue;
+            };
+            let (lp, ln) = to_local(Self::matrix(obj), p, n);
+            placed.push((object_id, lp, ln));
+        }
+        let skipped = spots.len() - placed.len();
+        if placed.is_empty() {
+            return (0, skipped);
+        }
+        self.push_undo(Undo::Supports {
+            list: self.supports.clone(),
+            lifted: Vec::new(),
+        });
+        let count = placed.len();
+        for (object_id, lp, ln) in placed {
+            let id = self.alloc();
+            self.supports.push(Support::new_local(
+                id,
+                object_id,
+                lp,
+                ln,
+                self.tip_size,
+                true,
+            ));
+        }
+        self.touch();
+        (count, skipped)
     }
 
     /// Plant supports under islands that belong to the selected model.
@@ -1465,82 +2694,384 @@ impl Document {
         let Some((min, max)) = self.object(object_id).and_then(Self::world_bounds) else {
             return 0;
         };
-        let mine: Vec<(f32, f32, f32)> = islands
+        let mine: Vec<Vec3> = islands
             .iter()
-            .copied()
-            .filter(|(x, y, _)| {
-                *x >= min.x - 2.0 && *x <= max.x + 2.0 && *y >= min.y - 2.0 && *y <= max.y + 2.0
+            .map(|&(x, y, z)| Vec3::new(x, y, z))
+            .filter(|p| {
+                p.x >= min.x - 2.0 && p.x <= max.x + 2.0 && p.y >= min.y - 2.0 && p.y <= max.y + 2.0
             })
             .collect();
-        if mine.is_empty() {
+        let placed: Vec<(Vec3, Vec3)> = mine
+            .iter()
+            .filter_map(|&p| self.surface_at(object_id, p))
+            .filter(|(_, n)| n.z < UP_FACING)
+            .collect();
+        if placed.is_empty() {
             return 0;
         }
-        let platform_only = self
-            .object(object_id)
-            .map(|obj| obj.support.platform_only)
-            .unwrap_or(false);
-        let world = self
-            .object(object_id)
-            .map(Self::world_mesh)
-            .unwrap_or(Mesh {
-                vertices: Vec::new(),
-                indices: Vec::new(),
-            });
+        let Some(mat) = self.object(object_id).map(Self::matrix) else {
+            return 0;
+        };
         self.push_undo(Undo::Supports {
             list: self.supports.clone(),
             lifted: Vec::new(),
         });
-        for (x, y, z) in &mine {
+        for (p, n) in &placed {
+            let (lp, ln) = to_local(mat, *p, *n);
             let id = self.alloc();
-            let mut support = supports::manual_support(
-                *x,
-                *y,
-                *z,
-                &world.vertices,
-                &world.indices,
-                platform_only,
+            self.supports.push(Support::new_local(
                 id,
-            );
-            support.object_id = object_id;
-            self.supports.push(support);
+                object_id,
+                lp,
+                ln,
+                self.tip_size,
+                true,
+            ));
         }
         self.touch();
-        mine.len()
+        placed.len()
+    }
+
+    /// Change the size of one tip. The caller records undo.
+    pub fn set_tip_size(&mut self, id: u64, size: TipSize) -> bool {
+        let Some(slot) = self.supports.iter_mut().find(|s| s.id == id) else {
+            return false;
+        };
+        if slot.tip == size {
+            return false;
+        }
+        slot.tip = size;
+        self.touch();
+        true
     }
 
     /// Remove supports that belong to the selected model.
     pub fn clear_supports(&mut self) -> bool {
+        self.clear_supports_where(|_| true)
+    }
+
+    /// Remove the automatic supports on the selected model and keep the hand-placed ones.
+    pub fn clear_auto_supports(&mut self) -> bool {
+        self.clear_supports_where(|s| !s.manual)
+    }
+
+    fn clear_supports_where(&mut self, doomed: impl Fn(&Support) -> bool) -> bool {
         let Some(id) = self.edit_target() else {
             return false;
         };
-        if !self.supports.iter().any(|s| s.object_id == id) {
+        if !self.supports.iter().any(|s| s.object_id == id && doomed(s)) {
             return false;
         }
         self.push_undo(Undo::Supports {
             list: self.supports.clone(),
             lifted: Vec::new(),
         });
-        self.supports.retain(|s| s.object_id != id);
-        if let Selection::Support(sid) = self.selection {
-            if !self.supports.iter().any(|s| s.id == sid) {
-                self.selection = Selection::Object(id);
-            }
+        self.supports.retain(|s| s.object_id != id || !doomed(s));
+        if let Selection::Support(sid) = self.selection
+            && !self.supports.iter().any(|s| s.id == sid)
+        {
+            self.selection = Selection::Object(id);
         }
         self.touch();
         true
     }
 
-    /// A drain through the bottom center, aimed up into the part.
-    /// Returns true when the removed resin was kept as its own model.
-    pub fn punch_bottom_drain(&mut self, id: u64) -> bool {
+    /// The model's plate-space mesh and its BVH, cached until the model changes.
+    pub fn shape(&self, obj: &Object) -> (Arc<Mesh>, Arc<Bvh>) {
+        let key = shape_key(obj);
+        let mut cache = self.cache.borrow_mut();
+        if let Some(entry) = cache.shapes.get(&obj.id)
+            && entry.key == key
+        {
+            return (Arc::clone(&entry.mesh), Arc::clone(&entry.bvh));
+        }
+        let mesh = Self::world_mesh(obj);
+        let bvh = Bvh::build(&mesh.vertices, &mesh.indices);
+        let entry = Shape {
+            key,
+            mesh: Arc::new(mesh),
+            bvh: Arc::new(bvh),
+            topo: None,
+        };
+        let out = (Arc::clone(&entry.mesh), Arc::clone(&entry.bvh));
+        cache.shapes.insert(obj.id, entry);
+        out
+    }
+
+    fn topology(&self, obj: &Object) -> Arc<supports::detect::Topology> {
+        let _ = self.shape(obj);
+        let mut cache = self.cache.borrow_mut();
+        let entry = cache
+            .shapes
+            .get_mut(&obj.id)
+            .expect("shape was just cached");
+        if let Some(topo) = &entry.topo {
+            return Arc::clone(topo);
+        }
+        let topo = Arc::new(supports::detect::Topology::build(&entry.mesh));
+        entry.topo = Some(Arc::clone(&topo));
+        topo
+    }
+
+    /// Hash of a model's tips and support settings, without its place on the plate.
+    fn tips_key(&self, obj: &Object, mine: &[&Support]) -> u64 {
+        let profile = obj.support;
+        let mut h = supports::Fnv::new();
+        h.u64(obj.id);
+        h.u64(obj.mesh_rev);
+        h.u64(profile.style.fingerprint());
+        h.u64(profile.platform_only as u64);
+        h.u64(profile.raft as u64);
+        h.u64(profile.raft_kind as u64);
+        h.f32(profile.raft_mm);
+        h.f32(profile.raft_margin);
+        h.f32(profile.raft_angle);
+        h.u64(profile.braces_on as u64);
+        h.f32(profile.brace_dist);
+        h.f32(profile.brace_angle);
+        for s in mine {
+            h.u64(s.id);
+            h.f32(s.x);
+            h.f32(s.y);
+            h.f32(s.z_top);
+            h.vec3(s.normal());
+            h.u64(s.tip as u64);
+            h.u64(s.local as u64);
+        }
+        h.finish()
+    }
+
+    fn route_keys(&self, obj: &Object) -> (u64, u64) {
+        let mine: Vec<&Support> = self
+            .supports
+            .iter()
+            .filter(|s| s.object_id == obj.id)
+            .collect();
+        let tips_key = self.tips_key(obj, &mine);
+        let mut h = supports::Fnv::new();
+        h.u64(shape_key(obj));
+        h.u64(tips_key);
+        (h.finish(), tips_key)
+    }
+
+    /// The forest to draw for one model. While `live` (a drag in progress),
+    /// a forest routed for the same tips is reused and moved with the model,
+    /// so the view keeps up. Returns the forest and the matrix that moves it.
+    pub fn routed_view(&self, obj: &Object, live: bool) -> Option<(Arc<Routed>, Mat4)> {
+        if !self.supports.iter().any(|s| s.object_id == obj.id) {
+            return None;
+        }
+        let (key, tips_key) = self.route_keys(obj);
+        if let Some(entry) = self.cache.borrow().routes.get(&obj.id) {
+            if entry.key == key {
+                return Some((Arc::clone(entry), Mat4::IDENTITY));
+            }
+            let all_local = self
+                .supports
+                .iter()
+                .filter(|s| s.object_id == obj.id)
+                .all(|s| s.local);
+            if live && all_local && entry.tips_key == tips_key {
+                let delta = Self::matrix(obj) * entry.matrix.inverse();
+                if delta.is_finite() {
+                    return Some((Arc::clone(entry), delta));
+                }
+            }
+        }
+        Some((self.routed(obj), Mat4::IDENTITY))
+    }
+
+    fn routed(&self, obj: &Object) -> Arc<Routed> {
+        let mine: Vec<&Support> = self
+            .supports
+            .iter()
+            .filter(|s| s.object_id == obj.id)
+            .collect();
+        let profile = obj.support;
+        let (key, tips_key) = self.route_keys(obj);
+        if let Some(entry) = self.cache.borrow().routes.get(&obj.id)
+            && entry.key == key
+        {
+            return Arc::clone(entry);
+        }
+        let (_, bvh) = self.shape(obj);
+        let tips: Vec<supports::TipIn> = mine
+            .iter()
+            .map(|s| {
+                let (pos, normal) = self.support_world(s);
+                supports::TipIn {
+                    id: s.id,
+                    pos,
+                    normal,
+                    size: s.tip,
+                }
+            })
+            .collect();
+        let style = profile.style.sanitized();
+        let forest = supports::route::route(&tips, &bvh, &route_params(&profile));
+        let parts = forest.parts(&style);
+        let raft = if profile.raft && !forest.bed_points.is_empty() {
+            let foot = if style.foot_diam_mm > 0.05 {
+                style.foot_diam_mm
+            } else {
+                style.trunk_mm * 2.1
+            };
+            supports::raft(
+                profile.raft_kind,
+                &forest.bed_points,
+                foot,
+                profile.raft_mm,
+                profile.raft_margin,
+                profile.raft_angle,
+            )
+        } else {
+            None
+        };
+        let entry = Arc::new(Routed {
+            key,
+            tips_key,
+            matrix: Self::matrix(obj),
+            forest,
+            parts,
+            raft,
+        });
+        self.cache
+            .borrow_mut()
+            .routes
+            .insert(obj.id, Arc::clone(&entry));
+        entry
+    }
+
+    /// Tips whose support could not reach the plate (or the model, where allowed).
+    pub fn failed_supports(&self) -> HashSet<u64> {
+        let mut out = HashSet::new();
+        for obj in &self.objects {
+            if self.supports.iter().any(|s| s.object_id == obj.id) {
+                out.extend(self.routed(obj).forest.failed.iter().copied());
+            }
+        }
+        out
+    }
+
+    /// Tips whose trunk rests on the model instead of the plate.
+    pub fn model_resting_supports(&self) -> HashSet<u64> {
+        let mut out = HashSet::new();
+        for obj in &self.objects {
+            if self.supports.iter().any(|s| s.object_id == obj.id) {
+                out.extend(self.routed(obj).forest.on_model.iter().copied());
+            }
+        }
+        out
+    }
+
+    /// Tip counts for one model.
+    pub fn support_stats(&self, id: u64) -> SupportStats {
         let Some(obj) = self.object(id) else {
+            return SupportStats::default();
+        };
+        let mut stats = SupportStats::default();
+        for s in self.supports.iter().filter(|s| s.object_id == id) {
+            stats.tips += 1;
+            stats.manual += s.manual as usize;
+        }
+        if stats.tips > 0 {
+            let routed = self.routed(obj);
+            stats.failed = routed.forest.failed.len();
+            stats.on_model = routed.forest.on_model.len();
+        }
+        stats
+    }
+
+    /// The failed tips of one model, in the order they were placed.
+    pub fn failed_tips_of(&self, id: u64) -> Vec<u64> {
+        let Some(obj) = self.object(id) else {
+            return Vec::new();
+        };
+        if !self.supports.iter().any(|s| s.object_id == id) {
+            return Vec::new();
+        }
+        let failed: HashSet<u64> = self.routed(obj).forest.failed.iter().copied().collect();
+        self.supports
+            .iter()
+            .filter(|s| s.object_id == id && failed.contains(&s.id))
+            .map(|s| s.id)
+            .collect()
+    }
+
+    /// Remove one tip, with undo. The model that owned it stays selected.
+    pub fn delete_support(&mut self, id: u64) -> bool {
+        let Some(owner) = self
+            .supports
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.object_id)
+        else {
             return false;
         };
-        let Some((min, max)) = Self::world_bounds(obj) else {
-            return false;
+        self.push_undo(Undo::Supports {
+            list: self.supports.clone(),
+            lifted: Vec::new(),
+        });
+        self.supports.retain(|s| s.id != id);
+        if matches!(self.selection, Selection::Support(sid) if sid == id)
+            || self.selection == Selection::None
+        {
+            self.selection = Selection::Object(owner);
+        }
+        self.touch();
+        true
+    }
+
+    /// Remove the tips of one model that have no way down. Returns how many went.
+    pub fn remove_failed_supports(&mut self, id: u64) -> usize {
+        let doomed: HashSet<u64> = self.failed_tips_of(id).into_iter().collect();
+        if doomed.is_empty() {
+            return 0;
+        }
+        self.push_undo(Undo::Supports {
+            list: self.supports.clone(),
+            lifted: Vec::new(),
+        });
+        self.supports.retain(|s| !doomed.contains(&s.id));
+        if let Selection::Support(sid) = self.selection
+            && doomed.contains(&sid)
+        {
+            self.selection = Selection::Object(id);
+        }
+        self.touch();
+        doomed.len()
+    }
+
+    /// Places on one model that still want a tip, in plate coordinates.
+    pub fn unsupported_spots(&self, id: u64) -> Vec<supports::detect::Spot> {
+        let Some(obj) = self.object(id) else {
+            return Vec::new();
         };
-        let origin = Vec3::new((min.x + max.x) * 0.5, (min.y + max.y) * 0.5, min.z);
-        self.commit_hole(origin, Vec3::Z, id)
+        if obj.kind == VolumeKind::Negative {
+            return Vec::new();
+        }
+        let failed = self.failed_supports();
+        let have: Vec<Vec3> = self
+            .supports
+            .iter()
+            .filter(|s| s.object_id == id && !failed.contains(&s.id))
+            .map(|s| self.support_world(s).0)
+            .collect();
+        let topo = self.topology(obj);
+        let (_, bvh) = self.shape(obj);
+        let spots = supports::detect::candidates(&topo, &obj.support.style, 0.0);
+        let spots = Self::painted_spots(obj, &bvh, &obj.support.style, spots);
+        let spots = supports::detect::drop_buried(spots, &bvh, BURIED_GAP_MM);
+        supports::detect::select(&spots, &have)
+    }
+
+    /// Plate-space tips for every model, with their routed forests.
+    pub fn routed_forests(&self) -> Vec<(u64, Arc<Routed>)> {
+        self.objects
+            .iter()
+            .filter(|obj| self.supports.iter().any(|s| s.object_id == obj.id))
+            .map(|obj| (obj.id, self.routed(obj)))
+            .collect()
     }
 
     /// Raise the part until its lowest point is `lift` above the bed.
@@ -1560,80 +3091,212 @@ impl Document {
         Some(previous)
     }
 
-    /// Punch at a clicked point. `outward` is the surface normal facing the camera.
-    /// Returns true when the removed resin was kept as its own model.
-    pub fn add_hole(&mut self, origin: Vec3, outward: Vec3, view_dir: Vec3, source: u64) -> bool {
-        let axis = self.hole_axis(outward, view_dir);
-        self.commit_hole(origin, axis, source)
+    pub fn solids(&self) -> Vec<Solid> {
+        let mut solids = self.model_solids(|_| true);
+        solids.extend(self.support_solids());
+        solids
     }
 
-    fn commit_hole(&mut self, origin: Vec3, axis: Vec3, source: u64) -> bool {
-        let (outer, inner, extend, depth) = self.hole_dims();
-        let axis = if axis.length_squared() < 0.25 {
-            Vec3::NEG_Z
-        } else {
-            axis.normalize()
-        };
-        if !self.hole_keep {
-            self.push_undo(Undo::Drains(self.drains.clone()));
-        }
-        let drain_id = self.alloc();
-        self.drains.push(DrainHole {
-            id: drain_id,
-            origin,
-            axis,
-            radius_mm: outer,
-            depth_mm: depth,
-            inner_radius_mm: inner,
-            extend_mm: extend,
-        });
-        if self.hole_keep {
-            let mesh = supports::hole_mesh(origin, axis, outer, inner, extend, depth);
-            let plug_id = self.spawn_object("Hole plug".into(), mesh);
-            self.park_plug(plug_id, source, axis);
-            self.push_undo(Undo::Added {
-                id: plug_id,
-                drains: vec![drain_id],
-            });
-            self.selection = Selection::Object(plug_id);
-            self.touch();
-            true
-        } else {
-            self.selection = Selection::Drain(drain_id);
-            self.touch();
-            false
-        }
-    }
-
-    /// Set the plug on the bed, clear of the part it was cut from.
-    fn park_plug(&mut self, plug_id: u64, source: u64, axis: Vec3) {
-        let mut side = axis.cross(Vec3::Z);
-        if side.length_squared() < 1e-4 {
-            side = axis.cross(Vec3::X);
-        }
-        side = side.normalize_or_zero();
-        if side.length_squared() < 0.25 {
-            side = Vec3::Y;
-        }
-        let source_bounds = self.object(source).and_then(Self::world_bounds);
-        let plug_bounds = self.object(plug_id).and_then(Self::world_bounds);
-        if let (Some((smin, smax)), Some((pmin, pmax))) = (source_bounds, plug_bounds) {
-            let source_center = (smin + smax) * 0.5;
-            let plug_center = (pmin + pmax) * 0.5;
-            let half_src = (smax - smin).dot(side).abs() * 0.5;
-            let half_plug = (pmax - pmin).dot(side).abs() * 0.5;
-            let target = source_center + side * (half_src + half_plug + 4.0);
-            let delta = target - plug_center;
-            if let Some(obj) = self.object_mut(plug_id) {
-                obj.position.x += delta.x;
-                obj.position.y += delta.y;
+    /// The plate's solids by the time they cure for: each own exposure
+    /// apart, and first everything with the plate's, supports and rafts
+    /// included.
+    pub fn solid_groups(&self) -> Vec<crate::slice::stack::Group> {
+        let mut times: Vec<Option<f32>> = vec![None];
+        for obj in &self.objects {
+            let time = self.own_time(obj.id);
+            if time.is_some() && !times.contains(&time) {
+                times.push(time);
             }
         }
-        self.drop_object(plug_id);
+        times
+            .into_iter()
+            .map(|time| {
+                let mut solids = self.model_solids(|own| own == time);
+                if time.is_none() {
+                    solids.extend(self.support_solids());
+                }
+                crate::slice::stack::Group {
+                    solids,
+                    exposure_s: time,
+                }
+            })
+            .collect()
     }
 
-    pub fn solids(&self) -> Vec<Solid> {
+    /// The own exposures on the plate that differ from the plate's
+    /// `plate_s`, short to long.
+    pub fn own_exposures(&self, plate_s: f32) -> Vec<f32> {
+        let mut times: Vec<f32> = self
+            .objects
+            .iter()
+            .filter(|o| o.kind == VolumeKind::Part)
+            .filter_map(|o| self.own_time(o.id))
+            .filter(|t| (t - plate_s).abs() > 0.005)
+            .collect();
+        times.sort_by(f32::total_cmp);
+        times.dedup_by(|a, b| (*a - *b).abs() <= 0.005);
+        times
+    }
+
+    /// The own exposure of the model `id` is part of, which its other parts
+    /// and the text on it share. `None` cures it for the plate's time.
+    pub fn own_time(&self, id: u64) -> Option<f32> {
+        let group = self.object(id)?.assembly_id();
+        self.objects
+            .iter()
+            .filter(|o| o.assembly_id() == group)
+            .find_map(|o| o.exposure_s)
+    }
+
+    /// Gives the model `id` is part of its own exposure `time`, or the
+    /// plate's with `None`: every part of it and the text on it.
+    pub fn set_own_time(&mut self, id: u64, time: Option<f32>) {
+        let Some(group) = self.object(id).map(Object::assembly_id) else {
+            return;
+        };
+        for obj in &mut self.objects {
+            if obj.assembly_id() == group {
+                obj.exposure_s = time;
+            }
+        }
+        self.changed = self.changed.wrapping_add(1);
+    }
+
+    /// Remembers the exposure of every part of the model `id` is part of,
+    /// so an undo puts it back.
+    pub fn remember_time(&mut self, id: u64) {
+        let Some(group) = self.object(id).map(Object::assembly_id) else {
+            return;
+        };
+        let list = self
+            .objects
+            .iter()
+            .filter(|o| o.assembly_id() == group)
+            .map(|o| (o.id, o.exposure_s))
+            .collect();
+        self.push_undo(Undo::Times(list));
+    }
+
+    /// Each model's solid and its cuts, for the models whose own exposure
+    /// `want` takes.
+    fn model_solids(&self, want: impl Fn(Option<f32>) -> bool) -> Vec<Solid> {
         let mut solids = Vec::new();
+        let mut seen = HashSet::new();
+        for obj in &self.objects {
+            let group = obj.assembly_id();
+            if !seen.insert(group) {
+                continue;
+            }
+            let exposure = self
+                .objects
+                .iter()
+                .filter(|member| member.assembly_id() == group)
+                .find_map(|m| m.exposure_s);
+            if want(exposure) {
+                solids.extend(self.group_solids(group));
+            }
+        }
+        solids
+    }
+
+    /// The solids slicing makes of one assembly: its parts as one body,
+    /// hollowed when one of them is, then its negative volumes.
+    fn group_solids(&self, group: u64) -> Vec<Solid> {
+        let members: Vec<&Object> = self
+            .objects
+            .iter()
+            .filter(|member| member.assembly_id() == group)
+            .collect();
+        let mut positive = Mesh::empty();
+        let mut hollow_from = None;
+        let mut closed = true;
+        for member in &members {
+            if member.kind == VolumeKind::Negative {
+                continue;
+            }
+            closed &= self.mesh_closed(member);
+            if hollow_from.is_none() && member.hollow {
+                hollow_from = Some(member);
+            }
+            positive.append(&self.printed_mesh(member));
+        }
+        if positive.triangle_count() == 0 {
+            return Vec::new();
+        }
+        let (min, max) = positive.bounds().unwrap_or(([0.0; 3], [0.0; 3]));
+        let hollow = hollow_from.map(|member| Hollow {
+            wall_mm: member.wall_mm,
+            bottom_cap_mm: member.bottom_cap_mm,
+            top_cap_mm: member.top_cap_mm,
+            infill_spacing_mm: member.infill_spacing_mm,
+            infill_thickness_mm: member.infill_thickness_mm,
+            pattern: member.infill,
+            z_min: min[2],
+            z_max: max[2],
+        });
+        let mut solids = vec![Solid {
+            vertices: positive.vertices,
+            indices: positive.indices,
+            hollow,
+            negative: false,
+            watertight: closed,
+            support: false,
+        }];
+        for member in &members {
+            if member.kind != VolumeKind::Negative {
+                continue;
+            }
+            let world = self.printed_mesh(member);
+            solids.push(Solid {
+                vertices: world.vertices,
+                indices: world.indices,
+                hollow: None,
+                negative: true,
+                watertight: self.mesh_closed(member),
+                support: false,
+            });
+        }
+        solids
+    }
+
+    /// Every support and raft, baked.
+    fn support_solids(&self) -> Vec<Solid> {
+        let mut solids = Vec::new();
+        let (rafts, forest) = self.baked_supports();
+        for raft in rafts {
+            solids.push(Solid {
+                vertices: raft.vertices,
+                indices: raft.indices,
+                hollow: None,
+                negative: false,
+                watertight: true,
+                support: true,
+            });
+        }
+        if forest.triangle_count() > 0 {
+            solids.push(Solid {
+                vertices: forest.vertices,
+                indices: forest.indices,
+                hollow: None,
+                negative: false,
+                watertight: true,
+                support: true,
+            });
+        }
+        solids
+    }
+
+    /// The plate as meshes to share: each model with its parts joined and
+    /// its engraving cut, then every support and raft as one more. The
+    /// notes say what a mesh cannot carry.
+    pub fn plate_parts(&self) -> (Vec<(String, Mesh)>, Vec<String>) {
+        bake_plate(self.plate_pieces())
+    }
+
+    /// What [`Document::plate_parts`] bakes, gathered quickly: each model's
+    /// parts and cuts where they sit, and the supports.
+    pub fn plate_pieces(&self) -> PlatePieces {
+        let mut models = Vec::new();
         let mut seen = HashSet::new();
         for obj in &self.objects {
             let group = obj.assembly_id();
@@ -1643,115 +3306,86 @@ impl Document {
             let members: Vec<&Object> = self
                 .objects
                 .iter()
-                .filter(|member| member.assembly_id() == group)
+                .filter(|m| m.assembly_id() == group)
                 .collect();
-            let mut positive = Mesh::empty();
-            let mut hollow_from = None;
-            for member in &members {
-                if member.kind == VolumeKind::Negative {
-                    continue;
-                }
-                if hollow_from.is_none() && member.hollow {
-                    hollow_from = Some((member.wall_mm, member.bottom_cap_mm, member.top_cap_mm));
-                }
-                positive.append(&Self::world_mesh(member));
-            }
-            if positive.triangle_count() == 0 {
+            let (cuts, solid): (Vec<&Object>, Vec<&Object>) =
+                members.iter().partition(|m| m.kind == VolumeKind::Negative);
+            if solid.is_empty() {
                 continue;
             }
-            let (min, max) = positive.bounds().unwrap_or(([0.0; 3], [0.0; 3]));
-            let hollow = hollow_from.map(|(wall, bottom, top)| Hollow {
-                wall_mm: wall,
-                bottom_cap_mm: bottom,
-                top_cap_mm: top,
-                infill_spacing_mm: 0.0,
-                infill_thickness_mm: 0.0,
-                gyroid: false,
-                z_min: min[2],
-                z_max: max[2],
+            models.push(PlateModel {
+                name: solid[0].name.clone(),
+                parts: solid.iter().map(|m| self.printed_mesh(m)).collect(),
+                cuts: cuts.iter().map(|m| self.printed_mesh(m)).collect(),
+                hollow: solid.iter().any(|m| m.hollow),
             });
-            solids.push(Solid {
-                vertices: positive.vertices,
-                indices: positive.indices,
-                hollow,
-                negative: false,
-            });
-            for member in &members {
-                if member.kind != VolumeKind::Negative {
-                    continue;
-                }
-                let world = Self::world_mesh(member);
-                solids.push(Solid {
-                    vertices: world.vertices,
-                    indices: world.indices,
-                    hollow: None,
-                    negative: true,
-                });
-            }
         }
         let (rafts, forest) = self.baked_supports();
-        for raft in rafts {
-            solids.push(Solid {
-                vertices: raft.vertices,
-                indices: raft.indices,
-                hollow: None,
-                negative: false,
-            });
+        let mut supports = forest;
+        for raft in &rafts {
+            supports.append(raft);
         }
-        if forest.triangle_count() > 0 {
-            solids.push(Solid {
-                vertices: forest.vertices,
-                indices: forest.indices,
-                hollow: None,
-                negative: false,
-            });
-        }
-        solids
+        PlatePieces { models, supports }
     }
 
     /// Separate shells become their own models. `as_parts` keeps them in one assembly.
     pub fn split_shells(&mut self, id: u64, as_parts: bool) -> Result<usize, &'static str> {
-        let obj = self.object(id).cloned().ok_or("Select a model first.")?;
-        let shells = crate::mesh::connected_shells(&Self::world_mesh(&obj));
+        let obj = self.object(id).cloned().ok_or("No model selected")?;
+        let shells = crate::mesh::connected_shells(&self.printed_mesh(&obj));
         if shells.len() < 2 {
-            return Err("This model is one shell. Split needs pieces that do not share an edge.");
+            return Err("Model is one shell · Split needs pieces that share no edge");
         }
         let count = shells.len();
         self.push_undo(self.plate_snapshot());
+        let tips = self.tips_on_plate(&[id]);
+        let holes = self.drains_on_plate(&[id]);
+        let old_matrix = Self::matrix(&obj);
+        let mut pieces = vec![id];
         let assembly = if as_parts { obj.assembly_id() } else { 0 };
         for (i, shell) in shells.into_iter().enumerate() {
             if i == 0 {
                 if let Some(piece) = self.object_mut(id) {
-                    piece.mesh = shell;
-                    piece.position = Vec3::ZERO;
-                    piece.rotation_deg = Vec3::ZERO;
-                    piece.scale = Vec3::ONE;
+                    set_world_mesh(piece, shell);
                     piece.assembly = assembly;
-                    piece.mesh_rev = piece.mesh_rev.wrapping_add(1);
                     if as_parts {
                         piece.name = format!("{} part", obj.name);
                     }
-                    cache_bounds(piece);
                 }
             } else {
                 let new_id = self.alloc();
                 let mut piece = obj.clone();
                 piece.id = new_id;
-                piece.mesh = shell;
-                piece.position = Vec3::ZERO;
-                piece.rotation_deg = Vec3::ZERO;
-                piece.scale = Vec3::ONE;
+                piece.label = None;
+                set_world_mesh(&mut piece, shell);
                 piece.assembly = assembly;
-                piece.mesh_rev = 1;
                 piece.name = if as_parts {
                     format!("{} part {}", obj.name, i + 1)
                 } else {
                     format!("{} {}", obj.name, i + 1)
                 };
-                cache_bounds(&mut piece);
+                pieces.push(new_id);
                 self.objects.push(piece);
             }
         }
+        let boxes: Vec<(u64, Vec3, Vec3)> = pieces
+            .iter()
+            .filter_map(|&p| {
+                let (min, max) = Self::world_bounds(self.object(p)?)?;
+                Some((p, min, max))
+            })
+            .collect();
+        self.rebase_labels(id, old_matrix, |p| {
+            boxes
+                .iter()
+                .min_by(|a, b| {
+                    let da = (p.clamp(a.1, a.2) - p).length_squared();
+                    let db = (p.clamp(b.1, b.2) - p).length_squared();
+                    da.total_cmp(&db)
+                })
+                .map_or(id, |b| b.0)
+        });
+        self.settle_tips(tips, &pieces);
+        self.settle_drains(&holes, &pieces);
         self.selection = Selection::Object(id);
         self.touch();
         Ok(count)
@@ -1765,7 +3399,7 @@ impl Document {
             .filter(|id| self.object(*id).is_some())
             .collect();
         if ids.len() < 2 {
-            return Err("Shift-click at least two models, then assemble them.");
+            return Err("Shift-click two or more models to assemble");
         }
         let mut groups = HashSet::new();
         for id in &ids {
@@ -1796,7 +3430,8 @@ impl Document {
         self.touch_xform();
     }
 
-    /// Bake `tool` into `keep` and remove the tool model.
+    /// Bake `tool` into `keep` and remove the tool model. Exact for closed
+    /// meshes; a mesh with holes falls back to a fine voxel grid.
     pub fn boolean_objects(
         &mut self,
         keep: u64,
@@ -1804,27 +3439,20 @@ impl Document {
         op: BooleanOp,
     ) -> Result<(), &'static str> {
         if keep == tool {
-            return Err("Pick two different models. Shift-click the second one.");
+            return Err("Pick two different models · Shift-click the second");
         }
-        let mesh_a = Self::world_mesh(self.object(keep).ok_or("Select a model first.")?);
-        let mesh_b = Self::world_mesh(self.object(tool).ok_or("Shift-click the other model.")?);
-        let result = mesh_boolean(&mesh_a, &mesh_b, op).ok_or(
-            "That boolean is empty. The two models need to overlap for a subtraction or an intersection.",
-        )?;
-        self.push_undo(self.plate_snapshot());
-        self.objects.retain(|obj| obj.id != tool);
-        self.supports.retain(|support| support.object_id != tool);
-        if let Some(obj) = self.object_mut(keep) {
-            obj.mesh = result;
-            obj.position = Vec3::ZERO;
-            obj.rotation_deg = Vec3::ZERO;
-            obj.scale = Vec3::ONE;
-            obj.kind = VolumeKind::Part;
-            obj.mesh_rev = obj.mesh_rev.wrapping_add(1);
-            cache_bounds(obj);
-        }
-        self.selection = Selection::Object(keep);
-        self.touch();
+        let mesh_a = self.solid_input(keep)?;
+        let mesh_b = self
+            .solid_input(tool)
+            .map_err(|_| "Shift-click the other model")?;
+        let (result, _) =
+            crate::csg::boolean_or_voxel(&mesh_a, &mesh_b, op, None).map_err(|err| match err {
+                crate::csg::CsgError::Empty => {
+                    "Empty result · the models must overlap to subtract or intersect"
+                }
+                _ => "Boolean failed · repair both models first",
+            })?;
+        self.finish_boolean(keep, &[tool], result);
         Ok(())
     }
 
@@ -1837,12 +3465,12 @@ impl Document {
         plate_y: f32,
         plate_z: f32,
     ) -> Result<RerfSpread, &'static str> {
-        let obj = self.object(id).cloned().ok_or("Select a model first.")?;
-        let source = Self::world_mesh(&obj);
-        let (min, max) = source.bounds().ok_or("That model has no triangles.")?;
+        let obj = self.object(id).cloned().ok_or("No model selected")?;
+        let source = self.printed_mesh(&obj);
+        let (min, max) = source.bounds().ok_or("Model has no triangles")?;
         let slots = rerf_slots(plate_x, plate_y);
         if slots.len() < 2 {
-            return Err("This plate is too small to lay out a RERF grid.");
+            return Err("Plate too small for a RERF grid");
         }
         let width = (max[0] - min[0]).max(0.2);
         let depth = (max[1] - min[1]).max(0.2);
@@ -1851,10 +3479,12 @@ impl Document {
         let fit = (slot.width / width)
             .min(slot.depth / depth)
             .min((plate_z - 0.4).max(0.2) / height)
-            .min(1.0)
-            .max(0.02);
+            .clamp(0.02, 1.0);
         self.push_undo(self.plate_snapshot());
         self.supports.retain(|support| support.object_id != id);
+        self.drains.retain(|drain| drain.object_id != Some(id));
+        let text = self.labels_on(id);
+        self.objects.retain(|o| !text.contains(&o.id));
         let base = obj.name.clone();
         let count = slots.len();
         for (i, slot) in slots.iter().enumerate() {
@@ -1868,27 +3498,18 @@ impl Document {
             let name = format!("{base} {}", slot.index);
             if i == 0 {
                 if let Some(piece) = self.object_mut(id) {
-                    piece.mesh = placed;
-                    piece.position = Vec3::ZERO;
-                    piece.rotation_deg = Vec3::ZERO;
-                    piece.scale = Vec3::ONE;
+                    set_world_mesh(piece, placed);
                     piece.assembly = 0;
                     piece.name = name;
-                    piece.mesh_rev = piece.mesh_rev.wrapping_add(1);
-                    cache_bounds(piece);
                 }
             } else {
                 let new_id = self.alloc();
                 let mut piece = obj.clone();
                 piece.id = new_id;
-                piece.mesh = placed;
-                piece.position = Vec3::ZERO;
-                piece.rotation_deg = Vec3::ZERO;
-                piece.scale = Vec3::ONE;
+                piece.label = None;
+                set_world_mesh(&mut piece, placed);
                 piece.assembly = 0;
-                piece.mesh_rev = 1;
                 piece.name = name;
-                cache_bounds(&mut piece);
                 self.objects.push(piece);
             }
         }
@@ -1916,47 +3537,11 @@ impl Document {
     pub fn display_supports(&self) -> (Vec<Mesh>, supports::SupportParts) {
         let mut rafts = Vec::new();
         let mut parts = supports::SupportParts::empty();
-        for obj in &self.objects {
-            let mine: Vec<Support> = self
-                .supports
-                .iter()
-                .copied()
-                .filter(|s| s.object_id == obj.id)
-                .collect();
-            if mine.is_empty() {
-                continue;
+        for (_, routed) in self.routed_forests() {
+            if let Some(raft) = &routed.raft {
+                rafts.push(raft.clone());
             }
-            let style = &obj.support.style;
-            let foot = if style.foot_diam_mm > 0.05 {
-                style.foot_diam_mm
-            } else {
-                style.trunk_mm * 2.1
-            };
-            let on_bed = mine.iter().any(|s| s.z_base <= 0.45);
-            if obj.support.raft && on_bed {
-                if let Some(raft) = supports::support_raft(
-                    &mine,
-                    foot,
-                    obj.support.raft_mm,
-                    obj.support.raft_margin,
-                    obj.support.raft_angle,
-                ) {
-                    rafts.push(raft);
-                }
-            }
-            let raft_top = if obj.support.raft && on_bed {
-                obj.support.raft_mm.max(0.2)
-            } else {
-                0.0
-            };
-            parts.append(&supports::forest_parts(
-                &mine,
-                style,
-                raft_top,
-                obj.support.braces_on,
-                obj.support.brace_dist,
-                obj.support.brace_angle,
-            ));
+            parts.append(&routed.parts);
         }
         (rafts, parts)
     }
@@ -1964,15 +3549,103 @@ impl Document {
     pub fn drain_inputs(&self) -> Vec<Drain> {
         self.drains
             .iter()
-            .map(|d| Drain {
-                origin: d.origin.to_array(),
-                axis: d.axis.to_array(),
-                radius_mm: d.radius_mm,
-                inner_radius_mm: d.inner_radius(),
-                extend_mm: d.extend_mm,
-                depth_mm: d.depth_mm,
+            .map(|d| {
+                let (origin, axis) = self.drain_world(d);
+                Drain {
+                    origin: origin.to_array(),
+                    axis: axis.to_array(),
+                    radius_mm: d.radius_mm,
+                    inner_radius_mm: d.inner_radius(),
+                    extend_mm: d.extend_mm,
+                    depth_mm: d.depth_mm,
+                }
             })
             .collect()
+    }
+
+    /// A hole's mouth and the way it runs into the model, in plate
+    /// coordinates.
+    pub fn drain_world(&self, drain: &DrainHole) -> (Vec3, Vec3) {
+        match drain.object_id.and_then(|id| self.object(id)) {
+            Some(obj) => {
+                let m = Self::matrix(obj);
+                (
+                    m.transform_point3(drain.origin),
+                    m.transform_vector3(drain.axis).normalize_or(Vec3::Z),
+                )
+            }
+            None => (drain.origin, drain.axis),
+        }
+    }
+
+    /// `drain`, given in plate coordinates, kept on model `id` from now on.
+    fn on_model(&self, mut drain: DrainHole, id: u64) -> DrainHole {
+        if let Some(obj) = self.object(id) {
+            let inv = Self::matrix(obj).inverse();
+            drain.origin = inv.transform_point3(drain.origin);
+            drain.axis = inv.transform_vector3(drain.axis).normalize_or(Vec3::Z);
+            drain.object_id = Some(id);
+        }
+        drain
+    }
+
+    /// Takes the holes in models `ids` off them, into plate coordinates,
+    /// before those models are rewritten. Returns the holes taken off.
+    pub(super) fn drains_on_plate(&mut self, ids: &[u64]) -> Vec<u64> {
+        let mut taken = Vec::new();
+        for i in 0..self.drains.len() {
+            let drain = self.drains[i];
+            if drain.object_id.is_some_and(|id| ids.contains(&id)) {
+                let (origin, axis) = self.drain_world(&drain);
+                let hole = &mut self.drains[i];
+                hole.origin = origin;
+                hole.axis = axis;
+                hole.object_id = None;
+                taken.push(hole.id);
+            }
+        }
+        taken
+    }
+
+    /// Puts holes taken off by [`Self::drains_on_plate`] back: each goes in
+    /// the model of `onto` nearest its mouth, in that model's frame.
+    pub(super) fn settle_drains(&mut self, holes: &[u64], onto: &[u64]) {
+        for i in 0..self.drains.len() {
+            let drain = self.drains[i];
+            if !holes.contains(&drain.id) {
+                continue;
+            }
+            let near = onto
+                .iter()
+                .filter_map(|&id| {
+                    let obj = self.object(id)?;
+                    let (min, max) = Self::world_bounds(obj)?;
+                    let gap = (drain.origin.clamp(min, max) - drain.origin).length();
+                    (gap <= 2.0).then_some((gap, id))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some((_, id)) = near {
+                self.drains[i] = self.on_model(drain, id);
+            }
+        }
+        // A hole whose piece went goes too.
+        self.drains
+            .retain(|drain| !holes.contains(&drain.id) || drain.object_id.is_some());
+    }
+
+    /// Holes in model `id` after its mesh was rewritten with a new frame:
+    /// `old` maps the frame they were in to where it now is on the plate.
+    pub(super) fn rebase_drains(&mut self, id: u64, old: Mat4) {
+        let Some(new) = self.object(id).map(|obj| Self::matrix(obj).inverse()) else {
+            return;
+        };
+        let to = new * old;
+        for drain in &mut self.drains {
+            if drain.object_id == Some(id) {
+                drain.origin = to.transform_point3(drain.origin);
+                drain.axis = to.transform_vector3(drain.axis).normalize_or(Vec3::Z);
+            }
+        }
     }
 
     /// Closest triangle hit. Returns the object id, the point, and the geometric normal.
@@ -1990,29 +3663,333 @@ impl Document {
         hidden: &HashSet<u64>,
         clip: Option<(f32, f32)>,
     ) -> Option<(u64, Vec3, Vec3)> {
-        let mut best: Option<(f32, u64, Vec3, Vec3)> = None;
+        self.raycast_face(origin, dir, hidden, clip)
+            .map(|(id, p, n, _)| (id, p, n))
+    }
+
+    /// [`Document::raycast_visible`], with the face of the model that was hit.
+    pub fn raycast_face(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        hidden: &HashSet<u64>,
+        clip: Option<(f32, f32)>,
+    ) -> Option<(u64, Vec3, Vec3, u32)> {
+        let mut best: Option<(f32, u64, Vec3, Vec3, u32)> = None;
+        let mut hits = Vec::new();
         for obj in &self.objects {
             if hidden.contains(&obj.id) {
                 continue;
             }
-            let world = Self::world_mesh(obj);
-            for tri in world.indices.chunks_exact(3) {
-                let a = Vec3::from_array(world.vertices[tri[0] as usize]);
-                let b = Vec3::from_array(world.vertices[tri[1] as usize]);
-                let c = Vec3::from_array(world.vertices[tri[2] as usize]);
-                if let Some((t, p, n)) = ray_triangle(origin, dir, a, b, c) {
-                    if let Some((lo, hi)) = clip {
-                        if p.z > hi + 0.02 || p.z < lo - 0.02 {
-                            continue;
-                        }
-                    }
-                    if best.map(|(bt, ..)| t < bt).unwrap_or(true) {
-                        best = Some((t, obj.id, p, n));
-                    }
+            let (_, bvh) = self.shape(obj);
+            let limit = best.map(|(t, ..)| t).unwrap_or(f32::MAX);
+            let found = match clip {
+                None => bvh.raycast(origin, dir, limit),
+                Some((lo, hi)) => {
+                    bvh.ray_all(origin, dir, limit, &mut hits);
+                    hits.iter()
+                        .find(|h| h.point.z <= hi + 0.02 && h.point.z >= lo - 0.02)
+                        .copied()
                 }
+            };
+            if let Some(hit) = found
+                && best.map(|(bt, ..)| hit.t < bt).unwrap_or(true)
+            {
+                // Report the normal facing the camera, like a picked face would.
+                let n = if hit.normal.dot(dir) > 0.0 {
+                    -hit.normal
+                } else {
+                    hit.normal
+                };
+                best = Some((hit.t, obj.id, hit.point, n, hit.tri));
             }
         }
-        best.map(|(_, id, p, n)| (id, p, n))
+        best.map(|(_, id, p, n, face)| (id, p, n, face))
+    }
+}
+
+/// Text on models.
+impl Document {
+    /// Text sitting on `host`.
+    pub fn labels_on(&self, host: u64) -> Vec<u64> {
+        self.objects
+            .iter()
+            .filter(|o| o.label_host() == Some(host))
+            .map(|o| o.id)
+            .collect()
+    }
+
+    /// The model a click on `id` means: the model under it for text on a
+    /// model, otherwise the object itself.
+    pub fn owner(&self, id: u64) -> u64 {
+        self.object(id)
+            .and_then(Object::label_host)
+            .filter(|&host| self.object(host).is_some())
+            .unwrap_or(id)
+    }
+
+    /// Keeps all text on its model: same place on the plate, same assembly.
+    /// Text whose model is gone stays where it is, so an undo can bring the
+    /// model back underneath it.
+    pub fn sync_labels(&mut self) {
+        if !self.objects.iter().any(|o| o.label_host().is_some()) {
+            return;
+        }
+        let hosts: HashMap<u64, (Vec3, Vec3, Vec3, u64)> = self
+            .objects
+            .iter()
+            .filter(|o| o.label_host().is_none())
+            .map(|o| (o.id, (o.position, o.rotation_deg, o.scale, o.assembly_id())))
+            .collect();
+        for obj in &mut self.objects {
+            let Some(host) = obj.label_host() else {
+                continue;
+            };
+            if let Some(&(position, rotation, scale, assembly)) = hosts.get(&host) {
+                obj.position = position;
+                obj.rotation_deg = rotation;
+                obj.scale = scale;
+                obj.assembly = assembly;
+            }
+        }
+    }
+
+    fn build_label(&self, label: &Label, engrave: bool) -> Result<label::Built, String> {
+        if label.host == 0 {
+            return label::build(label, engrave, None);
+        }
+        let host = self
+            .object(label.host)
+            .ok_or_else(|| format!("The model under this {} no longer exists", label.noun()))?;
+        let (_, surface) = self.shape(host);
+        label::build(label, engrave, Some((Self::matrix(host), &surface)))
+    }
+
+    /// Puts text where a click landed on `host`. `view_up` is the camera's
+    /// up, so the letters read upright from where the user is looking.
+    /// Returns the text's id and what the user should hear about it.
+    pub fn add_label(
+        &mut self,
+        host: u64,
+        point: Vec3,
+        normal: Vec3,
+        view_up: Vec3,
+        template: &Label,
+        engrave: bool,
+    ) -> Result<(u64, label::Notes), String> {
+        let host_obj = self.object(host).ok_or("Click a model to place text")?;
+        if host_obj.label.is_some() {
+            return Err("Text cannot go on text · click the model".into());
+        }
+        let matrix = Self::matrix(host_obj);
+        let (position, rotation_deg, scale) =
+            (host_obj.position, host_obj.rotation_deg, host_obj.scale);
+        let (assembly, support) = (host_obj.assembly_id(), host_obj.support);
+        let mut label = template.clone();
+        label.host = host;
+        label.place(matrix, point, normal, view_up);
+        let built = self.build_label(&label, engrave)?;
+        let id = self.alloc();
+        let mut obj = Object {
+            id,
+            name: label.title(),
+            mesh: built.mesh,
+            position,
+            rotation_deg,
+            scale,
+            assembly,
+            kind: if engrave {
+                VolumeKind::Negative
+            } else {
+                VolumeKind::Part
+            },
+            hollow: false,
+            wall_mm: 2.0,
+            bottom_cap_mm: 1.5,
+            top_cap_mm: 1.5,
+            infill: InfillPattern::None,
+            infill_spacing_mm: DEFAULT_INFILL_SPACING_MM,
+            infill_thickness_mm: DEFAULT_INFILL_THICKNESS_MM,
+            support,
+            mesh_rev: next_mesh_rev(),
+            bounds_min: [0.0; 3],
+            bounds_max: [0.0; 3],
+            label: Some(Box::new(label)),
+            paint: None,
+            paint_rev: next_mesh_rev(),
+            texture: Texture::default(),
+            exposure_s: None,
+        };
+        cache_bounds(&mut obj);
+        self.objects.push(obj);
+        self.push_undo(Undo::Added {
+            id,
+            drains: Vec::new(),
+        });
+        self.selection = Selection::Object(id);
+        self.touch();
+        Ok((id, built.notes))
+    }
+
+    /// A text model of its own, lying letters-up with its base at zero.
+    pub fn add_text_model(&mut self, template: &Label, engrave: bool) -> Result<u64, String> {
+        let label = Label {
+            host: 0,
+            anchor: [0.0; 3],
+            normal: [0.0, 0.0, 1.0],
+            up: [0.0, 1.0, 0.0],
+            ..template.clone()
+        };
+        let built = self.build_label(&label, engrave)?;
+        let id = self.spawn_object(label.title(), built.mesh);
+        if let Some(obj) = self.object_mut(id) {
+            obj.kind = if engrave {
+                VolumeKind::Negative
+            } else {
+                VolumeKind::Part
+            };
+            obj.label = Some(Box::new(label));
+        }
+        self.push_undo(Undo::Added {
+            id,
+            drains: Vec::new(),
+        });
+        self.selection = Selection::Object(id);
+        self.touch();
+        Ok(id)
+    }
+
+    /// Rebuilds text with new settings. With `undo`, the text as it was is
+    /// remembered first; a slider drag remembers once, when it starts.
+    /// Returns what the user should hear about the new text.
+    pub fn edit_label(
+        &mut self,
+        id: u64,
+        label: Label,
+        engrave: bool,
+        undo: bool,
+    ) -> Result<label::Notes, String> {
+        let before = self.object(id).ok_or("Text no longer exists")?.clone();
+        let built = self.build_label(&label, engrave)?;
+        if undo {
+            self.push_undo(Undo::Object(Box::new(before)));
+        }
+        let Some(obj) = self.object_mut(id) else {
+            return Err("Text no longer exists".into());
+        };
+        obj.mesh = built.mesh;
+        obj.mesh_rev = next_mesh_rev();
+        obj.drop_paint();
+        obj.kind = if engrave {
+            VolumeKind::Negative
+        } else {
+            VolumeKind::Part
+        };
+        obj.name = label.title();
+        obj.label = Some(Box::new(label));
+        cache_bounds(obj);
+        self.touch();
+        Ok(built.notes)
+    }
+
+    /// Slides text to another spot on its model, keeping its turn.
+    pub fn slide_label(
+        &mut self,
+        id: u64,
+        point: Vec3,
+        normal: Vec3,
+        undo: bool,
+    ) -> Result<label::Notes, String> {
+        let obj = self.object(id).ok_or("Text no longer exists")?;
+        let mut label = obj.label.as_deref().cloned().ok_or("Not text")?;
+        let engrave = obj.kind == VolumeKind::Negative;
+        let host = self
+            .object(label.host)
+            .ok_or("Only text on a model can slide")?;
+        label.slide(Self::matrix(host), point, normal);
+        self.edit_label(id, label, engrave, undo)
+    }
+
+    /// Rebuilds the text on `host` where it is, after the host changed.
+    fn rebuild_labels_on(&mut self, host: u64) {
+        for id in self.labels_on(host) {
+            if let Some(obj) = self.object(id)
+                && let Some(label) = obj.label.as_deref().cloned()
+            {
+                let engrave = obj.kind == VolumeKind::Negative;
+                let _ = self.edit_label(id, label, engrave, false);
+            }
+        }
+    }
+
+    /// Copies of the text on `from`, put on `to`. A copy's mesh is in the
+    /// same frame, so the text lands in the same spot on the copy.
+    fn copy_labels(&mut self, from: u64, to: u64) {
+        let assembly = self.object(to).map_or(to, Object::assembly_id);
+        for id in self.labels_on(from) {
+            let Some(mut copy) = self.object(id).cloned() else {
+                continue;
+            };
+            copy.id = self.alloc();
+            copy.assembly = assembly;
+            if let Some(label) = copy.label.as_mut() {
+                label.host = to;
+            }
+            self.objects.push(copy);
+        }
+    }
+
+    /// After a model's mesh was rewritten in a new frame, keeps its text in
+    /// the same place on the plate, on whichever piece `to_of` picks for
+    /// the text's plate anchor.
+    fn rebase_labels(&mut self, from: u64, old: Mat4, to_of: impl Fn(Vec3) -> u64) {
+        for id in self.labels_on(from) {
+            let Some(anchor) = self
+                .object(id)
+                .and_then(|o| o.label.as_deref())
+                .map(|l| old.transform_point3(Vec3::from_array(l.anchor)))
+            else {
+                continue;
+            };
+            let to = to_of(anchor);
+            self.rebase_one_label(id, old, to);
+        }
+    }
+
+    fn rebase_one_label(&mut self, id: u64, old: Mat4, to: u64) {
+        let Some(new) = self.object(to).map(Self::matrix) else {
+            return;
+        };
+        let map = new.inverse() * old;
+        let linear = Mat3::from_mat4(map);
+        let normals = linear.inverse().transpose();
+        let Some(obj) = self.object_mut(id) else {
+            return;
+        };
+        let mut mesh = obj
+            .mesh
+            .transformed(|p| map.transform_point3(Vec3::from_array(p)).to_array());
+        if map.determinant() < 0.0 {
+            mesh.flip_winding();
+        }
+        obj.mesh = mesh;
+        obj.mesh_rev = next_mesh_rev();
+        obj.drop_paint();
+        cache_bounds(obj);
+        if let Some(label) = obj.label.as_mut() {
+            label.host = to;
+            label.anchor = map
+                .transform_point3(Vec3::from_array(label.anchor))
+                .to_array();
+            label.normal = (normals * Vec3::from_array(label.normal))
+                .try_normalize()
+                .unwrap_or(Vec3::Z)
+                .to_array();
+            label.up = (linear * Vec3::from_array(label.up))
+                .try_normalize()
+                .unwrap_or(Vec3::Y)
+                .to_array();
+        }
     }
 }
 
@@ -2022,24 +3999,38 @@ impl Default for Document {
     }
 }
 
+/// A model to put on the plate with [`Document::add_models`].
+#[derive(Debug)]
+pub struct NewModel {
+    pub name: String,
+    /// In the model's own frame; it turns about that frame's origin.
+    pub mesh: Mesh,
+    /// Where the model's origin goes.
+    pub at: Vec3,
+    /// How far it turns about Z, in degrees.
+    pub turn_deg: f32,
+    pub exposure_s: Option<f32>,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct RerfSpread {
     pub count: u32,
     pub scale: f32,
 }
 
-struct RerfSlot {
-    index: u8,
-    center_x: f32,
-    center_y: f32,
-    width: f32,
-    depth: f32,
+/// One box of the RERF grid: its zone number, its middle and its size.
+pub(crate) struct RerfSlot {
+    pub(crate) index: u8,
+    pub(crate) center_x: f32,
+    pub(crate) center_y: f32,
+    pub(crate) width: f32,
+    pub(crate) depth: f32,
 }
 
 /// Four columns and two rows. Zone 1 is the front-left box (low X, low Y),
 /// then left to right, front row then back row. A model is fit inside its
 /// box with a small margin so it does not cross into the next exposure.
-fn rerf_slots(plate_x: f32, plate_y: f32) -> Vec<RerfSlot> {
+pub(crate) fn rerf_slots(plate_x: f32, plate_y: f32) -> Vec<RerfSlot> {
     const COLS: u32 = 4;
     const ROWS: u32 = 2;
     if plate_x < 48.0 || plate_y < 24.0 {
@@ -2075,6 +4066,27 @@ fn cache_bounds(obj: &mut Object) {
     }
 }
 
+/// The middle of a mesh's box.
+fn box_centre(mesh: &Mesh) -> Vec3 {
+    mesh.bounds().map_or(Vec3::ZERO, |(lo, hi)| {
+        (Vec3::from_array(lo) + Vec3::from_array(hi)) * 0.5
+    })
+}
+
+/// Gives `obj` a mesh given in plate coordinates, with no turn or scale.
+/// The model's own origin goes to the middle of its box, so turning or
+/// scaling it later works about its middle, not about the plate's corner.
+fn set_world_mesh(obj: &mut Object, mesh: Mesh) {
+    let centre = box_centre(&mesh);
+    obj.mesh = mesh.transformed(|p| (Vec3::from_array(p) - centre).to_array());
+    obj.position = centre;
+    obj.rotation_deg = Vec3::ZERO;
+    obj.scale = Vec3::ONE;
+    obj.mesh_rev = next_mesh_rev();
+    obj.drop_paint();
+    cache_bounds(obj);
+}
+
 fn largest_face(mesh: &Mesh) -> Option<(Vec3, f32)> {
     face_areas(mesh)
         .into_iter()
@@ -2103,63 +4115,143 @@ fn face_areas(mesh: &Mesh) -> Vec<(Vec3, f32)> {
     out
 }
 
-fn overhang_score(mesh: &Mesh, rotation: Quat, angle: f32) -> f32 {
-    let mut score = 0.0f32;
-    for tri in mesh.indices.chunks_exact(3) {
-        let a = mesh.vertices[tri[0] as usize];
-        let b = mesh.vertices[tri[1] as usize];
-        let c = mesh.vertices[tri[2] as usize];
-        let n = Vec3::from_array(face_normal(a, b, c));
-        let n = rotation * n;
-        if supports::needs_support(n.to_array(), angle) {
-            let area = (Vec3::from_array(b) - Vec3::from_array(a))
-                .cross(Vec3::from_array(c) - Vec3::from_array(a))
-                .length()
-                * 0.5;
-            score += area;
-        }
-    }
-    score
-}
-
-fn ray_triangle(origin: Vec3, dir: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<(f32, Vec3, Vec3)> {
-    let ab = b - a;
-    let ac = c - a;
-    let pvec = dir.cross(ac);
-    let det = ab.dot(pvec);
-    if det.abs() < 1e-8 {
-        return None;
-    }
-    let inv = 1.0 / det;
-    let tvec = origin - a;
-    let u = tvec.dot(pvec) * inv;
-    if !(0.0..=1.0).contains(&u) {
-        return None;
-    }
-    let qvec = tvec.cross(ab);
-    let v = dir.dot(qvec) * inv;
-    if v < 0.0 || u + v > 1.0 {
-        return None;
-    }
-    let t = ac.dot(qvec) * inv;
-    if t < 0.001 {
-        return None;
-    }
-    let n = ab.cross(ac).normalize();
-    let n = if n.dot(dir) > 0.0 { -n } else { n };
-    Some((t, origin + dir * t, n))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mesh::box_mesh;
 
     #[test]
+    fn a_models_resin_follows_its_scale_and_mesh() {
+        let mut doc = Document::new();
+        let id = doc.add_mesh("cube".into(), box_mesh([0.0; 3], [10.0; 3]));
+        let ml = |doc: &Document| doc.solid_ml(doc.object(id).unwrap());
+        assert!((ml(&doc) - 1.0).abs() < 1e-4);
+        doc.object_mut(id).unwrap().scale = Vec3::new(2.0, 2.0, -2.0);
+        assert!((ml(&doc) - 8.0).abs() < 1e-3);
+        doc.object_mut(id).unwrap().scale = Vec3::ONE;
+        assert!(doc.replace_mesh(id, box_mesh([0.0; 3], [10.0, 10.0, 20.0])));
+        assert!((ml(&doc) - 2.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn each_object_of_a_3mf_file_comes_in_as_a_model() {
+        let dir = std::env::temp_dir().join(format!("amber-import-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kit.3mf");
+        let lid = box_mesh([0.0, 0.0, 5.0], [20.0, 20.0, 8.0]);
+        let tray = box_mesh([30.0, 0.0, 0.0], [60.0, 20.0, 10.0]);
+        crate::mesh::save_parts(&[("Lid".into(), lid), ("Tray".into(), tray)], &path).unwrap();
+        let mut doc = Document::new();
+        let ids = doc.import(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let names: Vec<&str> = ids
+            .iter()
+            .map(|&id| doc.object(id).unwrap().name.as_str())
+            .collect();
+        assert_eq!(names, ["Lid", "Tray"]);
+        let boxes = |doc: &Document| -> Vec<(Vec3, Vec3)> {
+            ids.iter()
+                .map(|&id| Document::world_bounds(doc.object(id).unwrap()).unwrap())
+                .collect()
+        };
+        // Each on the plate, 10 mm apart as in the file.
+        let [lid, tray] = boxes(&doc)[..] else {
+            panic!("two models")
+        };
+        assert!(lid.0.z.abs() < 1e-4 && tray.0.z.abs() < 1e-4);
+        assert!((tray.0.x - lid.1.x - 10.0).abs() < 1e-3);
+        // Moved together into the middle of the plate.
+        assert!(doc.center_group_on_plate(&ids, 120.0, 80.0));
+        let [lid, tray] = boxes(&doc)[..] else {
+            panic!("two models")
+        };
+        assert!((lid.0.x + tray.1.x - 120.0).abs() < 1e-3);
+        assert!((tray.0.x - lid.1.x - 10.0).abs() < 1e-3);
+        assert!(!doc.center_group_on_plate(&ids, 50.0, 80.0));
+        // One undo takes the file back off the plate.
+        assert!(doc.undo());
+        assert!(doc.objects.is_empty());
+    }
+
+    /// Supports for `mesh` with a preset, then a real slice. Returns the
+    /// number of tips, the tips that could not be routed, and the islands
+    /// the slicer still finds.
+    fn supported_slice(mesh: Mesh, preset: usize, layer: f32) -> (usize, usize, usize) {
+        let mut doc = Document::new();
+        let id = doc.add_mesh("part".into(), mesh);
+        doc.center_on_plate(id, 120.0, 80.0);
+        doc.drop_object(id);
+        doc.set_preset(preset);
+        assert!(doc.add_auto_supports(), "no supports were added");
+        let failed = doc
+            .routed_forests()
+            .iter()
+            .map(|(_, r)| r.forest.failed.len())
+            .sum();
+        let settings = crate::printer::PrintSettings {
+            layer_mm: layer,
+            ..Default::default()
+        };
+        let solids = doc.solids();
+        let sliced = crate::slice::slice(crate::slice::Request {
+            solids: &solids,
+            drains: &[],
+            machine: crate::printer::Machine::photon_m3_max(),
+            settings: &settings,
+            cancel: None,
+            progress: None,
+        })
+        .unwrap();
+        let islands = sliced.layers.iter().map(|l| l.islands.len()).sum();
+        (doc.supports.len(), failed, islands)
+    }
+
+    /// Quarter turn about X, which keeps the winding.
+    fn lay_down(mut mesh: Mesh) -> Mesh {
+        for v in &mut mesh.vertices {
+            *v = [v[0], -v[2], v[1]];
+        }
+        mesh
+    }
+
+    #[test]
+    fn supported_shapes_slice_without_islands() {
+        let cases = [
+            ("ball", crate::shapes::sphere(6.0)),
+            ("ring", crate::shapes::torus(9.0, 2.5)),
+            ("log", lay_down(crate::shapes::cylinder(4.0, 16.0))),
+            ("bridge", crate::mesh::overhang_bridge(60.0, 40.0)),
+        ];
+        for (name, mesh) in cases {
+            for preset in [0, 1, 2] {
+                let (tips, failed, islands) = supported_slice(mesh.clone(), preset, 0.1);
+                assert!(tips > 0, "{name}/{preset}: no tips");
+                assert_eq!(failed, 0, "{name}/{preset}: {failed} of {tips} tips failed");
+                assert_eq!(islands, 0, "{name}/{preset}: {islands} islands left");
+            }
+        }
+    }
+
+    /// The bundled Benchy at full resolution. Slow in a debug build, so run
+    /// it with `cargo test --release -- --ignored`.
+    #[test]
+    #[ignore]
+    fn a_supported_benchy_has_no_islands() {
+        for preset in 0..supports::PRESETS.len() {
+            let (tips, failed, islands) = supported_slice(crate::shapes::benchy(), preset, 0.05);
+            assert!(
+                failed * 50 <= tips,
+                "preset {preset}: {failed} of {tips} failed"
+            );
+            assert_eq!(islands, 0, "preset {preset}");
+        }
+    }
+
+    #[test]
     fn cut_keeps_two_pieces_and_undo_restores_one() {
         let mut doc = Document::new();
         let id = doc.add_mesh("box".into(), box_mesh([0.0, 0.0, 0.0], [10.0, 10.0, 20.0]));
-        let upper = doc.cut_at_z(id, 8.0).unwrap();
+        let upper = doc.cut_at_z(id, 8.0, None).unwrap();
         assert_eq!(doc.objects.len(), 2);
         assert_eq!(doc.selection, Selection::Object(upper));
         doc.undo();
@@ -2259,18 +4351,39 @@ mod tests {
     fn a_tip_can_move_and_a_nearby_tip_can_be_erased() {
         let mut doc = Document::new();
         let id = doc.add_mesh("box".into(), box_mesh([0.0, 0.0, 0.0], [20.0, 20.0, 10.0]));
-        doc.add_support_at(Vec3::new(4.0, 4.0, 10.0), id);
-        doc.add_support_at(Vec3::new(16.0, 4.0, 10.0), id);
+        doc.object_mut(id).unwrap().position.z = 5.0;
+        assert_eq!(
+            doc.add_support_at(Vec3::new(4.0, 4.0, 15.0), id),
+            AddTip::FacesUp
+        );
+        assert!(matches!(
+            doc.add_support_at(Vec3::new(4.0, 4.0, 5.0), id),
+            AddTip::Added(_)
+        ));
+        assert!(matches!(
+            doc.add_support_at(Vec3::new(16.0, 4.0, 5.0), id),
+            AddTip::Added(_)
+        ));
         let first = doc.supports[0].id;
-        let origin = Vec3::new(4.0, 4.0, 30.0);
-        let dir = Vec3::new(0.0, 0.0, -1.0);
+        let origin = Vec3::new(4.0, 4.0, -30.0);
+        let dir = Vec3::new(0.0, 0.0, 1.0);
         assert_eq!(doc.support_near_ray(origin, dir, 2.0), Some(first));
-        assert!(doc.relocate_support(first, Vec3::new(6.0, 5.0, 10.0)));
+        assert!(doc.relocate_support(first, Vec3::new(6.0, 5.0, 5.0)));
         let moved = doc.supports.iter().find(|s| s.id == first).unwrap();
-        assert!((moved.x - 6.0).abs() < 0.05, "x {}", moved.x);
+        let (world, normal) = doc.support_world(moved);
+        assert!(
+            (world - Vec3::new(6.0, 5.0, 5.0)).length() < 0.05,
+            "{world}"
+        );
+        assert!(normal.z < -0.99);
         assert_eq!(moved.object_id, id);
+        // The tip rides along when the model moves.
+        doc.object_mut(id).unwrap().position.x += 7.0;
+        let (world, _) = doc.support_world(doc.supports.iter().find(|s| s.id == first).unwrap());
+        assert!((world.x - 13.0).abs() < 0.05);
+        doc.object_mut(id).unwrap().position.x -= 7.0;
         doc.remember_supports();
-        let removed = doc.erase_supports_near(id, Vec3::new(6.0, 5.0, 10.0), 2.0);
+        let removed = doc.erase_supports_near(id, Vec3::new(6.0, 5.0, 5.0), 2.0);
         assert_eq!(removed, 1);
         assert_eq!(doc.supports.len(), 1);
         assert!(doc.supports.iter().all(|s| s.object_id == id));
@@ -2281,39 +4394,37 @@ mod tests {
     #[test]
     fn reseating_a_tip_follows_the_surface_and_stays_on_the_model() {
         let mut doc = Document::new();
-        let ramp = Mesh {
-            vertices: vec![
-                [0.0, 0.0, 10.0],
-                [10.0, 0.0, 20.0],
-                [10.0, 10.0, 20.0],
-                [0.0, 10.0, 10.0],
-                [0.0, 0.0, 0.0],
-                [10.0, 0.0, 0.0],
-                [10.0, 10.0, 0.0],
-                [0.0, 10.0, 0.0],
-            ],
-            indices: vec![0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6],
-        };
-        let id = doc.add_mesh("ramp".into(), ramp);
-        doc.add_support_at(Vec3::new(2.0, 5.0, 12.0), id);
+        // A block whose underside slopes from 10 mm at x=0 up to 20 mm at x=10.
+        let mut wedge = box_mesh([0.0, 0.0, 0.0], [10.0, 10.0, 30.0]);
+        for v in &mut wedge.vertices {
+            if v[2] < 1.0 {
+                v[2] = 10.0 + v[0];
+            }
+        }
+        let id = doc.add_mesh("wedge".into(), wedge);
+        assert!(matches!(
+            doc.add_support_at(Vec3::new(2.0, 5.0, 12.0), id),
+            AddTip::Added(_)
+        ));
         let sid = doc.supports[0].id;
         doc.remember_supports();
         assert!(doc.reseat_support(sid, 8.0, 5.0));
-        let moved = doc.supports.iter().find(|s| s.id == sid).unwrap();
-        assert!((moved.x - 8.0).abs() < 0.05, "x {}", moved.x);
-        assert!((moved.y - 5.0).abs() < 0.05, "y {}", moved.y);
+        let moved = *doc.supports.iter().find(|s| s.id == sid).unwrap();
+        let (p, n) = doc.support_world(&moved);
+        assert!((p.x - 8.0).abs() < 0.05, "x {}", p.x);
+        assert!((p.y - 5.0).abs() < 0.05, "y {}", p.y);
         assert!(
-            (moved.z_top - 18.0).abs() < 0.05,
-            "tip should sit on the ramp, z {}",
-            moved.z_top
+            (p.z - 18.0).abs() < 0.05,
+            "tip should sit on the slope, z {}",
+            p.z
         );
-        assert!(moved.z_base < 0.35, "foot {}", moved.z_base);
+        assert!(n.z < -0.5 && n.x > 0.5, "normal {n}");
         assert!(!doc.reseat_support(sid, 30.0, 5.0));
         let stayed = doc.supports.iter().find(|s| s.id == sid).unwrap();
-        assert!((stayed.x - 8.0).abs() < 0.05, "off-mesh x {}", stayed.x);
+        assert!((doc.support_world(stayed).0.x - 8.0).abs() < 0.05);
         assert!(doc.undo());
         let back = doc.supports.iter().find(|s| s.id == sid).unwrap();
-        assert!((back.x - 2.0).abs() < 0.05, "undo x {}", back.x);
+        assert!((doc.support_world(back).0.x - 2.0).abs() < 0.05);
     }
 
     #[test]
@@ -2355,9 +4466,13 @@ mod tests {
     fn a_copy_keeps_the_supports_and_the_hole() {
         let mut doc = Document::new();
         let id = doc.add_mesh("box".into(), box_mesh([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]));
-        doc.add_support_at(Vec3::new(4.0, 4.0, 10.0), id);
+        doc.object_mut(id).unwrap().position.z = 4.0;
+        assert!(matches!(
+            doc.add_support_at(Vec3::new(4.0, 4.0, 4.0), id),
+            AddTip::Added(_)
+        ));
         doc.punch_bottom_drain(id);
-        let tip_x = doc.supports[0].x;
+        let tip_x = doc.support_world(&doc.supports[0]).0.x;
         let copy = doc.duplicate(id).unwrap();
         let copied: Vec<_> = doc
             .supports
@@ -2365,11 +4480,8 @@ mod tests {
             .filter(|support| support.object_id == copy)
             .collect();
         assert_eq!(copied.len(), 1);
-        assert!(
-            (copied[0].x - (tip_x + 12.0)).abs() < 0.05,
-            "x {}",
-            copied[0].x
-        );
+        let copied_x = doc.support_world(copied[0]).0.x;
+        assert!((copied_x - (tip_x + 12.0)).abs() < 0.05, "x {copied_x}");
         assert_eq!(doc.supports.iter().filter(|s| s.object_id == id).count(), 1);
         assert_eq!(doc.drains.len(), 2);
         assert!(doc.undo());
@@ -2409,25 +4521,31 @@ mod tests {
     fn redo_restores_a_cut() {
         let mut doc = Document::new();
         let id = doc.add_mesh("box".into(), box_mesh([0.0, 0.0, 0.0], [10.0, 10.0, 20.0]));
-        doc.cut_at_z(id, 8.0).unwrap();
+        doc.cut_at_z(id, 8.0, None).unwrap();
         assert_eq!(doc.objects.len(), 2);
         assert!(doc.undo());
         assert_eq!(doc.objects.len(), 1);
         assert!(doc.redo());
         assert_eq!(doc.objects.len(), 2);
-        let heights: Vec<f32> = doc
+        // Both pieces stand on the plate, side by side, 5 mm apart.
+        let boxes: Vec<(Vec3, Vec3)> = doc
             .objects
             .iter()
-            .filter_map(|obj| Document::world_bounds(obj).map(|(_, max)| max.z))
+            .filter_map(Document::world_bounds)
             .collect();
+        let heights: Vec<f32> = boxes.iter().map(|(lo, hi)| hi.z - lo.z).collect();
+        assert!(boxes.iter().all(|(lo, _)| lo.z.abs() < 1e-4), "{boxes:?}");
         assert!(
             heights.iter().any(|z| (*z - 8.0).abs() < 0.2),
             "{heights:?}"
         );
         assert!(
-            heights.iter().any(|z| (*z - 20.0).abs() < 0.2),
+            heights.iter().any(|z| (*z - 12.0).abs() < 0.2),
             "{heights:?}"
         );
+        let ((a_lo, a_hi), (b_lo, b_hi)) = (boxes[0], boxes[1]);
+        let gap = (b_lo.x - a_hi.x).max(a_lo.x - b_hi.x);
+        assert!((gap - 5.0).abs() < 1e-3, "{gap}");
     }
 
     #[test]
@@ -2441,7 +4559,7 @@ mod tests {
         let plug = doc
             .objects
             .iter()
-            .find(|obj| obj.name == "Hole plug")
+            .find(|obj| obj.name == "box plug")
             .unwrap();
         let (pmin, pmax) = Document::world_bounds(plug).unwrap();
         let (smin, smax) = Document::world_bounds(doc.object(id).unwrap()).unwrap();
@@ -2488,7 +4606,7 @@ mod tests {
     #[test]
     fn a_negative_cuts_only_its_own_assembly() {
         use crate::printer::{Machine, PrintSettings};
-        use crate::slice::{slice, Request};
+        use crate::slice::{Request, slice};
         let mut doc = Document::new();
         let block = doc.add_mesh(
             "block".into(),
@@ -2502,9 +4620,11 @@ mod tests {
         doc.set_volume_kind(cutter, VolumeKind::Negative);
         let solids = doc.solids();
         assert!(solids.iter().any(|solid| solid.negative));
-        let mut settings = PrintSettings::default();
-        settings.layer_mm = 0.5;
-        settings.anti_alias = 1;
+        let settings = PrintSettings {
+            layer_mm: 0.5,
+            anti_alias: 1,
+            ..Default::default()
+        };
         let mut machine = Machine::photon_m3_max();
         machine.rotate_180 = false;
         machine.mirror_x = false;
@@ -2526,6 +4646,416 @@ mod tests {
             (got - expect).abs() / expect < 0.08,
             "nonzero {got} expected about {expect}"
         );
+    }
+
+    fn block_with_text(engrave: bool) -> (Document, u64, u64) {
+        let mut doc = Document::new();
+        let block = doc.add_mesh(
+            "block".into(),
+            box_mesh([10.0, 10.0, 0.0], [50.0, 30.0, 10.0]),
+        );
+        let template = Label {
+            text: "AMBER".into(),
+            depth_mm: 1.0,
+            ..Label::default()
+        };
+        // On top of the block, reading along +X.
+        let (text, notes) = doc
+            .add_label(
+                block,
+                Vec3::new(30.0, 20.0, 10.0),
+                Vec3::Z,
+                Vec3::Y,
+                &template,
+                engrave,
+            )
+            .unwrap();
+        assert_eq!(notes, label::Notes::default());
+        (doc, block, text)
+    }
+
+    #[test]
+    fn text_sits_on_its_model_and_follows_it_around() {
+        let (mut doc, block, text) = block_with_text(false);
+        let obj = doc.object(text).unwrap();
+        assert_eq!(obj.assembly_id(), doc.object(block).unwrap().assembly_id());
+        assert!(obj.mesh.health().closed());
+        let (min, max) = Document::world_bounds(obj).unwrap();
+        assert!(
+            min.z < 10.0 && max.z > 10.5,
+            "text from {} to {}",
+            min.z,
+            max.z
+        );
+        assert!((max.x - min.x) > 15.0 && (max.x - min.x) < 40.0);
+        // Move and turn the block: the text goes along.
+        doc.push_xform_undo(block);
+        if let Some(b) = doc.object_mut(block) {
+            b.position = Vec3::new(5.0, -3.0, 2.0);
+            b.rotation_deg = Vec3::new(0.0, 0.0, 90.0);
+        }
+        doc.touch_xform();
+        let moved = Document::world_bounds(doc.object(text).unwrap()).unwrap();
+        let host = Document::world_bounds(doc.object(block).unwrap()).unwrap();
+        assert!(moved.1.z > host.1.z + 0.5);
+        // Lettering now runs along Y, inside the block's footprint.
+        assert!(moved.1.y - moved.0.y > moved.1.x - moved.0.x);
+        assert!(moved.0.x >= host.0.x - 0.1 && moved.1.x <= host.1.x + 0.1);
+        // A click on the text means the block.
+        assert_eq!(doc.owner(text), block);
+        assert_eq!(doc.owner(block), block);
+    }
+
+    #[test]
+    fn raised_and_sunken_text_slice_into_the_model() {
+        use crate::printer::{Machine, PrintSettings};
+        use crate::slice::{Request, slice};
+        let settings = PrintSettings {
+            layer_mm: 0.1,
+            anti_alias: 1,
+            ..PrintSettings::default()
+        };
+        let mut machine = Machine::photon_m3_max();
+        machine.rotate_180 = false;
+        machine.mirror_x = false;
+        machine.mirror_y = false;
+        let mut counts = Vec::new();
+        for engrave in [false, true] {
+            let (doc, _, _) = block_with_text(engrave);
+            let solids = doc.solids();
+            assert_eq!(
+                solids.iter().filter(|s| s.negative).count(),
+                usize::from(engrave)
+            );
+            let sliced = slice(Request {
+                solids: &solids,
+                drains: &[],
+                machine,
+                settings: &settings,
+                cancel: None,
+                progress: None,
+            })
+            .unwrap();
+            // Pixels in the slab that holds height `z`.
+            let at = |z: f32| {
+                sliced
+                    .layers
+                    .iter()
+                    .find(|l| l.z_top_mm >= z)
+                    .map_or(0, |l| l.nonzero)
+            };
+            let full = at(5.0);
+            let below_top = at(9.7);
+            let above_top = at(10.4);
+            counts.push((full, below_top, above_top));
+        }
+        let (full, under, over) = counts[0];
+        assert_eq!(full, under, "raised text leaves the block whole");
+        assert!(
+            over > 0 && over < full / 4,
+            "raised letters print above: {over}"
+        );
+        let (full, under, over) = counts[1];
+        assert!(
+            under < full && under > full / 2,
+            "sunken letters cut the top: {under} of {full}"
+        );
+        assert_eq!(over, 0, "nothing prints above the block");
+    }
+
+    #[test]
+    fn deleting_a_model_takes_its_text_and_undo_brings_both() {
+        let (mut doc, block, text) = block_with_text(false);
+        doc.selection = Selection::Object(block);
+        doc.delete_selection();
+        assert!(doc.objects.is_empty());
+        assert!(doc.undo());
+        assert!(doc.object(block).is_some() && doc.object(text).is_some());
+        assert_eq!(doc.object(text).unwrap().label_host(), Some(block));
+        // Deleting just the text leaves the block.
+        doc.selection = Selection::Object(text);
+        doc.delete_selection();
+        assert_eq!(doc.objects.len(), 1);
+    }
+
+    #[test]
+    fn copies_carry_their_text_and_undo_in_one_step() {
+        let (mut doc, block, _) = block_with_text(true);
+        let copy = doc.duplicate(block).unwrap();
+        assert_eq!(doc.labels_on(copy).len(), 1);
+        let label = doc.labels_on(copy)[0];
+        let obj = doc.object(label).unwrap();
+        assert_eq!(obj.kind, VolumeKind::Negative);
+        assert_eq!(obj.assembly_id(), doc.object(copy).unwrap().assembly_id());
+        assert_eq!(obj.position, doc.object(copy).unwrap().position);
+        assert!(doc.undo());
+        assert_eq!(doc.objects.len(), 2);
+    }
+
+    #[test]
+    fn editing_text_rebuilds_it_and_undo_restores_the_old_words() {
+        let (mut doc, _, text) = block_with_text(false);
+        let before = doc.object(text).unwrap().mesh.triangle_count();
+        let mut label = doc.object(text).unwrap().label.as_deref().cloned().unwrap();
+        label.text = "AMBER AMBER".into();
+        label.style.height_mm = 4.0;
+        let notes = doc.edit_label(text, label, false, true).unwrap();
+        // Two words at 4 mm run 45 mm wide, past the ends of the 40 mm block.
+        assert!(notes.missing.is_empty() && notes.hanging, "{notes:?}");
+        let obj = doc.object(text).unwrap();
+        assert_ne!(obj.mesh.triangle_count(), before);
+        assert_eq!(obj.label.as_ref().unwrap().text, "AMBER AMBER");
+        assert!(obj.name.contains("AMBER AMBER"));
+        assert!(doc.undo());
+        assert_eq!(
+            doc.object(text).unwrap().label.as_ref().unwrap().text,
+            "AMBER"
+        );
+        // Empty text is refused and the old text stays.
+        let mut empty = doc.object(text).unwrap().label.as_deref().cloned().unwrap();
+        empty.text = " ".into();
+        assert!(doc.edit_label(text, empty, false, true).is_err());
+        assert_eq!(
+            doc.object(text).unwrap().label.as_ref().unwrap().text,
+            "AMBER"
+        );
+    }
+
+    #[test]
+    fn text_slides_over_its_model_and_switches_to_sunken() {
+        let (mut doc, _, text) = block_with_text(false);
+        doc.slide_label(text, Vec3::new(20.0, 20.0, 10.0), Vec3::Z, true)
+            .unwrap();
+        let (min, max) = Document::world_bounds(doc.object(text).unwrap()).unwrap();
+        assert!(((min.x + max.x) * 0.5 - 20.0).abs() < 1.5);
+        let label = doc.object(text).unwrap().label.as_deref().cloned().unwrap();
+        doc.edit_label(text, label, true, true).unwrap();
+        let obj = doc.object(text).unwrap();
+        assert_eq!(obj.kind, VolumeKind::Negative);
+        let (min, max) = Document::world_bounds(obj).unwrap();
+        assert!(min.z < 9.5 && max.z > 10.0);
+    }
+
+    #[test]
+    fn cutting_and_splitting_keep_text_in_place() {
+        let (mut doc, block, text) = block_with_text(false);
+        let before = Document::world_bounds(doc.object(text).unwrap()).unwrap();
+        let top = Document::world_bounds(doc.object(block).unwrap()).unwrap();
+        let upper = doc.cut_at_z(block, 4.0, None).unwrap();
+        // The text was on top, so it now sits on the upper piece and moved
+        // with it when it came down beside the lower piece.
+        assert_eq!(doc.object(text).unwrap().label_host(), Some(upper));
+        let moved = Document::world_bounds(doc.object(upper).unwrap())
+            .unwrap()
+            .1
+            - top.1;
+        let after = Document::world_bounds(doc.object(text).unwrap()).unwrap();
+        assert!((moved.z + 4.0).abs() < 1e-3, "{moved}");
+        assert!(
+            (after.0 - before.0 - moved).length() < 1e-3
+                && (after.1 - before.1 - moved).length() < 1e-3
+        );
+        assert!(doc.undo());
+        assert_eq!(doc.object(text).unwrap().label_host(), Some(block));
+        assert_eq!(doc.objects.len(), 2);
+    }
+
+    #[test]
+    fn a_mirrored_model_keeps_readable_text() {
+        let (mut doc, block, text) = block_with_text(false);
+        doc.mirror(block, 0);
+        let obj = doc.object(text).unwrap();
+        let world = Document::world_mesh(obj);
+        assert!(world.health().closed() && world.signed_volume_mm3() > 0.0);
+        assert!(doc.undo());
+        assert_eq!(doc.object(block).unwrap().scale.x, 1.0);
+    }
+
+    #[test]
+    fn a_sunken_drawing_cuts_its_shape_into_the_model() {
+        use crate::printer::{Machine, PrintSettings};
+        use crate::slice::{Request, slice};
+        let mut doc = Document::new();
+        let block = doc.add_mesh(
+            "block".into(),
+            box_mesh([10.0, 10.0, 0.0], [50.0, 30.0, 10.0]),
+        );
+        // A 10 mm square with a 4 mm square hole.
+        let template = Label {
+            art: Some(crate::art::Art {
+                name: "frame.svg".into(),
+                svg: r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">
+                    <path fill-rule="evenodd" d="M0 0H10V10H0Z M3 3V7H7V3Z"/></svg>"#
+                    .into(),
+                width_mm: 10.0,
+                mirror: false,
+            }),
+            depth_mm: 1.0,
+            ..Label::default()
+        };
+        let (art, _) = doc
+            .add_label(
+                block,
+                Vec3::new(30.0, 20.0, 10.0),
+                Vec3::Z,
+                Vec3::Y,
+                &template,
+                true,
+            )
+            .unwrap();
+        assert_eq!(doc.object(art).unwrap().kind, VolumeKind::Negative);
+        let settings = PrintSettings {
+            layer_mm: 0.1,
+            anti_alias: 1,
+            ..PrintSettings::default()
+        };
+        let mut machine = Machine::photon_m3_max();
+        machine.rotate_180 = false;
+        machine.mirror_x = false;
+        machine.mirror_y = false;
+        let solids = doc.solids();
+        let out = slice(Request {
+            solids: &solids,
+            drains: &[],
+            machine,
+            settings: &settings,
+            cancel: None,
+            progress: None,
+        })
+        .unwrap();
+        let at = |z: f32| {
+            out.layers
+                .iter()
+                .find(|l| l.z_top_mm >= z)
+                .map_or(0, |l| l.nonzero)
+        };
+        let below = at(8.5);
+        let cut = at(9.6);
+        // In the top millimetre the frame (100 - 16 = 84 mm²) is cut away.
+        let pixel_mm2 = machine.pixel_mm() * machine.pixel_mm_y();
+        let lost = (below - cut) as f32 * pixel_mm2;
+        assert!((lost - 84.0).abs() < 6.0, "{lost} mm² cut");
+    }
+
+    #[test]
+    fn a_text_model_lies_on_the_plate() {
+        let mut doc = Document::new();
+        let id = doc
+            .add_text_model(
+                &Label {
+                    text: "TAG".into(),
+                    depth_mm: 2.0,
+                    ..Label::default()
+                },
+                false,
+            )
+            .unwrap();
+        let obj = doc.object(id).unwrap();
+        assert!(obj.label.is_some() && obj.label_host().is_none());
+        let (min, max) = Document::world_bounds(obj).unwrap();
+        assert!(min.z.abs() < 1e-4 && (max.z - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn layout_moves_a_model_with_its_text() {
+        let (mut doc, block, text) = block_with_text(false);
+        doc.auto_layout(200.0, 200.0);
+        let host = doc.object(block).unwrap().position;
+        assert_eq!(doc.object(text).unwrap().position, host);
+    }
+
+    #[test]
+    fn repair_and_flip_are_one_undo_step_each() {
+        let mut doc = Document::new();
+        let mut mesh = box_mesh([0.0; 3], [10.0, 10.0, 10.0]);
+        mesh.indices.truncate(mesh.indices.len() - 3);
+        let id = doc.add_mesh("Open".into(), mesh);
+        let tris = doc.object(id).unwrap().mesh.triangle_count();
+        let health = doc.repair(id).unwrap();
+        assert!(health.closed() && health.closed_holes == 1, "{health:?}");
+        assert!(doc.object(id).unwrap().mesh.triangle_count() > tris);
+        doc.flip_normals(id);
+        assert!(doc.object(id).unwrap().mesh.signed_volume_mm3() < 0.0);
+        assert!(doc.undo());
+        assert!(doc.object(id).unwrap().mesh.signed_volume_mm3() > 0.0);
+        assert!(doc.undo());
+        assert_eq!(doc.object(id).unwrap().mesh.triangle_count(), tris);
+    }
+
+    #[test]
+    fn layout_centres_the_models_and_undoes_in_one_step() {
+        let mut doc = Document::new();
+        let a = doc.add_mesh("a".into(), box_mesh([0.0; 3], [20.0, 10.0, 5.0]));
+        let b = doc.add_mesh("b".into(), box_mesh([0.0; 3], [30.0, 10.0, 5.0]));
+        let before: Vec<Vec3> = doc.objects.iter().map(|o| o.position).collect();
+        doc.auto_layout(200.0, 100.0);
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        for id in [a, b] {
+            let (min, max) = Document::world_bounds(doc.object(id).unwrap()).unwrap();
+            lo = lo.min(min);
+            hi = hi.max(max);
+        }
+        // 30 + 3 + 20 wide and 10 deep, in the middle of 200 x 100.
+        assert!((lo.x - (200.0 - 53.0) * 0.5).abs() < 1e-3, "{lo} {hi}");
+        assert!((lo.y - 45.0).abs() < 1e-3, "{lo} {hi}");
+        assert!(doc.undo());
+        let after: Vec<Vec3> = doc.objects.iter().map(|o| o.position).collect();
+        assert_eq!(before, after);
+        assert!(doc.redo());
+        let (min, _) = Document::world_bounds(doc.object(b).unwrap()).unwrap();
+        assert!((min.x - 73.5).abs() < 1e-3, "{min}");
+    }
+
+    #[test]
+    fn a_models_own_exposure_covers_its_parts_and_undoes() {
+        let mut doc = Document::new();
+        let a = doc.add_mesh("a".into(), box_mesh([0.0, 0.0, 0.0], [8.0, 8.0, 4.0]));
+        let b = doc.add_mesh("b".into(), box_mesh([20.0, 0.0, 0.0], [28.0, 8.0, 4.0]));
+        let part = doc.add_mesh("a2".into(), box_mesh([0.0, 10.0, 0.0], [8.0, 18.0, 4.0]));
+        doc.object_mut(part).unwrap().assembly = a;
+        doc.object_mut(a).unwrap().assembly = a;
+        assert_eq!(doc.own_time(a), None);
+        doc.remember_time(part);
+        doc.set_own_time(part, Some(3.5));
+        // The time is the whole model's: both its parts, not the other.
+        assert_eq!(doc.own_time(a), Some(3.5));
+        assert_eq!(doc.own_time(part), Some(3.5));
+        assert_eq!(doc.own_time(b), None);
+        assert_eq!(doc.own_exposures(2.0), vec![3.5]);
+        assert!(doc.own_exposures(3.5).is_empty());
+        let groups = doc.solid_groups();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].exposure_s, None);
+        assert_eq!(groups[0].solids.len(), 1);
+        assert_eq!(groups[1].exposure_s, Some(3.5));
+        assert_eq!(groups[1].solids.len(), 1);
+        assert!(doc.undo());
+        assert_eq!(doc.own_time(a), None);
+        assert!(doc.redo());
+        assert_eq!(doc.own_time(part), Some(3.5));
+    }
+
+    #[test]
+    fn models_added_together_undo_together() {
+        let mut doc = Document::new();
+        let old = doc.add_mesh("old".into(), box_mesh([0.0, 0.0, 0.0], [8.0, 8.0, 4.0]));
+        let card = |x: f32| NewModel {
+            name: format!("card {x}"),
+            mesh: box_mesh([-5.0, -5.0, 0.0], [5.0, 5.0, 1.0]),
+            at: Vec3::new(x, 30.0, 0.0),
+            turn_deg: 90.0,
+            exposure_s: Some(x / 10.0),
+        };
+        let ids = doc.add_models(vec![card(20.0), card(40.0)], true);
+        assert_eq!(ids.len(), 2);
+        assert!(doc.object(old).is_none());
+        let placed = doc.object(ids[1]).unwrap();
+        assert_eq!(placed.position, Vec3::new(40.0, 30.0, 0.0));
+        assert_eq!(placed.rotation_deg.z, 90.0);
+        assert_eq!(placed.exposure_s, Some(4.0));
+        assert!(doc.undo());
+        assert!(doc.object(old).is_some());
+        assert!(ids.iter().all(|&id| doc.object(id).is_none()));
     }
 
     #[test]
@@ -2571,5 +5101,442 @@ mod tests {
             assert!(max.x - min.x < 40.0, "crossed a column");
             assert!(max.y - min.y < 40.0, "crossed a row");
         }
+    }
+
+    fn supported_ball() -> (Document, u64) {
+        let mut doc = Document::new();
+        let id = doc.add_mesh("ball".into(), crate::shapes::sphere(6.0));
+        doc.center_on_plate(id, 120.0, 80.0);
+        doc.drop_object(id);
+        assert!(doc.add_auto_supports());
+        (doc, id)
+    }
+
+    #[test]
+    fn a_dragged_model_carries_its_old_forest_until_the_drag_ends() {
+        let (mut doc, id) = supported_ball();
+        let obj = doc.object(id).unwrap().clone();
+        let (before, delta) = doc.routed_view(&obj, false).unwrap();
+        assert_eq!(delta, Mat4::IDENTITY);
+        doc.object_mut(id).unwrap().position.x += 7.0;
+        doc.touch_xform();
+        let moved = doc.object(id).unwrap().clone();
+        let (live, delta) = doc.routed_view(&moved, true).unwrap();
+        assert!(Arc::ptr_eq(&before, &live), "a live drag routed again");
+        let shift = delta.transform_point3(Vec3::ZERO);
+        assert!(
+            (shift - Vec3::new(7.0, 0.0, 0.0)).length() < 1e-3,
+            "{shift:?}"
+        );
+        let (settled, delta) = doc.routed_view(&moved, false).unwrap();
+        assert!(
+            !Arc::ptr_eq(&before, &settled),
+            "the drag ended without routing"
+        );
+        assert_eq!(delta, Mat4::IDENTITY);
+        // The new forest really sits under the moved ball.
+        let x = |r: &Routed| {
+            r.forest.contacts.iter().map(|c| c.surface.x).sum::<f32>()
+                / r.forest.contacts.len().max(1) as f32
+        };
+        assert!((x(&settled) - x(&before) - 7.0).abs() < 0.05);
+        // A changed tip is never drawn from the old forest, even mid-drag.
+        let sid = doc.supports.iter().find(|s| s.object_id == id).unwrap().id;
+        doc.set_tip_size(sid, TipSize::Strong);
+        doc.object_mut(id).unwrap().position.x += 3.0;
+        let again = doc.object(id).unwrap().clone();
+        let (fresh, delta) = doc.routed_view(&again, true).unwrap();
+        assert!(!Arc::ptr_eq(&settled, &fresh));
+        assert_eq!(delta, Mat4::IDENTITY);
+    }
+
+    #[test]
+    fn deleting_one_tip_keeps_its_model_selected_and_undoes() {
+        let (mut doc, id) = supported_ball();
+        let count = doc.supports.len();
+        let sid = doc.supports[0].id;
+        doc.selection = Selection::Support(sid);
+        doc.delete_selection();
+        assert_eq!(doc.supports.len(), count - 1);
+        assert_eq!(doc.selection, Selection::Object(id));
+        assert_eq!(doc.edit_target(), Some(id));
+        assert!(doc.undo());
+        assert_eq!(doc.supports.len(), count);
+        assert!(doc.delete_support(sid));
+        assert!(!doc.delete_support(sid), "a tip was deleted twice");
+    }
+
+    #[test]
+    fn auto_orient_stands_a_cube_on_a_corner_where_it_was() {
+        let mut doc = Document::new();
+        let id = doc.add_mesh("cube".into(), box_mesh([0.0, 0.0, 0.0], [20.0, 20.0, 20.0]));
+        doc.center_on_plate(id, 120.0, 80.0);
+        doc.drop_object(id);
+        let found = doc.auto_orient(id).unwrap();
+        assert!(found.turned);
+        let (min, max) = Document::world_bounds(doc.object(id).unwrap()).unwrap();
+        assert!(min.z.abs() < 1e-3, "{min}");
+        assert!(max.z > 30.0, "standing on a corner: {max}");
+        // Still in the middle of the plate.
+        assert!(((min.x + max.x) * 0.5 - 60.0).abs() < 0.01, "{min} {max}");
+        assert!(((min.y + max.y) * 0.5 - 40.0).abs() < 0.01, "{min} {max}");
+        assert!(doc.undo());
+        let (_, max) = Document::world_bounds(doc.object(id).unwrap()).unwrap();
+        assert!((max.z - 20.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_vent_goes_up_through_a_cups_floor() {
+        let mut doc = Document::new();
+        // The drain cup: 24 mm across, a 1.6 mm floor, standing 3 mm up.
+        let id = doc.add_mesh("cup".into(), crate::shapes::drain_cup());
+        doc.center_on_plate(id, 120.0, 80.0);
+        doc.drop_object(id);
+        doc.object_mut(id).unwrap().position.z += 3.0;
+        let (min, _) = Document::world_bounds(doc.object(id).unwrap()).unwrap();
+        assert!((min.z - 3.0).abs() < 1e-3);
+        let floor = Vec3::new(60.0, 40.0, 4.6);
+        assert_eq!(doc.vent_floors(&[(floor, 18.0)]), 1);
+        let vent = doc.drains[0];
+        assert_eq!(vent.object_id, Some(id));
+        let (mouth, axis) = doc.drain_world(&vent);
+        assert!(
+            (mouth - Vec3::new(60.0, 40.0, 3.0)).length() < 0.05,
+            "{mouth:?}"
+        );
+        assert!((axis - Vec3::Z).length() < 1e-5, "{axis:?}");
+        assert!((vent.depth_mm - 2.6).abs() < 0.1, "{}", vent.depth_mm);
+        assert!(doc.undo());
+        assert!(doc.drains.is_empty());
+        // A tip under the middle of the floor: the vent steps aside.
+        assert!(matches!(
+            doc.add_support_at(Vec3::new(60.0, 40.0, 3.0), id),
+            AddTip::Added(_)
+        ));
+        assert_eq!(doc.vent_floors(&[(floor, 18.0)]), 1);
+        let aside = doc.drain_world(&doc.drains[0]).0;
+        let off = aside.truncate().distance(glam::Vec2::new(60.0, 40.0));
+        assert!((1.35..=3.1).contains(&off), "{aside:?}");
+        assert!((aside.z - 3.0).abs() < 0.05, "{aside:?}");
+        // A floor on the bed: a hole up through it would open onto the
+        // plate, so the vent comes in level through the 2.5 mm side wall,
+        // its lower edge at the floor.
+        let mut doc = Document::new();
+        let cup = doc.add_mesh("cup".into(), crate::shapes::drain_cup());
+        doc.center_on_plate(cup, 120.0, 80.0);
+        doc.drop_object(cup);
+        assert_eq!(doc.vent_floors(&[(Vec3::new(60.0, 40.0, 1.6), 18.0)]), 1);
+        let vent = doc.drains[0];
+        let (mouth, axis) = doc.drain_world(&vent);
+        assert!(axis.z.abs() < 1e-4, "{axis:?}");
+        let out = mouth.truncate().distance(glam::Vec2::new(60.0, 40.0));
+        assert!((11.7..=12.05).contains(&out), "{mouth:?}");
+        assert!((mouth.z - vent.radius_mm - 1.6).abs() < 0.05, "{mouth:?}");
+        assert!((vent.depth_mm - 3.5).abs() < 0.1, "{}", vent.depth_mm);
+        // A tube on the bed: the bed is its floor, and the vent a notch
+        // in its wall at the bed.
+        let mut doc = Document::new();
+        let tube = doc.add_mesh("tube".into(), crate::shapes::tube(10.0, 7.0, 20.0, 32));
+        doc.center_on_plate(tube, 120.0, 80.0);
+        doc.drop_object(tube);
+        assert_eq!(doc.vent_floors(&[(Vec3::new(60.0, 40.0, 0.0), 20.0)]), 1);
+        let vent = doc.drains[0];
+        let (mouth, axis) = doc.drain_world(&vent);
+        assert!(axis.z.abs() < 1e-4, "{axis:?}");
+        assert!((mouth.z - vent.radius_mm).abs() < 0.05, "{mouth:?}");
+        // Nothing under a cup that is off the plate: no floor to drill.
+        assert_eq!(doc.vent_floors(&[(Vec3::new(5.0, 5.0, 30.0), 40.0)]), 0);
+    }
+
+    #[test]
+    fn a_new_tip_with_no_way_down_moves_to_a_spot_that_has_one() {
+        // A shelf over a block, too close above it for a tree to leave,
+        // routed to the plate only: a tip over the block is stuck, one past
+        // its edge stands straight down.
+        let mut doc = Document::new();
+        let mut mesh = box_mesh([0.0, 0.0, 10.0], [30.0, 20.0, 12.0]);
+        mesh.append(&box_mesh([0.0, 0.0, 0.0], [14.0, 20.0, 8.5]));
+        let id = doc.add_mesh("shelf".into(), mesh);
+        doc.center_on_plate(id, 120.0, 80.0);
+        doc.object_mut(id).unwrap().support.platform_only = true;
+        let (min, max) = Document::world_bounds(doc.object(id).unwrap()).unwrap();
+        let y = (min.y + max.y) * 0.5;
+        let under = |x: f32| Vec3::new(min.x + x, y, min.z + 10.0);
+        let AddTip::Added(sid) = doc.add_support_at(under(10.5), id) else {
+            panic!("the shelf's underside takes a tip");
+        };
+        assert_eq!(doc.support_stats(id).failed, 1, "stuck over the block");
+        let spot = |x: f32| supports::detect::Spot {
+            pos: under(x),
+            normal: -Vec3::Z,
+            reason: supports::detect::Reason::Surface,
+            radius: 1.0,
+        };
+        let fresh = HashSet::from([sid]);
+        // Only stuck spots on offer: the tip stays, still red.
+        doc.move_stuck_tips(id, &[spot(9.0), spot(12.0)], &fresh);
+        let tip = *doc.supports.iter().find(|s| s.id == sid).unwrap();
+        assert!(doc.support_world(&tip).0.distance(under(10.5)) < 1e-3);
+        assert_eq!(doc.support_stats(id).failed, 1);
+        // The nearest spot with a way down wins, and the tip is an auto
+        // tip there.
+        doc.move_stuck_tips(id, &[spot(12.0), spot(16.0), spot(16.5)], &fresh);
+        let tip = *doc.supports.iter().find(|s| s.id == sid).unwrap();
+        assert!(doc.support_world(&tip).0.distance(under(16.0)) < 1e-3);
+        assert!(!tip.manual);
+        assert_eq!(doc.support_stats(id).failed, 0);
+    }
+
+    #[test]
+    fn stats_count_tips_and_failed_tips_can_be_cleared() {
+        let (mut doc, id) = supported_ball();
+        let stats = doc.support_stats(id);
+        assert_eq!(stats.tips, doc.supports.len());
+        assert_eq!(stats.manual, 0);
+        assert_eq!(stats.failed, 0);
+        assert_eq!(doc.remove_failed_supports(id), 0);
+        // A tip on the ceiling of a sealed cavity can only land on the
+        // cavity floor, which is the model. To the bed only, it fails.
+        let mut doc = Document::new();
+        let mut mesh = box_mesh([0.0, 0.0, 0.0], [20.0, 20.0, 20.0]);
+        let mut cavity = box_mesh([3.0, 3.0, 3.0], [17.0, 17.0, 17.0]);
+        cavity.flip_winding();
+        mesh.append(&cavity);
+        let cid = doc.add_mesh("box".into(), mesh);
+        doc.center_on_plate(cid, 120.0, 80.0);
+        doc.object_mut(cid).unwrap().support.platform_only = true;
+        let (min, max) = Document::world_bounds(doc.object(cid).unwrap()).unwrap();
+        let centre = (min + max) * 0.5;
+        let ceiling = Vec3::new(centre.x, centre.y, min.z + 16.9);
+        let placed = doc.add_support_at(ceiling, cid);
+        assert!(matches!(placed, AddTip::Added(_)), "{placed:?}");
+        let floor = doc.add_support_at(Vec3::new(centre.x, centre.y, min.z + 3.1), cid);
+        assert_eq!(floor, AddTip::FacesUp, "the cavity floor faces up");
+        let stats = doc.support_stats(cid);
+        assert_eq!((stats.tips, stats.manual, stats.failed), (1, 1, 1));
+        assert_eq!(doc.remove_failed_supports(cid), 1);
+        assert!(doc.supports.is_empty());
+        assert!(doc.undo());
+        doc.object_mut(cid).unwrap().support.platform_only = false;
+        doc.touch();
+        let stats = doc.support_stats(cid);
+        assert_eq!((stats.failed, stats.on_model), (0, 1));
+    }
+
+    /// A slab held up off the plate: its whole underside needs tips.
+    fn lifted_slab() -> (Document, u64) {
+        let mut doc = Document::new();
+        let id = doc.add_mesh("slab".into(), box_mesh([0.0; 3], [30.0, 30.0, 6.0]));
+        doc.center_on_plate(id, 120.0, 80.0);
+        doc.drop_object(id);
+        (doc, id)
+    }
+
+    fn tips_of(doc: &Document, id: u64) -> Vec<(Vec3, Vec3)> {
+        doc.supports
+            .iter()
+            .filter(|s| s.object_id == id)
+            .map(|s| doc.support_world(s))
+            .collect()
+    }
+
+    #[test]
+    fn blocked_paint_keeps_automatic_tips_off() {
+        let (mut doc, id) = lifted_slab();
+        assert!(doc.add_auto_supports());
+        let all = tips_of(&doc, id);
+        let (min, max) = Document::world_bounds(doc.object(id).unwrap()).unwrap();
+        let mid_x = (min.x + max.x) * 0.5;
+        assert!(all.iter().any(|(p, _)| p.x < mid_x - 3.0));
+        // Block the left half of the underside with a few big dabs.
+        doc.begin_paint(id);
+        for y in [min.y + 5.0, min.y + 15.0, min.y + 25.0] {
+            for x in [min.x, min.x + 7.0] {
+                doc.paint_dab(
+                    id,
+                    Vec3::new(x, y, min.z),
+                    9.0,
+                    paint::SUPPORTS,
+                    paint::BLOCK,
+                );
+            }
+        }
+        doc.end_paint();
+        assert!(doc.object(id).unwrap().painted(paint::BLOCK).is_some());
+        assert!(doc.add_auto_supports());
+        let kept = tips_of(&doc, id);
+        assert!(!kept.is_empty());
+        // The dabs cover everything up to 14 mm in from the left edge.
+        for (p, _) in &kept {
+            assert!(p.x > min.x + 13.5, "a tip at {p} sits in the blocked area");
+        }
+        // The stroke undoes in one step and the tips come back.
+        assert!(doc.undo()); // the second support pass
+        assert!(doc.undo()); // the stroke
+        assert!(doc.object(id).unwrap().paint.is_none());
+        assert!(doc.add_auto_supports());
+        assert!(tips_of(&doc, id).iter().any(|(p, _)| p.x < mid_x - 3.0));
+    }
+
+    #[test]
+    fn enforced_paint_adds_tips_on_a_wall() {
+        let (mut doc, id) = lifted_slab();
+        assert!(doc.add_auto_supports());
+        let (min, max) = Document::world_bounds(doc.object(id).unwrap()).unwrap();
+        // A plain slab gets no tips on its upright sides.
+        let on_wall = |doc: &Document| {
+            tips_of(doc, id)
+                .iter()
+                .filter(|(p, n)| (p.x - min.x).abs() < 0.05 && n.x < -0.9)
+                .count()
+        };
+        assert_eq!(on_wall(&doc), 0);
+        let face = {
+            let obj = doc.object(id).unwrap();
+            let (_, bvh) = doc.shape(obj);
+            let hit = bvh
+                .raycast(
+                    Vec3::new(min.x - 5.0, (min.y + max.y) * 0.5, (min.z + max.z) * 0.5),
+                    Vec3::X,
+                    20.0,
+                )
+                .unwrap();
+            hit.tri
+        };
+        assert!(doc.paint_fill(id, face, 20.0, paint::SUPPORTS, paint::ENFORCE));
+        assert!(doc.add_auto_supports());
+        assert!(
+            on_wall(&doc) >= 2,
+            "{} tips on the painted wall",
+            on_wall(&doc)
+        );
+        // Clearing the paint is one more undo step.
+        assert!(doc.clear_paint(id, paint::SUPPORTS));
+        assert!(doc.object(id).unwrap().paint.is_none());
+        assert!(doc.undo());
+        assert!(doc.object(id).unwrap().painted(paint::ENFORCE).is_some());
+    }
+
+    #[test]
+    fn a_stroke_that_changes_nothing_leaves_no_undo_step() {
+        let (mut doc, id) = lifted_slab();
+        let before = doc.undo.len();
+        doc.begin_paint(id);
+        // Erasing bare surface, and a dab in the air.
+        doc.paint_dab(id, Vec3::new(120.0, 80.0, 3.0), 2.0, paint::SUPPORTS, 0);
+        doc.paint_dab(
+            id,
+            Vec3::new(0.0, 0.0, 90.0),
+            2.0,
+            paint::SUPPORTS,
+            paint::BLOCK,
+        );
+        doc.end_paint();
+        assert_eq!(doc.undo.len(), before);
+        assert!(doc.object(id).unwrap().paint.is_none());
+    }
+
+    #[test]
+    fn a_stretched_model_takes_a_round_dab() {
+        let mut doc = Document::new();
+        let id = doc.add_mesh("slab".into(), box_mesh([0.0; 3], [10.0, 10.0, 2.0]));
+        doc.object_mut(id).unwrap().scale = Vec3::new(4.0, 1.0, 1.0);
+        doc.touch_xform();
+        let (min, max) = Document::world_bounds(doc.object(id).unwrap()).unwrap();
+        let centre = Vec3::new((min.x + max.x) * 0.5, (min.y + max.y) * 0.5, max.z);
+        assert!(doc.paint_dab(id, centre, 4.0, paint::TEXTURE, paint::TEXTURE));
+        let obj = doc.object(id).unwrap();
+        let place = Document::matrix(obj);
+        let mut area = 0.0;
+        let mut far = 0.0f32;
+        obj.paint
+            .as_ref()
+            .unwrap()
+            .pieces(&obj.mesh, paint::TEXTURE, |tri, _, _| {
+                let w = tri.map(|p| place.transform_point3(p));
+                area += (w[1] - w[0]).cross(w[2] - w[0]).length() * 0.5;
+                for p in w {
+                    far = far.max((p - centre).length());
+                }
+            });
+        let disc = std::f32::consts::PI * 16.0;
+        assert!((area - disc).abs() < disc * 0.12, "{area} vs {disc}");
+        assert!(far < 4.0 * 1.25, "paint reaches {far} mm out");
+    }
+
+    #[test]
+    fn a_painted_texture_prints_and_survives_a_cut() {
+        use crate::printer::{Machine, PrintSettings};
+        use crate::slice::{Request, slice};
+        let mut doc = Document::new();
+        let id = doc.add_mesh("block".into(), box_mesh([0.0; 3], [20.0, 20.0, 10.0]));
+        doc.center_on_plate(id, 120.0, 80.0);
+        doc.drop_object(id);
+        let (min, max) = Document::world_bounds(doc.object(id).unwrap()).unwrap();
+        // Ribs on the +X side, standing 0.8 mm out.
+        let face = {
+            let obj = doc.object(id).unwrap();
+            let (_, bvh) = doc.shape(obj);
+            bvh.raycast(
+                Vec3::new(max.x + 5.0, (min.y + max.y) * 0.5, 5.0),
+                -Vec3::X,
+                20.0,
+            )
+            .unwrap()
+            .tri
+        };
+        assert!(doc.paint_fill(id, face, 10.0, paint::TEXTURE, paint::TEXTURE));
+        let texture = Texture {
+            pattern: texture::Pattern::Ribs,
+            depth_mm: 0.8,
+            size_mm: 2.0,
+            ..Texture::default()
+        };
+        doc.remember_paint(id);
+        assert!(doc.set_texture(id, texture));
+        let obj = doc.object(id).unwrap();
+        let printed = doc.printed_mesh(obj);
+        assert!(printed.health().closed());
+        let (pmin, pmax) = printed.bounds().unwrap();
+        assert!(
+            pmax[0] > max.x + 0.7 && pmax[0] < max.x + 0.85,
+            "{}",
+            pmax[0]
+        );
+        assert!((pmin[0] - min.x).abs() < 1e-3);
+        // The ribs are in the slice: the layer is wider than the plain block.
+        let settings = PrintSettings {
+            layer_mm: 0.1,
+            anti_alias: 1,
+            ..PrintSettings::default()
+        };
+        let mut machine = Machine::photon_m3_max();
+        machine.rotate_180 = false;
+        machine.mirror_x = false;
+        machine.mirror_y = false;
+        let lit = |doc: &Document| {
+            let solids = doc.solids();
+            let out = slice(Request {
+                solids: &solids,
+                drains: &[],
+                machine,
+                settings: &settings,
+                cancel: None,
+                progress: None,
+            })
+            .unwrap();
+            out.layers[out.layers.len() / 2].nonzero
+        };
+        let textured = lit(&doc);
+        doc.clear_paint(id, paint::TEXTURE);
+        let plain = lit(&doc);
+        assert!(textured > plain, "{textured} lit pixels vs {plain} plain");
+        assert!(doc.undo());
+        // A cut keeps the ribs as shape.
+        let upper = doc.cut_at_z(id, (min.z + max.z) * 0.5, None).unwrap();
+        let top = doc.object(upper).unwrap();
+        assert!(top.paint.is_none());
+        let (_, tmax) = Document::world_bounds(top).unwrap();
+        assert!(tmax.x > max.x + 0.7, "{}", tmax.x);
     }
 }
