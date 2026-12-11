@@ -19,6 +19,7 @@ mod picture;
 mod shapes;
 mod sheet;
 
+use outline::Form;
 pub use outline::Outline;
 pub use picture::{Picture, Tone};
 
@@ -221,6 +222,10 @@ pub struct Litho {
     pub outline: Outline,
     /// Rounds a rectangle's corners.
     pub corner_mm: f32,
+    /// A star's points, and how far in its inner corners come, as a part of
+    /// its radius.
+    pub star_points: u32,
+    pub star_inner: f32,
     /// How far a curved plate bends round, in degrees.
     pub curve_deg: f32,
     /// A cylinder's outside diameter.
@@ -294,6 +299,43 @@ pub struct Litho {
     /// A notch at the fitting end for a cord, wide and tall.
     pub notch: bool,
     pub notch_mm: [f32; 2],
+    /// Small vents where a lamp or box meets the bed, so resin flows into
+    /// its inside as each layer lifts instead of pulling like a suction cup.
+    pub vents: bool,
+    /// Quarter turns clockwise for each side's picture, on top of `tone`'s
+    /// turn. A side not listed is not turned.
+    pub turns: Vec<u8>,
+    /// Which part of each side's picture shows when filling cuts some of it
+    /// off: across, -1 its left edge to 1 its right; up, -1 its bottom to 1
+    /// its top. A side not listed shows the middle.
+    pub crops: Vec<[f32; 2]>,
+    /// The same for the lid's picture.
+    pub lid_turn: u8,
+    pub lid_crop: [f32; 2],
+    /// Room round the ridge under a cube's lid, so it drops in.
+    pub lid_fit_mm: f32,
+    /// A cube's light comes in through its back wall: the back is plain
+    /// round the hole, the floor is closed, and the lid carries the top
+    /// picture.
+    pub light_back: bool,
+    /// The bulb in a back-wall socket, across and long, to check it fits.
+    pub bulb_mm: [f32; 2],
+    /// A box behind a flat plate that holds a light, printed beside it.
+    pub light_box: bool,
+    /// Room for the light between the box's back and the plate.
+    pub box_depth_mm: f32,
+    /// The box's walls and back.
+    pub box_wall_mm: f32,
+    /// Room round the plate where it presses into the box.
+    pub box_fit_mm: f32,
+    /// A hole for the light's cord in the box's right side, by the back;
+    /// 0 for none. Not in the back: the back prints on the bed, and a hole
+    /// there would close into a little suction cup.
+    pub cord_mm: f32,
+    /// A keyhole high in the box's back, to hang it on a screw.
+    pub keyhole: bool,
+    /// A flat foot under a box whose outline has no flat bottom.
+    pub box_foot: bool,
 }
 
 impl Default for Litho {
@@ -304,6 +346,8 @@ impl Default for Litho {
             height_mm: 0.0,
             outline: Outline::Rectangle,
             corner_mm: 0.0,
+            star_points: 5,
+            star_inner: 0.45,
             curve_deg: 120.0,
             diameter_mm: 80.0,
             bottom_mm: 110.0,
@@ -349,6 +393,21 @@ impl Default for Litho {
             spoke_mm: 6.0,
             notch: false,
             notch_mm: [12.0, 8.0],
+            vents: true,
+            turns: Vec::new(),
+            crops: Vec::new(),
+            lid_turn: 0,
+            lid_crop: [0.0, 0.0],
+            lid_fit_mm: 0.3,
+            light_back: false,
+            bulb_mm: [35.0, 60.0],
+            light_box: false,
+            box_depth_mm: 25.0,
+            box_wall_mm: 2.0,
+            box_fit_mm: 0.3,
+            cord_mm: 6.0,
+            keyhole: false,
+            box_foot: true,
         }
     }
 }
@@ -376,6 +435,8 @@ impl Litho {
             height_mm: if height > 0.0 { height.max(10.0) } else { 0.0 },
             outline: self.outline,
             corner_mm: f(self.corner_mm, 0.0, 0.0, 300.0),
+            star_points: self.star_points.clamp(3, 24),
+            star_inner: f(self.star_inner, d.star_inner, 0.1, 0.95),
             curve_deg: f(self.curve_deg, d.curve_deg, 5.0, 330.0),
             diameter_mm: f(self.diameter_mm, d.diameter_mm, 20.0, 600.0),
             bottom_mm: bottom,
@@ -433,12 +494,94 @@ impl Litho {
             ring_thick_mm: f(self.ring_thick_mm, d.ring_thick_mm, 0.8, 30.0),
             spokes: self.spokes.min(12),
             spoke_mm: f(self.spoke_mm, d.spoke_mm, 1.0, 50.0),
+            vents: self.vents,
             notch: self.notch,
             notch_mm: [
                 f(self.notch_mm[0], d.notch_mm[0], 2.0, 100.0),
                 f(self.notch_mm[1], d.notch_mm[1], 2.0, 200.0),
             ],
+            // Only as many as there can be sides, and a plain side dropped
+            // from the end, so the same lithophane always reads the same.
+            turns: {
+                let mut turns: Vec<u8> = self.turns.iter().take(12).map(|t| t % 4).collect();
+                while turns.last() == Some(&0) {
+                    turns.pop();
+                }
+                turns
+            },
+            crops: {
+                let mut crops: Vec<[f32; 2]> = self
+                    .crops
+                    .iter()
+                    .take(12)
+                    .map(|c| c.map(|v| f(v, 0.0, -1.0, 1.0)))
+                    .collect();
+                while crops.last() == Some(&[0.0, 0.0]) {
+                    crops.pop();
+                }
+                crops
+            },
+            lid_turn: self.lid_turn % 4,
+            lid_crop: self.lid_crop.map(|v| f(v, 0.0, -1.0, 1.0)),
+            lid_fit_mm: f(self.lid_fit_mm, d.lid_fit_mm, 0.0, 3.0),
+            light_back: self.light_back,
+            bulb_mm: [
+                f(self.bulb_mm[0], d.bulb_mm[0], 5.0, 300.0),
+                f(self.bulb_mm[1], d.bulb_mm[1], 5.0, 400.0),
+            ],
+            light_box: self.light_box,
+            box_depth_mm: f(self.box_depth_mm, d.box_depth_mm, 5.0, 300.0),
+            box_wall_mm: f(self.box_wall_mm, d.box_wall_mm, 1.0, 10.0),
+            box_fit_mm: f(self.box_fit_mm, d.box_fit_mm, 0.0, 3.0),
+            cord_mm: f(self.cord_mm, d.cord_mm, 0.0, 30.0),
+            keyhole: self.keyhole,
+            box_foot: self.box_foot,
         }
+    }
+
+    /// What the plate's outline takes besides its size.
+    fn form(&self) -> Form {
+        Form {
+            corner: self.corner_mm,
+            points: self.star_points,
+            inner: self.star_inner,
+        }
+    }
+
+    /// Quarter turns for side `j`'s picture, besides the picture's own.
+    pub fn turn_of(&self, j: usize) -> u8 {
+        self.turns.get(j).copied().unwrap_or(0) % 4
+    }
+
+    /// Which part of side `j`'s picture shows when it is cut to fit.
+    pub fn crop_of(&self, j: usize) -> [f32; 2] {
+        self.crops.get(j).copied().unwrap_or([0.0, 0.0])
+    }
+
+    /// Sets side `j`'s turn, growing the list as needed.
+    pub fn set_turn(&mut self, j: usize, turn: u8) {
+        if self.turns.len() <= j {
+            self.turns.resize(j + 1, 0);
+        }
+        self.turns[j] = turn % 4;
+    }
+
+    /// Sets side `j`'s crop, growing the list as needed.
+    pub fn set_crop(&mut self, j: usize, crop: [f32; 2]) {
+        if self.crops.len() <= j {
+            self.crops.resize(j + 1, [0.0, 0.0]);
+        }
+        self.crops[j] = crop;
+    }
+
+    /// A cube whose light comes in through its back wall.
+    pub fn lit_from_back(&self) -> bool {
+        self.shape == Shape::Cube && self.light_back
+    }
+
+    /// A flat plate with a light box behind it.
+    pub fn boxed(&self) -> bool {
+        self.shape == Shape::Flat && self.light_box
     }
 
     /// The light a light base holds: across and tall.
@@ -462,7 +605,7 @@ impl Litho {
 
     /// A lamp that hangs from its socket, so prints upside down.
     pub fn hangs(&self) -> bool {
-        self.shape.lamp() && self.fitting == Fitting::Socket && self.at_top
+        self.shape.lamp() && self.fitting == Fitting::Socket && self.at_top && !self.lit_from_back()
     }
 
     /// The cube has a lid.
@@ -628,8 +771,12 @@ pub fn make<P: Borrow<Picture>>(
         bail!("choose a picture first");
     }
     let s = settings.sanitized();
-    let toned: Vec<Picture> = sides.iter().map(|p| p.borrow().toned(&s.tone)).collect();
-    let lid = lid.map(|p| p.toned(&s.tone));
+    let toned: Vec<Picture> = sides
+        .iter()
+        .enumerate()
+        .map(|(j, p)| p.borrow().toned(&s.tone.turned(s.turn_of(j))))
+        .collect();
+    let lid = lid.map(|p| p.toned(&s.tone.turned(s.lid_turn)));
     let built = shapes::build(&s, &toned, lid.as_ref(), Detail::Print)?;
     let mut mesh = built.body.mesh();
     for part in &built.parts {
@@ -639,10 +786,10 @@ pub fn make<P: Borrow<Picture>>(
         name: s.shape.label().to_string(),
         mesh: settle(mesh),
     }];
-    if let Some(lid) = built.lid {
+    for (name, mesh) in built.pieces {
         pieces.push(Piece {
-            name: "Lid".to_string(),
-            mesh: settle(lid),
+            name: name.to_string(),
+            mesh: settle(mesh),
         });
     }
     Ok(Made {
@@ -677,15 +824,19 @@ pub fn preview<P: Borrow<Picture>>(sides: &[P], settings: &Litho, side: u32) -> 
     }
     let s = settings.sanitized();
     // A few pixels a sample is plenty for a preview.
-    let small = |p: &Picture| {
+    let small = |p: &Picture, turn: u8| {
         let most = side * 3;
         let k = (most as f32 / p.width.max(p.height) as f32).min(1.0);
         let fit = |n: u32| ((n as f32 * k).round() as u32).max(2);
         p.shrunk(fit(p.width), fit(p.height))
             .unwrap_or_else(|| p.clone())
-            .toned(&s.tone)
+            .toned(&s.tone.turned(turn))
     };
-    let toned: Vec<Picture> = sides.iter().map(|p| small(p.borrow())).collect();
+    let toned: Vec<Picture> = sides
+        .iter()
+        .enumerate()
+        .map(|(j, p)| small(p.borrow(), s.turn_of(j)))
+        .collect();
     let built = shapes::build(&s, &toned, None, Detail::Preview(side as f32))?;
     let body = &built.body;
     let (nu, nv) = (body.grid.nu(), body.grid.nv());

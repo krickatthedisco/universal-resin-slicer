@@ -164,13 +164,15 @@ Amber shows this warning wherever they can be turned on.
   **Describe a texture** in words ("diamond plate with TK on every other
   diamond") and Amber draws it, or use a local image model
   (stable-diffusion.cpp) you install yourself.
-- **Lithophane:** pictures made into plates in eight outlines, curved
-  photos, cylinder, lampshade and prism lamps, picture boxes with lids, and
-  moon globes. Every size is adjustable. Frames, stands and hangers, bases
-  for tea lights and puck lights, socket rings for E12, E14, E26, E27, B22
-  and harp fittings, pendants and cord notches. It shows lit from behind as
-  you tune it, and prints standing up without supports. See
-  [docs/lithophanes.md](docs/lithophanes.md).
+- **Lithophane:** pictures made into plates in nineteen outlines, light
+  boxes for them, curved photos, cylinder, lampshade and prism lamps,
+  picture boxes with lids or lit through the back, and moon globes. Every
+  size is adjustable, and each side's picture turns and crops on its own.
+  Frames, stands and hangers, bases for tea lights and puck lights, socket
+  rings for E12, E14, E26, E27, B22 and harp fittings, pendants and cord
+  notches. It shows lit from behind as you tune it, and prints standing up
+  without supports, with vents so nothing hollow pulls like a suction cup.
+  See [docs/lithophanes.md](docs/lithophanes.md).
 - **Cut** on a plane at any angle with pegs or pins, **Combine**, **Drill**
   holes for magnets, screws and nut traps, and **Mesh**: check and repair
   (holes, flipped faces, loose parts, inside walls and more, and fill

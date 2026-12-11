@@ -1,5 +1,41 @@
 # Changelog
 
+## Unreleased
+
+### Lithophanes
+
+- Light boxes: a flat plate of any outline can sit in a box of the same
+  outline that it presses into from the front, for an LED strip, puck or
+  tea light. The box's depth, wall, press fit and cord hole (in its side,
+  next to the back) are set in millimetres; it can have a keyhole to hang
+  it and, for outlines without
+  a flat bottom, a flat foot to stand on. The plate rests on a ledge that
+  slopes in at 45° underneath, so the box prints on its back with no
+  supports. `--light-box`, `--box-depth`, `--box-wall`, `--box-fit`,
+  `--cord`, `--keyhole` and `--no-foot` on the command line.
+- A cube can be lit through its back wall: it stands on a floor of its
+  own, the back is plain, and the light comes in through an arched doorway
+  on the floor, a lamp socket's hole or a back open inside its frame. The
+  notes say when the bulb is too long or too wide for the cube.
+  `--light-back` and `--bulb DxL`.
+- Each side's picture, and the lid's, turns on its own a quarter at a time,
+  and **Which part shows** slides a picture that fills its space to the
+  part you want. The lid's press fit can be set. `--turns`, `--crop`,
+  `--lid-turn`, `--lid-crop` and `--lid-fit`.
+- Eleven more outlines for plates: triangle, pentagon, capsule, egg,
+  teardrop, crescent moon, cloud, flower, butterfly, cross and Christmas
+  tree. A star takes 3 to 24 points and a depth for its inner corners
+  (`--points`, `--inner`).
+- Vents at the bed, on by default: lamps, globes, cubes, lids and light
+  boxes stood on the plate were each one big suction cup inside while they
+  printed (Amber's own slice said so: a plain cube lamp from 0 to 80 mm).
+  Small arched gaps where the wall meets the plate, with slots under the
+  fittings and one vent between each pair of a socket ring's spokes, let
+  resin in instead. Walls that lean out as they print thin gradually from
+  the frame into the picture, so no lip closes a groove inside. A test
+  slices every lamp, globe, cube and box and finds no suction cups.
+  `--no-vents` leaves them out.
+
 ## 0.3.1
 
 Several plates in one project, a place beside the plate for models that

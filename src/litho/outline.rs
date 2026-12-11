@@ -18,10 +18,42 @@ pub enum Outline {
     Star,
     Arch,
     Diamond,
+    Triangle,
+    Pentagon,
+    Capsule,
+    Egg,
+    Teardrop,
+    Crescent,
+    Cloud,
+    Flower,
+    Butterfly,
+    Cross,
+    Tree,
+}
+
+/// What some outlines take besides their size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Form {
+    /// Rounds a rectangle's corners.
+    pub corner: f32,
+    /// A star's points, and how far in its inner corners come, as a part of
+    /// its radius.
+    pub points: u32,
+    pub inner: f32,
+}
+
+impl Default for Form {
+    fn default() -> Self {
+        Form {
+            corner: 0.0,
+            points: 5,
+            inner: 0.45,
+        }
+    }
 }
 
 impl Outline {
-    pub const ALL: [Outline; 8] = [
+    pub const ALL: [Outline; 19] = [
         Outline::Rectangle,
         Outline::Oval,
         Outline::Heart,
@@ -30,6 +62,17 @@ impl Outline {
         Outline::Star,
         Outline::Arch,
         Outline::Diamond,
+        Outline::Triangle,
+        Outline::Pentagon,
+        Outline::Capsule,
+        Outline::Egg,
+        Outline::Teardrop,
+        Outline::Crescent,
+        Outline::Cloud,
+        Outline::Flower,
+        Outline::Butterfly,
+        Outline::Cross,
+        Outline::Tree,
     ];
 
     pub fn label(self) -> &'static str {
@@ -42,6 +85,17 @@ impl Outline {
             Outline::Star => "Star",
             Outline::Arch => "Arch",
             Outline::Diamond => "Diamond",
+            Outline::Triangle => "Triangle",
+            Outline::Pentagon => "Pentagon",
+            Outline::Capsule => "Capsule",
+            Outline::Egg => "Egg",
+            Outline::Teardrop => "Teardrop",
+            Outline::Crescent => "Crescent moon",
+            Outline::Cloud => "Cloud",
+            Outline::Flower => "Flower",
+            Outline::Butterfly => "Butterfly",
+            Outline::Cross => "Cross",
+            Outline::Tree => "Christmas tree",
         }
     }
 
@@ -56,7 +110,23 @@ impl Outline {
             Outline::Star => "star",
             Outline::Arch => "arch",
             Outline::Diamond => "diamond",
+            Outline::Triangle => "triangle",
+            Outline::Pentagon => "pentagon",
+            Outline::Capsule => "capsule",
+            Outline::Egg => "egg",
+            Outline::Teardrop => "teardrop",
+            Outline::Crescent => "crescent",
+            Outline::Cloud => "cloud",
+            Outline::Flower => "flower",
+            Outline::Butterfly => "butterfly",
+            Outline::Cross => "cross",
+            Outline::Tree => "tree",
         }
+    }
+
+    /// Its top dips at the middle, so a hanger goes into the dip.
+    pub fn dips(self) -> bool {
+        matches!(self, Outline::Heart | Outline::Butterfly)
     }
 
     pub fn from_name(name: &str) -> Option<Outline> {
@@ -70,8 +140,9 @@ impl Outline {
     }
 
     /// The outline `w` by `h` with its lower left corner at the origin, as
-    /// a closed loop. `corner` rounds a rectangle's corners.
-    pub(super) fn polygon(self, w: f32, h: f32, corner: f32) -> Vec<[f32; 2]> {
+    /// a closed loop.
+    pub(super) fn polygon(self, w: f32, h: f32, form: Form) -> Vec<[f32; 2]> {
+        let corner = form.corner;
         let fit = |pts: Vec<[f32; 2]>| -> Vec<[f32; 2]> {
             let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
             for p in &pts {
@@ -92,6 +163,22 @@ impl Outline {
                     [a.cos(), a.sin()]
                 })
                 .collect())
+        };
+        // A shape seen from its middle: how far out it reaches each way.
+        let polar = |n: usize, r: &dyn Fn(f32) -> f32| -> Vec<[f32; 2]> {
+            fit((0..n)
+                .map(|j| {
+                    let a = TAU * j as f32 / n as f32;
+                    let r = r(a);
+                    [r * a.cos(), r * a.sin()]
+                })
+                .collect())
+        };
+        let arc = |c: [f32; 2], r: f32, from: f32, to: f32, n: usize| {
+            (0..=n).map(move |j| {
+                let a = from + (to - from) * j as f32 / n as f32;
+                [c[0] + r * a.cos(), c[1] + r * a.sin()]
+            })
         };
         match self {
             Outline::Rectangle => rounded_rect(w, h, corner),
@@ -116,13 +203,119 @@ impl Outline {
             Outline::Hexagon => regular(6, 0.0),
             Outline::Octagon => regular(8, PI / 8.0),
             Outline::Diamond => regular(4, 0.0),
-            Outline::Star => fit((0..10)
+            Outline::Star => {
+                let n = form.points.clamp(3, 24) as usize * 2;
+                let inner = form.inner.clamp(0.1, 0.95);
+                fit((0..n)
+                    .map(|j| {
+                        let a = FRAC_PI_2 + TAU * j as f32 / n as f32;
+                        let r = if j % 2 == 0 { 1.0 } else { inner };
+                        [r * a.cos(), r * a.sin()]
+                    })
+                    .collect())
+            }
+            Outline::Triangle => regular(3, FRAC_PI_2),
+            Outline::Pentagon => regular(5, FRAC_PI_2),
+            Outline::Capsule => rounded_rect(w, h, 0.5 * w.min(h)),
+            // Narrower toward the top.
+            Outline::Egg => fit((0..360)
                 .map(|j| {
-                    let a = FRAC_PI_2 + TAU * j as f32 / 10.0;
-                    let r = if j % 2 == 0 { 1.0 } else { 0.45 };
-                    [r * a.cos(), r * a.sin()]
+                    let t = TAU * j as f32 / 360.0;
+                    [t.cos() * (1.0 - 0.16 * t.sin()), 1.25 * t.sin()]
                 })
                 .collect()),
+            // Round below, coming to a point at the top.
+            Outline::Teardrop => fit((0..360)
+                .map(|j| {
+                    let t = TAU * j as f32 / 360.0;
+                    [t.sin() * (t * 0.5).sin().powf(1.6), t.cos()]
+                })
+                .collect()),
+            // A ball with a smaller one taken from its right side.
+            Outline::Crescent => {
+                let (r, cx) = (0.78f32, 0.42f32);
+                let x = (1.0 - r * r + cx * cx) / (2.0 * cx);
+                let y = (1.0 - x * x).max(0.0).sqrt();
+                let outer = y.atan2(x);
+                let inner = y.atan2(x - cx);
+                let mut pts: Vec<[f32; 2]> =
+                    arc([0.0, 0.0], 1.0, outer, TAU - outer, 180).collect();
+                pts.extend(arc([cx, 0.0], r, TAU - inner, inner, 180).skip(1));
+                pts.pop();
+                fit(pts)
+            }
+            // Puffs on a flat bottom.
+            Outline::Cloud => {
+                let puffs = [
+                    ([-0.62f32, -0.05f32], 0.38f32),
+                    ([-0.22, 0.2], 0.5),
+                    ([0.3, 0.16], 0.46),
+                    ([0.7, -0.06], 0.34),
+                    ([0.0, -0.12], 0.42),
+                    ([-0.38, -0.16], 0.36),
+                    ([0.38, -0.16], 0.36),
+                ];
+                polar(720, &|a| {
+                    let d = [a.cos(), a.sin()];
+                    let far = puffs
+                        .iter()
+                        .filter_map(|&(c, r)| {
+                            let along = c[0] * d[0] + c[1] * d[1];
+                            let off = c[0] * d[1] - c[1] * d[0];
+                            (off.abs() < r).then(|| along + (r * r - off * off).sqrt())
+                        })
+                        .fold(0.0f32, f32::max);
+                    if d[1] < -1e-3 {
+                        far.min(-0.4 / d[1])
+                    } else {
+                        far
+                    }
+                })
+            }
+            // Six round petals, one at the top.
+            Outline::Flower => polar(720, &|a| {
+                0.55 + 0.45 * (3.0 * (a - FRAC_PI_2)).cos().abs().powf(0.7)
+            }),
+            // Big wings above, smaller below, a thin body between.
+            Outline::Butterfly => polar(720, &|a| {
+                let wing = if a.sin() >= 0.0 { 1.0 } else { 0.74 };
+                0.2 + wing * (2.0 * a).sin().abs().powf(0.45)
+            }),
+            Outline::Cross => {
+                let t = 0.24;
+                fit(vec![
+                    [-t, -1.0],
+                    [t, -1.0],
+                    [t, -t],
+                    [1.0, -t],
+                    [1.0, t],
+                    [t, t],
+                    [t, 1.0],
+                    [-t, 1.0],
+                    [-t, t],
+                    [-1.0, t],
+                    [-1.0, -t],
+                    [-t, -t],
+                ])
+            }
+            // Three tiers on a trunk.
+            Outline::Tree => fit(vec![
+                [-0.1, 0.0],
+                [0.1, 0.0],
+                [0.1, 0.15],
+                [0.5, 0.15],
+                [0.2, 0.5],
+                [0.4, 0.5],
+                [0.14, 0.84],
+                [0.3, 0.84],
+                [0.0, 1.25],
+                [-0.3, 0.84],
+                [-0.14, 0.84],
+                [-0.4, 0.5],
+                [-0.2, 0.5],
+                [-0.5, 0.15],
+                [-0.1, 0.15],
+            ]),
             Outline::Arch => {
                 let rise = (w * 0.5).min(h * 0.6);
                 let mut pts = vec![[0.0, 0.0], [w, 0.0]];
@@ -301,7 +494,11 @@ mod tests {
             straight: true,
         };
         for outline in Outline::ALL {
-            let poly = outline.polygon(60.0, 40.0, 5.0);
+            let form = Form {
+                corner: 5.0,
+                ..Form::default()
+            };
+            let poly = outline.polygon(60.0, 40.0, form);
             let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
             for p in &poly {
                 for a in 0..2 {
@@ -319,7 +516,26 @@ mod tests {
                 let k = grid.vs.partition_point(|&x| x < v);
                 (f[k * grid.nu() + i], [grid.us[i], grid.vs[k]])
             };
-            assert!(corner(30.0, 18.0).0 < 0.0, "{outline:?}");
+            // A crescent's middle is the bite taken out of it.
+            if outline != Outline::Crescent {
+                assert!(corner(30.0, 18.0).0 < 0.0, "{outline:?}");
+            }
+            assert!(f.iter().any(|&d| d < -2.0), "{outline:?} has no inside");
+            // One loop, never crossing itself: its area is what the field
+            // finds inside.
+            let area: f32 = (0..poly.len())
+                .map(|j| {
+                    let (a, b) = (poly[j], poly[(j + 1) % poly.len()]);
+                    a[0] * b[1] - b[0] * a[1]
+                })
+                .sum::<f32>()
+                .abs()
+                * 0.5;
+            let cells = f.iter().filter(|&&d| d < 0.0).count() as f32 * 0.25;
+            assert!(
+                (cells - area).abs() < area * 0.05 + 20.0,
+                "{outline:?}: {cells} {area}"
+            );
             assert!(corner(-1.0, 20.0).0 > 0.0 && corner(61.0, 20.0).0 > 0.0);
             // Exact near the edge: compare with the slow distance.
             for &(u, v) in &[(30.0, 1.0), (2.0, 20.0), (45.0, 35.0), (10.0, 5.0)] {
@@ -338,13 +554,13 @@ mod tests {
 
     #[test]
     fn a_heart_has_its_dip_at_the_top_and_its_point_at_the_bottom() {
-        let poly = Outline::Heart.polygon(50.0, 40.0, 0.0);
+        let poly = Outline::Heart.polygon(50.0, 40.0, Form::default());
         let dip = top_at(&poly, 25.0).unwrap();
         assert!(dip < 36.0 && dip > 25.0, "{dip}");
         assert!(top_at(&poly, 12.0).unwrap() > 38.0);
         // It narrows to a point: a third of its width only well up.
         assert!(rise_to_width(&poly, 50.0 / 3.0, 20.0) > 4.0);
-        let square = Outline::Rectangle.polygon(50.0, 40.0, 0.0);
+        let square = Outline::Rectangle.polygon(50.0, 40.0, Form::default());
         assert!(rise_to_width(&square, 50.0 / 3.0, 20.0) < 0.2);
     }
 

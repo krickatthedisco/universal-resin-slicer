@@ -169,10 +169,7 @@ fn every_outline_frame_and_hanger_makes_a_closed_plate() {
             check(&made, &format!("{outline:?} {style:?}"));
             // The hanger tab sits above the plate, or in a heart's dip.
             let tall = size(&made.pieces[0].mesh)[2];
-            assert!(
-                tall > 50.5 || outline == Outline::Heart,
-                "{outline:?}: {tall}"
-            );
+            assert!(tall > 50.5 || outline.dips(), "{outline:?}: {tall}");
         }
     }
     for hanger in Hanger::ALL {
@@ -465,8 +462,9 @@ fn globes_close_or_vent_at_the_top_and_stand_flat() {
             };
             let made = make(std::slice::from_ref(&pic), None, &s).unwrap();
             check(&made, &format!("{top:?}"));
+            // Vents at the opening let resin in, however the top closes.
             let sealed = made.notes.iter().any(|n| n.contains("sealed"));
-            assert_eq!(sealed, *top != Top::Vent, "{top:?}: {:?}", made.notes);
+            assert!(!sealed, "{top:?}: {:?}", made.notes);
             // It stands on a flat ring: points on the bed from the inside
             // of the opening's rim to its outside.
             let m = &made.pieces[0].mesh;
@@ -495,6 +493,19 @@ fn globes_close_or_vent_at_the_top_and_stand_flat() {
         "{:?}",
         made.notes
     );
+    // Without them, a closed top seals the hollow it prints round.
+    for top in Top::ALL {
+        let s = Litho {
+            top: *top,
+            vents: false,
+            globe_mm: 70.0,
+            opening_mm: 40.0,
+            ..quick(Shape::Globe)
+        };
+        let notes = make(std::slice::from_ref(&pic), None, &s).unwrap().notes;
+        let sealed = notes.iter().any(|n| n.contains("sealed"));
+        assert_eq!(sealed, *top != Top::Vent, "{top:?}: {notes:?}");
+    }
 }
 
 #[test]
@@ -749,4 +760,355 @@ fn every_ready_made_design_prints_without_warnings() {
     let moon = Litho::preset("moon").unwrap().with_look_of(&tuned);
     assert_eq!(moon.shape, Shape::Globe);
     assert!(moon.negative && moon.thickest_mm == 4.0);
+}
+
+/// The corners of triangle `t`.
+fn corners(m: &Mesh, t: usize) -> [[f32; 3]; 3] {
+    let i = &m.indices[t * 3..t * 3 + 3];
+    [0, 1, 2].map(|k| m.vertices[i[k] as usize])
+}
+
+/// Black above white, or black left of white when `across`.
+fn halves(width: u32, height: u32, across: bool) -> Picture {
+    let gray = (0..height)
+        .flat_map(|y| {
+            (0..width).map(move |x| {
+                let dark = if across {
+                    x < width / 2
+                } else {
+                    y < height / 2
+                };
+                if dark { 0.0 } else { 1.0 }
+            })
+        })
+        .collect();
+    Picture::from_gray(width, height, gray).unwrap()
+}
+
+/// How light the preview is on average inside `[x0, x1] × [y0, y1]`, as
+/// parts of its width and height from the top left.
+fn light_in(look: &Preview, [x0, x1, y0, y1]: [f32; 4]) -> f32 {
+    let [w, h] = look.size;
+    let (mut sum, mut n) = (0.0, 0);
+    for y in (y0 * h as f32) as usize..(y1 * h as f32) as usize {
+        for x in (x0 * w as f32) as usize..(x1 * w as f32) as usize {
+            let px = &look.rgba[(y * w + x) * 4..][..4];
+            if px[3] == 255 {
+                sum += f32::from(px[0]);
+                n += 1;
+            }
+        }
+    }
+    assert!(n > 0, "nothing lit in that part");
+    sum / n as f32
+}
+
+#[test]
+fn each_side_turns_and_crops_its_own_picture() {
+    let s = Litho {
+        width_mm: 60.0,
+        height_mm: 60.0,
+        ..Litho::default()
+    };
+    let upright = preview(&[halves(40, 40, false)], &s, 120).unwrap();
+    let top = light_in(&upright, [0.3, 0.7, 0.2, 0.4]);
+    let bottom = light_in(&upright, [0.3, 0.7, 0.6, 0.8]);
+    assert!(top + 60.0 < bottom, "dark above light: {top} {bottom}");
+    // A quarter turn right takes the dark top to the right.
+    let mut turned = s.clone();
+    turned.set_turn(0, 1);
+    let look = preview(&[halves(40, 40, false)], &turned, 120).unwrap();
+    let left = light_in(&look, [0.2, 0.4, 0.3, 0.7]);
+    let right = light_in(&look, [0.6, 0.8, 0.3, 0.7]);
+    assert!(right + 60.0 < left, "turned right: {left} {right}");
+    // A picture twice as wide as its space shows its middle, or the side
+    // it is cropped toward.
+    let wide = halves(80, 40, true);
+    let middle = |crop: f32| {
+        let mut s = s.clone();
+        s.set_crop(0, [crop, 0.0]);
+        light_in(
+            &preview(std::slice::from_ref(&wide), &s, 120).unwrap(),
+            [0.3, 0.7, 0.3, 0.7],
+        )
+    };
+    let (left, centre, right) = (middle(-1.0), middle(0.0), middle(1.0));
+    assert!(
+        left + 60.0 < centre && centre + 60.0 < right,
+        "{left} {centre} {right}"
+    );
+    // Settings with nothing turned or cropped read the same as none.
+    let mut plain = s.clone();
+    plain.set_turn(3, 0);
+    plain.set_crop(2, [0.0, 0.0]);
+    assert_eq!(plain.sanitized(), s.sanitized());
+}
+
+#[test]
+fn a_cube_lit_through_its_back_has_a_floor_and_a_way_in() {
+    let pics = [spot(40, 40), ramp(40, 40)];
+    let base = Litho {
+        cube_mm: [80.0, 80.0],
+        height_mm: 80.0,
+        lid: true,
+        light_back: true,
+        fitting: Fitting::Socket,
+        socket: Socket::E27,
+        bulb_mm: [45.0, 60.0],
+        ..quick(Shape::Cube)
+    };
+    let made = make(&pics, None, &base).unwrap();
+    check(&made, "cube lit through its back");
+    assert_eq!(made.pieces.len(), 2, "a lid too");
+    assert!(made.notes.is_empty(), "{:?}", made.notes);
+    // The floor is closed: the whole footprint is on the bed.
+    let floor: f32 = {
+        let m = &made.pieces[0].mesh;
+        (0..m.triangle_count())
+            .filter_map(|t| {
+                let [a, b, c] = corners(m, t);
+                let low = [a, b, c].iter().all(|p| p[2].abs() < 1e-3);
+                low.then(|| {
+                    let (u, v) = ([b[0] - a[0], b[1] - a[1]], [c[0] - a[0], c[1] - a[1]]);
+                    (u[0] * v[1] - u[1] * v[0]).abs() * 0.5
+                })
+            })
+            .sum()
+    };
+    assert!(floor > 80.0 * 80.0 * 0.95, "floor {floor}");
+    // The socket's hole goes right through the back wall.
+    let small = Litho {
+        socket: Socket::Custom,
+        hole_mm: 2.0,
+        ..base.clone()
+    };
+    let solid = make(&pics, None, &small).unwrap().pieces[0]
+        .mesh
+        .signed_volume_mm3();
+    let holed = made.pieces[0].mesh.signed_volume_mm3();
+    let hole = PI * (20.5f32.powi(2) - 1.0) * base.frame_thick_mm;
+    let taken = solid - holed;
+    assert!((taken - hole).abs() < hole * 0.15, "{taken} vs {hole}");
+    // A long bulb is called out; a light slides in through a doorway.
+    let long = Litho {
+        bulb_mm: [45.0, 90.0],
+        ..base.clone()
+    };
+    let notes = make(&pics, None, &long).unwrap().notes;
+    assert!(
+        notes.iter().any(|n| n.contains("Bulb reaches")),
+        "{notes:?}"
+    );
+    for fitting in [Fitting::Light, Fitting::Open] {
+        let s = Litho {
+            fitting,
+            light: Light::Puck,
+            ..base.clone()
+        };
+        let made = make(&pics, None, &s).unwrap();
+        check(&made, &format!("{fitting:?} through the back"));
+        assert!(made.notes.is_empty(), "{fitting:?}: {:?}", made.notes);
+    }
+}
+
+#[test]
+fn a_light_box_holds_the_plate_and_stands_on_a_foot() {
+    let s = Litho {
+        width_mm: 80.0,
+        height_mm: 60.0,
+        light_box: true,
+        box_depth_mm: 20.0,
+        ..quick(Shape::Flat)
+    };
+    let made = make(&[spot(40, 30)], None, &s).unwrap();
+    check(&made, "plate with a light box");
+    assert_eq!(made.pieces.len(), 2);
+    assert_eq!(made.pieces[1].name, "Light box");
+    let [x, y, z] = size(&made.pieces[1].mesh);
+    let rim = 2.0 * (s.box_wall_mm + s.box_fit_mm);
+    assert!((x - (80.0 + rim)).abs() < 0.6, "{x}");
+    assert!((y - (60.0 + rim)).abs() < 0.6, "{y}");
+    let tall = s.box_wall_mm + s.box_depth_mm + s.frame_thick_mm;
+    assert!((z - tall).abs() < 0.3, "{z} vs {tall}");
+    // A keyhole and a cord hole take a little from the box.
+    let plain = Litho {
+        cord_mm: 0.0,
+        ..s.clone()
+    };
+    let hung = Litho {
+        keyhole: true,
+        ..s.clone()
+    };
+    let volume = |s: &Litho| {
+        make(&[spot(40, 30)], None, s).unwrap().pieces[1]
+            .mesh
+            .signed_volume_mm3()
+    };
+    let (v_plain, v_cord, v_hung) = (volume(&plain), volume(&s), volume(&hung));
+    assert!(
+        v_cord < v_plain && v_hung < v_cord,
+        "{v_plain} {v_cord} {v_hung}"
+    );
+    // A heart's box gets a flat foot to stand on: printed on its back, the
+    // bottom in use is low y.
+    let heart = Litho {
+        outline: Outline::Heart,
+        ..s.clone()
+    };
+    for (foot, wide) in [(true, true), (false, false)] {
+        let s = Litho {
+            box_foot: foot,
+            ..heart.clone()
+        };
+        let made = make(&[spot(40, 30)], None, &s).unwrap();
+        check(&made, &format!("heart box, foot {foot}"));
+        let m = &made.pieces[1].mesh;
+        let (lo, _) = m.bounds().unwrap();
+        let (mut x0, mut x1) = (f32::MAX, f32::MIN);
+        for t in 0..m.triangle_count() {
+            for p in corners(m, t) {
+                if p[1] < lo[1] + 0.3 {
+                    x0 = x0.min(p[0]);
+                    x1 = x1.max(p[0]);
+                }
+            }
+        }
+        assert_eq!(x1 - x0 > 30.0, wide, "foot {foot}: {}", x1 - x0);
+    }
+    // The plate itself has no stand or hanger in a box.
+    let stood = Litho {
+        stand: Stand::Foot,
+        hanger: Hanger::Loop,
+        ..s.clone()
+    };
+    let a = size(&make(&[spot(40, 30)], None, &stood).unwrap().pieces[0].mesh);
+    let b = size(&made.pieces[0].mesh);
+    assert!(
+        (a[2] - b[2]).abs() < 0.05 && (a[1] - b[1]).abs() < 0.05,
+        "{a:?} {b:?}"
+    );
+}
+
+/// The suction cups the slicer finds in each piece, standing alone in the
+/// middle of the Photon M3 Max at 0.25 mm layers.
+fn suction_cups(made: &Made) -> Vec<String> {
+    use crate::printer::{Machine, PrintSettings};
+    use crate::slice::{Request, Solid, slice};
+    let mut machine = Machine::photon_m3_max();
+    machine.rotate_180 = false;
+    let settings = PrintSettings {
+        layer_mm: 0.25,
+        ..Default::default()
+    };
+    let mut found = Vec::new();
+    for piece in &made.pieces {
+        let mut mesh = piece.mesh.clone();
+        mesh.translate([150.0, 82.0, 0.0]);
+        let solid = Solid {
+            vertices: mesh.vertices,
+            indices: mesh.indices,
+            hollow: None,
+            negative: false,
+            watertight: true,
+            support: false,
+        };
+        let sliced = slice(Request {
+            solids: std::slice::from_ref(&solid),
+            drains: &[],
+            machine,
+            settings: &settings,
+            cancel: None,
+            progress: None,
+        })
+        .unwrap();
+        found.extend(sliced.cups.iter().map(|c| {
+            format!(
+                "{}: {:.0} mm² from {:.2} to {:.2} mm",
+                piece.name, c.area_mm2, c.z_mm, c.top_mm
+            )
+        }));
+    }
+    found
+}
+
+#[test]
+fn lamps_globes_and_boxes_vent_their_insides_at_the_bed() {
+    let pics = [spot(40, 40)];
+    let lamp = |shape, fitting, spokes| Litho {
+        fitting,
+        light: Light::Puck,
+        spokes,
+        diameter_mm: 70.0,
+        height_mm: 60.0,
+        cube_mm: [70.0, 70.0],
+        globe_mm: 80.0,
+        ..quick(shape)
+    };
+    let mut designs = Vec::new();
+    for shape in [Shape::Cylinder, Shape::Globe, Shape::Lampshade] {
+        for (fitting, spokes) in [
+            (Fitting::Open, 3),
+            (Fitting::Light, 3),
+            (Fitting::Socket, 3),
+            (Fitting::Socket, 0),
+        ] {
+            designs.push((
+                format!("{shape:?} {fitting:?} {spokes}"),
+                lamp(shape, fitting, spokes),
+            ));
+        }
+    }
+    designs.push((
+        "cube with a lid".into(),
+        Litho {
+            lid: true,
+            ..lamp(Shape::Cube, Fitting::Open, 3)
+        },
+    ));
+    designs.push((
+        "cube lit through its back".into(),
+        Litho {
+            light_back: true,
+            bulb_mm: [30.0, 40.0],
+            ..lamp(Shape::Cube, Fitting::Socket, 3)
+        },
+    ));
+    let light_box = Litho {
+        width_mm: 60.0,
+        height_mm: 50.0,
+        outline: Outline::Heart,
+        light_box: true,
+        ..quick(Shape::Flat)
+    };
+    designs.push(("light box".into(), light_box.clone()));
+    designs.push((
+        "light box with no cord".into(),
+        Litho {
+            cord_mm: 0.0,
+            ..light_box.clone()
+        },
+    ));
+    for (what, s) in &designs {
+        let made = make(&pics, None, s).unwrap();
+        let cups = suction_cups(&made);
+        assert!(cups.is_empty(), "{what}: {cups:?}");
+        // Without the vents, or a light box's cord hole, the inside pulls
+        // like a suction cup.
+        let shut = Litho {
+            vents: false,
+            cord_mm: 0.0,
+            ..s.clone()
+        };
+        let cups = suction_cups(&make(&pics, None, &shut).unwrap());
+        assert!(!cups.is_empty(), "{what} without vents");
+    }
+    // A keyhole through the back, on the bed, is a small pocket of its own
+    // while the back prints, and nothing more.
+    let hung = Litho {
+        keyhole: true,
+        ..light_box
+    };
+    let cups = suction_cups(&make(&pics, None, &hung).unwrap());
+    assert_eq!(cups.len(), 1, "{cups:?}");
+    assert!(cups[0].contains("from 0.00 to 2.00"), "{cups:?}");
 }

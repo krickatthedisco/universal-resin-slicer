@@ -252,6 +252,14 @@ impl Tone {
         }
     }
 
+    /// The same, turned `quarters` more quarter turns clockwise.
+    pub fn turned(&self, quarters: u8) -> Tone {
+        Tone {
+            turn: (self.turn % 4 + quarters % 4) % 4,
+            ..*self
+        }
+    }
+
     fn curve(&self, g: f32, lo: f32, hi: f32) -> f32 {
         let g = (g - lo) / (hi - lo).max(1e-3) + self.brightness;
         let k = (1.0 + self.contrast) / (1.0 - self.contrast);

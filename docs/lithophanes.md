@@ -9,12 +9,12 @@ it. The **Design** tab's **Lithophane** tool makes them, and so does
 
 | Shape | What it is |
 | --- | --- |
-| Flat | A plate in any of eight outlines: rectangle (corners rounded if you like), oval or circle, heart, hexagon, octagon, star, arch and diamond. It stands on a foot, or hangs from a hole or a loop. |
+| Flat | A plate in any of nineteen outlines: rectangle (corners rounded if you like), oval or circle, heart, hexagon, octagon, star (3 to 24 points, as thin or fat as you like), arch, diamond, triangle, pentagon, capsule, egg, teardrop, crescent moon, cloud, flower, butterfly, cross and Christmas tree. It stands on a foot, hangs from a hole or a loop, or sits in a light box. |
 | Curved | A plate bent round, picture outside, so it stands by itself. |
 | Cylinder | A round lamp with the picture all the way round. |
 | Lampshade | A cone, wider at one end, over a light or hanging from a lamp socket. |
 | Prism | A lamp of 3 to 12 flat sides, with a picture on each side or one picture all the way round. |
-| Cube | A box of four pictures, any width and depth, with a lid if you like. The lid can carry a picture of its own. |
+| Cube | A box of four pictures, any width and depth, with a lid if you like. The lid can carry a picture of its own. Lit through its back, it has three pictures, a floor and a way in for the light at the back. |
 | Globe | A ball lit from inside: a moon, a world map, or a picture round the middle. |
 
 Every size is set in millimetres: a plate's width and height, a cylinder's
@@ -48,6 +48,35 @@ A lamp holds its light at the end it stands on:
 A globe takes the same fittings under its opening, and a vent hole, a closed
 top or a hanging loop at the top.
 
+**Light through the back wall** turns a cube into a box that stands on a
+floor of its own, with pictures on the front and sides and a plain back
+that lets the light in: an arched doorway on the floor that a puck or tea
+light slides through, a hole for a lamp socket at the middle of the back
+(with the bulb's width and length, so the notes say when it would not
+fit), or the whole back open inside its frame. The lid's fit can be
+loosened or tightened by tenths of a millimetre.
+
+## Light boxes
+
+A flat plate of any outline can sit in a **light box**: a shallow box of
+the same outline that the plate presses into from the front, for an LED
+strip, a puck or a tea light inside. Set how deep it is, how thick its
+walls are, how much room the plate has where it presses in, and the size
+of the hole for the cord, which goes in the right side next to the back.
+A **keyhole** high in the back hangs it on a screw. An outline with no flat
+bottom, such as a heart or a circle, gets a **flat foot** so the box stands
+up. The plate rests on a ledge inside the rim, flush with the front, and
+the ledge slopes in underneath at 45° so it prints without supports. The
+box comes out as a second piece beside the plate, lying on its back the
+way it prints.
+
+## A picture for each side
+
+Each picture can be turned a quarter at a time on its own, as can the
+lid's. When a picture fills a space of another shape, **Which part shows**
+slides it left or right and down or up for each side and for the lid, so
+the part you want is the part that is kept.
+
 ## Thickness and the picture
 
 - **Thinnest** is where the picture is white, **thickest** where it is
@@ -76,11 +105,30 @@ Everything comes out standing the way resin prints it best:
 - Lamps stand on their fitting end with their walls upright. A lampshade's
   wall keeps its thickness square to its face, and its rims are flat.
 - Globes stand on their opening, on a flat ring.
+- Light boxes lie on their back, open side up.
+
+Anything hollow that stands on the plate holds a pocket of resin inside
+it. While the walls are printed, that pocket is open to the film below and
+closed everywhere else, so each lift pulls on it like a suction cup.
+**Vents at the bed** prevent this, and they are on unless you turn them
+off. They are small arched gaps where the wall meets the plate, at the
+back, with slots under a fitting that lead out to them. A lamp socket's
+ring gets one vent between each pair of spokes. Lit through its back, a
+cube's vents are at its floor, and a lid's ridge has a gap in each side. A
+light box has a vent low in its left side, and its cord hole on the right
+lets resin in too. A wall that leans out as it prints, like a globe's
+lower half or a lampshade wider at the top, thins from its frame into the
+picture gradually rather than in one step. A sudden step would leave a
+lip on the inside that closes a groove all round. Amber's own slice finds
+no suction cups in any of them. The one exception is a light box's
+keyhole: a small hole through the back, which lies on the plate, so the
+slice notes it as a pocket of about 80 mm² while the back prints.
 
 Print in white or natural resin. The notes under the preview say when a
 wall leans more than 35° from upright, when a light is wider than the lamp,
-when a socket hole is too wide for its ring, and when a closed globe would
-make a sealed hollow that pulls on each layer.
+when a socket hole is too wide for its ring, and when a bulb would not fit
+in a cube lit through its back. With vents turned off, they also say when a
+closed globe would make a sealed hollow that pulls on each layer.
 
 ## The preview and the plate
 
@@ -105,8 +153,12 @@ amber lithophane pano.jpg --shape cylinder --diameter 80 --light tealight
 amber lithophane a.jpg b.jpg c.jpg d.jpg --shape cube --cube 90x90 --lid
 amber lithophane moon.jpg --preset moon --diameter 150 --preview moon.png
 amber lithophane shade.jpg --preset pendant --socket e26
+amber lithophane us.jpg --outline heart --width 90 --light-box --keyhole
+amber lithophane a.jpg b.jpg c.jpg --shape cube --lid --light puck --light-back
+amber lithophane a.jpg b.jpg --shape cube --turns 0,1 --crop 0,-1
+amber lithophane star.jpg --outline star --points 8 --inner 0.6
 ```
 
 It writes an STL beside the first picture, with `-lithophane` added to its
-name, and a cube's lid with `-lid` added. `amber lithophane --help` lists
+name, a cube's lid with `-lid` added and a light box with `-light-box`. `amber lithophane --help` lists
 every option.

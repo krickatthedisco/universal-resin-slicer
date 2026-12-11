@@ -2321,6 +2321,8 @@ amber lithophane <picture>... [options]    make a lithophane: a picture that
   --height MM              its height (default: follows the picture)
   --outline NAME           a plate's outline: {OUTLINES}
   --corner MM              rounds a rectangle's corners
+  --points N, --inner N    a star's points, and how far out its inner
+                           corners are, from 0.1 to 0.95 (default 5, 0.45)
   --curve DEG              how far a curved plate bends round (default 120)
   --diameter MM            a cylinder's or a globe's outside diameter
   --bottom MM, --top MM    a lampshade's outside diameter at each end, as
@@ -2330,6 +2332,8 @@ amber lithophane <picture>... [options]    make a lithophane: a picture that
   --panorama               one picture all the way round a prism or cube
   --lid                    a lid for the cube, printed beside it
   --lid-picture FILE       a lid with a picture of its own
+  --lid-turn N, --lid-crop X,Y   turn or crop the lid's picture
+  --lid-fit MM             room round the lid's ridge (default 0.3)
   --opening MM             a globe's opening underneath (default 60)
   --globe-top NAME         {TOPS} (default vent)
   --vent MM                the vent hole at a globe's top (default 8)
@@ -2347,6 +2351,10 @@ amber lithophane <picture>... [options]    make a lithophane: a picture that
   --auto-levels            stretch the picture to black and white
   --mirror                 flip left for right
   --turn N                 quarter turns clockwise
+  --turns N,N,...          more quarter turns for each side's picture, in
+                           order round the prism or cube
+  --crop X,Y               which part shows when filling cuts some off:
+                           -1 to 1 left to right, and bottom to top
   --fit NAME               fill, fit or stretch, when the picture is another
                            shape than its space (default fill)
   --repeat N               times the picture goes round a lamp or globe
@@ -2363,6 +2371,16 @@ amber lithophane <picture>... [options]    make a lithophane: a picture that
   --hanger NAME            {HANGERS}
   --hanger-size MM         across the hole or the loop's inside; also a
                            globe's loop (default 5)
+  --light-box              a box behind a flat plate that holds a light,
+                           printed beside it; the plate presses into it
+  --box-depth MM           room for the light behind the plate (default 25)
+  --box-wall MM            the box's walls and back (default 2)
+  --box-fit MM             room round the plate in the box (default 0.3)
+  --cord MM                a hole for the cord in the right side, by the
+                           back, 0 for none
+                           (default 6)
+  --keyhole                a keyhole high in the back to hang it on a screw
+  --no-foot                no flat foot under a box with a round bottom
 
   Lamps
   --fitting NAME           open, light (a base holding a light) or socket
@@ -2377,7 +2395,15 @@ amber lithophane <picture>... [options]    make a lithophane: a picture that
   --ring MM, --ring-thickness MM   the socket ring (default 6 and 3)
   --spokes N, --spoke MM   spokes from the ring to the wall; 0 makes a
                            solid plate (default 3 of 6 mm)
-  --notch WxH              a notch at the back for a cord";
+  --notch WxH              a notch at the back for a cord
+  --no-vents               leaves out the small vents where lamps, globes
+                           and boxes meet the bed (they keep the inside
+                           from pulling like a suction cup as it prints)
+  --light-back             a cube's light comes in through its back wall:
+                           a hole for the socket, a doorway for a light, or
+                           the whole back open; the floor is closed
+  --bulb DxL               the bulb's width and how far it reaches in, to
+                           check it fits a cube lit from the back";
 
 /// Two sizes written as `20x30`.
 fn two_sizes(flag: &str, value: &str) -> Result<[f32; 2]> {
@@ -2441,6 +2467,8 @@ impl LithoJob {
                     s.outline = named(arg, v, Outline::from_name(v), &names)?;
                 }
                 "--corner" => s.corner_mm = number(arg, value()?)?,
+                "--points" => s.star_points = number(arg, value()?)?,
+                "--inner" => s.star_inner = number(arg, value()?)?,
                 "--curve" => s.curve_deg = number(arg, value()?)?,
                 "--diameter" => {
                     let d = number(arg, value()?)?;
@@ -2476,6 +2504,29 @@ impl LithoJob {
                 "--auto-levels" => s.tone.auto_levels = true,
                 "--mirror" => s.tone.mirror = true,
                 "--turn" => s.tone.turn = (number::<u32>(arg, value()?)? % 4) as u8,
+                "--turns" => {
+                    let v = value()?;
+                    s.turns = v
+                        .split(',')
+                        .map(|t| number::<u32>(arg, t.trim()).map(|t| (t % 4) as u8))
+                        .collect::<Result<_>>()?;
+                }
+                "--crop" => s.crops = vec![two_sizes(arg, value()?)?; 12],
+                "--lid-turn" => s.lid_turn = (number::<u32>(arg, value()?)? % 4) as u8,
+                "--lid-crop" => s.lid_crop = two_sizes(arg, value()?)?,
+                "--lid-fit" => s.lid_fit_mm = number(arg, value()?)?,
+                "--light-back" => s.light_back = true,
+                "--bulb" => s.bulb_mm = two_sizes(arg, value()?)?,
+                "--light-box" => s.light_box = true,
+                "--box-depth" => {
+                    s.box_depth_mm = number(arg, value()?)?;
+                    s.light_box = true;
+                }
+                "--box-wall" => s.box_wall_mm = number(arg, value()?)?,
+                "--box-fit" => s.box_fit_mm = number(arg, value()?)?,
+                "--cord" => s.cord_mm = number(arg, value()?)?,
+                "--keyhole" => s.keyhole = true,
+                "--no-foot" => s.box_foot = false,
                 "--fit" => {
                     let v = value()?;
                     s.fit = named(arg, v, Fit::from_name(v), &Fit::names())?;
@@ -2548,6 +2599,7 @@ impl LithoJob {
                     s.notch_mm = two_sizes(arg, value()?)?;
                     s.notch = true;
                 }
+                "--no-vents" => s.vents = false,
                 flag if flag.starts_with('-') && flag.len() > 1 => bail!("unknown option {flag}"),
                 picture => job.pictures.push(PathBuf::from(picture)),
             }
@@ -2614,15 +2666,20 @@ pub fn lithophane(args: &[String]) -> Result<()> {
             let ext = output
                 .extension()
                 .map_or_else(|| "stl".into(), |e| e.to_string_lossy().into_owned());
-            output.with_file_name(format!("{stem}-{}.{ext}", piece.name.to_lowercase()))
+            let name = piece.name.to_lowercase().replace(' ', "-");
+            output.with_file_name(format!("{stem}-{name}.{ext}"))
         };
         crate::mesh::save_mesh(&piece.mesh, &path)
             .with_context(|| format!("could not write {}", path.display()))?;
         let (lo, hi) = piece.mesh.bounds().unwrap_or(([0.0; 3], [0.0; 3]));
+        let what = if i == 0 {
+            format!("{} lithophane", piece.name.to_lowercase())
+        } else {
+            piece.name.to_lowercase()
+        };
         println!(
-            "Saved {}: {} lithophane, {:.0} × {:.0} × {:.0} mm, {} triangles.",
+            "Saved {}: {what}, {:.0} × {:.0} × {:.0} mm, {} triangles.",
             path.display(),
-            piece.name.to_lowercase(),
             hi[0] - lo[0],
             hi[1] - lo[1],
             hi[2] - lo[2],
@@ -2818,6 +2875,46 @@ mod tests {
         assert_eq!(shade.settings.socket, Socket::Custom);
         assert_eq!(shade.settings.hole_mm, 33.0);
         assert!(shade.settings.at_top && shade.settings.fitting == Fitting::Socket);
+        let cube = LithoJob::parse(&args(&[
+            "a.png",
+            "--shape",
+            "cube",
+            "--turns",
+            "0,1,2,7",
+            "--crop",
+            "-0.5,1",
+            "--lid-turn",
+            "3",
+            "--lid-fit",
+            "0.5",
+            "--socket",
+            "e26",
+            "--light-back",
+            "--bulb",
+            "60x90",
+        ]))
+        .unwrap()
+        .settings;
+        assert_eq!(cube.turns, vec![0, 1, 2, 3]);
+        assert_eq!(
+            (cube.crop_of(3), cube.crop_of(11)),
+            ([-0.5, 1.0], [-0.5, 1.0])
+        );
+        assert_eq!((cube.lid_turn, cube.lid_fit_mm), (3, 0.5));
+        assert!(cube.lit_from_back() && cube.bulb_mm == [60.0, 90.0]);
+        let boxed = LithoJob::parse(&args(&[
+            "a.png",
+            "--box-depth",
+            "30",
+            "--cord",
+            "0",
+            "--keyhole",
+            "--no-foot",
+        ]))
+        .unwrap()
+        .settings;
+        assert!(boxed.boxed() && boxed.keyhole && !boxed.box_foot);
+        assert_eq!((boxed.box_depth_mm, boxed.cord_mm), (30.0, 0.0));
         for bad in [
             &["a.png", "--shape", "teapot"][..],
             &["a.png", "--light", "lava"],
@@ -2825,6 +2922,8 @@ mod tests {
             &["a.png", "--wobble"],
             &["--shape", "cube"],
             &["a.png", "--preset", "spaceship"],
+            &["a.png", "--turns", "1,x"],
+            &["a.png", "--crop", "0.5"],
         ] {
             assert!(LithoJob::parse(&args(bad)).is_err(), "{bad:?}");
         }
