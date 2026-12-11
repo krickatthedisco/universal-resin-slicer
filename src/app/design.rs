@@ -53,6 +53,11 @@ pub(super) fn mm_field(
 
 /// One tile of the texture library: the swatch with its name under it, in
 /// a box of fixed size so a shelf of them wraps cleanly.
+/// Pixels across a texture's swatch on this screen.
+fn swatch_px(ctx: &egui::Context) -> usize {
+    ((60.0 * ctx.pixels_per_point() * 2.0).round() as usize).clamp(96, 256)
+}
+
 fn texture_tile(
     ui: &mut egui::Ui,
     swatch: &egui::TextureHandle,
@@ -261,12 +266,16 @@ impl AmberApp {
         }
     }
 
-    /// The preview tile for a texture, drawn once and kept.
+    /// The preview tile for a texture, drawn once and kept: twice as many
+    /// pixels as the 60 point tile covers on this screen, so it stays sharp
+    /// when the window is scaled up.
     fn swatch(&mut self, ctx: &egui::Context, pattern: Pattern, dark: bool) -> egui::TextureHandle {
-        if let Some(handle) = self.swatches.get(&(pattern, dark)) {
+        if let Some(handle) = self.swatches.get(&(pattern, dark))
+            && handle.size()[0] >= swatch_px(ctx)
+        {
             return handle.clone();
         }
-        let px = 96;
+        let px = swatch_px(ctx);
         let rgba = texture::swatch(
             &Texture {
                 pattern,

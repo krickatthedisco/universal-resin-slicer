@@ -77,6 +77,11 @@
 - Each corner reads the pattern averaged over a spot about a triangle wide,
   so sharp edges in a pattern come out as clean narrow bends instead of
   saw teeth, and the triangles are half again as fine as before.
+- A picture of your own as a texture is split down to its own pixels (to
+  0.04 mm), not twelve triangles a repeat: a photo pressed into a 40 mm
+  face was a blur of about 3,000 triangles and now shows its detail.
+- The texture library's swatches are drawn at twice the pixels their tile
+  covers on the screen, so they stay sharp on a scaled-up display.
 
 ### Plate view and fields
 

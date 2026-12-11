@@ -2230,7 +2230,15 @@ pub fn apply(mesh: &Mesh, paint: &Paint, texture: &Texture, scale: Vec3) -> Opti
     // Triangles about this long on every side: fine enough that the
     // pattern's edges come out straight at a resin printer's pixel size,
     // and kept to a few million triangles on a big painted area.
-    let fine = (texture.size_mm / (3.0 * texture.pattern.detail())).max(0.04);
+    // A picture is split down to its own pixels; a pattern to a fixed
+    // share of its repeat.
+    let grain = match texture.pattern {
+        Pattern::Custom(id) => picture(id).map_or(3.0 * texture.pattern.detail(), |map| {
+            map.width.max(map.height) as f32
+        }),
+        _ => 3.0 * texture.pattern.detail(),
+    };
+    let fine = (texture.size_mm / grain).max(0.04);
     let target = fine.max((painted_area / (0.433 * TRIANGLE_BUDGET)).sqrt());
     let pieces = retile(&mut points, &pieces, &textured, target);
     // A corner moves only when every piece around it is painted.
