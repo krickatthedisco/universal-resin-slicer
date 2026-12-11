@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::csg::{self, CancelToken, ConnectorKind, ConnectorShape, Connectors, Frame, Hole};
+use crate::cutting::{self, Axis, FitCut, GridCut, RadialCut};
 use crate::scene::CutKeep;
 use glam::{Quat, Vec2};
 
@@ -22,8 +23,52 @@ pub(super) struct ShapeJob {
     done: Arc<Mutex<Option<Result<Finish, String>>>>,
 }
 
+/// How the Cut tool cuts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum CutMethod {
+    /// In two, on one plane at any angle.
+    #[default]
+    Plane,
+    /// On a grid of planes square to the axes.
+    Grid,
+    /// Into wedges round an axis.
+    Wedges,
+    /// Into pieces that each fit the printer.
+    Fit,
+}
+
+impl CutMethod {
+    const ALL: [(CutMethod, &'static str, &'static str); 4] = [
+        (CutMethod::Plane, "In two", "One plane at any angle"),
+        (
+            CutMethod::Grid,
+            "Grid",
+            "Planes square to X, Y and Z, into even sections",
+        ),
+        (
+            CutMethod::Wedges,
+            "Wedges",
+            "Planes through an axis, like slices of a cake",
+        ),
+        (
+            CutMethod::Fit,
+            "To fit the printer",
+            "As few cuts as it takes for every piece to fit the build volume",
+        ),
+    ];
+}
+
 /// Settings of the Cut, Drill and Mesh tools, and the job they run.
 pub(super) struct Cad {
+    pub method: CutMethod,
+    pub grid: GridCut,
+    pub radial: RadialCut,
+    /// Room kept clear round a piece in the printer, cutting to fit.
+    pub fit_margin_mm: f32,
+    /// Sink each piece's number into one of its cut faces.
+    pub numbers: bool,
+    /// How to put the last model cut apart back together.
+    pub sequence: Vec<String>,
     pub job: Option<ShapeJob>,
     /// Tilt of the cut about the plate's X and Y axes, in degrees.
     pub tilt: [f32; 2],
@@ -50,6 +95,12 @@ pub(super) struct Cad {
 impl Default for Cad {
     fn default() -> Self {
         Cad {
+            method: CutMethod::Plane,
+            grid: GridCut::default(),
+            radial: RadialCut::default(),
+            fit_margin_mm: 2.0,
+            numbers: true,
+            sequence: Vec::new(),
             job: None,
             tilt: [0.0, 0.0],
             through: 0.5,
@@ -246,6 +297,20 @@ impl AmberApp {
             ui.weak("No model selected");
             return;
         };
+        let method = self.cad.method;
+        ui.horizontal_wrapped(|ui| {
+            for (m, label, tip) in CutMethod::ALL {
+                ui.selectable_value(&mut self.cad.method, m, label)
+                    .on_hover_text(tip);
+            }
+        });
+        if self.cad.method != method {
+            self.view_rev = self.view_rev.wrapping_add(1);
+        }
+        if self.cad.method != CutMethod::Plane {
+            self.split_ui(ui, id);
+            return;
+        }
         let before = (self.cad.tilt, self.cad.through, self.cad.connectors);
         let Some((frame, lo, hi)) = self.cut_frame(id) else {
             ui.weak("Nothing to cut");
@@ -387,6 +452,280 @@ impl AmberApp {
         .on_hover_text("Clearance round each socket · 0.1 to 0.2 mm suits most resins");
     }
 
+    /// The Cut tool's grid, wedge and fit-the-printer cuts.
+    fn split_ui(&mut self, ui: &mut egui::Ui, id: u64) {
+        use egui_phosphor::regular as icon;
+        let before = (
+            self.cad.grid,
+            self.cad.radial,
+            self.cad.connectors,
+            self.cad.fit_margin_mm,
+        );
+        match self.cad.method {
+            CutMethod::Grid => {
+                let g = &mut self.cad.grid;
+                for (axis, label) in [(0, "across X"), (1, "across Y"), (2, "up Z")] {
+                    ui.add(
+                        decimal_slider(&mut g.sections[axis], 1..=12)
+                            .update_while_editing(false)
+                            .text(format!("pieces {label}")),
+                    );
+                }
+                ui.checkbox(&mut g.stagger, "Stagger like bricks").on_hover_text(
+                    "Each layer up Z has its other cuts moved half a piece along, so no seam runs straight through · stronger glued",
+                );
+                let n: u32 = g.sections.iter().product();
+                ui.weak(format!("{n} pieces, about"));
+            }
+            CutMethod::Wedges => {
+                let r = &mut self.cad.radial;
+                ui.add(
+                    decimal_slider(&mut r.pieces, 2..=24)
+                        .update_while_editing(false)
+                        .text("wedges"),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Round");
+                    for axis in Axis::ALL {
+                        ui.radio_value(&mut r.axis, axis, axis.label());
+                    }
+                });
+                ui.add(
+                    decimal_slider(&mut r.start_deg, -180.0..=180.0)
+                        .update_while_editing(false)
+                        .text("turned")
+                        .suffix("°"),
+                );
+                ui.add(
+                    decimal_slider(&mut r.centre[0], -0.5..=0.5)
+                        .update_while_editing(false)
+                        .text("axis across")
+                        .max_decimals(2),
+                )
+                .on_hover_text("Moves the axis across the model, as a share of its size");
+                ui.add(
+                    decimal_slider(&mut r.centre[1], -0.5..=0.5)
+                        .update_while_editing(false)
+                        .text("axis along")
+                        .max_decimals(2),
+                );
+                if r.pieces % 2 == 1 {
+                    ui.weak("An odd number of wedges takes no connectors");
+                }
+            }
+            CutMethod::Fit => {
+                let m = &self.machine;
+                ui.label(format!(
+                    "Pieces up to {:.0} × {:.0} × {:.0} mm, the {}",
+                    m.size_x, m.size_y, m.size_z, m.name
+                ));
+                ui.add(
+                    decimal_slider(&mut self.cad.fit_margin_mm, 0.0..=15.0)
+                        .update_while_editing(false)
+                        .text("room round each")
+                        .suffix(" mm")
+                        .max_decimals(1),
+                )
+                .on_hover_text("Kept clear on every side, for supports and the plate's edge");
+                ui.weak("Pieces may be turned to fit · ones that do not fit on this plate go on new plates");
+            }
+            CutMethod::Plane => {}
+        }
+        ui.checkbox(&mut self.cad.numbers, "Number the pieces")
+            .on_hover_text(
+                "Sinks each piece's number 0.6 mm into one of its cut faces, clear of connectors",
+            );
+        ui.separator();
+        self.connector_ui(ui);
+        ui.separator();
+        let label = format!("{}  Cut into pieces", icon::KNIFE);
+        if ui
+            .add(egui::Button::new(label).fill(egui::Color32::from_rgb(176, 92, 32)))
+            .clicked()
+        {
+            self.run_split(id);
+        }
+        if !self.cad.sequence.is_empty() {
+            egui::CollapsingHeader::new(format!(
+                "Putting it together · {} steps",
+                self.cad.sequence.len()
+            ))
+            .default_open(self.cad.sequence.len() <= 12)
+            .show(ui, |ui| {
+                for (i, step) in self.cad.sequence.iter().enumerate() {
+                    ui.label(format!("{}. {step}", i + 1));
+                }
+            });
+        }
+        let after = (
+            self.cad.grid,
+            self.cad.radial,
+            self.cad.connectors,
+            self.cad.fit_margin_mm,
+        );
+        if after != before {
+            self.view_rev = self.view_rev.wrapping_add(1);
+        }
+    }
+
+    fn run_split(&mut self, id: u64) {
+        let world = match self.doc.solid_input(id) {
+            Ok(mesh) => mesh,
+            Err(err) => {
+                self.status = err.into();
+                return;
+            }
+        };
+        let (method, grid, radial) = (self.cad.method, self.cad.grid, self.cad.radial);
+        let connectors = self.cad.connectors;
+        let fit = FitCut {
+            volume: [
+                self.machine.size_x,
+                self.machine.size_y,
+                self.machine.size_z,
+            ],
+            margin_mm: self.cad.fit_margin_mm,
+        };
+        let numbers = self.cad.numbers;
+        self.start_shape_job("Cutting into pieces", move |cancel| {
+            let split = match method {
+                CutMethod::Grid => cutting::grid(&world, &grid, &connectors, Some(cancel)),
+                CutMethod::Wedges => cutting::radial(&world, &radial, &connectors, Some(cancel)),
+                CutMethod::Fit => cutting::fit(&world, &fit, &connectors, Some(cancel)),
+                CutMethod::Plane => return Err("Pick a way to cut".into()),
+            }
+            .map_err(|err| err.to_string())?;
+            Ok(Box::new(move |app: &mut AmberApp| app.land_split(id, split, numbers)) as Finish)
+        });
+    }
+
+    /// Puts a model cut into pieces on the plate, numbered, with any that
+    /// do not fit going onto new plates.
+    fn land_split(&mut self, id: u64, split: cutting::Split, numbers: bool) {
+        let count = split.parts.len();
+        if count < 2 {
+            self.status = "The cuts miss the model · nothing to cut".into();
+            return;
+        }
+        let base = self
+            .doc
+            .object(id)
+            .map(|o| o.name.clone())
+            .unwrap_or_else(|| "Model".into());
+        let parts: Vec<(String, crate::mesh::Mesh)> = split
+            .parts
+            .iter()
+            .map(|p| (format!("{base} part {}", p.number), p.mesh.clone()))
+            .collect();
+        let (ids, pins) = self.doc.finish_split(id, parts, split.pins.clone());
+        let mut numbered = 0;
+        if numbers {
+            for (&piece, part) in ids.iter().zip(&split.parts) {
+                let Some((at, outward, height)) = part.face else {
+                    continue;
+                };
+                let template = crate::label::Label {
+                    text: part.number.to_string(),
+                    style: crate::text::TextStyle {
+                        height_mm: height,
+                        ..crate::text::TextStyle::default()
+                    },
+                    depth_mm: 0.6,
+                    follow_surface: false,
+                    ..crate::label::Label::default()
+                };
+                let up = if outward.z.abs() > 0.9 {
+                    Vec3::Y
+                } else {
+                    Vec3::Z
+                };
+                if self
+                    .doc
+                    .add_label(piece, at, outward, up, &template, true)
+                    .is_ok()
+                {
+                    numbered += 1;
+                }
+            }
+        }
+        let mut all = ids.clone();
+        all.extend(&pins);
+        let new_plates = self.spread_over_plates(&all);
+        self.cad.sequence = split.sequence;
+        self.picked.clear();
+        self.tool = Tool::Select;
+        self.invalidate_slice();
+        let mut status = format!("Cut into {count} pieces");
+        if split.wanted > 0 {
+            status.push_str(&format!(
+                " · {} of {} connectors fit",
+                split.made, split.wanted
+            ));
+        }
+        if numbered > 0 {
+            status.push_str(&format!(" · {numbered} numbered"));
+        }
+        if new_plates > 0 {
+            status.push_str(&format!(
+                " · {} on new plates",
+                plural(new_plates, "plate", "plates")
+            ));
+        }
+        self.status = status;
+    }
+
+    /// Lays models out on the plate in view, and moves those with no room
+    /// left onto new plates, as many as it takes. Returns how many plates
+    /// were added.
+    pub(super) fn spread_over_plates(&mut self, ids: &[u64]) -> usize {
+        let (x, y) = (self.machine.size_x, self.machine.size_y);
+        let (_, aside) = self.doc.arrange(ids, x, y);
+        if aside == 0 {
+            return 0;
+        }
+        let off_plate = |doc: &Document, ids: &[u64]| -> Vec<u64> {
+            ids.iter()
+                .copied()
+                .filter(|&id| {
+                    doc.object(id)
+                        .and_then(Document::world_bounds)
+                        .is_some_and(|(lo, hi)| {
+                            lo.x < -0.5 || lo.y < -0.5 || hi.x > x + 0.5 || hi.y > y + 0.5
+                        })
+                })
+                .collect()
+        };
+        let mut pending = off_plate(&self.doc, ids);
+        let mut added = 0;
+        let mut source: Option<usize> = None;
+        while !pending.is_empty() && added < 64 {
+            self.move_link = self.move_link.wrapping_add(1);
+            let link = self.move_link;
+            let carried = match source {
+                None => self.doc.lift(&pending, Some(link)),
+                Some(i) => match self.plates[i].doc.as_mut() {
+                    Some(doc) => doc.lift(&pending, Some(link)),
+                    None => break,
+                },
+            };
+            if carried.is_empty() {
+                break;
+            }
+            let target = self.add_plate();
+            added += 1;
+            let settings = &self.doc;
+            let Some(doc) = self.plates[target].doc.as_mut() else {
+                break;
+            };
+            doc.copy_settings(settings);
+            let put = doc.put(&carried, x, y, Some(link));
+            doc.arrange(&put, x, y);
+            pending = off_plate(doc, &put);
+            source = Some(target);
+        }
+        added
+    }
+
     fn run_cut(&mut self, id: u64, frame: Frame) {
         let world = match self.doc.solid_input(id) {
             Ok(mesh) => mesh,
@@ -434,6 +773,10 @@ impl AmberApp {
         let Some(id) = self.design_target() else {
             return;
         };
+        if self.cad.method != CutMethod::Plane {
+            self.paint_split(frame, id);
+            return;
+        }
         let Some((plane, _, _)) = self.cut_frame(id) else {
             return;
         };
@@ -474,6 +817,40 @@ impl AmberApp {
             [0.35, 0.78, 1.0],
         ));
         self.cad.ghost = ghost;
+    }
+
+    /// Where a grid or wedge cut's planes cross the model.
+    fn paint_split(&mut self, frame: &mut PlateFrame, id: u64) {
+        let Some(obj) = self.doc.object(id) else {
+            return;
+        };
+        let world = self.doc.printed_mesh(obj);
+        let Some((lo, hi)) = world.bounds() else {
+            return;
+        };
+        let (lo, hi) = (Vec3::from_array(lo), Vec3::from_array(hi));
+        let planes: Vec<(Frame, Option<(f32, f32)>)> = match self.cad.method {
+            CutMethod::Grid => cutting::grid_planes(lo, hi, &self.cad.grid),
+            CutMethod::Wedges => cutting::radial_planes(lo, hi, &self.cad.radial)
+                .into_iter()
+                .map(|f| (f, None))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let cut = [1.0, 0.86, 0.32];
+        for (plane, range) in planes {
+            let lift = |p: Vec2| plane.to_world(Vec3::new(p.x, p.y, 0.0));
+            for [a, b] in csg::section(&world, &plane) {
+                let (a, b) = (lift(a), lift(b));
+                if let Some((z0, z1)) = range {
+                    let mid = (a.z + b.z) * 0.5;
+                    if mid < z0 || mid > z1 {
+                        continue;
+                    }
+                }
+                frame.add_line(a, b, cut);
+            }
+        }
     }
 
     /// A click with the Cut tool moves the cut to that spot.

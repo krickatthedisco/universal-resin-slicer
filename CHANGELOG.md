@@ -106,6 +106,18 @@
 - The texture library's swatches are drawn at twice the pixels their tile
   covers on the screen, so they stay sharp on a scaled-up display.
 
+### Cutting big models apart
+
+- **Cut** can now cut a model into many pieces, as LuBan's Mesh Cut does:
+  on a **grid** of planes square to X, Y and Z (staggered like bricks if
+  you like, so no seam runs straight through), into **wedges** round an
+  axis turned and moved where you want, or **to fit the printer**: as few
+  even cuts as it takes for every piece to fit the build volume, turned
+  whichever way fits, with room to spare round each. Pegs or pins go
+  across every cut, each piece's number is sunk into one of its cut faces
+  clear of the connectors, and the panel lists the order to put the pieces
+  back together. Pieces that do not fit on the plate go onto new plates.
+
 ### Plate view and fields
 
 - Scrolling zooms toward what is under the pointer, a model or else the
