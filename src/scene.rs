@@ -81,6 +81,9 @@ pub struct SupportStats {
     pub on_model: usize,
 }
 
+/// Where a texture made away from the window lands: empty until done.
+type TextureJob = Arc<std::sync::Mutex<Option<Option<Arc<texture::Textured>>>>>;
+
 #[derive(Default)]
 struct Caches {
     shapes: HashMap<u64, Shape>,
@@ -90,6 +93,11 @@ struct Caches {
     /// Each model with its painted texture pressed in, keyed by
     /// [`texture_stamp`].
     textured: HashMap<u64, (u64, Option<Arc<texture::Textured>>)>,
+    /// Textures being pressed in away from the window for the view, one a
+    /// model: the stamp each is for, and where it lands when done.
+    texturing: HashMap<u64, (u64, TextureJob)>,
+    /// Counts textures arriving from those, so the view draws them.
+    textures_in: u64,
     /// Face neighbours for smart fill, keyed by `mesh_rev`.
     links: HashMap<u64, (u64, Arc<paint::Links>)>,
     /// Each model's exact box on the plate, keyed by [`placed_key`].
@@ -1076,6 +1084,66 @@ impl Document {
             .textured
             .insert(obj.id, (stamp, made.clone()));
         made
+    }
+
+    /// The model with its texture pressed in, for the view: made away from
+    /// the window, since a fine texture can take seconds. Until it is done
+    /// the last one made shows, or the plain surface; a change made while
+    /// one is under way waits for it, so a dragged slider does not start a
+    /// pile of them.
+    pub fn textured_view(&self, obj: &Object) -> Option<(u64, Arc<texture::Textured>)> {
+        obj.paint.as_ref()?;
+        let stamp = texture_stamp(obj);
+        let mut cache = self.cache.borrow_mut();
+        if let Some((made_for, made)) = cache.textured.get(&obj.id)
+            && *made_for == stamp
+        {
+            return made.clone().map(|m| (stamp, m));
+        }
+        if let std::collections::hash_map::Entry::Vacant(slot) = cache.texturing.entry(obj.id) {
+            let job: TextureJob = Arc::new(std::sync::Mutex::new(None));
+            let done = Arc::clone(&job);
+            let (mesh, paint) = (obj.mesh.clone(), obj.painted(paint::TEXTURE).cloned());
+            let (texture, scale) = (obj.texture, obj.scale);
+            std::thread::spawn(move || {
+                let made = paint
+                    .and_then(|paint| texture::apply(&mesh, &paint, &texture, scale))
+                    .map(Arc::new);
+                if let Ok(mut slot) = done.lock() {
+                    *slot = Some(made);
+                }
+            });
+            slot.insert((stamp, job));
+        }
+        cache
+            .textured
+            .get(&obj.id)
+            .and_then(|(made_for, made)| Some((*made_for, Arc::clone(made.as_ref()?))))
+    }
+
+    /// Takes in the textures made away from the window. Returns a count
+    /// that rises each time one arrives, for the view to draw it.
+    pub fn collect_textures(&self) -> u64 {
+        let mut cache = self.cache.borrow_mut();
+        let done: Vec<(u64, u64, Option<Arc<texture::Textured>>)> = cache
+            .texturing
+            .iter()
+            .filter_map(|(&id, (stamp, job))| {
+                let made = job.lock().ok()?.take()?;
+                Some((id, *stamp, made))
+            })
+            .collect();
+        for (id, stamp, made) in done {
+            cache.texturing.remove(&id);
+            cache.textured.insert(id, (stamp, made));
+            cache.textures_in = cache.textures_in.wrapping_add(1);
+        }
+        cache.textures_in
+    }
+
+    /// Some texture is still being made away from the window.
+    pub fn texturing(&self) -> bool {
+        !self.cache.borrow().texturing.is_empty()
     }
 
     /// The last texture made for a model, even if its paint has changed

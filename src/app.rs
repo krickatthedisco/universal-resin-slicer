@@ -445,6 +445,8 @@ pub struct AmberApp {
     island_stamp: u64,
     island_gen: u64,
     island_drawn: u64,
+    /// Textures made away from the window that the view has drawn.
+    textures_drawn: u64,
     preview_index: usize,
     /// 0 fits the whole plate. Otherwise, screen pixels per printer pixel.
     preview_zoom: f32,
@@ -767,6 +769,7 @@ impl AmberApp {
             island_stamp: 0,
             island_gen: 0,
             island_drawn: 0,
+            textures_drawn: 0,
             preview_index: 0,
             preview_zoom: 0.0,
             preview_center: [0.0, 0.0],
@@ -2759,7 +2762,15 @@ impl eframe::App for AmberApp {
         } else {
             0
         };
+        // Textures made away from the window come into the view as they
+        // are done.
+        let textures_in = self.doc.collect_textures();
+        if self.doc.texturing() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(120));
+        }
         if self.draw_gen != self.doc.changed
+            || self.textures_drawn != textures_in
             || self.frame.is_none()
             || self.cad.drawn != cut_key
             || self.measure_drawn != self.measure_gen
@@ -2795,6 +2806,7 @@ impl eframe::App for AmberApp {
             self.measure_drawn = self.measure_gen;
             self.view_drawn = self.view_rev;
             self.island_drawn = self.island_gen;
+            self.textures_drawn = textures_in;
         }
 
         egui::Panel::top("menu").show(ui, |ui| self.menu(ui));
@@ -2939,7 +2951,7 @@ impl AmberApp {
                         ("Cone", || shapes::cone(10.0, 20.0)),
                         ("Pyramid", || shapes::pyramid(16.0, 16.0)),
                         ("Torus", || shapes::torus(10.0, 3.0)),
-                        ("Tube", || shapes::tube(10.0, 7.0, 20.0, 32)),
+                        ("Tube", || shapes::tube(10.0, 7.0, 20.0, 180)),
                         ("Capsule", || shapes::capsule(6.0, 16.0)),
                         ("Wedge", || shapes::wedge(16.0, 12.0, 10.0)),
                         ("Hex prism", || shapes::hex_prism(12.0, 16.0)),

@@ -34,7 +34,8 @@ good.
 | Raised / Sunken / Both ways | Stand out, cut in, or both about the surface (mid grey stays put, so the part keeps its size) |
 | Invert | Swap high and low |
 | depth | How far the pattern stands out or cuts in |
-| repeat | The size of one repeat on the surface |
+| repeat | The size of one repeat on the surface. Each pattern starts at the size it reads best at: 1.6 mm knurls, 3 mm honeycomb and scales, 5 mm bricks, 30 mm for a picture |
+| Show it once | A picture of your own at the middle of what is painted, once, with the rest plain, instead of repeating like wallpaper. On when a picture is picked; its width is then the picture's |
 | angle | Turns the pattern on the surface |
 | Its own height | A repeat taller or shorter than it is wide |
 | shift across / up | Moves the pattern by part of a repeat |
@@ -62,6 +63,24 @@ The aimed mappings show **aim turned** and **aim tilted** sliders and
 **Point it: Up, Front, Right, At me**. **At me** aims along the way you are
 looking at the model now, so you can turn the view until the face you care
 about is square on and press it.
+
+## How fine it is
+
+The texture is pressed in as real triangles, and Amber puts them where
+the pattern needs them. Each textured face is first split into even,
+nearly equilateral triangles about a twelfth of a repeat across. Then every
+triangle that the pattern bends across is split in four again, and again,
+until no flat triangle misses the pattern by more than about a hundredth of
+a millimetre, or the triangles are 0.02 mm across: the pixel of the finest
+resin printers. Grooves, ridges and the edges of tiles come out crisp and
+straight, while flat parts stay light. A picture is followed down to its
+own pixels. A sheer step in a pattern, such as the rim of a scale, is
+softened into a bevel a few hundredths of a millimetre wide, so it prints
+clean rather than jagged. On a very big painted area the finest triangles
+are made a little bigger to stay within about six million triangles.
+
+The plate view presses the texture in away from the window and shows it as
+soon as it is done, so a slider can be dragged without the window stalling.
 
 ## Painting it on
 

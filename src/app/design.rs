@@ -230,6 +230,17 @@ impl AmberApp {
                 let on = texture.pattern == pattern;
                 let response = texture_tile(ui, &swatch, &pattern.name(), on, tile).on_hover_text(pattern.about());
                 if response.clicked() {
+                    // The new pattern's own size, unless the size was set
+                    // by hand.
+                    if (texture.size_mm - texture.pattern.size_mm()).abs() < 1e-3 {
+                        texture.size_mm = pattern.size_mm();
+                    }
+                    // A picture starts out shown once, not as wallpaper.
+                    if matches!(pattern, Pattern::Custom(_))
+                        && !matches!(texture.pattern, Pattern::Custom(_))
+                    {
+                        texture.once = true;
+                    }
                     texture.pattern = pattern;
                 }
                 if let Pattern::Custom(id) = pattern {
@@ -259,6 +270,10 @@ impl AmberApp {
             ui.label(egui::RichText::new("No custom textures yet").weak());
         }
         if add && let Some(id) = self.add_picture() {
+            if (texture.size_mm - texture.pattern.size_mm()).abs() < 1e-3 {
+                texture.size_mm = Pattern::Custom(id).size_mm();
+            }
+            texture.once = true;
             texture.pattern = Pattern::Custom(id);
         }
         if let Some(id) = remove {
@@ -411,14 +426,18 @@ impl AmberApp {
                 .max_decimals(2),
             "Raise or cut depth · 0.3 to 0.6 mm reads well and stays comfortable to hold",
         );
+        let picture = matches!(pattern, Pattern::Custom(_));
         let (size_label, size_tip) = if pattern == Pattern::Fuzzy {
             ("point spacing", "Distance between random points")
+        } else if picture && texture.once {
+            ("width", "How wide the picture is on the part")
         } else {
             ("repeat", "Size of one repeat on the part")
         };
+        let most = if picture { 150.0 } else { 20.0 };
         slider(
             ui,
-            decimal_slider(&mut texture.size_mm, 0.3..=20.0)
+            decimal_slider(&mut texture.size_mm, 0.3..=most)
                 .update_while_editing(false)
                 .logarithmic(true)
                 .text(size_label)
@@ -426,6 +445,12 @@ impl AmberApp {
                 .max_decimals(2),
             size_tip,
         );
+        if picture {
+            ui.checkbox(&mut texture.once, "Show it once")
+                .on_hover_text(
+                    "The picture once, at the middle of what is painted · the rest stays plain · off repeats it like a pattern",
+                );
+        }
         if pattern.turns() {
             slider(
                 ui,

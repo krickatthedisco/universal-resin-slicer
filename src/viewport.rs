@@ -431,8 +431,7 @@ impl ViewCache {
                 if painting {
                     doc.textured_last(obj.id)
                 } else {
-                    doc.textured(obj)
-                        .map(|t| (crate::scene::texture_stamp(obj), t))
+                    doc.textured_view(obj)
                 }
             } else {
                 None

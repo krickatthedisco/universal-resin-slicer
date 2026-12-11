@@ -216,6 +216,42 @@ impl Pattern {
         self.info().2
     }
 
+    /// The repeat the pattern reads well at, in millimetres: big enough
+    /// that its edges and grooves print on a resin printer and show at a
+    /// glance. A picture of your own spans a good part of a model.
+    pub fn size_mm(self) -> f32 {
+        match self {
+            Pattern::Knurl | Pattern::Dots => 1.6,
+            Pattern::StraightKnurl => 1.2,
+            Pattern::CrossHatch | Pattern::Serrated | Pattern::Ribs => 2.0,
+            Pattern::Bumps | Pattern::Pinstripe | Pattern::CarbonFibre | Pattern::Canvas => 2.5,
+            Pattern::Honeycomb
+            | Pattern::Squares
+            | Pattern::Studs
+            | Pattern::Scales
+            | Pattern::Leather
+            | Pattern::Weave
+            | Pattern::Twill
+            | Pattern::Knit => 3.0,
+            Pattern::Waves
+            | Pattern::Triangles
+            | Pattern::Diamonds
+            | Pattern::EggCrate
+            | Pattern::Cubes
+            | Pattern::Hammered
+            | Pattern::Net
+            | Pattern::Perlin
+            | Pattern::Billow
+            | Pattern::Ridged
+            | Pattern::Voronoi => 4.0,
+            Pattern::Chevron | Pattern::Bricks | Pattern::Crackle => 5.0,
+            Pattern::WoodGrain | Pattern::Stone | Pattern::Bark => 6.0,
+            Pattern::TreadPlate | Pattern::Quilted => 8.0,
+            Pattern::Sand | Pattern::Fuzzy => 1.0,
+            Pattern::Custom(_) => 30.0,
+        }
+    }
+
     /// Edges per repeat when the surface is split: fine patterns need more.
     fn detail(self) -> f32 {
         self.info().3
@@ -623,6 +659,10 @@ pub struct Texture {
     /// sink in, so the part keeps about the same volume.
     #[serde(default)]
     pub both_ways: bool,
+    /// A picture shows once, at the middle of what is painted, instead of
+    /// repeating; the rest of the paint stays plain.
+    #[serde(default)]
+    pub once: bool,
     /// Rounds off the pattern's sharp edges, 0 to 1.
     #[serde(default)]
     pub soften: f32,
@@ -659,6 +699,7 @@ impl Default for Texture {
             blend: default_blend(),
             cap_deg: default_cap(),
             both_ways: false,
+            once: false,
             soften: 0.0,
             plain_top_deg: 0.0,
             plain_bottom_deg: 0.0,
@@ -672,7 +713,7 @@ impl Texture {
     fn sanitized(self) -> Texture {
         let finite =
             |v: f32, lo: f32, hi: f32, or: f32| if v.is_finite() { v.clamp(lo, hi) } else { or };
-        let size_mm = finite(self.size_mm, 0.2, 50.0, 1.6);
+        let size_mm = finite(self.size_mm, 0.2, 200.0, 1.6);
         Texture {
             depth_mm: finite(self.depth_mm, 0.02, 5.0, 0.4),
             size_mm,
@@ -680,7 +721,7 @@ impl Texture {
             octaves: self.octaves.clamp(1, 8),
             persistence: finite(self.persistence, 0.05, 0.95, 0.5),
             size_v_mm: if self.size_v_mm > 0.0 {
-                finite(self.size_v_mm, 0.2, 50.0, size_mm)
+                finite(self.size_v_mm, 0.2, 200.0, size_mm)
             } else {
                 0.0
             },
@@ -761,6 +802,7 @@ impl Texture {
             u64::from(t.sunken)
                 | u64::from(t.invert) << 1
                 | u64::from(t.both_ways) << 2
+                | u64::from(t.once && matches!(t.pattern, Pattern::Custom(_))) << 32
                 | (t.mapping as u64) << 3,
         );
         h.f32(t.angle_deg);
@@ -1671,6 +1713,8 @@ struct Sampler {
     power: f32,
     map: Option<Arc<Heightmap>>,
     laid: Laid,
+    /// Where a picture laid flat has its middle: the middle of the paint.
+    centre: Option<Vec3>,
 }
 
 impl Sampler {
@@ -1692,6 +1736,7 @@ impl Sampler {
             power: 2f32.powf(4.0 * (1.0 - t.blend)),
             map,
             laid: Laid::Plain,
+            centre: None,
         }
     }
 
@@ -1709,6 +1754,16 @@ impl Sampler {
             (Mapping::Outline, _) => fit_loop(corners, self.size_u).map_or(Laid::Plain, Laid::Loop),
             _ => Laid::Plain,
         };
+        // A picture laid flat sits with its middle at the middle of what is
+        // painted, rather than wherever the model's origin puts it.
+        if matches!(self.t.pattern, Pattern::Custom(_)) && matches!(self.laid, Laid::Plain) {
+            let (sum, area) = spots
+                .iter()
+                .fold((Vec3::ZERO, 0.0), |(s, a), &(p, w)| (s + p * w, a + w));
+            if area > 0.0 {
+                self.centre = Some(sum / area);
+            }
+        }
     }
 
     fn flat(&self, u: f32, v: f32) -> f32 {
@@ -1721,6 +1776,22 @@ impl Sampler {
     /// The pattern at (u, v) in repeats, shifted, and softened when asked.
     fn rep(&self, u: f32, v: f32) -> f32 {
         let (u, v) = (u + self.t.offset[0], v + self.t.offset[1]);
+        // A picture shown once is plain outside its first repeat: the
+        // height that, after any inverting, leaves the surface as it is.
+        if self.t.once
+            && let Some(map) = &self.map
+        {
+            let tall = map.height as f32 / map.width.max(1) as f32;
+            if !(0.0..1.0).contains(&u) || !(0.0..tall).contains(&v) {
+                return if self.t.both_ways {
+                    0.5
+                } else if self.t.invert {
+                    1.0
+                } else {
+                    0.0
+                };
+            }
+        }
         if self.soft <= 0.0 {
             return self.flat(u, v);
         }
@@ -1735,7 +1806,12 @@ impl Sampler {
     /// then stretched to the repeat.
     fn tile(&self, x: f32, y: f32) -> f32 {
         let (u, v) = (x * self.cos + y * self.sin, -x * self.sin + y * self.cos);
-        self.rep(u / self.size_u, v / self.size_v)
+        let [du, dv] = match (&self.centre, &self.map) {
+            // A picture repeats its height up for every width across.
+            (Some(_), Some(map)) => [0.5, 0.5 * map.height as f32 / map.width.max(1) as f32],
+            _ => [0.0, 0.0],
+        };
+        self.rep(u / self.size_u + du, v / self.size_v + dv)
     }
 
     /// The angle leans a wrapped pattern into a spiral, which still meets
@@ -1812,6 +1888,9 @@ impl Sampler {
 
     /// A flat pattern or picture, laid by the mapping.
     fn laid_at(&self, q: Vec3, n: Vec3) -> f32 {
+        // Measured from the middle of the paint; `tile` moves the picture
+        // half its size, so its middle lands there.
+        let q = q - self.centre.unwrap_or(Vec3::ZERO);
         match (&self.laid, self.t.mapping) {
             (Laid::Wrap(w), _) => self.wrapped(w, q, n),
             (Laid::Globe(g), _) => self.globe(g, q),
@@ -2202,13 +2281,13 @@ pub fn apply(mesh: &Mesh, paint: &Paint, texture: &Texture, scale: Vec3) -> Opti
             (points.len() - 1) as u32
         })
     };
-    let mut pieces = Vec::with_capacity(mesh.indices.len() / 3);
+    let mut whole = Vec::with_capacity(mesh.indices.len() / 3);
     for (face, t) in mesh.indices.chunks_exact(3).enumerate() {
         let v = [0, 1, 2].map(|k| weld(mesh.vertices[t[k] as usize], &mut points));
         if v[0] == v[1] || v[1] == v[2] || v[0] == v[2] {
             continue;
         }
-        pieces.push(Piece {
+        whole.push(Piece {
             v,
             face: face as u32,
             bary: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
@@ -2218,29 +2297,82 @@ pub fn apply(mesh: &Mesh, paint: &Paint, texture: &Texture, scale: Vec3) -> Opti
     // the faces as they are, before any is split.
     let flat_faces: Option<Vec<Option<[Vec2; 3]>>> =
         (texture.mapping == Mapping::Unwrap && texture.pattern.uses_mapping()).then(|| {
-            let faces: Vec<[u32; 3]> = pieces.iter().map(|p| p.v).collect();
-            let on: Vec<bool> = pieces.iter().map(|p| textured[p.face as usize]).collect();
+            let faces: Vec<[u32; 3]> = whole.iter().map(|p| p.v).collect();
+            let on: Vec<bool> = whole.iter().map(|p| textured[p.face as usize]).collect();
             let flat = crate::unwrap::unwrap(&points, &faces, &on, Vec3::Z);
             let mut by_face = vec![None; mesh.indices.len() / 3];
-            for (piece, uv) in pieces.iter().zip(flat) {
+            for (piece, uv) in whole.iter().zip(flat) {
                 by_face[piece.face as usize] = uv;
             }
             by_face
         });
-    // Triangles about this long on every side: fine enough that the
-    // pattern's edges come out straight at a resin printer's pixel size,
-    // and kept to a few million triangles on a big painted area.
-    // A picture is split down to its own pixels; a pattern to a fixed
-    // share of its repeat.
-    let grain = match texture.pattern {
-        Pattern::Custom(id) => picture(id).map_or(3.0 * texture.pattern.detail(), |map| {
-            map.width.max(map.height) as f32
-        }),
-        _ => 3.0 * texture.pattern.detail(),
+    let mut sampler = Sampler::new(texture);
+    sampler.fit(&spots, &corners);
+    // Even triangles about `target` across to start, then split finer
+    // wherever the pattern bends between their corners: down to `least`,
+    // until no flat triangle misses the pattern by more than about a
+    // hundredth of a millimetre. Edges and creases get many small
+    // triangles and flat parts few, so they come out crisp. A picture
+    // starts at four of its pixels and splits down to one.
+    // Nothing finer than the finest resin printer's pixel, or a picture's
+    // own. Only edges and creases are split that far, so even a big model
+    // rarely needs loosening; the even start takes at most a quarter of
+    // the budget.
+    let (even, pixel) = match texture.pattern {
+        Pattern::Custom(id) => {
+            let pixel = picture(id).map_or(texture.size_mm / 64.0, |map| {
+                texture.size_mm / map.width.max(map.height) as f32
+            });
+            (4.0 * pixel, pixel)
+        }
+        _ => (texture.size_mm / (2.0 * texture.pattern.detail()), 0.0),
     };
-    let fine = (texture.size_mm / grain).max(0.04);
-    let target = fine.max((painted_area / (0.433 * TRIANGLE_BUDGET)).sqrt());
-    let pieces = retile(&mut points, &pieces, &textured, target);
+    let least = 0.02f32.max(pixel);
+    let start = (painted_area / (0.433 * TRIANGLE_BUDGET / 4.0)).sqrt();
+    let target = even.max(0.06).max(3.0 * least).max(start);
+    let tol = (0.01 / texture.depth_mm.max(0.01)).clamp(0.005, 0.1);
+    // Where a point lies on a face's flat, when the texture is unwrapped.
+    let face_corners: Vec<[Vec3; 3]> = mesh
+        .indices
+        .chunks_exact(3)
+        .map(|t| [0, 1, 2].map(|k| Vec3::from_array(mesh.vertices[t[k] as usize]) * scale))
+        .collect();
+    let height = |face: u32, p: Vec3| -> f32 {
+        let [a, b, c] = face_corners[face as usize];
+        if let Some(uv) = flat_faces.as_ref().and_then(|f| f[face as usize]) {
+            let w = barycentric_of(a, b, c, p);
+            return sampler.at_flat(uv[0] * w[0] + uv[1] * w[1] + uv[2] * w[2]);
+        }
+        sampler.at(p, facing(a, b, c).normalize_or_zero())
+    };
+    // Fuzzy skin moves each corner its own way: there is nothing to follow.
+    let follows = texture.pattern.kind() != Kind::Points;
+    // Big faces into pieces a few millimetres across first, to tile in
+    // parallel.
+    let whole = presplit(&mut points, whole, &textured, 3.0);
+    let base = points.clone();
+    let mut pieces = Vec::new();
+    let mut finest = least;
+    for attempt in 0..6 {
+        let loose = 2f32.powi(attempt);
+        let refine = Refine {
+            height: &height,
+            tol: tol * loose,
+            least: least * loose.sqrt(),
+        };
+        finest = refine.least;
+        points = base.clone();
+        pieces = retile(
+            &mut points,
+            &whole,
+            &textured,
+            target,
+            follows.then_some(&refine),
+        );
+        if (pieces.len() as f32) <= TRIANGLE_BUDGET {
+            break;
+        }
+    }
     // A corner moves only when every piece around it is painted.
     let mut painted = vec![true; points.len()];
     let mut touched = vec![false; points.len()];
@@ -2261,8 +2393,6 @@ pub fn apply(mesh: &Mesh, paint: &Paint, texture: &Texture, scale: Vec3) -> Opti
             normals[i as usize] += n;
         }
     }
-    let mut sampler = Sampler::new(texture);
-    sampler.fit(&spots, &corners);
     // Unwrapped, each corner reads the pattern where it lies on the flat:
     // where it sits on its face, carried over to that face's flat corners.
     // A corner on a seam between charts takes the first chart's.
@@ -2282,36 +2412,25 @@ pub fn apply(mesh: &Mesh, paint: &Paint, texture: &Texture, scale: Vec3) -> Opti
         at
     });
     let sign = if texture.sunken { -1.0 } else { 1.0 };
-    // Each corner reads the pattern averaged over a spot a little wider
-    // than a triangle, so a sharp step or crease in it comes out as a
-    // narrow, smooth bend the triangles can follow, rather than a saw tooth
-    // along them. Fuzzy skin moves each corner its own way, and is read
-    // where it is.
-    let spot = if texture.pattern.kind() == Kind::Points {
-        0.0
-    } else {
-        1.1 * target
+    // A pattern with a sheer step in it, such as scales or terraces, is
+    // read over a spot a few of the finest triangles across at every
+    // corner alike, so the step comes out as a clean bevel that narrow
+    // rather than spikes along the triangles. Everywhere else the triangles
+    // already follow the pattern to within the tolerance. A picture is
+    // smooth between its pixels already, and fuzzy skin moves each corner
+    // its own way.
+    let spot = match texture.pattern {
+        Pattern::Custom(_) => 0.0,
+        _ if !follows => 0.0,
+        _ => 1.5 * finest,
     };
-    // Two rings round the corner, filling the spot evenly.
-    const AROUND: [(f32, f32); 18] = [
-        (0.5, 0.0),
-        (0.25, 0.433),
-        (-0.25, 0.433),
-        (-0.5, 0.0),
-        (-0.25, -0.433),
-        (0.25, -0.433),
+    const AROUND: [(f32, f32); 6] = [
         (1.0, 0.0),
-        (0.866, 0.5),
-        (0.5, 0.866),
-        (0.0, 1.0),
-        (-0.5, 0.866),
-        (-0.866, 0.5),
+        (0.5, 0.866_025_4),
+        (-0.5, 0.866_025_4),
         (-1.0, 0.0),
-        (-0.866, -0.5),
-        (-0.5, -0.866),
-        (0.0, -1.0),
-        (0.5, -0.866),
-        (0.866, -0.5),
+        (-0.5, -0.866_025_4),
+        (0.5, -0.866_025_4),
     ];
     let moved: Vec<Vec3> = points
         .par_iter()
@@ -2329,7 +2448,7 @@ pub fn apply(mesh: &Mesh, paint: &Paint, texture: &Texture, scale: Vec3) -> Opti
                         .iter()
                         .map(|&(x, y)| sampler.at_flat(uv + Vec2::new(x, y) * spot))
                         .sum();
-                    (sampler.at_flat(uv) + around) / 19.0
+                    (sampler.at_flat(uv) + around) / 7.0
                 }
                 Some(uv) => sampler.at_flat(uv),
                 None if spot > 0.0 => {
@@ -2338,7 +2457,7 @@ pub fn apply(mesh: &Mesh, paint: &Paint, texture: &Texture, scale: Vec3) -> Opti
                         .iter()
                         .map(|&(x, y)| sampler.at(*q + (t1 * x + t2 * y) * spot, n))
                         .sum();
-                    (sampler.at(*q, n) + around) / 19.0
+                    (sampler.at(*q, n) + around) / 7.0
                 }
                 None => sampler.at(*q, n),
             };
@@ -2360,39 +2479,257 @@ pub fn apply(mesh: &Mesh, paint: &Paint, texture: &Texture, scale: Vec3) -> Opti
     })
 }
 
+/// Splits `piece` at the midpoints found on its edges, keeping its winding.
+fn split(piece: &Piece, mids: &HashMap<(u32, u32), u32>, out: &mut Vec<Piece>) {
+    let mid = |k: usize| {
+        let (a, b) = (piece.v[k], piece.v[(k + 1) % 3]);
+        mids.get(&(a.min(b), a.max(b))).copied()
+    };
+    let m = [mid(0), mid(1), mid(2)];
+    let half = |k: usize| {
+        let (p, q) = (piece.bary[k], piece.bary[(k + 1) % 3]);
+        [0, 1, 2].map(|i| (p[i] + q[i]) * 0.5)
+    };
+    let corner = |k: usize| (piece.v[k], piece.bary[k]);
+    let mut push = |a: (u32, [f32; 3]), b: (u32, [f32; 3]), c: (u32, [f32; 3])| {
+        out.push(Piece {
+            v: [a.0, b.0, c.0],
+            face: piece.face,
+            bary: [a.1, b.1, c.1],
+        });
+    };
+    match m {
+        [None, None, None] => out.push(*piece),
+        [Some(m0), Some(m1), Some(m2)] => {
+            let (h0, h1, h2) = ((m0, half(0)), (m1, half(1)), (m2, half(2)));
+            push(corner(0), h0, h2);
+            push(h0, corner(1), h1);
+            push(h2, h1, corner(2));
+            push(h0, h1, h2);
+        }
+        _ => {
+            // Rotate so the split edges come first, then fan.
+            let count = m.iter().filter(|x| x.is_some()).count();
+            let start = if count == 1 {
+                m.iter().position(Option::is_some).unwrap_or(0)
+            } else {
+                // Two split edges: start at the edge after the unsplit one.
+                (m.iter().position(Option::is_none).unwrap_or(0) + 1) % 3
+            };
+            let (k0, k1, k2) = (start, (start + 1) % 3, (start + 2) % 3);
+            let h0 = (m[k0].unwrap_or(0), half(k0));
+            if count == 1 {
+                // Edge k0 split: two triangles from its midpoint to the far corner.
+                push(corner(k0), h0, corner(k2));
+                push(h0, corner(k1), corner(k2));
+            } else {
+                // Edges k0 and k1 split, k2 whole.
+                let h1 = (m[k1].unwrap_or(0), half(k1));
+                push(h0, corner(k1), h1);
+                push(corner(k0), h0, h1);
+                push(corner(k0), h1, corner(k2));
+            }
+        }
+    }
+}
+
+/// Splits textured faces at the middles of their edges until no edge is
+/// longer than `most`, keeping every edge shared with the face across it.
+/// A big face then tiles as many small ones, side by side on every core.
+fn presplit(
+    points: &mut Vec<Vec3>,
+    pieces: Vec<Piece>,
+    textured: &[bool],
+    most: f32,
+) -> Vec<Piece> {
+    let mut pieces = pieces;
+    // Only faces of a good shape: halving the long edges of a long thin
+    // face would leave wedges thinner still near its ends.
+    let fat = |piece: &Piece, points: &[Vec3]| {
+        let [a, b, c] = piece.v.map(|i| points[i as usize]);
+        let longest = (b - a).length().max((c - b).length()).max((a - c).length());
+        let area2 = (b - a).cross(c - a).length();
+        area2 > 0.25 * longest * longest
+    };
+    for _ in 0..24 {
+        let mut mids: HashMap<(u32, u32), u32> = HashMap::new();
+        for piece in &pieces {
+            if !textured[piece.face as usize] || !fat(piece, points) {
+                continue;
+            }
+            for k in 0..3 {
+                let (a, b) = (piece.v[k], piece.v[(k + 1) % 3]);
+                let key = (a.min(b), a.max(b));
+                let long = (points[a as usize] - points[b as usize]).length() > most;
+                if long && !mids.contains_key(&key) {
+                    points.push((points[a as usize] + points[b as usize]) * 0.5);
+                    mids.insert(key, (points.len() - 1) as u32);
+                }
+            }
+        }
+        if mids.is_empty() {
+            break;
+        }
+        let mut next = Vec::with_capacity(pieces.len() * 2);
+        for piece in &pieces {
+            split(piece, &mids, &mut next);
+        }
+        pieces = next;
+    }
+    pieces
+}
+
 /// The most triangles a textured model is split into, roughly.
-const TRIANGLE_BUDGET: f32 = 3.0e6;
+const TRIANGLE_BUDGET: f32 = 6.0e6;
+
+/// Splits finer where the pattern bends: what it reads at a point on a
+/// face, 0 to 1, how far a flat triangle may miss it, and the shortest
+/// edge split again.
+struct Refine<'a> {
+    height: &'a (dyn Fn(u32, Vec3) -> f32 + Sync),
+    tol: f32,
+    least: f32,
+}
+
+/// Weights of `p` on the triangle `a b c`, after setting it onto its plane.
+fn barycentric_of(a: Vec3, b: Vec3, c: Vec3, p: Vec3) -> [f32; 3] {
+    let (v0, v1, v2) = (b - a, c - a, p - a);
+    let (d00, d01, d11) = (v0.dot(v0), v0.dot(v1), v1.dot(v1));
+    let (d20, d21) = (v2.dot(v0), v2.dot(v1));
+    let denom = d00 * d11 - d01 * d01;
+    if denom.abs() < 1e-20 {
+        return [1.0, 0.0, 0.0];
+    }
+    let v = (d11 * d20 - d01 * d21) / denom;
+    let w = (d00 * d21 - d01 * d20) / denom;
+    [1.0 - v - w, v, w]
+}
+
+/// Points along an edge `len` millimetres long, from 0 to 1: `ts` to
+/// start, halved again wherever the pattern bends there, down to `least`
+/// millimetres apart. `h(t, off)` reads the pattern at `t`, `off`
+/// millimetres to the side across the edge. A stretch is halved when the
+/// pattern at its middle strays more than `tol` from the straight line
+/// between its ends, along the edge or across it, so an edge is split as
+/// finely as the faces either side of it will be.
+fn refine_line(
+    ts: Vec<f32>,
+    len: f32,
+    h: impl Fn(f32, f32) -> f32,
+    tol: f32,
+    least: f32,
+) -> Vec<f32> {
+    #[allow(clippy::too_many_arguments)]
+    fn split(
+        t0: f32,
+        h0: f32,
+        t1: f32,
+        h1: f32,
+        len: f32,
+        h: &impl Fn(f32, f32) -> f32,
+        tol: f32,
+        least: f32,
+        out: &mut Vec<f32>,
+    ) {
+        let span = (t1 - t0) * len;
+        if span < 2.0 * least {
+            return;
+        }
+        let m = (t0 + t1) * 0.5;
+        let hm = h(m, 0.0);
+        let along = (hm - (h0 + h1) * 0.5).abs();
+        let half = span * 0.5;
+        let across = (h(m, half) + h(m, -half) - 2.0 * hm).abs() * 0.5;
+        if along.max(across) <= tol {
+            return;
+        }
+        split(t0, h0, m, hm, len, h, tol, least, out);
+        out.push(m);
+        split(m, hm, t1, h1, len, h, tol, least, out);
+    }
+    let heights: Vec<f32> = ts.iter().map(|&t| h(t, 0.0)).collect();
+    let mut out = vec![ts[0]];
+    for j in 1..ts.len() {
+        split(
+            ts[j - 1],
+            heights[j - 1],
+            ts[j],
+            heights[j],
+            len,
+            &h,
+            tol,
+            least,
+            &mut out,
+        );
+        out.push(ts[j]);
+    }
+    out
+}
 
 /// Splits the textured faces into triangles about `target` long on every
 /// side, close to equilateral however long and thin a face was: points
 /// spaced evenly along each edge, shared with the face across it, an even
-/// lattice inside, joined by a Delaunay triangulation of the face. A face
-/// left plain that borders a split edge is joined to the points on it, so
-/// the model stays closed. New points are added to `points`.
-fn retile(points: &mut Vec<Vec3>, pieces: &[Piece], textured: &[bool], target: f32) -> Vec<Piece> {
+/// lattice inside, joined by a Delaunay triangulation of the face. With
+/// `refine`, edges and faces are split finer where the pattern bends. A
+/// face left plain that borders a split edge is joined to the points on
+/// it, so the model stays closed. New points are added to `points`.
+fn retile(
+    points: &mut Vec<Vec3>,
+    pieces: &[Piece],
+    textured: &[bool],
+    target: f32,
+    refine: Option<&Refine<'_>>,
+) -> Vec<Piece> {
     // Points along every edge of a textured face, from its lower corner
-    // to its higher one.
-    let mut along: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+    // to its higher one, worked out once for the two faces that share it.
+    // Each with a face it lies on and the way across it in that face.
+    let mut wanted: Vec<((u32, u32), u32, Vec3)> = Vec::new();
+    let mut known: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
     for piece in pieces {
         if !textured[piece.face as usize] {
             continue;
         }
+        let [p0, p1, p2] = piece.v.map(|i| points[i as usize]);
+        let normal = (p1 - p0).cross(p2 - p0).normalize_or_zero();
         for k in 0..3 {
             let (a, b) = (piece.v[k], piece.v[(k + 1) % 3]);
             let key = (a.min(b), a.max(b));
-            if along.contains_key(&key) {
-                continue;
+            if known.insert(key) {
+                let dir = (points[key.1 as usize] - points[key.0 as usize]).normalize_or_zero();
+                wanted.push((key, piece.face, normal.cross(dir)));
             }
-            let (pa, pb) = (points[key.0 as usize], points[key.1 as usize]);
-            let n = ((pb - pa).length() / target).ceil().max(1.0) as usize;
-            let ids = (1..n)
-                .map(|j| {
-                    points.push(pa.lerp(pb, j as f32 / n as f32));
-                    (points.len() - 1) as u32
-                })
-                .collect();
-            along.insert(key, ids);
         }
+    }
+    let spans: Vec<Vec<f32>> = wanted
+        .par_iter()
+        .map(|&((a, b), face, across)| {
+            let (pa, pb) = (points[a as usize], points[b as usize]);
+            let len = (pb - pa).length();
+            let n = (len / target).ceil().max(1.0) as usize;
+            let ts: Vec<f32> = (0..=n).map(|j| j as f32 / n as f32).collect();
+            match refine {
+                Some(r) if len > 0.0 => refine_line(
+                    ts,
+                    len,
+                    |t, off| (r.height)(face, pa.lerp(pb, t) + across * off),
+                    r.tol,
+                    r.least,
+                ),
+                _ => ts,
+            }
+        })
+        .collect();
+    let mut along: HashMap<(u32, u32), Vec<u32>> = HashMap::with_capacity(wanted.len());
+    for (&(key, _, _), ts) in wanted.iter().zip(spans) {
+        let (pa, pb) = (points[key.0 as usize], points[key.1 as usize]);
+        let ids = ts[1..ts.len() - 1]
+            .iter()
+            .map(|&t| {
+                points.push(pa.lerp(pb, t));
+                (points.len() - 1) as u32
+            })
+            .collect();
+        along.insert(key, ids);
     }
     let points_now: &[Vec3] = points;
     let tiled: Vec<Tiled> = pieces
@@ -2411,7 +2748,14 @@ fn retile(points: &mut Vec<Vec3>, pieces: &[Piece], textured: &[bool], target: f
             if !inside && edges.iter().all(Vec::is_empty) {
                 return Tiled::whole(*piece);
             }
-            tile_face(piece, &edges, points_now, target, inside)
+            tile_face(
+                piece,
+                &edges,
+                points_now,
+                target,
+                inside,
+                refine.filter(|_| inside),
+            )
         })
         .collect();
     let mut out = Vec::with_capacity(tiled.iter().map(|t| t.tris.len()).sum());
@@ -2459,24 +2803,63 @@ impl Tiled {
     }
 }
 
+/// A point of a face being triangulated, with its place in the face's list.
+#[derive(Clone, Copy)]
+struct Site {
+    at: spade::Point2<f64>,
+    id: usize,
+}
+
+impl spade::HasPosition for Site {
+    type Scalar = f64;
+    fn position(&self) -> spade::Point2<f64> {
+        self.at
+    }
+}
+
+/// The Delaunay triangulation of the points `at` for which `keep` holds,
+/// made all at once. `None` when it cannot be made.
+fn delaunay(
+    at: &[[f64; 2]],
+    keep: impl Fn(usize) -> bool,
+) -> Option<spade::DelaunayTriangulation<Site>> {
+    use spade::Triangulation;
+    let sites: Vec<Site> = at
+        .iter()
+        .enumerate()
+        .filter(|&(j, _)| keep(j))
+        .map(|(id, q)| Site {
+            at: spade::Point2::new(q[0], q[1]),
+            id,
+        })
+        .collect();
+    spade::DelaunayTriangulation::bulk_load(sites).ok()
+}
+
 /// Splits one face: the points on its edges, in order round it, and with
-/// `inside` an even lattice `target` apart within it.
+/// `inside` an even lattice `target` apart within it, split finer where
+/// `refine` finds the pattern bending.
 fn tile_face(
     piece: &Piece,
     edges: &[Vec<u32>; 3],
     points: &[Vec3],
     target: f32,
     inside: bool,
+    refine: Option<&Refine<'_>>,
 ) -> Tiled {
-    use spade::{DelaunayTriangulation, Point2, Triangulation};
+    use spade::Triangulation;
     let corners = piece.v.map(|i| points[i as usize]);
     let [a, b, c] = corners.map(|p| p.as_dvec3());
     let normal = (b - a).cross(c - a);
-    // Round the face: each corner, then the points on the edge after it.
+    // Round the face: each corner, then the points on the edge after it,
+    // with which of the face's edges each lies on.
     let mut ring: Vec<u32> = Vec::new();
+    let mut on: Vec<u8> = Vec::new();
     for k in 0..3 {
         ring.push(piece.v[k]);
+        on.push((1 << k) | (1 << ((k + 2) % 3)));
         ring.extend(&edges[k]);
+        on.extend(std::iter::repeat_n(1 << k, edges[k].len()));
     }
     let bary_of = |w: [f64; 3]| -> [f32; 3] {
         [0, 1, 2].map(|i| {
@@ -2506,6 +2889,7 @@ fn tile_face(
     let e1 = (b - a).normalize();
     let e2 = normal.normalize().cross(e1);
     let flat = |p: glam::DVec3| [(p - a).dot(e1), (p - a).dot(e2)];
+    let lift = |q: [f64; 2]| a + e1 * q[0] + e2 * q[1];
     let [fa, fb, fc] = [a, b, c].map(flat);
     let area2 = (fb[0] - fa[0]) * (fc[1] - fa[1]) - (fb[1] - fa[1]) * (fc[0] - fa[0]);
     let weights = |q: [f64; 2]| -> [f64; 3] {
@@ -2550,43 +2934,101 @@ fn tile_face(
             for k in 0..=cols {
                 let q = [lo[0] + shift + k as f64 * step, y];
                 if clear(q) >= step * 0.55 {
-                    let w = weights(q);
-                    let p = a * w[0] + b * w[1] + c * w[2];
                     refs.push(Ref::New(inner.len() as u32));
-                    inner.push(p.as_vec3());
+                    inner.push(lift(q).as_vec3());
                     at.push(q);
+                    on.push(0);
                 }
             }
         }
     }
-    let mut dt: DelaunayTriangulation<Point2<f64>> = DelaunayTriangulation::new();
-    // Which of our points each vertex of the triangulation is.
-    let mut which: Vec<Option<usize>> = Vec::new();
-    for (j, q) in at.iter().enumerate() {
-        if let Ok(handle) = dt.insert(Point2::new(q[0], q[1])) {
-            let index = handle.index();
-            if which.len() <= index {
-                which.resize(index + 1, None);
-            }
-            which[index].get_or_insert(j);
-        }
-    }
-    let mut tris = Vec::with_capacity(dt.num_inner_faces());
+    // Points along an edge are rounded off it by a hair. Where one falls
+    // inside the line of its neighbours, the triangulation fills the sliver
+    // of a pocket there: three points of the outline taken against its
+    // direction. It lies outside the face, and may run its whole length.
     let n = ring.len();
-    for face in dt.inner_faces() {
-        let corners = face.vertices().map(|v| which[v.fix().index()]);
-        let [Some(i), Some(j), Some(k)] = corners else {
-            continue;
-        };
-        // Points along an edge are rounded off it by a hair. Where one
-        // falls inside the line of its neighbours, the triangulation fills
-        // the sliver of a pocket there: three points of the outline taken
-        // against its direction. It lies outside the face.
-        if i < n && j < n && k < n {
-            let turns = (j + n - i) % n + (k + n - j) % n + (i + n - k) % n;
-            if turns != n {
+    let pocket = |i: usize, j: usize, k: usize| {
+        i < n && j < n && k < n && (j + n - i) % n + (k + n - j) % n + (i + n - k) % n != n
+    };
+    // Finer where the pattern bends: each triangle is split in four while
+    // the pattern at the middle of an edge, or of the triangle, strays from
+    // the flat triangle. Points on the face's edges were placed with the
+    // edge and are only followed here; points hard by an edge are left out
+    // so no sliver forms along it. The points found are triangulated all
+    // at once at the end, which is far quicker than adding them one by one
+    // to a long, narrow face.
+    if let Some(r) = refine {
+        let face = piece.face;
+        let height = |q: [f64; 2]| (r.height)(face, lift(q).as_vec3());
+        let mut h: Vec<f32> = at.iter().map(|&q| height(q)).collect();
+        let least = f64::from(r.least);
+        let mut stack: Vec<[usize; 3]> = delaunay(&at, |_| true)
+            .map(|dt| {
+                dt.inner_faces()
+                    .map(|f| f.vertices().map(|v| v.data().id))
+                    .filter(|&[i, j, k]| !pocket(i, j, k))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut middles: HashMap<(i64, i64), usize> = HashMap::new();
+        let key = |q: [f64; 2]| ((q[0] * 1e6).round() as i64, (q[1] * 1e6).round() as i64);
+        let dist = |p: [f64; 2], q: [f64; 2]| (p[0] - q[0]).hypot(p[1] - q[1]);
+        while let Some([i, j, k]) = stack.pop() {
+            let longest = dist(at[i], at[j])
+                .max(dist(at[j], at[k]))
+                .max(dist(at[k], at[i]));
+            if longest < 2.0 * least {
                 continue;
             }
+            let mut worst = 0.0f32;
+            let mut mids = [0usize; 3];
+            for (slot, (p, q)) in [(i, j), (j, k), (k, i)].into_iter().enumerate() {
+                let m = [(at[p][0] + at[q][0]) * 0.5, (at[p][1] + at[q][1]) * 0.5];
+                let n = *middles.entry(key(m)).or_insert_with(|| {
+                    at.push(m);
+                    h.push(height(m));
+                    on.push(on[p] & on[q]);
+                    // Not a point of the face yet: only once it is kept.
+                    refs.push(Ref::Old(u32::MAX));
+                    at.len() - 1
+                });
+                worst = worst.max((h[n] - (h[p] + h[q]) * 0.5).abs());
+                mids[slot] = n;
+            }
+            // The middle of the triangle too, when its edges are close.
+            if worst <= r.tol {
+                let centre = [
+                    (at[i][0] + at[j][0] + at[k][0]) / 3.0,
+                    (at[i][1] + at[j][1] + at[k][1]) / 3.0,
+                ];
+                if (height(centre) - (h[i] + h[j] + h[k]) / 3.0).abs() <= r.tol {
+                    continue;
+                }
+            }
+            for &n in &mids {
+                // Keep a middle inside the face, clear of its edges.
+                if on[n] == 0
+                    && matches!(refs[n], Ref::Old(u32::MAX))
+                    && clear(at[n]) > 0.3 * longest
+                {
+                    refs[n] = Ref::New(inner.len() as u32);
+                    inner.push(lift(at[n]).as_vec3());
+                }
+            }
+            let [mij, mjk, mki] = mids;
+            stack.extend([[i, mij, mki], [mij, j, mjk], [mki, mjk, k], [mij, mjk, mki]]);
+        }
+    }
+    // Every point of the face, the middles left out excepted.
+    let kept = |j: usize| !matches!(refs[j], Ref::Old(u32::MAX));
+    let Some(dt) = delaunay(&at, kept) else {
+        return Tiled::whole(*piece);
+    };
+    let mut tris = Vec::with_capacity(dt.num_inner_faces());
+    for face in dt.inner_faces() {
+        let [i, j, k] = face.vertices().map(|v| v.data().id);
+        if pocket(i, j, k) {
+            continue;
         }
         let bary = [i, j, k].map(|n| bary_of(weights(at[n])));
         tris.push(([refs[i], refs[j], refs[k]], bary));
@@ -2860,6 +3302,68 @@ mod tests {
         assert!(near(fold_sd, FOLD_SD), "fold spread {fold_sd}");
         assert!(near(ridge_mean, RIDGE_MEAN), "ridge mean {ridge_mean}");
         assert!(near(ridge_sd, RIDGE_SD), "ridge spread {ridge_sd}");
+    }
+
+    #[test]
+    fn a_picture_shown_once_leaves_the_rest_plain_and_sits_in_the_middle() {
+        // A 20 mm square face, painted, with a picture 8 mm wide shown once:
+        // a bright square in the middle of the picture stands out there.
+        let mesh = box_mesh([0.0; 3], [20.0, 20.0, 2.0]);
+        let mut paint = Paint::new(&mesh);
+        let top: Vec<u32> = (0..mesh.indices.len() as u32 / 3)
+            .filter(|&f| {
+                let t = &mesh.indices[f as usize * 3..f as usize * 3 + 3];
+                t.iter().all(|&i| mesh.vertices[i as usize][2] > 1.99)
+            })
+            .collect();
+        paint.fill(&mesh, &top, TEXTURE, TEXTURE);
+        let heights: Vec<f32> = (0..64 * 64)
+            .map(|i| {
+                let (x, y) = (i % 64, i / 64);
+                if (24..40).contains(&x) && (24..40).contains(&y) {
+                    1.0
+                } else {
+                    0.3
+                }
+            })
+            .collect();
+        let id = add_picture(Heightmap::from_heights("middle", 64, 64, &heights).unwrap());
+        let texture = Texture {
+            pattern: Pattern::Custom(id),
+            size_mm: 8.0,
+            depth_mm: 1.0,
+            mapping: Mapping::FlatZ,
+            once: true,
+            ..Texture::default()
+        };
+        let out = apply(&mesh, &paint, &texture, Vec3::ONE).unwrap().mesh;
+        assert!(out.health().closed());
+        let top_at = |x: f32, y: f32| {
+            out.vertices
+                .iter()
+                .filter(|v| (v[0] - x).abs() < 0.3 && (v[1] - y).abs() < 0.3 && v[2] > 1.5)
+                .map(|v| v[2])
+                .fold(f32::MIN, f32::max)
+        };
+        // The picture's bright middle at the middle of the face.
+        assert!(
+            (top_at(10.0, 10.0) - 3.0).abs() < 0.05,
+            "{}",
+            top_at(10.0, 10.0)
+        );
+        // Its darker edge inside the picture, and plain outside it.
+        assert!(
+            (top_at(7.0, 7.0) - 2.0).abs() < 0.05,
+            "{}",
+            top_at(7.0, 7.0)
+        );
+        assert!(
+            (top_at(2.0, 2.0) - 2.0).abs() < 1e-3,
+            "{}",
+            top_at(2.0, 2.0)
+        );
+        assert!((top_at(18.0, 3.0) - 2.0).abs() < 1e-3);
+        forget_picture(id);
     }
 
     #[test]

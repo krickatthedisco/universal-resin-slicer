@@ -70,20 +70,35 @@
 - Vents no longer push the frame into the picture round them, and a light
   box's vents sit low in its back.
 
-### Textures, even and sharp
+### Textures, crisp at a resin printer's pixel
 
-- Textured faces are split into even, nearly equilateral triangles: points
-  spaced evenly along every edge and on a lattice inside each face, joined
-  by a Delaunay triangulation (the spade crate). The old way halved long
-  thin faces into slivers, which drew streaks and broken rows and stopped
-  at 4 million triangles before the pattern was fine enough. A 40 mm can
-  now textures in a third of the time with a quarter of the triangles.
-- Each corner reads the pattern averaged over a spot about a triangle wide,
-  so sharp edges in a pattern come out as clean narrow bends instead of
-  saw teeth, and the triangles are half again as fine as before.
-- A picture of your own as a texture is split down to its own pixels (to
-  0.04 mm), not twelve triangles a repeat: a photo pressed into a 40 mm
-  face was a blur of about 3,000 triangles and now shows its detail.
+- Textured faces are split into even, nearly equilateral triangles (points
+  along every edge and on a lattice inside each face, joined by a Delaunay
+  triangulation from the spade crate), then split finer only where the
+  pattern bends: until no flat triangle misses it by more than about a
+  hundredth of a millimetre, down to 0.02 mm. Edges of tiles, grooves and
+  knurl ridges come out sharp and straight; the old way halved long thin
+  faces into slivers that drew streaks, saw teeth and broken rows. A 40 mm
+  can textures in one to two seconds.
+- Edges are split where the pattern bends across them as well as along
+  them, so each face matches its neighbours, and long thin faces are tiled
+  whole rather than cut into thinner wedges: under 1 % of the triangles
+  are thin.
+- Sheer steps in a pattern, such as the rims of scales or Voronoi
+  terraces, come out as a clean bevel a few hundredths of a millimetre
+  wide instead of spikes.
+- A picture of your own is followed down to its own pixels, sits at the
+  middle of what is painted, and by default shows once with the rest left
+  plain (**Show it once**), instead of tiling with seams. A picture can be
+  up to 150 mm wide.
+- Each pattern starts at the repeat it reads best at (1.6 mm knurl, 3 mm
+  honeycomb and scales, 5 mm bricks, 30 mm pictures) unless you set one.
+- The plate view presses textures in away from the window and shows each
+  as soon as it is done.
+- The sphere, cylinder, cone, torus, capsule, hemisphere and tube in **Add
+  primitive** have corners about a third of a millimetre apart, as the
+  Design tab's solids do, instead of 24 round: no flat bands under a
+  texture or on the print.
 - The texture library's swatches are drawn at twice the pixels their tile
   covers on the screen, so they stay sharp on a scaled-up display.
 
