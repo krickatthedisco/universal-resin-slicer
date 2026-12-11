@@ -97,11 +97,18 @@ fn open_folder(dir: &std::path::Path) -> Result<(), String> {
     } else {
         "xdg-open"
     };
-    std::process::Command::new(program)
-        .arg(dir)
+    // A full path, so a folder whose name starts with a dash is never read
+    // as an option.
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let mut child = std::process::Command::new(program)
+        .arg(&dir)
         .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Could not open {}: {e}", dir.display()))
+        .map_err(|e| format!("Could not open {}: {e}", dir.display()))?;
+    // Waited for out of the way, so it does not linger once it is done.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 /// A path cut to its last few parts, to fit the panel.

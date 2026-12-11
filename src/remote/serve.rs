@@ -5,9 +5,14 @@ use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// Downloads served at once. A printer fetches one file; this leaves room
+/// for retries while a peer on the network that opens connections without
+/// end cannot use up the threads.
+const MOST_AT_ONCE: usize = 16;
 
 #[derive(Clone)]
 struct Offer {
@@ -34,15 +39,22 @@ impl Server {
         let offers: Arc<Mutex<HashMap<String, Offer>>> = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
         let (shared, quit) = (Arc::clone(&offers), Arc::clone(&stop));
+        let busy = Arc::new(AtomicUsize::new(0));
         std::thread::Builder::new()
             .name("file server".into())
             .spawn(move || {
                 while !quit.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            let shared = Arc::clone(&shared);
+                            if busy.fetch_add(1, Ordering::AcqRel) >= MOST_AT_ONCE {
+                                busy.fetch_sub(1, Ordering::AcqRel);
+                                drop(stream);
+                                continue;
+                            }
+                            let (shared, busy) = (Arc::clone(&shared), Arc::clone(&busy));
                             std::thread::spawn(move || {
                                 let _ = answer(stream, &shared);
+                                busy.fetch_sub(1, Ordering::AcqRel);
                             });
                         }
                         Err(err) if err.kind() == ErrorKind::WouldBlock => {
@@ -132,6 +144,8 @@ fn answer(mut stream: TcpStream, offers: &Mutex<HashMap<String, Offer>>) -> std:
     if method == "HEAD" {
         return Ok(());
     }
+    // A printer that fetches the file again starts its count again.
+    offer.sent.store(0, Ordering::Relaxed);
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = file.read(&mut buf)?;

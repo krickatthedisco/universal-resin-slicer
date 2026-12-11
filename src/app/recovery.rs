@@ -327,6 +327,8 @@ fn stamp() -> u64 {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as u64);
+    // Renamed try_update in newer Rust, past the oldest Amber builds with.
+    #[allow(deprecated)]
     let before = LAST
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
             Some(now.max(last + 1))

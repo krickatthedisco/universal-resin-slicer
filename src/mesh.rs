@@ -7,7 +7,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 
 /// What [`Mesh::orient`] found and fixed.
@@ -128,15 +128,17 @@ impl Mesh {
     }
 
     pub fn signed_volume_mm3(&self) -> f32 {
-        let mut acc = 0.0f32;
+        // Summed in double precision: on a big mesh far from the origin the
+        // terms are large and nearly cancel.
+        let mut acc = 0.0f64;
         for tri in self.indices.chunks_exact(3) {
-            let a = self.vertices[tri[0] as usize];
-            let b = self.vertices[tri[1] as usize];
-            let c = self.vertices[tri[2] as usize];
+            let a = self.vertices[tri[0] as usize].map(f64::from);
+            let b = self.vertices[tri[1] as usize].map(f64::from);
+            let c = self.vertices[tri[2] as usize].map(f64::from);
             acc += a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
                 + a[2] * (b[0] * c[1] - b[1] * c[0]);
         }
-        acc / 6.0
+        (acc / 6.0) as f32
     }
 
     pub fn volume_mm3(&self) -> f32 {
@@ -1289,23 +1291,39 @@ pub fn save_mesh(mesh: &Mesh, path: &Path) -> Result<()> {
 
 /// Write the file beside its name first and then rename it, so a
 /// half-written file never takes the name.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+/// A file beside `path` to write first and rename over it, so a save cut
+/// short never leaves half a file. Named for this process and this save,
+/// so two saves of one file at once each have their own.
+pub(crate) fn staging_path(path: &Path, suffix: &str) -> std::path::PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut staged = path.as_os_str().to_owned();
-    staged.push(".amber-part");
-    let staged = std::path::PathBuf::from(staged);
-    std::fs::write(&staged, bytes)
-        .and_then(|()| std::fs::rename(&staged, path))
-        .map_err(|err| {
-            let _ = std::fs::remove_file(&staged);
-            anyhow!("could not write {}: {err}", path.display())
-        })
+    staged.push(format!(".{}-{n}.{suffix}", std::process::id()));
+    std::path::PathBuf::from(staged)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let staged = staging_path(path, "amber-part");
+    let written = (|| {
+        let mut file = File::create(&staged)?;
+        file.write_all(bytes)?;
+        // On the disk before it takes the file's name.
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&staged, path)
+    })();
+    written.map_err(|err| {
+        let _ = std::fs::remove_file(&staged);
+        anyhow!("could not write {}: {err}", path.display())
+    })
 }
 
 fn load_stl(path: &Path) -> Result<Mesh> {
     let bytes = std::fs::read(path)?;
     match stl_binary_count(&bytes) {
         Some(count) => parse_stl_binary(&bytes, count),
-        None => load_stl_ascii(path),
+        // Read from the bytes already in hand, not the disk again.
+        None => load_stl_ascii(BufReader::new(std::io::Cursor::new(&bytes[..]))),
     }
 }
 
@@ -1374,9 +1392,7 @@ pub fn mesh_from_stl_bytes(bytes: &[u8]) -> Result<Mesh> {
     Err(anyhow!("that buffer is not a binary STL"))
 }
 
-fn load_stl_ascii(path: &Path) -> Result<Mesh> {
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
+fn load_stl_ascii(reader: impl BufRead) -> Result<Mesh> {
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
     let mut facet = Vec::<[f32; 3]>::new();

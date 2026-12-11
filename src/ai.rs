@@ -374,7 +374,11 @@ fn read_progress(chunk: &str, progress: &mut Progress) {
 
 /// Collects one of the program's streams: counts go to the progress, and
 /// the last lines are kept to explain a failure.
-fn listen(mut stream: impl Read + Send + 'static, progress: Shared, tail: Arc<Mutex<Vec<String>>>) {
+fn listen(
+    mut stream: impl Read + Send + 'static,
+    progress: Shared,
+    tail: Arc<Mutex<Vec<String>>>,
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         let mut line = String::new();
@@ -404,7 +408,7 @@ fn listen(mut stream: impl Read + Send + 'static, progress: Shared, tail: Arc<Mu
                 }
             }
         }
-    });
+    })
 }
 
 /// A file name in the temporary folder that nothing else is using.
@@ -488,12 +492,19 @@ pub fn draw(
         .spawn()
         .map_err(|e| format!("Could not start {}: {e}", program.display()))?;
     let tail = Arc::new(Mutex::new(Vec::new()));
-    if let Some(out) = child.stdout.take() {
-        listen(out, Arc::clone(progress), Arc::clone(&tail));
-    }
-    if let Some(err) = child.stderr.take() {
-        listen(err, Arc::clone(progress), Arc::clone(&tail));
-    }
+    let readers: Vec<std::thread::JoinHandle<()>> = [
+        child
+            .stdout
+            .take()
+            .map(|out| listen(out, Arc::clone(progress), Arc::clone(&tail))),
+        child
+            .stderr
+            .take()
+            .map(|err| listen(err, Arc::clone(progress), Arc::clone(&tail))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     let started = Instant::now();
     let status = loop {
         if cancel.is_cancelled() {
@@ -508,8 +519,11 @@ pub fn draw(
             Err(e) => return Err(format!("Lost track of the program: {e}")),
         }
     };
-    // Let the readers take the last of the output.
-    std::thread::sleep(Duration::from_millis(60));
+    // The readers end when the program's output closes: wait for them, so
+    // the last lines are there to explain a failure.
+    for reader in readers {
+        let _ = reader.join();
+    }
     let tail = tail.lock().map(|t| t.clone()).unwrap_or_default();
     if !status.success() {
         let _ = std::fs::remove_file(&output);

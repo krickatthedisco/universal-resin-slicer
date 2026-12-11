@@ -37,14 +37,6 @@ impl Axis {
         }
     }
 
-    fn index(self) -> usize {
-        match self {
-            Axis::X => 0,
-            Axis::Y => 1,
-            Axis::Z => 2,
-        }
-    }
-
     /// The two axes across this one, in turn.
     fn across(self) -> (Vec3, Vec3) {
         match self {
