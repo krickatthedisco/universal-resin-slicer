@@ -2312,9 +2312,10 @@ amber lithophane <picture>... [options]    make a lithophane: a picture that
                            picture's name with -lithophane added); a cube's
                            lid goes beside it with -lid added
   --preset NAME            start from a ready-made design: {PRESETS}
-  --shape NAME             {SHAPES} (default flat); each starts
-                           from its own design: a cube is a light box with
-                           a floor, a lid and a lamp socket in its back
+  --shape NAME             {SHAPES}
+                           (default flat); each starts from its own design:
+                           a cube is a light box with a floor, a lid and a
+                           lamp socket in its back
   --preview FILE           also save how it looks lit from behind, as a PNG
 
   Size, in millimetres; frames and rims included
