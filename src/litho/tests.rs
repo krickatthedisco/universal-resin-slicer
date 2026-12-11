@@ -421,13 +421,16 @@ fn cubes_and_prisms_take_a_picture_a_side_and_a_lid() {
     let made = make(&pics, None, &s).unwrap();
     check(&made, "cube with lid");
     assert_eq!(made.pieces.len(), 2);
+    // The lid is a plate that slides into the groove round the top: in
+    // from the walls by their thickness and a millimetre's play each side,
+    // and over the back wall to its outside. It prints standing up.
     let lid = &made.pieces[1].mesh;
     let [x, y, z] = size(lid);
     assert!(
-        (x - 60.0).abs() < 0.05 && (y - 50.0).abs() < 0.05,
-        "{x} {y}"
+        (x - 52.0).abs() < 0.05 && (z - 46.0).abs() < 0.05,
+        "{x} {z}"
     );
-    assert!((z - 7.0).abs() < 0.05, "{z}");
+    assert!((y - 3.0).abs() < 0.05, "{y}");
     let with_picture = make(&pics, Some(&spot(50, 40)), &s).unwrap();
     check(&with_picture, "cube with a picture on its lid");
     let panorama = Litho {
@@ -1188,11 +1191,81 @@ fn an_older_amber_s_cube_comes_back_as_a_light_box() {
         ..Litho::for_shape(Shape::Cube, &Litho::default())
     };
     assert_eq!(mine.clone().upgraded(), mine);
-    // Plates and lamps face their relief out; the light box keeps it in.
-    assert!(Litho::for_shape(Shape::Flat, &Litho::default()).relief_outside);
-    assert!(Litho::for_shape(Shape::Cylinder, &Litho::default()).relief_outside);
-    assert!(!Litho::for_shape(Shape::Cube, &Litho::default()).relief_outside);
-    assert!(Litho::preset("photo").unwrap().relief_outside);
-    assert!(Litho::preset("tealight").unwrap().relief_outside);
-    assert!(!Litho::preset("box").unwrap().relief_outside);
+    // Every shape faces its relief out, the light box too.
+    for shape in [Shape::Flat, Shape::Cylinder, Shape::Cube, Shape::Globe] {
+        assert!(Litho::for_shape(shape, &Litho::default()).relief_outside);
+    }
+    for name in ["photo", "tealight", "box"] {
+        assert!(Litho::preset(name).unwrap().relief_outside, "{name}");
+    }
+}
+
+#[test]
+fn a_light_box_lid_slides_into_a_groove_over_the_back_wall() {
+    let s = Litho {
+        step_mm: 0.6,
+        ..Litho::for_shape(Shape::Cube, &Litho::default())
+    };
+    let made = make(&[spot(40, 40)], Some(&ramp(40, 40)), &s).unwrap();
+    check(&made, "light box with a sliding lid");
+    let [w, d] = s.cube_mm;
+    let (top, face) = (s.height_mm, s.frame_thick_mm);
+    let gap = s.frame_thick_mm.max(s.thickest_mm) + 2.0 * s.lid_fit_mm;
+    let ceiling = top - 2.0;
+    let floor = ceiling - gap;
+    let m = &made.pieces[0].mesh;
+    // Whether the box has material at a point: the line up through it meets
+    // its faces an odd number of times.
+    let solid = |p: [f32; 3]| {
+        let mut crossings = 0;
+        for t in 0..m.triangle_count() {
+            let [a, b, c] = corners(m, t);
+            let det = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+            if det.abs() < 1e-9 {
+                continue;
+            }
+            let w1 = ((p[0] - a[0]) * (c[1] - a[1]) - (p[1] - a[1]) * (c[0] - a[0])) / det;
+            let w2 = ((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])) / det;
+            if w1 >= 0.0 && w2 >= 0.0 && w1 + w2 <= 1.0 {
+                let z = a[2] + w1 * (b[2] - a[2]) + w2 * (c[2] - a[2]);
+                if z > p[2] {
+                    crossings += 1;
+                }
+            }
+        }
+        crossings % 2 == 1
+    };
+    let (lo, hi) = m.bounds().unwrap();
+    let (cx, cy) = ((lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5);
+    let at = |x: f32, y: f32, z: f32| solid([cx + x + 0.0131, cy + y + 0.0173, z]);
+    // Up the front wall's inside, a groove: a rail under it, a lip over
+    // it, and room between for the lid. The sides have the same.
+    let inside = -d * 0.5 + face + 1.0;
+    assert!(at(0.0, inside, floor - 0.3), "rail under the groove");
+    assert!(
+        !at(0.0, inside, (floor + ceiling) * 0.5),
+        "the groove is open"
+    );
+    assert!(at(0.0, inside, ceiling + 0.5), "lip over the groove");
+    let side = w * 0.5 - face - 1.0;
+    assert!(at(side, 0.0, floor - 0.3) && !at(side, 0.0, (floor + ceiling) * 0.5));
+    // The back wall stops at the groove's floor, so the lid slides in over
+    // it; below that it is a wall.
+    let back = d * 0.5 - face * 0.5;
+    assert!(
+        at(-w * 0.25, back, floor - 3.0),
+        "back wall below the groove"
+    );
+    assert!(
+        !at(-w * 0.25, back, (floor + ceiling) * 0.5),
+        "back open above it"
+    );
+    // The lid is as thick as the groove less its play, and reaches under
+    // the rails at the sides, 2.5 mm in from the walls, without touching
+    // the walls.
+    let [lx, ly, _] = size(&made.pieces[1].mesh);
+    assert!((ly + 2.0 * s.lid_fit_mm - gap).abs() < 0.05, "{ly}");
+    let reach = lx * 0.5;
+    let wall = w * 0.5 - face;
+    assert!(reach > wall - 2.5 && reach < wall, "{lx}");
 }

@@ -320,7 +320,7 @@ pub struct Litho {
     /// The same for the lid's picture.
     pub lid_turn: u8,
     pub lid_crop: [f32; 2],
-    /// Room round the ridge under a cube's lid, so it drops in.
+    /// Room above and below a cube's lid in its groove, so it slides in.
     pub lid_fit_mm: f32,
     /// A cube's light comes in through its back wall: the back is plain
     /// round the hole, the floor is closed, and the lid carries the top
@@ -412,7 +412,7 @@ impl Default for Litho {
             crops: Vec::new(),
             lid_turn: 0,
             lid_crop: [0.0, 0.0],
-            lid_fit_mm: 0.3,
+            lid_fit_mm: 0.4,
             light_back: false,
             bulb_mm: [35.0, 60.0],
             light_box: false,
@@ -742,22 +742,23 @@ impl Litho {
     pub fn for_shape(shape: Shape, look: &Litho) -> Litho {
         let d = Litho::default();
         match shape {
+            // Frames wide enough to hold the lid's groove at the top.
             Shape::Cube => Litho {
                 shape,
                 cube_mm: [100.0, 100.0],
                 height_mm: 100.0,
-                frame_mm: 8.0,
+                frame_mm: 10.0,
                 lid: true,
                 light_back: true,
                 fitting: Fitting::Socket,
                 socket: Socket::E26,
+                relief_outside: true,
                 ..d
             },
-            // The rest face their relief toward whoever looks at them, with
+            // Every shape faces its relief toward whoever looks at it, with
             // a smooth side to the light, as Lithophane Maker's do: the
             // picture shows even unlit, and the frame or rims stand proud
-            // of it with a bevel down into it. A cube keeps its relief in:
-            // its lid prints face down, and needs a flat face on the bed.
+            // of it with a bevel down into it.
             _ => Litho {
                 shape,
                 relief_outside: true,
@@ -928,23 +929,8 @@ pub fn preview_with_lid<P: Borrow<Picture>>(
             .collect()
     };
     if let (true, Some(lid)) = (s.has_lid(), lid) {
-        // The lid's picture as a plate the lid's size, at the sides' scale.
-        let [w, d] = s.cube_mm;
-        let plate = Litho {
-            shape: Shape::Flat,
-            outline: Outline::Rectangle,
-            corner_mm: 0.0,
-            width_mm: w,
-            height_mm: d,
-            frame_mm: s.frame_thick_mm + s.lid_fit_mm + 3.0,
-            frame_style: FrameStyle::Flat,
-            stand: Stand::None,
-            hanger: Hanger::None,
-            light_box: false,
-            turns: vec![s.lid_turn],
-            crops: vec![s.lid_crop],
-            ..s.clone()
-        };
+        // The lid's picture as the plate it is, at the sides' scale.
+        let plate = shapes::lid_plate(&s);
         let lid_pic = small(lid, s.lid_turn);
         let top = shapes::build(&plate, &[lid_pic], None, Detail::Preview(side as f32))?;
         let mut tile = backlit(&top.body, &plate);

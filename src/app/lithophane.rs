@@ -1171,7 +1171,7 @@ fn litho_size(ui: &mut egui::Ui, s: &mut Litho, tall: Option<f32>) {
                     "lid fit",
                     &mut s.lid_fit_mm,
                     0.0..=3.0,
-                    "Room round the ridge under the lid · more if it is tight",
+                    "Room above and below the lid in its groove · more if it is tight",
                 );
             }
         }

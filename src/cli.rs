@@ -2340,7 +2340,8 @@ amber lithophane <picture>... [options]    make a lithophane: a picture that
                            pictures for its front, right and left side,
                            and a fourth for the lid
   --lid-turn N, --lid-crop X,Y   turn or crop the lid's picture
-  --lid-fit MM             room round the lid's ridge (default 0.3)
+  --lid-fit MM             room above and below the lid in its groove
+                           (default 0.4)
   --opening MM             a globe's opening underneath (default 60)
   --globe-top NAME         {TOPS} (default vent)
   --vent MM                the vent hole at a globe's top (default 8)

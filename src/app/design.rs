@@ -271,7 +271,7 @@ impl AmberApp {
     /// when the window is scaled up.
     fn swatch(&mut self, ctx: &egui::Context, pattern: Pattern, dark: bool) -> egui::TextureHandle {
         if let Some(handle) = self.swatches.get(&(pattern, dark))
-            && handle.size()[0] >= swatch_px(ctx)
+            && handle.resolution()[0] >= swatch_px(ctx)
         {
             return handle.clone();
         }

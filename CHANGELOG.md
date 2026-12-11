@@ -39,18 +39,22 @@
 ### Lithophanes, sharper and more like Lithophane Maker
 
 - The cube is a light box from the start, as Lithophane Maker's four-sided
-  box: pictures on the front and both sides, a lid with a picture of its
-  own, a closed floor, and a hole for an E26 lamp socket in the plain back,
-  100 mm each way with 8 mm frames. Picking a shape now starts from that
-  shape's own design instead of keeping the last shape's sizes, so a cube
-  no longer comes out with no floor and no lid. On the command line a
+  box: pictures on the outside of the front and both sides, a picture lid
+  that slides into a groove round the top, a closed floor, and a hole for
+  an E26 lamp socket in the plain back, 100 mm each way with 10 mm frames.
+  The groove's rail and lip slope in at 45° underneath so the box prints
+  upright without supports; the back wall stops at the groove's floor so
+  the lid slides in over it; the lid is a flat lithophane that prints
+  standing up like any plate (`--lid-fit`, 0.4 mm). Picking a shape now
+  starts from that shape's own design instead of keeping the last shape's
+  sizes, so a cube no longer comes out with no floor and no lid. On the
+  command line a
   light box takes pictures for its front, right and left and a fourth for
   the lid, and the lid takes the first picture unless it has its own.
   `--light-under` stands it open over its light instead; `--no-lid`.
-- Plates, lamps and globes face their relief toward you, with a smooth
-  side to the light, as Lithophane Maker's do, so the picture shows on
-  them in the view and even unlit; the light box keeps it inside, as its
-  lid prints face down. `--relief-inside` and `--relief-outside` choose.
+- Every shape faces its relief toward you, with a smooth side to the
+  light, as Lithophane Maker's do, so the picture shows on it in the view
+  and even unlit. `--relief-inside` and `--relief-outside` choose.
 - Finer by default: samples every 0.15 mm (was 0.2), as Lithophane
   Maker's flat plates, with room for half again as many on big lamps.
 - Lithophane settings saved by an older Amber come up to date once when

@@ -5,7 +5,7 @@ use super::outline;
 use super::parts;
 use super::picture::Picture;
 use super::sheet::{self, Grid};
-use super::{Detail, Fit, Fitting, FrameStyle, Hanger, Litho, Shape, Stand, Top};
+use super::{Detail, Fit, Fitting, FrameStyle, Hanger, Litho, Outline, Shape, Stand, Top};
 use crate::mesh::Mesh;
 use anyhow::Result;
 use rayon::prelude::*;
@@ -1081,6 +1081,108 @@ impl Wall {
     }
 }
 
+/// The groove a cube's lid slides along, as Lithophane Maker's light box
+/// has: round the top of the front and both sides, with the back wall
+/// stopping at its floor so the lid slides in over it from behind.
+struct Slide {
+    /// How far the walls' inside face is from their outside, at the top.
+    face: f32,
+    /// The groove's floor and ceiling, up the wall.
+    floor: f32,
+    ceiling: f32,
+}
+
+/// How deep the groove reaches in from the wall, how far the lid's edge
+/// keeps from the wall in it, and how much of the groove's ceiling is flat
+/// before it slopes up at 45° to print without supports.
+const GROOVE_MM: f32 = 2.5;
+const LID_PLAY_MM: f32 = 1.0;
+const GROOVE_FLAT_MM: f32 = 1.5;
+/// The lip over the groove, up the wall.
+const LIP_MM: f32 = 2.0;
+
+impl Slide {
+    fn new(s: &Litho, top: f32) -> Slide {
+        let face = s.frame_thick_mm;
+        let ceiling = top - LIP_MM;
+        Slide {
+            face,
+            floor: ceiling - (lid_thick(s) + 2.0 * s.lid_fit_mm),
+            ceiling,
+        }
+    }
+
+    /// Bars along the inside of a wall that make the groove: one under it
+    /// with a 45° slope beneath, and the lip over it. `origin` is the wall's
+    /// outside at the bed where the bars start, `along` its direction and
+    /// `inward` the way in, both unit; `length` how far they run.
+    fn bars(&self, origin: [f32; 3], along: [f32; 3], inward: [f32; 3], length: f32) -> Mesh {
+        // Across is in from the outside, up is up: into the wall a little,
+        // so the bars and the wall are one.
+        let (f, g, top) = (
+            self.face - 0.3,
+            self.face + GROOVE_MM,
+            self.ceiling + LIP_MM,
+        );
+        let under = [
+            [f, self.floor - GROOVE_MM - 0.3],
+            [g, self.floor],
+            [f, self.floor],
+        ];
+        let flat = self.face + GROOVE_FLAT_MM;
+        let lip = [
+            [f, self.ceiling],
+            [flat, self.ceiling],
+            [g, self.ceiling + (g - flat)],
+            [g, top],
+            [f, top],
+        ];
+        let mut mesh = parts::prism(&under, origin, inward, [0.0, 0.0, 1.0], along, length);
+        mesh.append(&parts::prism(
+            &lip,
+            origin,
+            inward,
+            [0.0, 0.0, 1.0],
+            along,
+            length,
+        ));
+        mesh
+    }
+}
+
+/// How thick a cube's lid is at most: its frame or its relief.
+fn lid_thick(s: &Litho) -> f32 {
+    s.frame_thick_mm.max(s.thickest_mm)
+}
+
+/// A cube's sliding lid, across and front to back: in the grooves at the
+/// front and sides, and over the back wall to its outside.
+pub(super) fn lid_size(s: &Litho) -> [f32; 2] {
+    let [w, d] = s.cube_mm;
+    let face = s.frame_thick_mm;
+    [w - 2.0 * (face + LID_PLAY_MM), d - face - LID_PLAY_MM]
+}
+
+/// The settings for a cube's lid: a flat plate the lid's size, with the
+/// cube's look and its own crop. The picture comes already turned.
+pub(super) fn lid_plate(s: &Litho) -> Litho {
+    let [w, d] = lid_size(s);
+    Litho {
+        shape: Shape::Flat,
+        outline: Outline::Rectangle,
+        corner_mm: 0.0,
+        width_mm: w,
+        height_mm: d,
+        frame_style: FrameStyle::Flat,
+        stand: Stand::None,
+        hanger: Hanger::None,
+        light_box: false,
+        turns: Vec::new(),
+        crops: vec![s.lid_crop],
+        ..s.clone()
+    }
+}
+
 fn tube(s: &Litho, pics: &[Picture], lid_pic: Option<&Picture>, detail: Detail) -> Result<Built> {
     let mut look = Look::of(s);
     let mut notes = Vec::new();
@@ -1241,6 +1343,16 @@ fn tube(s: &Litho, pics: &[Picture], lid_pic: Option<&Picture>, detail: Detail) 
         }
         _ => None,
     };
+    // A lid slides in along a groove round the top: the back stops at the
+    // groove's floor.
+    let slide = match &wall {
+        Wall::Panels { pts, .. } if s.has_lid() && pts.len() == 4 => Some(Slide::new(s, length)),
+        _ => None,
+    };
+    let back_cut = |u: f32, v: f32| match (&slide, &wall) {
+        (Some(sl), Wall::Panels { at, .. }) => (sl.floor - v).max(at[2] - u).max(u - at[3]),
+        _ => f32::MAX,
+    };
     // Vents where the wall meets the bed, or the floor, so the inside is
     // never a pocket closed all round while it prints. A doorway on the
     // floor or an open back lets resin in already, and a light's base has
@@ -1261,7 +1373,7 @@ fn tube(s: &Litho, pics: &[Picture], lid_pic: Option<&Picture>, detail: Detail) 
     let vent_v = if way_in.is_some() { floor } else { 0.0 };
     let first = &angles[..angles.len().min(1)];
     let region = |_: usize, u: f32, v: f32| {
-        let band = (-v).max(v - length);
+        let band = (-v).max(v - length).max(-back_cut(u, v));
         if let Some(way) = &way_in {
             band.max(-way.distance([u, v]))
         } else if s.notch && body_notch > 0.5 {
@@ -1479,15 +1591,50 @@ fn tube(s: &Litho, pics: &[Picture], lid_pic: Option<&Picture>, detail: Detail) 
         }
     }
     if print
-        && s.has_lid()
-        && let Some(pts) = match &wall {
-            Wall::Panels { pts, .. } => Some(pts),
-            Wall::Round { .. } => None,
-        }
+        && let Some(sl) = &slide
+        && let Wall::Panels { pts, .. } = &wall
     {
-        let w = pts[1][0] - pts[0][0];
-        let d = pts[2][1] - pts[1][1];
-        pieces.push(("Lid", cube_lid(s, &look, w, d, lid_pic, step)));
+        // The groove's bars along the front and both sides, inside. Each
+        // runs on into the wall it meets, so the bars overlap at the front
+        // corners instead of touching along an edge; the sides' stop at the
+        // back wall's inside.
+        let [w, d] = [pts[1][0] - pts[0][0], pts[2][1] - pts[1][1]];
+        let (x0, y0) = (pts[0][0], pts[0][1]);
+        let face = sl.face;
+        parts.push(sl.bars(
+            [x0 + 0.5, y0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            w - 1.0,
+        ));
+        parts.push(sl.bars(
+            [x0 + w, y0 + 0.7, 0.0],
+            [0.0, 1.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            d - face - 0.7,
+        ));
+        parts.push(sl.bars(
+            [x0, y0 + 0.7, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            d - face - 0.7,
+        ));
+        // The lid: a flat lithophane that slides in over the back wall,
+        // and prints standing up like any plate. Without a picture of its
+        // own it is plain and solid.
+        let plain = Picture::from_gray(2, 2, vec![0.0; 4])?;
+        let plate_s = lid_plate(s);
+        let made = plate(
+            &plate_s,
+            std::slice::from_ref(lid_pic.unwrap_or(&plain)),
+            detail,
+        )?;
+        let mut mesh = made.body.mesh();
+        for part in &made.parts {
+            mesh.append(part);
+        }
+        pieces.push(("Lid", mesh));
+        notes.extend(made.notes);
     }
     // The sides that show a picture, for a preview of each.
     let panels = match &wall {
@@ -1510,78 +1657,6 @@ fn tube(s: &Litho, pics: &[Picture], lid_pic: Option<&Picture>, detail: Detail) 
         boxes,
         notes,
     })
-}
-
-/// A lid for a cube `w` by `d`: a plate, with a picture if there is one,
-/// and a ridge under it that fits inside the walls. It prints top down.
-fn cube_lid(s: &Litho, look: &Look, w: f32, d: f32, pic: Option<&Picture>, step: f32) -> Mesh {
-    let t = look.thick;
-    let clearance = s.lid_fit_mm;
-    let ridge = 2.0;
-    let drop = 4.0;
-    let mut mesh = match pic {
-        Some(pic) => {
-            let fw = t + clearance + ridge + 1.0;
-            let look = Look {
-                frame: fw,
-                style: FrameStyle::Flat,
-                ..*look
-            };
-            let m = 2.5 * step;
-            let grid = Grid {
-                us: Grid::even(-m, w + m, step),
-                vs: Grid::even(-m, d + m, step),
-                period: None,
-                poles: [false; 2],
-                straight: true,
-            };
-            let canvas = Canvas::new(
-                pic,
-                [fw, w - fw, fw, d - fw],
-                1,
-                s.fit,
-                s.lid_crop,
-                None,
-                step,
-            );
-            let half = [w * 0.5, d * 0.5];
-            let samples = sample(
-                &grid,
-                &look,
-                |_, u, v| outline::boxed([u, v], half, half, 0.0),
-                |u, v| canvas.gray(u, v),
-            );
-            sheet::mesh(&grid, &samples, |u, v, depth| {
-                [u - half[0], v - half[1], -depth]
-            })
-        }
-        None => parts::slab([-w * 0.5, -d * 0.5], [w * 0.5, d * 0.5], -t, 0.0, |p| {
-            outline::boxed(p, [0.0, 0.0], [w * 0.5, d * 0.5], 0.0)
-        }),
-    };
-    let half = [
-        (w * 0.5 - t - clearance).max(ridge + 1.0),
-        (d * 0.5 - t - clearance).max(ridge + 1.0),
-    ];
-    let inner = [half[0] - ridge, half[1] - ridge];
-    // A gap in the middle of each side, so the ridge is no ring closed all
-    // round to pull like a suction cup while it prints.
-    let gap = if s.vents { 3.0 } else { f32::MIN };
-    mesh.append(&parts::slab(
-        [-half[0], -half[1]],
-        half,
-        -t - drop,
-        -t + 0.3,
-        |p| {
-            outline::boxed(p, [0.0, 0.0], half, 0.0)
-                .max(-outline::boxed(p, [0.0, 0.0], inner, 0.0))
-                .max(gap - p[0].abs())
-                .max(gap - p[1].abs())
-        },
-    ));
-    // Top down on the bed: turned over about X, which keeps it inside out
-    // the right way.
-    mesh.transformed(|p| [p[0], -p[1], -p[2]])
 }
 
 // ---------------------------------------------------------------------------

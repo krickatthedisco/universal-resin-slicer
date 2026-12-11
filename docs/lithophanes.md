@@ -14,7 +14,7 @@ it. The **Design** tab's **Lithophane** tool makes them, and so does
 | Cylinder | A round lamp with the picture all the way round. |
 | Lampshade | A cone, wider at one end, over a light or hanging from a lamp socket. |
 | Prism | A lamp of 3 to 12 flat sides, with a picture on each side or one picture all the way round. |
-| Cube | A light box, as Lithophane Maker's four-sided box: pictures on the front and both sides, a lid with a picture of its own, a closed floor, and a hole for a lamp socket in the plain back. It can also stand open underneath over a light, with a fourth picture on the back. |
+| Cube | A light box, as Lithophane Maker's four-sided box: pictures on the outside of the front and both sides, a picture lid that slides into a groove round the top, a closed floor, and a hole for a lamp socket in the plain back. It can also stand open underneath over a light, with a fourth picture on the back. |
 | Globe | A ball lit from inside: a moon, a world map, or a picture round the middle. |
 
 Every size is set in millimetres: a plate's width and height, a cylinder's
@@ -48,18 +48,25 @@ A lamp holds its light at the end it stands on:
 A globe takes the same fittings under its opening, and a vent hole, a closed
 top or a hanging loop at the top.
 
-A cube starts as a light box: 100 mm each way, with 8 mm frames round its
-sides, a lid, and **Light through the back wall**. It stands on a floor of
-its own, with pictures on the front and sides and a plain back that lets
-the light in: a hole for a lamp socket at the middle of the back (E26 to
-start, with the bulb's width and length, so the notes say when it would
-not fit), an arched doorway on the floor that a puck or tea light slides
-through, or the whole back open inside its frame. Turned off, the cube
-stands open underneath over its light, with a picture on the back too.
-The lid takes the first picture unless it has its own, and its fit can be
-loosened or tightened by tenths of a millimetre. Picking a shape starts
-from that shape's own design and keeps your thickness and picture
-settings.
+A cube starts as a light box: 100 mm each way, with 10 mm frames round
+its sides, a lid, and **Light through the back wall**. It stands on a
+floor of its own, with pictures on the outside of the front and sides and
+a plain back that lets the light in: a hole for a lamp socket at the
+middle of the back (E26 to start, with the bulb's width and length, so the
+notes say when it would not fit), an arched doorway on the floor that a
+puck or tea light slides through, or the whole back open inside its frame.
+Turned off, the cube stands open underneath over its light, with a picture
+on the back too.
+
+The lid slides in from behind, as Lithophane Maker's does. Inside the top
+of the front and both sides runs a groove: a rail under it and a lip over
+it, each sloping in at 45° underneath so they print without supports. The
+back wall stops at the groove's floor, so the lid slides in over it and
+covers it to its outside. The lid is a flat lithophane a millimetre clear
+of the walls each side, with its own picture (or the first picture), and
+prints standing up like any plate; **lid fit** sets the room above and
+below it in the groove, 0.4 mm to start. Picking a shape starts from that
+shape's own design and keeps your thickness and picture settings.
 
 ## Light boxes
 
@@ -92,12 +99,10 @@ the part you want is the part that is kept.
   lithophanes sample a little more coarsely so they stay quick to slice;
   finer than the picture's own pixels adds nothing.
 - **Negative** makes it thick where the picture is light.
-- Plates, lamps and globes face their relief toward you, with a smooth
-  side to the light, as Lithophane Maker's do: the picture shows on them
-  even unlit, and the frame or rims stand proud of it with the bevel down
-  into it. A light box keeps its relief inside, toward its light: its lid
-  prints face down and needs a flat face on the plate. **Relief on the
-  outside** switches either way.
+- Every shape faces its relief toward you, with a smooth side to the
+  light, as Lithophane Maker's do: the picture shows on it even unlit, and
+  the frame or rims stand proud of it with the bevel down into it.
+  **Relief on the outside** switches either way.
 - **Picture** sets brightness, contrast, gamma, a stretch to black and
   white, mirror and quarter turns. A picture of another shape than its
   space fills it (cutting off the edges), fits inside it (with blank
