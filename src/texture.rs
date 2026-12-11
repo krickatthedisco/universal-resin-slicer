@@ -3024,19 +3024,118 @@ fn tile_face(
     let Some(dt) = delaunay(&at, kept) else {
         return Tiled::whole(*piece);
     };
-    let mut tris = Vec::with_capacity(dt.num_inner_faces());
-    for face in dt.inner_faces() {
-        let [i, j, k] = face.vertices().map(|v| v.data().id);
-        if pocket(i, j, k) {
-            continue;
-        }
-        let bary = [i, j, k].map(|n| bary_of(weights(at[n])));
-        tris.push(([refs[i], refs[j], refs[k]], bary));
+    let mut faces: Vec<[usize; 3]> = dt
+        .inner_faces()
+        .map(|f| f.vertices().map(|v| v.data().id))
+        .filter(|&[i, j, k]| !pocket(i, j, k))
+        .collect();
+    if let Some(r) = refine {
+        let face = piece.face;
+        follow_the_pattern(&mut faces, &at, |q| (r.height)(face, lift(q).as_vec3()));
     }
+    let tris = faces
+        .into_iter()
+        .map(|[i, j, k]| {
+            let bary = [i, j, k].map(|n| bary_of(weights(at[n])));
+            ([refs[i], refs[j], refs[k]], bary)
+        })
+        .collect();
     Tiled {
         face: piece.face,
         inner,
         tris,
+    }
+}
+
+/// Turns the shared edge of two triangles the other way wherever the
+/// pattern runs along the other diagonal: a step or a crease that crosses
+/// the triangles at an angle then comes out as a straight wall or ridge
+/// instead of a saw tooth, since both triangles sit on one side of it.
+/// Each diagonal is judged by how far the pattern at its middle strays
+/// from the mean of its ends; the edge turns only when that is clearly
+/// better, and only where the two triangles make a convex shape. Corners
+/// stay where they are, so only which ones are joined changes. `faces`
+/// wind one way in the flat `at`.
+fn follow_the_pattern(faces: &mut [[usize; 3]], at: &[[f64; 2]], height: impl Fn([f64; 2]) -> f32) {
+    // Not worth turning for less than this much of the pattern's height.
+    const MARGIN: f32 = 0.02;
+    let mut h: HashMap<usize, f32> = HashMap::new();
+    let height_at =
+        |j: usize, h: &mut HashMap<usize, f32>| *h.entry(j).or_insert_with(|| height(at[j]));
+    let mid = |a: usize, b: usize| [(at[a][0] + at[b][0]) * 0.5, (at[a][1] + at[b][1]) * 0.5];
+    let cross = |o: [f64; 2], a: [f64; 2], b: [f64; 2]| {
+        (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    };
+    for _ in 0..3 {
+        // Each edge with the triangle on either side of it.
+        let mut sides: HashMap<(usize, usize), [(usize, usize); 2]> = HashMap::new();
+        for (t, f) in faces.iter().enumerate() {
+            for k in 0..3 {
+                let (a, b) = (f[k], f[(k + 1) % 3]);
+                let slot = sides
+                    .entry((a.min(b), a.max(b)))
+                    .or_insert([(usize::MAX, 0); 2]);
+                let side = if slot[0].0 == usize::MAX { 0 } else { 1 };
+                slot[side] = (t, k);
+            }
+        }
+        let mut busy = vec![false; faces.len()];
+        let mut turned = 0;
+        for ((a, b), [(t1, k1), (t2, k2)]) in sides {
+            if t1 == usize::MAX || t2 == usize::MAX || busy[t1] || busy[t2] {
+                continue;
+            }
+            // The corners across the edge from it, in each triangle.
+            let c = faces[t1][(k1 + 2) % 3];
+            let d = faces[t2][(k2 + 2) % 3];
+            let [ha, hb, hc, hd] = [a, b, c, d].map(|j| height_at(j, &mut h));
+            let (lo, hi) = [ha, hb, hc, hd]
+                .iter()
+                .fold((f32::MAX, f32::MIN), |(l, u), &v| (l.min(v), u.max(v)));
+            if hi - lo < 1e-4 {
+                continue;
+            }
+            let now = (height(mid(a, b)) - (ha + hb) * 0.5).abs();
+            let other = (height(mid(c, d)) - (hc + hd) * 0.5).abs();
+            if other + MARGIN >= now {
+                continue;
+            }
+            // Only a convex shape can be split the other way: a and b on
+            // either side of the line from c to d. And not into a sliver.
+            let (sa, sb) = (cross(at[c], at[d], at[a]), cross(at[c], at[d], at[b]));
+            if sa * sb >= 0.0 {
+                continue;
+            }
+            let span = |p: usize, q: usize| {
+                let (dx, dy) = (at[p][0] - at[q][0], at[p][1] - at[q][1]);
+                dx * dx + dy * dy
+            };
+            let shape = |area2: f64, p: usize, q: usize, r: usize| {
+                area2.abs() / span(p, q).max(span(q, r)).max(span(r, p)).max(1e-30)
+            };
+            if shape(sa, c, d, a) < 0.12 || shape(sb, c, d, b) < 0.12 {
+                continue;
+            }
+            // The two new triangles, wound as the old ones: c d a and d c b,
+            // in whichever order keeps them turning the same way.
+            let ccw = cross(at[faces[t1][0]], at[faces[t1][1]], at[faces[t1][2]]) > 0.0;
+            let mut first = [c, d, a];
+            let mut second = [d, c, b];
+            if (cross(at[first[0]], at[first[1]], at[first[2]]) > 0.0) != ccw {
+                first.swap(0, 1);
+            }
+            if (cross(at[second[0]], at[second[1]], at[second[2]]) > 0.0) != ccw {
+                second.swap(0, 1);
+            }
+            faces[t1] = first;
+            faces[t2] = second;
+            busy[t1] = true;
+            busy[t2] = true;
+            turned += 1;
+        }
+        if turned == 0 {
+            break;
+        }
     }
 }
 

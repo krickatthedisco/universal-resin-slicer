@@ -87,6 +87,10 @@
 - Sheer steps in a pattern, such as the rims of scales or Voronoi
   terraces, come out as a clean bevel a few hundredths of a millimetre
   wide instead of spikes.
+- Where a step or crease crosses two triangles at an angle, their shared
+  edge is turned to run along it when that matches the pattern clearly
+  better and keeps both triangles well shaped, as OrcaSlicer's texture
+  bake does: tile edges come out as straight walls rather than ticks.
 - A picture of your own is followed down to its own pixels, sits at the
   middle of what is painted, and by default shows once with the rest left
   plain (**Show it once**), instead of tiling with seams. A picture can be
