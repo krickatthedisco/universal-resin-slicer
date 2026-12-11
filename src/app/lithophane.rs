@@ -1015,12 +1015,12 @@ fn litho_size(ui: &mut egui::Ui, s: &mut Litho, tall: Option<f32>) {
             if s.outline == Outline::Star {
                 slider(
                     ui,
-                    egui::Slider::new(&mut s.star_points, 3..=24).text("points"),
+                    decimal_slider(&mut s.star_points, 3..=24).text("points"),
                     "How many points the star has",
                 );
                 slider(
                     ui,
-                    egui::Slider::new(&mut s.star_inner, 0.1..=0.95)
+                    decimal_slider(&mut s.star_inner, 0.1..=0.95)
                         .text("inner corners")
                         .max_decimals(2),
                     "How far out the corners between the points are · small makes thin points",
@@ -1039,7 +1039,7 @@ fn litho_size(ui: &mut egui::Ui, s: &mut Litho, tall: Option<f32>) {
             if curved {
                 slider(
                     ui,
-                    egui::Slider::new(&mut s.curve_deg, 5.0..=330.0)
+                    decimal_slider(&mut s.curve_deg, 5.0..=330.0)
                         .suffix("°")
                         .text("bend")
                         .max_decimals(0),
@@ -1076,7 +1076,7 @@ fn litho_size(ui: &mut egui::Ui, s: &mut Litho, tall: Option<f32>) {
         }
         Shape::Prism => {
             ui.add(
-                egui::Slider::new(&mut s.sides, 3..=12)
+                decimal_slider(&mut s.sides, 3..=12)
                     .update_while_editing(false)
                     .text("sides"),
             );
@@ -1196,7 +1196,7 @@ fn litho_thickness(ui: &mut egui::Ui, s: &mut Litho) {
     );
     slider(
         ui,
-        egui::Slider::new(&mut s.step_mm, 0.05..=1.0)
+        decimal_slider(&mut s.step_mm, 0.05..=1.0)
             .logarithmic(true)
             .suffix(" mm")
             .text("detail")
@@ -1215,21 +1215,21 @@ fn litho_tone(ui: &mut egui::Ui, s: &mut Litho) {
     let t = &mut s.tone;
     slider(
         ui,
-        egui::Slider::new(&mut t.brightness, -1.0..=1.0)
+        decimal_slider(&mut t.brightness, -1.0..=1.0)
             .text("brightness")
             .max_decimals(2),
         "Lighter is thinner overall",
     );
     slider(
         ui,
-        egui::Slider::new(&mut t.contrast, -0.95..=0.95)
+        decimal_slider(&mut t.contrast, -0.95..=0.95)
             .text("contrast")
             .max_decimals(2),
         "Spreads grays toward black and white",
     );
     slider(
         ui,
-        egui::Slider::new(&mut t.gamma, 0.2..=5.0)
+        decimal_slider(&mut t.gamma, 0.2..=5.0)
             .logarithmic(true)
             .text("gamma")
             .max_decimals(2),
@@ -1274,7 +1274,7 @@ fn litho_tone(ui: &mut egui::Ui, s: &mut Litho) {
     if goes_round {
         slider(
             ui,
-            egui::Slider::new(&mut s.repeat, 1..=12).text("times round"),
+            decimal_slider(&mut s.repeat, 1..=12).text("times round"),
             "Repeats round the shape",
         );
     }
@@ -1307,7 +1307,7 @@ fn litho_crops(ui: &mut egui::Ui, s: &mut Litho) {
                 ui.horizontal(|ui| {
                     changed |= ui
                         .add(
-                            egui::Slider::new(&mut crop[0], -1.0..=1.0)
+                            decimal_slider(&mut crop[0], -1.0..=1.0)
                                 .update_while_editing(false)
                                 .max_decimals(2)
                                 .text("left · right"),
@@ -1318,7 +1318,7 @@ fn litho_crops(ui: &mut egui::Ui, s: &mut Litho) {
                 ui.horizontal(|ui| {
                     changed |= ui
                         .add(
-                            egui::Slider::new(&mut crop[1], -1.0..=1.0)
+                            decimal_slider(&mut crop[1], -1.0..=1.0)
                                 .update_while_editing(false)
                                 .max_decimals(2)
                                 .text("bottom · top"),
@@ -1578,7 +1578,7 @@ fn litho_fitting(ui: &mut egui::Ui, s: &mut Litho) {
                 "Thick enough to carry the lamp",
             );
             ui.add(
-                egui::Slider::new(&mut s.spokes, 0..=12)
+                decimal_slider(&mut s.spokes, 0..=12)
                     .update_while_editing(false)
                     .text("spokes"),
             )

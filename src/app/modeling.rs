@@ -257,7 +257,7 @@ impl AmberApp {
         ui.scope(|ui| {
             ui.spacing_mut().slider_width = (ui.available_width() - 120.0).clamp(100.0, 400.0);
             ui.add(
-                egui::Slider::new(&mut self.cad.through, 0.0..=1.0)
+                decimal_slider(&mut self.cad.through, 0.0..=1.0)
                     .update_while_editing(false)
                     .show_value(false)
                     .text(format!("{at:.1} of {span:.1} mm")),
@@ -267,7 +267,7 @@ impl AmberApp {
         ui.horizontal(|ui| {
             ui.label("Tilt");
             ui.add(
-                egui::DragValue::new(&mut self.cad.tilt[0])
+                decimal_drag(&mut self.cad.tilt[0])
                     .update_while_editing(false)
                     .range(-90.0..=90.0)
                     .speed(0.5)
@@ -275,7 +275,7 @@ impl AmberApp {
             )
             .on_hover_text("Tilt about the X axis");
             ui.add(
-                egui::DragValue::new(&mut self.cad.tilt[1])
+                decimal_drag(&mut self.cad.tilt[1])
                     .update_while_editing(false)
                     .range(-90.0..=90.0)
                     .speed(0.5)
@@ -358,27 +358,27 @@ impl AmberApp {
         });
         let mut count = c.count as u32;
         ui.add(
-            egui::Slider::new(&mut count, 1..=6)
+            decimal_slider(&mut count, 1..=6)
                 .update_while_editing(false)
                 .text("how many"),
         );
         c.count = count as usize;
         ui.add(
-            egui::Slider::new(&mut c.size_mm, 1.0..=20.0)
+            decimal_slider(&mut c.size_mm, 1.0..=20.0)
                 .update_while_editing(false)
                 .text("across")
                 .suffix(" mm")
                 .max_decimals(1),
         );
         ui.add(
-            egui::Slider::new(&mut c.depth_mm, 1.0..=30.0)
+            decimal_slider(&mut c.depth_mm, 1.0..=30.0)
                 .update_while_editing(false)
                 .text("long")
                 .suffix(" mm")
                 .max_decimals(1),
         );
         ui.add(
-            egui::Slider::new(&mut c.clearance_mm, 0.0..=0.6)
+            decimal_slider(&mut c.clearance_mm, 0.0..=0.6)
                 .update_while_editing(false)
                 .text("room to fit")
                 .suffix(" mm")
@@ -766,7 +766,7 @@ impl AmberApp {
             }
         });
         ui.add(
-            egui::Slider::new(&mut hole.size_mm, 0.5..=40.0)
+            decimal_slider(&mut hole.size_mm, 0.5..=40.0)
                 .update_while_editing(false)
                 .logarithmic(true)
                 .text("across")
@@ -778,7 +778,7 @@ impl AmberApp {
         );
         ui.add_enabled(
             !hole.through,
-            egui::Slider::new(&mut hole.depth_mm, 0.2..=60.0)
+            decimal_slider(&mut hole.depth_mm, 0.2..=60.0)
                 .update_while_editing(false)
                 .logarithmic(true)
                 .text("deep")

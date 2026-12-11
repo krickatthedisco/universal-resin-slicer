@@ -470,7 +470,7 @@ impl AmberApp {
         ui.horizontal_wrapped(|ui| {
             ui.label("Steps");
             ui.add(
-                egui::DragValue::new(&mut self.describe.setup.steps)
+                decimal_drag(&mut self.describe.setup.steps)
                     .range(0..=60)
                     .custom_formatter(|v, _| {
                         if v == 0.0 {
@@ -507,7 +507,7 @@ impl AmberApp {
             }
             if let Some(seed) = &mut self.describe.setup.seed {
                 ui.label("Seed");
-                ui.add(egui::DragValue::new(seed).range(0..=999_999_999));
+                ui.add(decimal_drag(seed).range(0..=999_999_999));
             }
         });
     }

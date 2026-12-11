@@ -36,6 +36,17 @@
   slices every lamp, globe, cube and box and finds no suction cups.
   `--no-vents` leaves them out.
 
+### Plate view and fields
+
+- Scrolling zooms toward what is under the pointer, a model or else the
+  plate, as the layer view already did.
+- Ctrl-drag in Select or Combine draws a box: the models whose middle is
+  in it are picked, and with Shift they are added to those picked already.
+- Every number field and slider takes a decimal comma: 0,05 is 0.05.
+- Print file names are spelt in plain ASCII for the printer's screen:
+  Drachenkönig saves as Drachenkoenig and Чайка as Chayka, and spaces
+  become underscores instead of vanishing.
+
 ## 0.3.1
 
 Several plates in one project, a place beside the plate for models that

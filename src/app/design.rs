@@ -38,7 +38,7 @@ pub(super) fn mm_field(
     ui.horizontal(|ui| {
         ui.label(label);
         ui.add(
-            egui::DragValue::new(value)
+            decimal_drag(value)
                 .update_while_editing(false)
                 .range(range)
                 .speed(0.1)
@@ -394,7 +394,7 @@ impl AmberApp {
         };
         slider(
             ui,
-            egui::Slider::new(&mut texture.depth_mm, 0.05..=2.0)
+            decimal_slider(&mut texture.depth_mm, 0.05..=2.0)
                 .update_while_editing(false)
                 .logarithmic(true)
                 .text("depth")
@@ -409,7 +409,7 @@ impl AmberApp {
         };
         slider(
             ui,
-            egui::Slider::new(&mut texture.size_mm, 0.3..=20.0)
+            decimal_slider(&mut texture.size_mm, 0.3..=20.0)
                 .update_while_editing(false)
                 .logarithmic(true)
                 .text(size_label)
@@ -420,7 +420,7 @@ impl AmberApp {
         if pattern.turns() {
             slider(
                 ui,
-                egui::Slider::new(&mut texture.angle_deg, -90.0..=90.0)
+                decimal_slider(&mut texture.angle_deg, -90.0..=90.0)
                     .update_while_editing(false)
                     .text("angle")
                     .suffix("°")
@@ -432,7 +432,7 @@ impl AmberApp {
             let mut octaves = u32::from(texture.octaves);
             slider(
                 ui,
-                egui::Slider::new(&mut octaves, 1..=8)
+                decimal_slider(&mut octaves, 1..=8)
                     .update_while_editing(false)
                     .text("detail layers"),
                 "Layers of finer noise",
@@ -440,7 +440,7 @@ impl AmberApp {
             texture.octaves = octaves as u8;
             slider(
                 ui,
-                egui::Slider::new(&mut texture.persistence, 0.1..=0.9)
+                decimal_slider(&mut texture.persistence, 0.1..=0.9)
                     .update_while_editing(false)
                     .text("roughness")
                     .max_decimals(2),
@@ -484,7 +484,7 @@ impl AmberApp {
             if *deg > 0.0 {
                 let response = ui
                     .add(
-                        egui::Slider::new(deg, 1.0..=90.0)
+                        decimal_slider(deg, 1.0..=90.0)
                             .update_while_editing(false)
                             .text(format!("plain {which}, within"))
                             .suffix("°")
@@ -553,7 +553,7 @@ impl AmberApp {
             };
             slider(
                 ui,
-                egui::Slider::new(&mut texture.blend, 0.0..=1.0)
+                decimal_slider(&mut texture.blend, 0.0..=1.0)
                     .update_while_editing(false)
                     .text(label)
                     .max_decimals(2),
@@ -576,7 +576,7 @@ impl AmberApp {
             };
             slider(
                 ui,
-                egui::Slider::new(&mut texture.aim_turn_deg, -180.0..=180.0)
+                decimal_slider(&mut texture.aim_turn_deg, -180.0..=180.0)
                     .update_while_editing(false)
                     .text(format!("{what} turned"))
                     .suffix("°")
@@ -585,7 +585,7 @@ impl AmberApp {
             );
             slider(
                 ui,
-                egui::Slider::new(&mut texture.aim_tilt_deg, -90.0..=90.0)
+                decimal_slider(&mut texture.aim_tilt_deg, -90.0..=90.0)
                     .update_while_editing(false)
                     .text(format!("{what} tilted"))
                     .suffix("°")
@@ -616,7 +616,7 @@ impl AmberApp {
         if mapping.has_caps() {
             slider(
                 ui,
-                egui::Slider::new(&mut texture.cap_deg, 0.0..=90.0)
+                decimal_slider(&mut texture.cap_deg, 0.0..=90.0)
                     .update_while_editing(false)
                     .text("end caps within")
                     .suffix("°")
@@ -638,7 +638,7 @@ impl AmberApp {
                 if tall {
                     slider(
                         ui,
-                        egui::Slider::new(&mut texture.size_v_mm, 0.3..=20.0)
+                        decimal_slider(&mut texture.size_v_mm, 0.3..=20.0)
                             .update_while_editing(false)
                             .logarithmic(true)
                             .text("repeat height")
@@ -651,7 +651,7 @@ impl AmberApp {
                     let mut percent = texture.offset[k] * 100.0;
                     slider(
                         ui,
-                        egui::Slider::new(&mut percent, 0.0..=100.0)
+                        decimal_slider(&mut percent, 0.0..=100.0)
                             .update_while_editing(false)
                             .text(label)
                             .suffix("% of a repeat")
@@ -662,7 +662,7 @@ impl AmberApp {
                 }
                 slider(
                     ui,
-                    egui::Slider::new(&mut texture.soften, 0.0..=1.0)
+                    decimal_slider(&mut texture.soften, 0.0..=1.0)
                         .update_while_editing(false)
                         .text("soften")
                         .max_decimals(2),
@@ -851,7 +851,7 @@ impl AmberApp {
                 mm_field(ui, "height", &mut s.size.z, big.clone(), "Along Z.");
                 if s.kind == ShapeKind::Prism {
                     ui.add(
-                        egui::Slider::new(&mut s.sides, 3..=12)
+                        decimal_slider(&mut s.sides, 3..=12)
                             .update_while_editing(false)
                             .text("sides"),
                     );

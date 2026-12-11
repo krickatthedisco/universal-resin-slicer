@@ -380,7 +380,7 @@ impl AmberApp {
                 if p.tool.sized() {
                     ui.label("Size");
                     ui.add(
-                        egui::DragValue::new(&mut p.size)
+                        decimal_drag(&mut p.size)
                             .range(1..=999)
                             .speed(0.25)
                             .suffix(" px"),
@@ -397,23 +397,15 @@ impl AmberApp {
                 }
                 if p.light {
                     ui.label("Gray");
-                    ui.add(egui::Slider::new(&mut p.gray, 17..=255).step_by(17.0))
+                    ui.add(decimal_slider(&mut p.gray, 17..=255).step_by(17.0))
                         .on_hover_text("Cure strength · 255 is full light · layers keep 16 levels");
                     ui.separator();
                 }
                 ui.label(format!("{} Also", icon::STACK))
                     .on_hover_text("Draw the same on this many layers below and above");
                 let most = count.saturating_sub(1) as u32;
-                ui.add(
-                    egui::DragValue::new(&mut p.below)
-                        .range(0..=most)
-                        .suffix(" below"),
-                );
-                ui.add(
-                    egui::DragValue::new(&mut p.above)
-                        .range(0..=most)
-                        .suffix(" above"),
-                );
+                ui.add(decimal_drag(&mut p.below).range(0..=most).suffix(" below"));
+                ui.add(decimal_drag(&mut p.above).range(0..=most).suffix(" above"));
             });
             ui.label(
                 egui::RichText::new(format!(

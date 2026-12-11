@@ -545,6 +545,8 @@ pub struct AmberApp {
     light_scheme: Scheme,
     /// Shift-clicked models. Assemble and the booleans use this set.
     picked: HashSet<u64>,
+    /// Where a Ctrl-drag box that picks models started, in the view.
+    marquee: Option<egui::Pos2>,
     /// The last plate frame moved a dragged model's old supports along.
     frame_live: bool,
     support_cache: Option<SupportCache>,
@@ -829,6 +831,7 @@ impl AmberApp {
             dark_scheme,
             light_scheme,
             picked: HashSet::new(),
+            marquee: None,
             frame_live: false,
             support_cache: None,
             failed_cursor: 0,
@@ -2182,6 +2185,69 @@ impl AmberApp {
         }
         self.doc.selection = Selection::Object(id);
         self.doc.touch_xform();
+    }
+
+    /// Picks the models whose middle shows inside `area` of the view, with
+    /// those picked already when `add`. Text goes with its model.
+    fn pick_in_box(&mut self, response: &egui::Response, area: egui::Rect, add: bool) {
+        let rect = response.rect;
+        let aspect = (rect.width() / rect.height().max(1.0)).clamp(0.2, 5.0);
+        let view_proj = self.camera.view_proj(aspect);
+        let mut ids: Vec<u64> = Vec::new();
+        for obj in &self.doc.objects {
+            if self.hidden_models.contains(&obj.id) {
+                continue;
+            }
+            let Some((lo, hi)) = Document::world_bounds(obj) else {
+                continue;
+            };
+            let clip = view_proj * ((lo + hi) * 0.5).extend(1.0);
+            if clip.w <= 1e-6 {
+                continue;
+            }
+            let ndc = clip.truncate() / clip.w;
+            let at = egui::pos2(
+                rect.left() + (ndc.x + 1.0) * 0.5 * rect.width(),
+                rect.top() + (1.0 - ndc.y) * 0.5 * rect.height(),
+            );
+            let id = self.doc.owner(obj.id);
+            if area.contains(at) && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        if !add {
+            self.picked.clear();
+            self.cad.base = ids.first().copied();
+        }
+        self.picked.extend(ids.iter().copied());
+        match ids.first() {
+            Some(&id) => self.doc.selection = Selection::Object(id),
+            None if !add => self.doc.selection = Selection::None,
+            None => {}
+        }
+        self.doc.touch_xform();
+        self.part_menu = None;
+        let n = self.picked_ids().len();
+        self.status = if n == 0 {
+            "No models in the box".into()
+        } else {
+            format!("{} picked", plural(n, "model", "models"))
+        };
+    }
+
+    /// Keeps the point the view turns round within reach of the plate, so
+    /// zooming toward the pointer cannot lose the plate.
+    fn keep_target_near_plate(&mut self) {
+        let (x, y, z) = (
+            self.machine.size_x,
+            self.machine.size_y,
+            self.machine.size_z,
+        );
+        let margin = x.max(y) * 0.5;
+        let t = &mut self.camera.target;
+        t.x = t.x.clamp(-margin, x + margin);
+        t.y = t.y.clamp(-margin, y + margin);
+        t.z = t.z.clamp(-margin.min(100.0), z + margin);
     }
 
     fn picked_ids(&self) -> Vec<u64> {
@@ -4068,7 +4134,7 @@ impl AmberApp {
                 ui.label("Letter height");
                 changed |= ui
                     .add(
-                        egui::DragValue::new(&mut label.style.height_mm)
+                        decimal_drag(&mut label.style.height_mm)
                             .update_while_editing(false)
                             .range(0.5..=300.0)
                             .speed(0.05)
@@ -4080,7 +4146,7 @@ impl AmberApp {
                 ui.label(if *engrave { "Depth" } else { "Raised by" });
                 changed |= ui
                     .add(
-                        egui::DragValue::new(&mut label.depth_mm)
+                        decimal_drag(&mut label.depth_mm)
                             .update_while_editing(false)
                             .range(0.1..=30.0)
                             .speed(0.02)
@@ -4098,7 +4164,7 @@ impl AmberApp {
                     };
                     if ui
                         .add(
-                            egui::Slider::new(&mut weight, lo..=hi)
+                            decimal_slider(&mut weight, lo..=hi)
                                 .update_while_editing(false)
                                 .step_by(10.0),
                         )
@@ -4113,7 +4179,7 @@ impl AmberApp {
                 ui.label("Letter spacing");
                 changed |= ui
                     .add(
-                        egui::DragValue::new(&mut label.style.spacing_mm)
+                        decimal_drag(&mut label.style.spacing_mm)
                             .update_while_editing(false)
                             .range(-5.0..=20.0)
                             .speed(0.02)
@@ -4125,7 +4191,7 @@ impl AmberApp {
                     ui.label("Line spacing");
                     changed |= ui
                         .add(
-                            egui::DragValue::new(&mut label.style.line_gap)
+                            decimal_drag(&mut label.style.line_gap)
                                 .update_while_editing(false)
                                 .range(0.5..=3.0)
                                 .speed(0.01)
@@ -4137,7 +4203,7 @@ impl AmberApp {
                 ui.label("Slant");
                 changed |= ui
                     .add(
-                        egui::DragValue::new(&mut label.style.skew_deg)
+                        decimal_drag(&mut label.style.skew_deg)
                             .update_while_editing(false)
                             .range(-30.0..=30.0)
                             .speed(0.2)
@@ -4150,7 +4216,7 @@ impl AmberApp {
                     ui.label("Turn");
                     changed |= ui
                         .add(
-                            egui::Slider::new(&mut label.angle_deg, -180.0..=180.0)
+                            decimal_slider(&mut label.angle_deg, -180.0..=180.0)
                                 .update_while_editing(false)
                                 .step_by(1.0)
                                 .suffix("°"),
@@ -4476,7 +4542,7 @@ impl AmberApp {
                 ui.label("Width");
                 changed |= ui
                     .add(
-                        egui::DragValue::new(&mut art.width_mm)
+                        decimal_drag(&mut art.width_mm)
                             .update_while_editing(false)
                             .range(1.0..=500.0)
                             .speed(0.1)
@@ -4489,7 +4555,7 @@ impl AmberApp {
                 let mut height = art.width_mm * aspect;
                 if ui
                     .add(
-                        egui::DragValue::new(&mut height)
+                        decimal_drag(&mut height)
                             .update_while_editing(false)
                             .range(0.5..=500.0)
                             .speed(0.1)
@@ -4507,7 +4573,7 @@ impl AmberApp {
                 ui.label(if *engrave { "Depth" } else { "Raised by" });
                 changed |= ui
                     .add(
-                        egui::DragValue::new(depth_mm)
+                        decimal_drag(depth_mm)
                             .update_while_editing(false)
                             .range(0.1..=30.0)
                             .speed(0.02)
@@ -4520,7 +4586,7 @@ impl AmberApp {
                     ui.label("Turn");
                     changed |= ui
                         .add(
-                            egui::Slider::new(angle_deg, -180.0..=180.0)
+                            decimal_slider(angle_deg, -180.0..=180.0)
                                 .update_while_editing(false)
                                 .step_by(1.0)
                                 .suffix("°"),
@@ -4915,7 +4981,7 @@ impl AmberApp {
             started |= check.changed();
             let field = ui.add_enabled(
                 own,
-                egui::DragValue::new(&mut time)
+                decimal_drag(&mut time)
                     .update_while_editing(false)
                     .speed(0.05)
                     .range(crate::slice::stack::OWN_EXPOSURE_S)
@@ -5275,14 +5341,14 @@ impl AmberApp {
             ui.horizontal(|ui| {
                 ui.label("X");
                 let rx = ui.add(
-                    egui::DragValue::new(&mut x)
+                    decimal_drag(&mut x)
                         .update_while_editing(false)
                         .speed(0.05)
                         .suffix(" mm"),
                 );
                 ui.label("Y");
                 let ry = ui.add(
-                    egui::DragValue::new(&mut y)
+                    decimal_drag(&mut y)
                         .update_while_editing(false)
                         .speed(0.05)
                         .suffix(" mm"),
@@ -5568,7 +5634,7 @@ impl AmberApp {
             ui.horizontal(|ui| {
                 ui.label(label);
                 let response = ui.add(
-                    egui::DragValue::new(value)
+                    decimal_drag(value)
                         .update_while_editing(false)
                         .speed(0.1)
                         .range(0.1..=2000.0)
@@ -5678,7 +5744,7 @@ impl AmberApp {
         ui.add_enabled_ui(self.doc.hole_keep, |ui| {
             ui.label("Plug fit (mm)");
             ui.add(
-                egui::DragValue::new(&mut self.doc.plug_fit_mm)
+                decimal_drag(&mut self.doc.plug_fit_mm)
                     .update_while_editing(false)
                     .speed(0.01)
                     .range(0.0..=1.0)
@@ -6116,7 +6182,7 @@ impl AmberApp {
         });
         if self.paint_fill {
             ui.add(
-                egui::Slider::new(&mut self.paint_angle, 1.0..=60.0)
+                decimal_slider(&mut self.paint_angle, 1.0..=60.0)
                     .update_while_editing(false)
                     .text("edge angle")
                     .suffix("°")
@@ -6127,7 +6193,7 @@ impl AmberApp {
             let mut size = self.paint_radius * 2.0;
             if ui
                 .add(
-                    egui::Slider::new(&mut size, 0.4..=40.0)
+                    decimal_slider(&mut size, 0.4..=40.0)
                         .update_while_editing(false)
                         .logarithmic(true)
                         .text("brush size")
@@ -6944,7 +7010,7 @@ impl AmberApp {
         let mut max_tips = style.max_tips_per_trunk;
         if ui
             .add(
-                egui::Slider::new(&mut max_tips, 1..=32)
+                decimal_slider(&mut max_tips, 1..=32)
                     .update_while_editing(false)
                     .text("Tips per trunk")
                     .clamping(egui::SliderClamping::Always),
@@ -7791,27 +7857,60 @@ impl AmberApp {
         if response.hovered() {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll != 0.0 {
-                self.camera.distance =
-                    (self.camera.distance * (-scroll * 0.0015).exp()).clamp(30.0, 2500.0);
+                let before = self.camera.distance;
+                let after = (before * (-scroll * 0.0015).exp()).clamp(30.0, 2500.0);
+                // Toward what is under the pointer, a model or else the
+                // plate, which stays where it is on screen.
+                if let Some(pos) = response.hover_pos() {
+                    let (origin, dir) = self.ray_at(&response, pos);
+                    let under = self
+                        .visible_hit(origin, dir)
+                        .map(|(_, p, _)| p)
+                        .or_else(|| hit_z(origin, dir, 0.0));
+                    if let Some(p) = under {
+                        self.camera.target = p + (self.camera.target - p) * (after / before);
+                        self.keep_target_near_plate();
+                    }
+                }
+                self.camera.distance = after;
             }
         }
         let shift = ui.input(|i| i.modifiers.shift);
         // Combine moves models the way Select does, to set them into each other.
         let selecting = matches!(self.tool, Tool::Select | Tool::Combine);
+        // Ctrl-drag draws a box: the models whose middle is in it are picked,
+        // with Shift as well as those picked already.
+        if selecting
+            && response.drag_started_by(egui::PointerButton::Primary)
+            && ui.input(|i| i.modifiers.command)
+        {
+            self.marquee = ui.input(|i| i.pointer.press_origin());
+        }
+        if let Some(start) = self.marquee {
+            if !response.dragged_by(egui::PointerButton::Primary) {
+                if let Some(end) = response.interact_pointer_pos().or(response.hover_pos()) {
+                    self.pick_in_box(&response, egui::Rect::from_two_pos(start, end), shift);
+                }
+                self.marquee = None;
+            }
+        }
+        let boxing = self.marquee.is_some();
         let select_move = selecting
             && matches!(self.doc.selection, Selection::Object(_))
             && response.dragged_by(egui::PointerButton::Primary)
-            && !shift;
+            && !shift
+            && !boxing;
         if response.dragged_by(egui::PointerButton::Secondary)
             || (response.dragged_by(egui::PointerButton::Primary)
                 && selecting
                 && !select_move
-                && !shift)
+                && !shift
+                && !boxing)
         {
             self.orbit(response.drag_delta());
         }
         if response.dragged_by(egui::PointerButton::Middle)
-            || (response.dragged_by(egui::PointerButton::Primary) && shift && selecting)
+            || (response.dragged_by(egui::PointerButton::Primary) && shift && selecting && !boxing)
         {
             let d = response.drag_delta();
             self.camera.pan(d.x, d.y);
@@ -7962,6 +8061,18 @@ impl AmberApp {
                 );
             }
             ui.painter().circle_filled(start, 4.0, stroke.color);
+        }
+        if let (Some(start), Some(pointer)) = (self.marquee, response.hover_pos()) {
+            let area = egui::Rect::from_two_pos(start, pointer);
+            let tint = egui::Color32::from_rgb(255, 196, 96);
+            ui.painter()
+                .rect_filled(area, 0.0, tint.gamma_multiply(0.12));
+            ui.painter().rect_stroke(
+                area,
+                0.0,
+                egui::Stroke::new(1.5, tint),
+                egui::StrokeKind::Middle,
+            );
         }
         if self.doc.objects.is_empty() {
             ui.painter().text(
@@ -8742,6 +8853,8 @@ impl AmberApp {
                     &[
                         ("Right-drag", "Orbit, also under the bed"),
                         ("Shift-drag, middle-drag", "Pan"),
+                        ("Scroll", "Zoom toward the pointer"),
+                        ("Ctrl-drag", "Pick the models in a box · Shift adds"),
                         ("Right-click a model", "Model menu"),
                         ("Arrows", "Nudge 1 mm · Shift: 0.1 mm"),
                         ("F", "Fit the view"),
@@ -9465,7 +9578,7 @@ impl AmberApp {
         ui.spacing_mut().slider_width = slider_h;
         let mut layer = self.preview_index;
         let slider = ui.add(
-            egui::Slider::new(&mut layer, 0..=count - 1)
+            decimal_slider(&mut layer, 0..=count - 1)
                 .update_while_editing(false)
                 .vertical()
                 .show_value(false),
@@ -9935,7 +10048,7 @@ fn grid_drag(
         ] {
             ui.label(label);
             let response = ui.add(
-                egui::DragValue::new(slot)
+                decimal_drag(slot)
                     .update_while_editing(false)
                     .speed(speed)
                     .suffix(unit(suffix)),
@@ -9965,7 +10078,7 @@ fn help_rows(ui: &mut egui::Ui, id: &str, rows: &[(&str, &str)]) {
 fn hole_field(ui: &mut egui::Ui, label: &str, value: &mut f32, min: f32, max: f32) -> bool {
     ui.label(label);
     ui.add(
-        egui::DragValue::new(value)
+        decimal_drag(value)
             .update_while_editing(false)
             .speed(0.01)
             .range(min..=max)
@@ -9987,7 +10100,7 @@ fn drag_f32(
     ui.horizontal(|ui| {
         ui.label(label);
         ui.add(
-            egui::DragValue::new(value)
+            decimal_drag(value)
                 .update_while_editing(false)
                 .speed(speed)
                 .range(min..=max)
@@ -10025,7 +10138,7 @@ fn variable_layers_ui(
             ui.label("Detail");
             changed |= ui
                 .add(
-                    egui::Slider::new(&mut s.layer_detail, 0.0..=1.0)
+                    decimal_slider(&mut s.layer_detail, 0.0..=1.0)
                         .show_value(false)
                         .update_while_editing(false),
                 )
@@ -10104,7 +10217,7 @@ fn drag_int<T: egui::emath::Numeric>(
     ui.horizontal(|ui| {
         ui.label(label);
         ui.add(
-            egui::DragValue::new(value)
+            decimal_drag(value)
                 .update_while_editing(false)
                 .speed(speed)
                 .range(min..=max)
@@ -10113,6 +10226,36 @@ fn drag_int<T: egui::emath::Numeric>(
         .changed()
     })
     .inner
+}
+
+/// A number field that also reads a decimal comma, so "0,05" is 0.05.
+fn decimal_drag<N: egui::emath::Numeric>(value: &mut N) -> egui::DragValue<'_> {
+    egui::DragValue::new(value).custom_parser(read_number)
+}
+
+/// A slider whose number also reads a decimal comma.
+fn decimal_slider<N: egui::emath::Numeric>(
+    value: &mut N,
+    range: std::ops::RangeInclusive<N>,
+) -> egui::Slider<'_> {
+    egui::Slider::new(value, range).custom_parser(read_number)
+}
+
+/// A typed number, with a decimal point or a decimal comma. A comma beside
+/// a point, or more than one comma, separates thousands. Spaces are
+/// ignored, and so is a leading plus; the minus sign may be typographic.
+fn read_number(text: &str) -> Option<f64> {
+    let text: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '+')
+        .map(|c| if c == '\u{2212}' { '-' } else { c })
+        .collect();
+    let text = if text.contains('.') || text.matches(',').count() > 1 {
+        text.replace(',', "")
+    } else {
+        text.replace(',', ".")
+    };
+    text.parse().ok()
 }
 
 fn hit_z(origin: Vec3, dir: Vec3, z: f32) -> Option<Vec3> {
@@ -10147,11 +10290,134 @@ fn sanitize_filename(name: &str, ext: &str) -> String {
     {
         stem = left.to_string();
     }
-    stem.retain(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    // Printers' screens and file systems show plain ASCII: accents and
+    // other alphabets are spelt in Latin letters, and spaces become
+    // underscores.
+    let mut clean = String::new();
+    for c in stem.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+            clean.push(c);
+        } else if c.is_whitespace() {
+            if !clean.is_empty() && !clean.ends_with('_') {
+                clean.push('_');
+            }
+        } else if let Some(spelt) = latin(c) {
+            clean.push_str(&spelt);
+        }
+    }
+    let mut stem = clean.trim_matches('_').to_string();
     if stem.is_empty() {
         stem = "print".into();
     }
     format!("{stem}.{ext}")
+}
+
+/// A letter spelt in plain Latin letters: accents dropped, umlauts and
+/// ligatures written out, Cyrillic and Greek transliterated. `None` for
+/// anything else.
+fn latin(c: char) -> Option<String> {
+    if c == 'ß' {
+        return Some("ss".into());
+    }
+    let mut upper = c.to_uppercase();
+    let capital = upper.next()?;
+    if upper.next().is_some() {
+        return None;
+    }
+    let spelt = latin_capital(capital)?;
+    Some(if c.is_lowercase() {
+        spelt.to_lowercase()
+    } else {
+        spelt.to_string()
+    })
+}
+
+/// [`latin`] for capital letters.
+fn latin_capital(c: char) -> Option<&'static str> {
+    Some(match c {
+        'À' | 'Á' | 'Â' | 'Ã' | 'Å' | 'Ā' | 'Ă' | 'Ą' => "A",
+        'Ä' => "Ae",
+        'Æ' => "AE",
+        'Ç' | 'Ć' | 'Ĉ' | 'Ċ' | 'Č' => "C",
+        'Ď' | 'Đ' | 'Ð' => "D",
+        'È' | 'É' | 'Ê' | 'Ë' | 'Ē' | 'Ĕ' | 'Ė' | 'Ę' | 'Ě' => "E",
+        'Ĝ' | 'Ğ' | 'Ġ' | 'Ģ' => "G",
+        'Ĥ' | 'Ħ' => "H",
+        'Ì' | 'Í' | 'Î' | 'Ï' | 'Ĩ' | 'Ī' | 'Ĭ' | 'Į' | 'İ' => "I",
+        'Ĵ' => "J",
+        'Ķ' => "K",
+        'Ĺ' | 'Ļ' | 'Ľ' | 'Ŀ' | 'Ł' => "L",
+        'Ñ' | 'Ń' | 'Ņ' | 'Ň' => "N",
+        'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ō' | 'Ŏ' | 'Ő' | 'Ø' => "O",
+        'Ö' => "Oe",
+        'Œ' => "OE",
+        'Ŕ' | 'Ŗ' | 'Ř' => "R",
+        'Ś' | 'Ŝ' | 'Ş' | 'Š' | 'Ș' => "S",
+        'Ţ' | 'Ť' | 'Ŧ' | 'Ț' => "T",
+        'Þ' => "Th",
+        'Ù' | 'Ú' | 'Û' | 'Ũ' | 'Ū' | 'Ŭ' | 'Ů' | 'Ű' | 'Ų' => "U",
+        'Ü' => "Ue",
+        'Ŵ' => "W",
+        'Ý' | 'Ÿ' | 'Ŷ' => "Y",
+        'Ź' | 'Ż' | 'Ž' => "Z",
+        // Cyrillic, Russian and Ukrainian.
+        'А' => "A",
+        'Б' => "B",
+        'В' => "V",
+        'Г' | 'Ґ' => "G",
+        'Д' => "D",
+        'Е' | 'Э' => "E",
+        'Ё' => "Yo",
+        'Є' => "Ye",
+        'Ж' => "Zh",
+        'З' => "Z",
+        'И' | 'І' => "I",
+        'Ї' => "Yi",
+        'Й' | 'Ы' => "Y",
+        'К' => "K",
+        'Л' => "L",
+        'М' => "M",
+        'Н' => "N",
+        'О' => "O",
+        'П' => "P",
+        'Р' => "R",
+        'С' => "S",
+        'Т' => "T",
+        'У' => "U",
+        'Ф' => "F",
+        'Х' => "Kh",
+        'Ц' => "Ts",
+        'Ч' => "Ch",
+        'Ш' => "Sh",
+        'Щ' => "Shch",
+        'Ъ' | 'Ь' => "",
+        'Ю' => "Yu",
+        'Я' => "Ya",
+        // Greek.
+        'Α' | 'Ά' => "A",
+        'Β' => "V",
+        'Γ' => "G",
+        'Δ' => "D",
+        'Ε' | 'Έ' => "E",
+        'Ζ' => "Z",
+        'Η' | 'Ή' | 'Ι' | 'Ί' | 'Ϊ' => "I",
+        'Θ' => "Th",
+        'Κ' => "K",
+        'Λ' => "L",
+        'Μ' => "M",
+        'Ν' => "N",
+        'Ξ' => "X",
+        'Ο' | 'Ό' | 'Ω' | 'Ώ' => "O",
+        'Π' => "P",
+        'Ρ' => "R",
+        'Σ' => "S",
+        'Τ' => "T",
+        'Υ' | 'Ύ' | 'Ϋ' => "Y",
+        'Φ' => "F",
+        'Χ' => "Ch",
+        'Ψ' => "Ps",
+        _ => return None,
+    })
 }
 
 fn with_amber_extension(path: PathBuf) -> PathBuf {
@@ -10453,7 +10719,38 @@ pub fn run(files: Vec<PathBuf>) -> eframe::Result {
 
 #[cfg(test)]
 mod tests {
-    use super::{keys, mac_keys};
+    use super::{keys, mac_keys, read_number, sanitize_filename};
+
+    #[test]
+    fn print_file_names_are_plain_ascii() {
+        assert_eq!(
+            sanitize_filename("Drachenkönig", "ctb"),
+            "Drachenkoenig.ctb"
+        );
+        assert_eq!(sanitize_filename("Straße.stl", "goo"), "Strasse.goo");
+        assert_eq!(sanitize_filename("Чайка", "ctb"), "Chayka.ctb");
+        assert_eq!(sanitize_filename("Ωμέγα", "ctb"), "Omega.ctb");
+        assert_eq!(
+            sanitize_filename("  my  model (2)  ", "sl1"),
+            "my_model_2.sl1"
+        );
+        assert_eq!(sanitize_filename("Æsir Łódź", "pm3m"), "AEsir_Lodz.pm3m");
+        assert_eq!(sanitize_filename("🐉", "ctb"), "print.ctb");
+    }
+
+    #[test]
+    fn numbers_read_with_a_decimal_comma_or_point() {
+        assert_eq!(read_number("0,05"), Some(0.05));
+        assert_eq!(read_number("0.05"), Some(0.05));
+        assert_eq!(read_number(" 12,5 "), Some(12.5));
+        assert_eq!(read_number("\u{2212}3,5"), Some(-3.5));
+        assert_eq!(read_number("+7"), Some(7.0));
+        assert_eq!(read_number("1,234.5"), Some(1234.5));
+        assert_eq!(read_number("1,234,567"), Some(1234567.0));
+        assert_eq!(read_number("1 234,5"), Some(1234.5));
+        assert_eq!(read_number("abc"), None);
+        assert_eq!(read_number(""), None);
+    }
 
     #[test]
     fn shortcuts_name_the_command_key_on_a_mac() {

@@ -125,7 +125,7 @@ impl AmberApp {
                     .show(ui, |ui| {
                         ui.label("From");
                         ui.add(
-                            egui::DragValue::new(&mut test.from)
+                            decimal_drag(&mut test.from)
                                 .speed(0.05)
                                 .range(crate::slice::stack::OWN_EXPOSURE_S)
                                 .max_decimals(2)
@@ -134,7 +134,7 @@ impl AmberApp {
                         ui.end_row();
                         ui.label("To");
                         ui.add(
-                            egui::DragValue::new(&mut test.to)
+                            decimal_drag(&mut test.to)
                                 .speed(0.05)
                                 .range(crate::slice::stack::OWN_EXPOSURE_S)
                                 .max_decimals(2)
@@ -143,7 +143,7 @@ impl AmberApp {
                         ui.end_row();
                         ui.label("Cards");
                         ui.add(
-                            egui::DragValue::new(&mut test.count)
+                            decimal_drag(&mut test.count)
                                 .speed(0.1)
                                 .range(2..=exposure_test::MOST.min(room.max(2))),
                         )

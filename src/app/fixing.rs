@@ -660,7 +660,7 @@ impl AmberApp {
                             .fold(0.0, f32::max)
                     });
                 ui.add(
-                    egui::Slider::new(&mut s.detail, 32..=512)
+                    decimal_slider(&mut s.detail, 32..=512)
                         .update_while_editing(false)
                         .logarithmic(true)
                         .text("rebuild steps"),
@@ -676,7 +676,7 @@ impl AmberApp {
                 ui.horizontal(|ui| {
                     ui.label("Join corners closer than");
                     ui.add(
-                        egui::DragValue::new(&mut s.join_mm)
+                        decimal_drag(&mut s.join_mm)
                             .range(0.0..=0.5)
                             .speed(0.0005)
                             .max_decimals(4)
@@ -691,7 +691,7 @@ impl AmberApp {
                     let mut percent = s.tiny_share * 100.0;
                     if ui
                         .add(
-                            egui::DragValue::new(&mut percent)
+                            decimal_drag(&mut percent)
                                 .range(0.0..=50.0)
                                 .speed(0.1)
                                 .max_decimals(1)
@@ -707,7 +707,7 @@ impl AmberApp {
                 ui.horizontal(|ui| {
                     ui.label("Thin walls: under");
                     ui.add(
-                        egui::DragValue::new(&mut s.thin_mm)
+                        decimal_drag(&mut s.thin_mm)
                             .range(0.05..=10.0)
                             .speed(0.01)
                             .max_decimals(2)
@@ -742,7 +742,7 @@ impl AmberApp {
         ui.separator();
         ui.strong("Simplify");
         ui.add(
-            egui::Slider::new(&mut self.cad.simplify_mm, 0.005..=1.0)
+            decimal_slider(&mut self.cad.simplify_mm, 0.005..=1.0)
                 .update_while_editing(false)
                 .logarithmic(true)
                 .text("stay within")
@@ -766,13 +766,13 @@ impl AmberApp {
         ui.strong("Smooth");
         let mut steps = self.cad.smooth_steps;
         ui.add(
-            egui::Slider::new(&mut steps, 2..=6)
+            decimal_slider(&mut steps, 2..=6)
                 .update_while_editing(false)
                 .text("finer by"),
         );
         self.cad.smooth_steps = steps;
         ui.add(
-            egui::Slider::new(&mut self.cad.sharp_deg, 0.0..=180.0)
+            decimal_slider(&mut self.cad.sharp_deg, 0.0..=180.0)
                 .update_while_editing(false)
                 .text("keep edges sharper than")
                 .suffix("°")
