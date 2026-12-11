@@ -388,6 +388,7 @@ mod tests {
             objects: doc.objects.clone(),
             supports: Vec::new(),
             drains: Vec::new(),
+            ..Default::default()
         }
     }
 

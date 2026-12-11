@@ -7,6 +7,7 @@ mod fixing;
 mod lithophane;
 mod modeling;
 mod pixels;
+mod plates;
 mod printers;
 mod recovery;
 mod yours;
@@ -41,6 +42,9 @@ const ORIENT_HINT: &str =
 /// What venting suction cups does, on hover.
 const DRAIN_HINT: &str = "A hole into each closed space inside, at its lowest point · up through the floor from the underside, clear of support tips · in from the side when the floor is on the bed";
 const SOLID_NO_DRAIN: &str = "Solid · nothing inside to drain";
+const ARRANGE_HINT: &str = "Moves the selected models into free space on the plate, as near the middle as they fit · the others stay put · a model with no room is set aside beside the plate";
+const ASIDE_HINT: &str = "Parks the selected models beside the plate · they stay in the project but do not print · drag one onto the plate or arrange it to bring it back";
+const PUT_BACK_HINT: &str = "Arranges every model set aside into free space on the plate · any that still have no room stay aside";
 const VENT_HINT: &str = "A drain at each cup's floor · up through it from the underside, or in through the side when the floor is on the bed · resin flows in on each lift · clear of support tips";
 
 /// Said wherever a model can be hollowed or given infill: the inside of a
@@ -171,6 +175,8 @@ enum Fix {
     Drain,
     /// Vent the suction cups the last slice found.
     Vent,
+    /// Arrange the models set aside back onto the plate.
+    PutBack,
 }
 
 /// A model file being read and tidied away from the window.
@@ -467,6 +473,24 @@ pub struct AmberApp {
     plate_path: Option<PathBuf>,
     /// `doc.changed` when the plate was last opened from or saved to a file.
     plate_saved: Option<u64>,
+    /// Every plate of the project, in order. The one in view is
+    /// `active_plate`, whose document is `doc`.
+    plates: Vec<plates::PlateSlot>,
+    active_plate: usize,
+    /// Bumped when a plate is added, removed or renamed.
+    plates_rev: u64,
+    /// Names the two halves of each move between plates.
+    move_link: u64,
+    /// The plate whose name is being edited, the name so far, and whether
+    /// the field has had focus yet.
+    plate_rename: Option<(usize, String, bool)>,
+    /// The plate whose Delete was clicked once: models go only on a second
+    /// click, as nothing brings a deleted plate back.
+    plate_delete: Option<usize>,
+    /// Every plate being sliced and written in turn.
+    all_export: Option<plates::AllExport>,
+    /// Models copied with Ctrl+C, to paste on any plate.
+    clipboard: Option<crate::scene::Carried>,
     /// The copy of the plate kept while the window runs, and one a closed
     /// window left behind.
     recovery: recovery::Recovery,
@@ -765,6 +789,14 @@ impl AmberApp {
             recent,
             plate_path: None,
             plate_saved: None,
+            plates: vec![plates::PlateSlot::shown("Plate 1")],
+            active_plate: 0,
+            plates_rev: 0,
+            move_link: 0,
+            plate_rename: None,
+            plate_delete: None,
+            all_export: None,
+            clipboard: None,
             recovery: recovery::Recovery::start(),
             title: String::new(),
             simple_page: 0,
@@ -1698,11 +1730,15 @@ impl AmberApp {
                 // A 3MF file's objects keep their places around each other
                 // when they fit the plate.
                 let fits = self.doc.center_group_on_plate(&ids, x, y);
-                if !fits {
+                if fits {
+                    // Models that touch are set down as one stack: a part
+                    // the file stands on its supports stays on them.
+                    self.doc.drop_stacks(&ids);
+                } else {
                     self.doc.auto_layout(x, y);
-                }
-                for &id in &ids {
-                    self.doc.drop_object(id);
+                    for &id in &ids {
+                        self.doc.drop_object(id);
+                    }
                 }
                 self.export_name = default_export_name(&self.doc, self.machine.extension);
                 self.invalidate_slice();
@@ -1743,15 +1779,35 @@ impl AmberApp {
             Some(opened) => (&opened.before.0, &opened.before.1),
             None => (&self.machine, &self.settings),
         };
+        let first = self.plate_doc(0);
+        let more = (1..self.plates.len())
+            .map(|i| {
+                let doc = self.plate_doc(i);
+                plate::PlateBody {
+                    objects: doc.objects.clone(),
+                    supports: doc.supports.clone(),
+                    drains: doc.drains.clone(),
+                }
+            })
+            .collect();
+        // One plate keeps the file as before, unless it was renamed.
+        let names = if self.plates.len() > 1 || self.plates[0].name != "Plate 1" {
+            self.plates.iter().map(|p| p.name.clone()).collect()
+        } else {
+            Vec::new()
+        };
         PlateData {
             machine_id: machine.id.to_string(),
             rotate_180: machine.rotate_180,
             mirror_x: machine.mirror_x,
             mirror_y: machine.mirror_y,
             settings: settings.clone(),
-            objects: self.doc.objects.clone(),
-            supports: self.doc.supports.clone(),
-            drains: self.doc.drains.clone(),
+            objects: first.objects.clone(),
+            supports: first.supports.clone(),
+            drains: first.drains.clone(),
+            more,
+            names,
+            shown: self.active_plate,
         }
     }
 
@@ -1780,7 +1836,7 @@ impl AmberApp {
         match plate::write_plate(&path, &self.plate_data()) {
             Ok(()) => {
                 self.plate_path = Some(path.clone());
-                self.plate_saved = Some(self.doc.changed);
+                self.plate_saved = Some(self.project_stamp());
                 self.remember_recent(&path);
                 self.status = format!("Saved plate to {}", path.display());
             }
@@ -1817,7 +1873,7 @@ impl AmberApp {
             )
         };
         self.plate_path = Some(path.clone());
-        self.plate_saved = Some(self.doc.changed);
+        self.plate_saved = Some(self.project_stamp());
         self.remember_recent(&path);
     }
 
@@ -1835,8 +1891,35 @@ impl AmberApp {
             self.machine.mirror_y = data.mirror_y;
         }
         self.settings = data.settings;
+        if let Some(job) = self.job.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
         self.doc
             .load_plate(data.objects, data.supports, data.drains);
+        // The project's other plates come with it, in their order.
+        let name = |i: usize| {
+            data.names
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| format!("Plate {}", i + 1))
+        };
+        self.plates = vec![plates::PlateSlot::shown(name(0))];
+        self.active_plate = 0;
+        self.plate_rename = None;
+        self.picked.clear();
+        self.hidden_models.clear();
+        for (k, body) in data.more.into_iter().enumerate() {
+            let mut doc = self.doc.empty_like();
+            doc.load_plate(body.objects, body.supports, body.drains);
+            self.plates.push(plates::PlateSlot {
+                name: name(k + 1),
+                doc: Some(doc),
+            });
+        }
+        self.plates_rev = self.plates_rev.wrapping_add(1);
+        if data.shown > 0 {
+            self.show_plate(data.shown);
+        }
         self.export_name = default_export_name(&self.doc, self.machine.extension);
         self.camera = Camera::looking_at_plate(self.plate());
         self.invalidate_slice();
@@ -1849,8 +1932,9 @@ impl AmberApp {
     /// nothing is worth keeping: an empty plate, or one saved and unchanged
     /// since.
     fn recovery_wanted(&self) -> Option<u64> {
-        let saved = self.plate_saved == Some(self.doc.changed);
-        (!self.doc.objects.is_empty() && !saved).then_some(self.doc.changed)
+        let stamp = self.project_stamp();
+        let saved = self.plate_saved == Some(stamp);
+        (!self.project_empty() && !saved).then_some(stamp)
     }
 
     /// Keeps the plate's copy up to date a moment after each change.
@@ -1867,16 +1951,23 @@ impl AmberApp {
         if let Some(opened) = &self.opened {
             return format!("{} · {amber}", file_name(&opened.path));
         }
+        let plate = self
+            .shown_plate_name()
+            .map(|name| format!(" · {name}"))
+            .unwrap_or_default();
         if let Some(path) = &self.plate_path {
-            let edited = if self.plate_saved == Some(self.doc.changed) {
+            let edited = if self.plate_saved == Some(self.project_stamp()) {
                 ""
             } else {
                 " · edited"
             };
-            return format!("{}{edited} · {amber}", file_name(path));
+            return format!("{}{edited}{plate} · {amber}", file_name(path));
         }
         if self.doc.objects.is_empty() {
-            return amber;
+            return match self.shown_plate_name() {
+                Some(name) => format!("{name} · {amber}"),
+                None => amber,
+            };
         }
         let names: Vec<String> = self
             .doc
@@ -1884,7 +1975,7 @@ impl AmberApp {
             .iter()
             .map(|obj| obj.name.clone())
             .collect();
-        format!("{} · {amber}", recovery::models(&names))
+        format!("{}{plate} · {amber}", recovery::models(&names))
     }
 
     fn poll_recovery(&mut self, ctx: &egui::Context) {
@@ -1933,7 +2024,7 @@ impl AmberApp {
         // Save goes back to the file the plate came from, if it had one.
         self.plate_path = from;
         self.plate_saved = None;
-        self.recovery.adopt(self.doc.changed);
+        self.recovery.adopt(self.project_stamp());
     }
 
     /// The plate's copy offered at the top of the window while the bed is empty.
@@ -2209,6 +2300,23 @@ impl AmberApp {
                 self.preview_stamp = None;
                 self.status = "Stroke cancelled".into();
             }
+        }
+        // Ctrl+C, Ctrl+X and Ctrl+V reach egui as clipboard events.
+        let (copy, cut, paste) = ctx.input(|i| {
+            i.events
+                .iter()
+                .fold((false, false, false), |(c, x, v), event| match event {
+                    egui::Event::Copy => (true, x, v),
+                    egui::Event::Cut => (c, true, v),
+                    egui::Event::Paste(_) => (c, x, true),
+                    _ => (c, x, v),
+                })
+        });
+        if (copy || cut) && !self.picked_ids().is_empty() {
+            self.copy_models(ctx, cut);
+        }
+        if paste && let Some(copied) = self.clipboard.clone() {
+            self.paste_models(&copied);
         }
         if delete {
             self.doc.delete_selection();
@@ -2506,6 +2614,7 @@ impl eframe::App for AmberApp {
         self.doc.plate_mm = Some(self.plate());
         self.poll_job(&ctx);
         self.poll_export(&ctx);
+        self.poll_all_plates(&ctx);
         self.poll_opening(&ctx);
         self.poll_importing(&ctx);
         self.poll_drawing(&ctx);
@@ -2615,7 +2724,7 @@ impl eframe::App for AmberApp {
         }
 
         egui::Panel::top("menu").show(ui, |ui| self.menu(ui));
-        if self.recovery.offer.is_some() && self.doc.objects.is_empty() && self.opened.is_none() {
+        if self.recovery.offer.is_some() && self.project_empty() && self.opened.is_none() {
             egui::Panel::top("recovery").show(ui, |ui| self.recovery_banner(ui));
         }
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
@@ -2627,6 +2736,9 @@ impl eframe::App for AmberApp {
             .resizable(true)
             .default_size(332.0)
             .show(ui, |ui| self.props_panel(ui));
+        // A panel of its own: the view below clears all of its panel when it
+        // draws.
+        egui::Panel::top("plates").show(ui, |ui| self.plate_tabs(ui));
         egui::CentralPanel::default().show(ui, |ui| self.center(ui));
         self.show_part_menu(&ctx);
         self.show_help(&ctx);
@@ -2652,7 +2764,7 @@ impl AmberApp {
                 }
                 if let Some(offer) = &self.recovery.offer {
                     let about = offer.describe();
-                    let empty = self.doc.objects.is_empty();
+                    let empty = self.project_empty();
                     if ui
                         .add_enabled(empty, egui::Button::new("Restore last plate"))
                         .on_hover_text(about)
@@ -2673,6 +2785,24 @@ impl AmberApp {
                 }
                 if ui.button("Save plate…").clicked() {
                     self.save_plate(true);
+                    ui.close();
+                }
+                if ui
+                    .button("New plate")
+                    .on_hover_text("Another plate in this project · each slices and exports on its own")
+                    .clicked()
+                {
+                    let i = self.add_plate();
+                    self.show_plate(i);
+                    ui.close();
+                }
+                if self.plates.len() > 1
+                    && ui
+                        .button("Export all plates…")
+                        .on_hover_text("Slices every plate with models and writes a print file for each into one folder")
+                        .clicked()
+                {
+                    self.export_all_plates();
                     ui.close();
                 }
                 if ui
@@ -2807,6 +2937,33 @@ impl AmberApp {
                     if let Selection::Object(id) = self.doc.selection {
                         self.doc.duplicate(id);
                         self.invalidate_slice();
+                    }
+                    ui.close();
+                }
+                let picked = !self.picked_ids().is_empty();
+                if ui
+                    .add_enabled(picked, egui::Button::new("Copy"))
+                    .on_hover_text("Ctrl+C · the selected models with their supports, to paste on any plate")
+                    .clicked()
+                {
+                    self.copy_models(ui.ctx(), false);
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(picked, egui::Button::new("Cut"))
+                    .on_hover_text("Ctrl+X")
+                    .clicked()
+                {
+                    self.copy_models(ui.ctx(), true);
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(self.clipboard.is_some(), egui::Button::new("Paste"))
+                    .on_hover_text("Ctrl+V · onto the plate in view, in free space")
+                    .clicked()
+                {
+                    if let Some(copied) = self.clipboard.clone() {
+                        self.paste_models(&copied);
                     }
                     ui.close();
                 }
@@ -3178,8 +3335,12 @@ impl AmberApp {
         }
         // An assembly (a model with its parts and text) floats when its
         // lowest point is off the bed and none of it has supports.
+        let aside = self.doc.aside_groups();
         let floating = self.doc.objects.iter().any(|obj| {
             let group = obj.assembly_id();
+            if aside.contains(&group) {
+                return false;
+            }
             let members = || {
                 self.doc
                     .objects
@@ -3219,9 +3380,13 @@ impl AmberApp {
 
     fn undo_edit(&mut self) {
         self.tip_field_for = None;
+        let link = self.doc.undo_link();
         if self.doc.undo() {
             self.invalidate_slice();
             self.status = "Undone".into();
+            if let Some(link) = link {
+                self.follow_link(link, true);
+            }
         } else {
             self.status = "Nothing to undo".into();
         }
@@ -3229,9 +3394,13 @@ impl AmberApp {
 
     fn redo_edit(&mut self) {
         self.tip_field_for = None;
+        let link = self.doc.redo_link();
         if self.doc.redo() {
             self.invalidate_slice();
             self.status = "Redone".into();
+            if let Some(link) = link {
+                self.follow_link(link, false);
+            }
         } else {
             self.status = "Nothing to redo".into();
         }
@@ -3495,6 +3664,7 @@ impl AmberApp {
             let (label, hint) = match fix {
                 Some(Fix::Drain) => ("Drain at the lowest point", DRAIN_HINT),
                 Some(Fix::Vent) => ("Vent suction cups", VENT_HINT),
+                Some(Fix::PutBack) => ("Put them on the plate", PUT_BACK_HINT),
                 None => continue,
             };
             let clicked = ui
@@ -3507,6 +3677,17 @@ impl AmberApp {
                 match fix {
                     Some(Fix::Drain) => self.drain_models(&self.doc.undrained_hollows()),
                     Some(Fix::Vent) => self.vent_cups(),
+                    Some(Fix::PutBack) => {
+                        let aside = self.doc.aside_groups();
+                        let ids: Vec<u64> = self
+                            .doc
+                            .objects
+                            .iter()
+                            .filter(|o| aside.contains(&o.assembly_id()))
+                            .map(|o| o.id)
+                            .collect();
+                        self.arrange_models(&ids);
+                    }
                     None => {}
                 }
             }
@@ -3615,10 +3796,12 @@ impl AmberApp {
     fn readiness(&self) -> Vec<(String, Option<Fix>)> {
         let warning = |text: String| format!("{}  {text}", egui_phosphor::regular::WARNING);
         let mut lines = Vec::new();
+        let aside = self.doc.aside_groups();
         let tall = self
             .doc
             .objects
             .iter()
+            .filter(|obj| !aside.contains(&obj.assembly_id()))
             .filter_map(|obj| self.doc.placed_bounds(obj))
             .map(|(_, max)| max.z)
             .fold(0.0f32, f32::max);
@@ -3656,8 +3839,16 @@ impl AmberApp {
         }
         if self.doc.outside_plate(self.plate()) {
             lines.push((warning("Model outside the plate".into()), None));
-        } else {
+        } else if aside.is_empty() {
             lines.push(("All models on the plate".into(), None));
+        }
+        if !aside.is_empty() {
+            let waiting = if aside.len() == 1 {
+                "1 model waits beside the plate · not printed".to_string()
+            } else {
+                format!("{} models wait beside the plate · not printed", aside.len())
+            };
+            lines.push((waiting, Some(Fix::PutBack)));
         }
         if let Some(overlap) = self.doc.overlap_warning() {
             lines.push((warning(overlap), None));
@@ -4576,6 +4767,7 @@ impl AmberApp {
                 }
             }
         }
+        let aside = self.doc.aside_groups();
         let rows: Vec<(u64, String, usize, bool)> = order
             .into_iter()
             .map(|obj| {
@@ -4602,6 +4794,9 @@ impl AmberApp {
                     name = format!("{name}  ·  negative");
                 } else if grouped {
                     name = format!("{name}  ·  part");
+                }
+                if obj.label_host().is_none() && aside.contains(&obj.assembly_id()) {
+                    name = format!("{name}  ·  set aside");
                 }
                 (obj.id, name, n, negative)
             })
@@ -5569,10 +5764,31 @@ impl AmberApp {
     fn arrange_ui(&mut self, ui: &mut egui::Ui) {
         ui.label("Layout");
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Layout all").clicked() {
+            if ui
+                .button("Layout all")
+                .on_hover_text("Lays out every model on the plate · models set aside stay aside")
+                .clicked()
+            {
                 self.doc
                     .auto_layout(self.machine.size_x, self.machine.size_y);
                 self.invalidate_slice();
+            }
+            let picked = self.picked_ids();
+            if ui
+                .add_enabled(!picked.is_empty(), egui::Button::new("Arrange selected"))
+                .on_hover_text(ARRANGE_HINT)
+                .on_disabled_hover_text("Select models first · shift-click for several")
+                .clicked()
+            {
+                self.arrange_models(&picked);
+            }
+            if ui
+                .add_enabled(!picked.is_empty(), egui::Button::new("Set aside"))
+                .on_hover_text(ASIDE_HINT)
+                .on_disabled_hover_text("Select models first · shift-click for several")
+                .clicked()
+            {
+                self.set_models_aside(&picked);
             }
             if ui.button("Fill bed").clicked() {
                 let Selection::Object(id) = self.doc.selection else {
@@ -5617,6 +5833,65 @@ impl AmberApp {
                 Err(err) => self.status = err.into(),
             }
         }
+    }
+
+    /// Puts models `ids` where there is room on the plate around the others,
+    /// setting aside any with no room, and says what happened.
+    fn arrange_models(&mut self, ids: &[u64]) {
+        if ids.is_empty() {
+            self.status = "No model selected".into();
+            return;
+        }
+        let (x, y) = (self.machine.size_x, self.machine.size_y);
+        let models = |n| plural(n, "model", "models");
+        self.status = match self.doc.arrange(ids, x, y) {
+            (on, 0) => format!("Arranged {} on the plate", models(on)),
+            (0, off) => format!("No room on the plate · {} set aside beside it", models(off)),
+            (on, off) => format!(
+                "Arranged {} · no room for {}, set aside beside the plate",
+                models(on),
+                models(off)
+            ),
+        };
+        self.invalidate_slice();
+    }
+
+    /// Keeps the selected models with their supports and holes to paste on
+    /// any plate, and takes them off this one when `cut`.
+    fn copy_models(&mut self, ctx: &egui::Context, cut: bool) {
+        let ids = self.picked_ids();
+        let carried = if cut {
+            self.picked.clear();
+            self.invalidate_slice();
+            self.doc.lift(&ids, None)
+        } else {
+            self.doc.carry(&ids)
+        };
+        if carried.is_empty() {
+            return;
+        }
+        let n = carried.models();
+        // A paste only reaches the window while the system clipboard holds
+        // text, so it holds a note of what was copied.
+        ctx.copy_text(format!("Amber: {}", plural(n, "model", "models")));
+        self.status = format!(
+            "{} {} · Ctrl+V pastes on any plate",
+            if cut { "Cut" } else { "Copied" },
+            plural(n, "model", "models")
+        );
+        self.clipboard = Some(carried);
+    }
+
+    /// Moves models `ids` to the strip beside the plate, where they wait
+    /// unprinted.
+    fn set_models_aside(&mut self, ids: &[u64]) {
+        let (x, y) = (self.machine.size_x, self.machine.size_y);
+        let n = self.doc.set_aside(ids, x, y);
+        self.status = format!(
+            "Set {} aside beside the plate · not printed",
+            plural(n, "model", "models")
+        );
+        self.invalidate_slice();
     }
 
     fn hollow_ui(&mut self, ui: &mut egui::Ui) {
@@ -8659,6 +8934,50 @@ impl AmberApp {
             self.doc
                 .center_on_plate(id, self.machine.size_x, self.machine.size_y);
             self.invalidate_slice();
+            close = true;
+        }
+        // The models picked with this one, or just this one.
+        let mut picked = self.picked_ids();
+        if !picked.contains(&id) {
+            picked = vec![id];
+        }
+        let arrange = if picked.len() > 1 {
+            "Arrange selected"
+        } else if self.doc.is_aside(id) {
+            "Put on the plate"
+        } else {
+            "Move to free space"
+        };
+        if ui.button(arrange).on_hover_text(ARRANGE_HINT).clicked() {
+            self.arrange_models(&picked);
+            close = true;
+        }
+        if !picked.iter().all(|&p| self.doc.is_aside(p))
+            && ui.button("Set aside").on_hover_text(ASIDE_HINT).clicked()
+        {
+            self.set_models_aside(&picked);
+            close = true;
+        }
+        // Each other plate by name: a submenu would close with this popup.
+        let mut target = None;
+        for j in 0..self.plates.len() {
+            if j != self.active_plate
+                && ui
+                    .button(format!("Move to {}", self.plates[j].name))
+                    .clicked()
+            {
+                target = Some(Some(j));
+            }
+        }
+        if ui
+            .button("Move to a new plate")
+            .on_hover_text("Starts another plate in this project with the selected models · each plate slices and exports on its own")
+            .clicked()
+        {
+            target = Some(None);
+        }
+        if let Some(target) = target {
+            self.move_to_plate(&picked, target);
             close = true;
         }
         if ui

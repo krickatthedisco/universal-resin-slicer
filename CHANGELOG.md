@@ -1,5 +1,60 @@
 # Changelog
 
+## 0.3.1
+
+Several plates in one project, a place beside the plate for models that
+wait, copy and paste, and fixes for 3MF files and hairline islands.
+
+### Plates
+
+- A project can hold several plates, shown as tabs above the view. Each
+  plate keeps its own models, supports, holes and undo history; support,
+  raft and hole settings stay the project's. Double-click a tab to rename
+  it. Deleting a plate that holds models asks for a second click.
+- Right-click a model to move it to another plate or a new one. It keeps
+  its spot when that is free there and finds free space otherwise, and
+  undoing on either plate takes back both halves of the move.
+- Export all plates slices every plate that has models and writes one
+  print file per plate, named for it, into one folder, which starts
+  beside the project. It runs away from the window and can be stopped.
+- `amber slice project.amber --plate 2` slices the second plate and says
+  which plate it sliced. The `.amber` file goes to version 2 to hold the
+  extra plates; a project of one plate is still written as version 1, so
+  Amber 0.3.0 opens it.
+
+### Arranging
+
+- Set aside parks the selected models in a strip right of the plate. A
+  model wholly past the plate's edges waits there: it is saved with the
+  project and keeps its supports, but it is drawn grey, does not slice or
+  export, and raises no warnings. The checklist says how many wait, with
+  a button that puts them back. A model only partly over an edge is still
+  flagged.
+- Arrange selected moves only the selected models into the free space
+  left on the plate, as near the middle as they fit, without moving the
+  rest. A model with no room is set aside. Each is one undo step.
+- Ctrl+C, Ctrl+X and Ctrl+V (also in the Edit menu) copy, cut and paste
+  models with their supports and holes, on the same plate or another. A
+  pasted model stands where the original stood when that spot is free,
+  and in free space otherwise.
+
+### Fixes
+
+- A plate exported as 3MF, with its supports as their own object, came
+  back broken: each object was set down on the plate by itself, so the
+  model fell through its supports. Objects of one file whose boxes touch
+  are now set down together, keeping their heights, in the window and on
+  the command line.
+- On the Saturn 4 Ultra 16K, a supported #3DBenchy sliced with an island
+  where coarser screens found none: rounding at 14 µm a pixel opened a
+  one-pixel gap that resin cures across. Lit areas of a layer up to one
+  dark pixel apart now count as one when islands are found, and an area
+  that touches the layer below only at a corner rests on it. The same
+  rule covers islands in opened print files.
+- `amber slice` counts the islands left after slicing properly, gives the
+  layer and place of the first three, and suggests `--supports` only when
+  supports are off. `amber info` says "1 layer" for one bottom layer.
+
 ## 0.3.0
 
 Amber now slices for 167 printers from 21 makers and writes the file each

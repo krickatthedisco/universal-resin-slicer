@@ -109,6 +109,8 @@ amber slice <model.stl|obj|3mf|ply|plate.amber>... [options]
                            floor, or in through the side on the plate
   --copies N               print N of each model
   --keep-place             keep the models where they are instead of laying them out
+  --plate N                slice plate N of an .amber project of several
+                           (default 1)
   --send PRINTER           then send the file to a printer on the network: a
                            saved printer's name (see `amber remote`), or an
                            address Amber can work out on its own; a saved
@@ -274,6 +276,8 @@ struct Options {
     vent_cups: bool,
     copies: u32,
     keep_place: bool,
+    /// Which plate of an .amber project to slice, counting from 1.
+    plate: Option<usize>,
     send: Option<String>,
     print: bool,
     /// What `amber exposure-test` asks for; `None` for `amber slice`.
@@ -498,6 +502,13 @@ impl Options {
                     }
                 }
                 "--keep-place" => o.keep_place = true,
+                "--plate" => {
+                    let n: usize = number(arg, value()?)?;
+                    if n == 0 {
+                        bail!("--plate counts from 1");
+                    }
+                    o.plate = Some(n);
+                }
                 "--send" => o.send = Some(value()?.to_string()),
                 "--print" => o.print = true,
                 "--from" | "--to" | "--cards" | "--rerf" | "--one" if o.test.is_some() => {
@@ -587,7 +598,34 @@ fn slice_with(opts: Options) -> Result<()> {
         printer_id = data.machine_id.clone();
         flips = Some((data.rotate_180, data.mirror_x, data.mirror_y));
         settings = data.settings;
-        doc.load_plate(data.objects, data.supports, data.drains);
+        let count = 1 + data.more.len();
+        let pick = opts.plate.unwrap_or(1);
+        if pick > count {
+            bail!(
+                "{} has {}, so there is no plate {pick}",
+                path.display(),
+                plural(count, "plate", "plates")
+            );
+        }
+        let name = data
+            .names
+            .get(pick - 1)
+            .cloned()
+            .unwrap_or_else(|| format!("Plate {pick}"));
+        if count > 1 {
+            let other = if opts.plate.is_none() {
+                " Pass --plate N for another."
+            } else {
+                ""
+            };
+            println!("Slicing {name}, plate {pick} of {count}.{other}");
+        }
+        match data.more.into_iter().nth(pick.wrapping_sub(2)) {
+            Some(body) if pick > 1 => doc.load_plate(body.objects, body.supports, body.drains),
+            _ => doc.load_plate(data.objects, data.supports, data.drains),
+        }
+    } else if opts.plate.is_some() {
+        bail!("--plate picks a plate of an .amber project");
     }
     if opts.print && opts.send.is_none() {
         bail!("--print goes with --send PRINTER");
@@ -700,12 +738,16 @@ fn slice_with(opts: Options) -> Result<()> {
     }
 
     let mut added = Vec::new();
+    // Each file's models, which keep their places around each other.
+    let mut groups = Vec::new();
+    let mut all_fit = true;
     for path in &meshes {
         let ids = doc
             .import(path)
             .with_context(|| format!("could not open {}", path.display()))?;
-        doc.center_group_on_plate(&ids, machine.size_x, machine.size_y);
-        added.extend(ids);
+        all_fit &= doc.center_group_on_plate(&ids, machine.size_x, machine.size_y);
+        added.extend(ids.iter().copied());
+        groups.push(ids);
     }
     for &id in &added {
         if opts.orient {
@@ -729,8 +771,9 @@ fn slice_with(opts: Options) -> Result<()> {
                 Some(_) => println!("{name} is already the way up with the fewest supports."),
                 None => {}
             }
+            // Turned on its own, so it is set down on its own.
+            doc.drop_object(id);
         }
-        doc.drop_object(id);
         if let Some(wall) = opts.hollow.filter(|w| *w > 0.0)
             && let Some(obj) = doc.object_mut(id)
         {
@@ -742,6 +785,13 @@ fn slice_with(opts: Options) -> Result<()> {
             if let Some(step) = opts.infill_spacing {
                 obj.infill_spacing_mm = step;
             }
+        }
+    }
+    if !opts.orient {
+        // Models of a file that touch are set down as one stack, so a
+        // model the file stands on its own supports stays on them.
+        for ids in &groups {
+            doc.drop_stacks(ids);
         }
     }
     let mut copies = Vec::new();
@@ -759,7 +809,16 @@ fn slice_with(opts: Options) -> Result<()> {
         }
     }
     added.extend(copies);
-    if !opts.keep_place && doc.objects.len() > 1 && !added.is_empty() {
+    // A file's models keep their places around each other when they fit:
+    // the parts of a 3MF, or a model and the supports it stands on.
+    // Models from several files, copies, turned models and models joining
+    // a plate are spread out instead.
+    let spread = groups.len() > 1
+        || opts.copies > 1
+        || opts.orient
+        || !all_fit
+        || doc.objects.len() > added.len();
+    if !opts.keep_place && spread && doc.objects.len() > 1 && !added.is_empty() {
         doc.auto_layout(machine.size_x, machine.size_y);
     }
     if let Some(preset) = opts.supports {
@@ -772,8 +831,8 @@ fn slice_with(opts: Options) -> Result<()> {
     apply_raft(&opts, &mut doc)?;
     // Drilled after the supports, so a hole goes up through a floor they
     // lift off the plate and steps aside from their tips.
+    doc.plate_mm = Some(machine_plate(machine));
     if opts.hollow.is_some_and(|wall| wall > 0.0) {
-        doc.plate_mm = Some(machine_plate(machine));
         for id in doc.undrained_hollows() {
             let name = doc
                 .object(id)
@@ -812,6 +871,11 @@ fn slice_with(opts: Options) -> Result<()> {
             "Some of the plate is outside {}'s build area and is cut off.",
             machine.name
         );
+    }
+    match doc.aside_groups().len() {
+        0 => {}
+        1 => eprintln!("1 model is set aside beside the plate and is not printed."),
+        n => eprintln!("{n} models are set aside beside the plate and are not printed."),
     }
     if doc.objects.iter().any(|obj| obj.hollow) {
         eprintln!("{HOLLOW_RISK}");
@@ -951,11 +1015,14 @@ fn slice_with(opts: Options) -> Result<()> {
         plural(doc.objects.len(), "model", "models"),
         plural(doc.supports.len(), "support", "supports")
     );
-    let islands: usize = sliced.layers.iter().map(|l| l.islands.len()).sum();
-    if islands > 0 {
-        println!(
-            "{islands} island regions start in mid-air. Pass --supports medium, or use Support sliced islands in the window."
-        );
+    let islands: Vec<(usize, &crate::slice::Island)> = sliced
+        .layers
+        .iter()
+        .enumerate()
+        .flat_map(|(i, layer)| layer.islands.iter().map(move |island| (i + 1, island)))
+        .collect();
+    if !islands.is_empty() {
+        println!("{}", island_note(&islands, opts.supports.is_some()));
     }
     match vented {
         Some((0, all)) => println!(
@@ -1293,12 +1360,19 @@ fn describe_print(path: &str, file: &crate::open::PrintFile, every_layer: bool) 
             )
         },
         format!(
-            "  exposure    {:.2} s; bottom {:.1} s for {} layers{}",
+            "  exposure    {:.2} s; bottom {:.1} s for {}{}",
             s.exposure_s,
             s.bottom_exposure_s,
-            s.bottom_layers,
+            plural(s.bottom_layers as usize, "layer", "layers"),
             if s.transition_layers > 0 {
-                format!(", then {} transition layers", s.transition_layers)
+                format!(
+                    ", then {}",
+                    plural(
+                        s.transition_layers as usize,
+                        "transition layer",
+                        "transition layers"
+                    )
+                )
             } else {
                 String::new()
             }
@@ -1405,6 +1479,7 @@ pub fn convert(args: &[String]) -> Result<()> {
         (opts.vent_cups, "--vent-cups"),
         (opts.copies > 1, "--copies"),
         (opts.keep_place, "--keep-place"),
+        (opts.plate.is_some(), "--plate"),
         (opts.saved.is_some(), "--settings"),
     ];
     if let Some((_, flag)) = slicing_only.iter().find(|(on, _)| *on) {
@@ -1773,6 +1848,36 @@ pub fn list_resins(args: &[String]) -> Result<()> {
 pub(crate) const HOLLOW_RISK: &str = "Hollowing and infill are not recommended: the inside of a hollow part is very hard to cure. Print solid where you can; hollow at your own risk.";
 
 /// A count and its noun: "1 tip", "3 tips".
+/// What to say about islands left after slicing: how many, where the first
+/// few start (layer numbers count from 1), and what to do about them.
+fn island_note(islands: &[(usize, &crate::slice::Island)], supported: bool) -> String {
+    let start = if islands.len() == 1 {
+        "1 island starts in mid-air".to_string()
+    } else {
+        format!("{} islands start in mid-air", islands.len())
+    };
+    let places: Vec<String> = islands
+        .iter()
+        .take(3)
+        .map(|(layer, island)| {
+            format!(
+                "layer {layer} at X {:.1}, Y {:.1} mm, {:.2} mm up",
+                island.x_mm, island.y_mm, island.z_mm
+            )
+        })
+        .collect();
+    let more = match islands.len() {
+        n if n > 3 => format!(" and {} more", n - 3),
+        _ => String::new(),
+    };
+    let advice = if supported {
+        "Open the model in the window, slice it and press Support sliced islands to add tips there."
+    } else {
+        "Pass --supports medium, or press Support sliced islands in the window."
+    };
+    format!("{start}: {}{more}. {advice}", places.join("; "))
+}
+
 pub(crate) fn plural(n: usize, one: &str, many: &str) -> String {
     if n == 1 {
         format!("1 {one}")
@@ -2937,6 +3042,87 @@ mod tests {
         ]))
         .unwrap_err();
         assert!(err.to_string().contains("Anycubic"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn islands_left_after_slicing_are_counted_and_placed() {
+        let island = |x: f32| crate::slice::Island {
+            x_mm: x,
+            y_mm: 20.0,
+            z_mm: 1.25,
+            area_px: 30,
+            bbox: [0, 0, 5, 5],
+        };
+        let one = [(25, &island(10.0))];
+        let note = island_note(&one, true);
+        assert!(
+            note.starts_with(
+                "1 island starts in mid-air: layer 25 at X 10.0, Y 20.0 mm, 1.25 mm up."
+            ),
+            "{note}"
+        );
+        assert!(note.contains("Support sliced islands") && !note.contains("--supports"));
+        let (a, b, c, d) = (island(1.0), island(2.0), island(3.0), island(4.0));
+        let four = [(2, &a), (3, &b), (4, &c), (5, &d)];
+        let note = island_note(&four, false);
+        assert!(
+            note.starts_with("4 islands start in mid-air: layer 2"),
+            "{note}"
+        );
+        assert!(
+            note.contains(" and 1 more. ") && note.contains("--supports medium"),
+            "{note}"
+        );
+        assert!(
+            !note.contains("layer 5"),
+            "only the first three are placed: {note}"
+        );
+    }
+
+    #[test]
+    fn a_project_of_plates_slices_the_plate_asked_for() {
+        let dir = std::env::temp_dir().join(format!("amber-cli-plates-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut tall = Document::new();
+        tall.add_mesh(
+            "tall".into(),
+            crate::mesh::box_mesh([10.0, 10.0, 0.0], [20.0, 20.0, 10.0]),
+        );
+        let mut short = Document::new();
+        short.add_mesh(
+            "short".into(),
+            crate::mesh::box_mesh([10.0, 10.0, 0.0], [20.0, 20.0, 2.0]),
+        );
+        let project = dir.join("two.amber");
+        plate::write_plate(
+            &project,
+            &plate::PlateData {
+                machine_id: "elegoo-saturn-3-ultra".into(),
+                objects: tall.objects.clone(),
+                more: vec![plate::PlateBody {
+                    objects: short.objects.clone(),
+                    ..Default::default()
+                }],
+                names: vec!["Tall".into(), "Short".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let layers = |plate: Option<&str>| {
+            let out = dir.join("plate.goo");
+            let mut list = vec![project.to_str().unwrap(), "-o", out.to_str().unwrap()];
+            if let Some(plate) = plate {
+                list.extend(["--plate", plate]);
+            }
+            run(&args(&list)).map(|()| crate::open::open(&out).unwrap().slice.layers.len())
+        };
+        let layer_mm = PrintSettings::default().layer_mm;
+        let expect = |mm: f32| (mm / layer_mm).round() as usize;
+        assert_eq!(layers(None).unwrap(), expect(10.0));
+        assert_eq!(layers(Some("2")).unwrap(), expect(2.0));
+        let err = layers(Some("3")).unwrap_err();
+        assert!(err.to_string().contains("has 2 plates"), "{err}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

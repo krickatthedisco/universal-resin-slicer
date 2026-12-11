@@ -19,7 +19,9 @@ use std::sync::Arc;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-const VERSION: u32 = 1;
+/// A plate of one model list. A project of several plates is version 2, so
+/// an Amber that reads only one refuses it rather than losing the rest.
+const VERSION: u32 = 2;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct PlateJson {
@@ -32,6 +34,27 @@ struct PlateJson {
     #[serde(default)]
     mirror_y: bool,
     settings: PrintSettings,
+    objects: Vec<ObjectJson>,
+    supports: Vec<Support>,
+    drains: Vec<DrainHole>,
+    /// What each plate is called, the first included.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    names: Vec<String>,
+    /// The plates after the first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    more: Vec<MoreJson>,
+    /// The plate in view when the project was saved.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    shown: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// A plate after the first.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct MoreJson {
     objects: Vec<ObjectJson>,
     supports: Vec<Support>,
     drains: Vec<DrainHole>,
@@ -81,12 +104,29 @@ struct ObjectJson {
     exposure_s: Option<f32>,
 }
 
+#[derive(Default)]
 pub struct PlateData {
     pub machine_id: String,
     pub rotate_180: bool,
     pub mirror_x: bool,
     pub mirror_y: bool,
     pub settings: PrintSettings,
+    /// The first plate's models, tips and holes.
+    pub objects: Vec<Object>,
+    pub supports: Vec<Support>,
+    pub drains: Vec<DrainHole>,
+    /// The plates after the first, in a project of several.
+    pub more: Vec<PlateBody>,
+    /// What each plate is called, the first included. Empty for a project
+    /// of one plate with no name of its own.
+    pub names: Vec<String>,
+    /// The plate in view when the project was saved: 0 for the first.
+    pub shown: usize,
+}
+
+/// A plate of a project after the first.
+#[derive(Clone, Default)]
+pub struct PlateBody {
     pub objects: Vec<Object>,
     pub supports: Vec<Support>,
     pub drains: Vec<DrainHole>,
@@ -142,10 +182,55 @@ fn write_zip(path: &Path, plate: &PlateData, note: Option<&Note>) -> Result<()> 
         .with_context(|| format!("could not create {}", path.display()))?;
     let mut zip = ZipWriter::new(file);
     let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-    let mut objects = Vec::new();
-    // Pictures used as textures travel with the plate.
+    // Pictures used as textures travel with the plate, once each.
     let mut pictures = std::collections::BTreeSet::new();
-    for obj in &plate.objects {
+    let objects = write_objects(&mut zip, &plate.objects, "", &mut pictures)?;
+    let mut more = Vec::with_capacity(plate.more.len());
+    for (k, body) in plate.more.iter().enumerate() {
+        // Each plate numbers its models from 1, so each has its own folder.
+        let prefix = format!("plates/{}/", k + 2);
+        more.push(MoreJson {
+            objects: write_objects(&mut zip, &body.objects, &prefix, &mut pictures)?,
+            supports: body.supports.clone(),
+            drains: body.drains.clone(),
+        });
+    }
+    let json = PlateJson {
+        // A plate alone stays readable by an Amber that knows only one.
+        version: if more.is_empty() { 1 } else { VERSION },
+        machine_id: plate.machine_id.clone(),
+        rotate_180: plate.rotate_180,
+        mirror_x: plate.mirror_x,
+        mirror_y: plate.mirror_y,
+        settings: plate.settings.clone(),
+        objects,
+        supports: plate.supports.clone(),
+        drains: plate.drains.clone(),
+        names: plate.names.clone(),
+        more,
+        shown: plate.shown,
+    };
+    zip.start_file("plate.json", opts)?;
+    zip.write_all(&serde_json::to_vec_pretty(&json)?)?;
+    if let Some(note) = note {
+        zip.start_file("note.json", opts)?;
+        zip.write_all(&serde_json::to_vec_pretty(note)?)?;
+    }
+    zip.finish()?;
+    Ok(())
+}
+
+/// Writes each object's mesh and paint under `prefix`, and any picture its
+/// texture uses not in `pictures` yet. Returns what plate.json says of them.
+fn write_objects(
+    zip: &mut ZipWriter<std::fs::File>,
+    objects: &[Object],
+    prefix: &str,
+    pictures: &mut std::collections::BTreeSet<u64>,
+) -> Result<Vec<ObjectJson>> {
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let mut saved = Vec::with_capacity(objects.len());
+    for obj in objects {
         if let crate::texture::Pattern::Custom(id) = obj.texture.pattern
             && pictures.insert(id)
             && let Some(map) = crate::texture::picture(id)
@@ -156,19 +241,19 @@ fn write_zip(path: &Path, plate: &PlateData, note: Option<&Note>) -> Result<()> 
             )?;
             zip.write_all(&map.to_png())?;
         }
-        let name = format!("meshes/{}.amsh", obj.id);
+        let name = format!("{prefix}meshes/{}.amsh", obj.id);
         zip.start_file(&name, opts)?;
         zip.write_all(&encode_mesh(&obj.mesh))?;
         let paint = match obj.paint.as_deref() {
             Some(paint) if paint.fits(&obj.mesh) && !paint.is_empty() => {
-                let entry = format!("paint/{}.bin", obj.id);
+                let entry = format!("{prefix}paint/{}.bin", obj.id);
                 zip.start_file(&entry, opts)?;
                 zip.write_all(&paint.to_bytes())?;
                 Some(entry)
             }
             _ => None,
         };
-        objects.push(ObjectJson {
+        saved.push(ObjectJson {
             id: obj.id,
             name: obj.name.clone(),
             position: obj.position,
@@ -191,25 +276,7 @@ fn write_zip(path: &Path, plate: &PlateData, note: Option<&Note>) -> Result<()> 
             exposure_s: obj.exposure_s,
         });
     }
-    let json = PlateJson {
-        version: VERSION,
-        machine_id: plate.machine_id.clone(),
-        rotate_180: plate.rotate_180,
-        mirror_x: plate.mirror_x,
-        mirror_y: plate.mirror_y,
-        settings: plate.settings.clone(),
-        objects,
-        supports: plate.supports.clone(),
-        drains: plate.drains.clone(),
-    };
-    zip.start_file("plate.json", opts)?;
-    zip.write_all(&serde_json::to_vec_pretty(&json)?)?;
-    if let Some(note) = note {
-        zip.start_file("note.json", opts)?;
-        zip.write_all(&serde_json::to_vec_pretty(note)?)?;
-    }
-    zip.finish()?;
-    Ok(())
+    Ok(saved)
 }
 
 fn open_zip(path: &Path) -> Result<(ZipArchive<std::fs::File>, PlateJson)> {
@@ -224,9 +291,9 @@ fn open_zip(path: &Path) -> Result<(ZipArchive<std::fs::File>, PlateJson)> {
         entry.read_to_string(&mut raw)?;
         serde_json::from_str(&raw).context("plate.json could not be read")?
     };
-    if json.version != VERSION {
+    if json.version > VERSION {
         return Err(anyhow!(
-            "Plate from a newer Amber (plate version {}) · this one reads version {VERSION}",
+            "Plate from a newer Amber (plate version {}) · this one reads up to version {VERSION}",
             json.version
         ));
     }
@@ -246,7 +313,12 @@ pub fn summary(path: &Path) -> Result<Summary> {
         })
         .unwrap_or_default();
     Ok(Summary {
-        names: json.objects.into_iter().map(|obj| obj.name).collect(),
+        names: json
+            .objects
+            .into_iter()
+            .chain(json.more.into_iter().flat_map(|plate| plate.objects))
+            .map(|obj| obj.name)
+            .collect(),
         supports: json.supports.len(),
         from: note.from,
     })
@@ -271,8 +343,34 @@ pub fn read_plate(path: &Path) -> Result<PlateData> {
             crate::texture::add_picture(map);
         }
     }
-    let mut objects = Vec::with_capacity(json.objects.len());
-    for saved in json.objects {
+    let objects = read_objects(&mut zip, json.objects)?;
+    let mut more = Vec::with_capacity(json.more.len());
+    for plate in json.more {
+        more.push(PlateBody {
+            objects: read_objects(&mut zip, plate.objects)?,
+            supports: plate.supports,
+            drains: plate.drains,
+        });
+    }
+    Ok(PlateData {
+        machine_id: json.machine_id,
+        rotate_180: json.rotate_180,
+        mirror_x: json.mirror_x,
+        mirror_y: json.mirror_y,
+        settings: json.settings,
+        objects,
+        supports: json.supports,
+        drains: json.drains,
+        more,
+        names: json.names,
+        shown: json.shown,
+    })
+}
+
+/// The objects plate.json lists, with their meshes and paint from the zip.
+fn read_objects(zip: &mut ZipArchive<std::fs::File>, list: Vec<ObjectJson>) -> Result<Vec<Object>> {
+    let mut objects = Vec::with_capacity(list.len());
+    for saved in list {
         let mesh = {
             let mut entry = zip
                 .by_name(&saved.mesh)
@@ -315,16 +413,7 @@ pub fn read_plate(path: &Path) -> Result<PlateData> {
             exposure_s: saved.exposure_s,
         });
     }
-    Ok(PlateData {
-        machine_id: json.machine_id,
-        rotate_180: json.rotate_180,
-        mirror_x: json.mirror_x,
-        mirror_y: json.mirror_y,
-        settings: json.settings,
-        objects,
-        supports: json.supports,
-        drains: json.drains,
-    })
+    Ok(objects)
 }
 
 fn encode_mesh(mesh: &Mesh) -> Vec<u8> {
@@ -385,6 +474,61 @@ mod tests {
     use crate::scene::Document;
 
     #[test]
+    fn a_project_of_several_plates_round_trips_each_with_its_name() {
+        // Both plates number their models from 1, as each document does.
+        let mut first = Document::new();
+        let a = first.add_mesh("rook".into(), box_mesh([0.0; 3], [10.0, 10.0, 20.0]));
+        let mut second = Document::new();
+        let b = second.add_mesh("pawn".into(), box_mesh([0.0; 3], [6.0, 6.0, 9.0]));
+        second.object_mut(b).unwrap().position = Vec3::new(20.0, 20.0, 5.0);
+        assert!(matches!(
+            second.add_support_at(Vec3::new(23.0, 23.0, 5.0), b),
+            crate::scene::AddTip::Added(_)
+        ));
+        assert_eq!(a, b);
+        let path = std::env::temp_dir().join(format!("amber-plates-{}.amber", std::process::id()));
+        let data = PlateData {
+            machine_id: "anycubic-photon-m3-max".into(),
+            objects: first.objects.clone(),
+            more: vec![PlateBody {
+                objects: second.objects.clone(),
+                supports: second.supports.clone(),
+                drains: Vec::new(),
+            }],
+            names: vec!["Rooks".into(), "Pawns".into()],
+            shown: 1,
+            ..Default::default()
+        };
+        write_plate(&path, &data).unwrap();
+        let summary = summary(&path).unwrap();
+        let back = read_plate(&path).unwrap();
+        // An Amber that reads one plate refuses the file instead of
+        // dropping the second.
+        let (_, json) = open_zip(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(json.version, 2);
+        assert_eq!(summary.names, vec!["rook", "pawn"]);
+        assert_eq!(back.names, vec!["Rooks", "Pawns"]);
+        assert_eq!(back.shown, 1);
+        assert_eq!(back.objects[0].name, "rook");
+        assert_eq!(back.more.len(), 1);
+        let pawn = &back.more[0].objects[0];
+        assert_eq!(pawn.name, "pawn");
+        assert_eq!(pawn.mesh.vertices, second.objects[0].mesh.vertices);
+        assert_eq!(back.more[0].supports.len(), 1);
+        assert_eq!(back.more[0].supports[0].object_id, b);
+        // One plate alone is still version 1.
+        let single = PlateData {
+            objects: first.objects.clone(),
+            ..Default::default()
+        };
+        write_plate(&path, &single).unwrap();
+        let (_, json) = open_zip(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(json.version, 1);
+    }
+
+    #[test]
     fn a_plate_round_trips_the_model_support_and_hole() {
         let mut doc = Document::new();
         let id = doc.add_mesh("cup".into(), box_mesh([0.0, 0.0, 0.0], [10.0, 12.0, 8.0]));
@@ -411,6 +555,7 @@ mod tests {
             objects: doc.objects.clone(),
             supports: doc.supports.clone(),
             drains: doc.drains.clone(),
+            ..Default::default()
         };
         write_plate(&path, &data).unwrap();
         let back = read_plate(&path).unwrap();
@@ -503,6 +648,7 @@ mod tests {
             objects: doc.objects.clone(),
             supports: doc.supports.clone(),
             drains: Vec::new(),
+            ..Default::default()
         };
         let dir = std::env::temp_dir().join(format!("amber-copy-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -597,6 +743,7 @@ mod tests {
             objects: doc.objects.clone(),
             supports: Vec::new(),
             drains: Vec::new(),
+            ..Default::default()
         };
         write_plate(&path, &data).unwrap();
         // Opened on another computer: the picture is not in its library.
@@ -644,6 +791,7 @@ mod tests {
             objects: doc.objects.clone(),
             supports: Vec::new(),
             drains: Vec::new(),
+            ..Default::default()
         };
         write_plate(&path, &data).unwrap();
         let back = read_plate(&path).unwrap();
@@ -684,6 +832,7 @@ mod tests {
             objects: doc.objects.clone(),
             supports: Vec::new(),
             drains: Vec::new(),
+            ..Default::default()
         };
         write_plate(&path, &data).unwrap();
         let back = read_plate(&path).unwrap();

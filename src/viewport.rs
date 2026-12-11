@@ -389,11 +389,14 @@ impl ViewCache {
         let mut lines = self.grid_lines.clone();
         let mut objects = Vec::with_capacity(doc.objects.len());
         let mut live_locals = HashSet::new();
+        let aside = doc.aside_groups();
         for obj in &doc.objects {
             if hidden.contains(&obj.id) {
                 continue;
             }
             let selected = selection == Selection::Object(obj.id);
+            // Set aside beside the plate: kept, but not printed.
+            let waiting = aside.contains(&obj.assembly_id());
             let outside = doc.placed_bounds(obj).is_some_and(|(min, max)| {
                 min.x < -0.2
                     || min.y < -0.2
@@ -407,6 +410,12 @@ impl ViewCache {
                     [0.95, 0.42, 0.36]
                 } else {
                     [0.82, 0.24, 0.22]
+                }
+            } else if waiting {
+                if selected {
+                    [0.70, 0.72, 0.76]
+                } else {
+                    [0.50, 0.52, 0.56]
                 }
             } else if outside {
                 [0.72, 0.32, 0.28]

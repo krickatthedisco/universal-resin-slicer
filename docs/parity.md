@@ -16,6 +16,10 @@ those programs; their editions and features change often.
 | Import STL, OBJ, 3MF | Have |
 | Import PLY | Have |
 | Several models per plate, copies, fill the plate, arrange | Have |
+| Arrange only the selected models | Have |
+| A place beside the plate for models that wait | Have (set aside: kept with the project, not sliced) |
+| Copy and paste models with their supports | Have (on the same plate or another) |
+| Several plates in one project | Have (tabs, move models between them, export every plate in one go) |
 | Move, rotate, scale, mirror, lay a face flat, drop to bed | Have |
 | Auto-orient | Have |
 | Mesh check and repair (holes, normals, loose parts, self-intersection) | Have |
