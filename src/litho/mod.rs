@@ -213,6 +213,10 @@ impl Socket {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Litho {
+    /// Which round of designs these settings come from: saved settings
+    /// from before the light box are brought up to date once.
+    #[serde(default)]
+    pub design: u32,
     pub shape: Shape,
     /// Flat and curved: across, frame included; curved, round the outside.
     pub width_mm: f32,
@@ -342,9 +346,14 @@ pub struct Litho {
     pub box_foot: bool,
 }
 
+/// The round of designs this Amber makes: a cube is a light box, plates
+/// face their relief out, and detail is 0.15 mm.
+pub const DESIGN: u32 = 2;
+
 impl Default for Litho {
     fn default() -> Self {
         Litho {
+            design: DESIGN,
             shape: Shape::Flat,
             width_mm: 100.0,
             height_mm: 0.0,
@@ -435,6 +444,7 @@ impl Litho {
         let top = f(self.top_mm, d.top_mm, 10.0, 600.0);
         let globe = f(self.globe_mm, d.globe_mm, 30.0, 400.0);
         Litho {
+            design: self.design,
             shape: self.shape,
             width_mm: f(self.width_mm, d.width_mm, 10.0, 600.0),
             height_mm: if height > 0.0 { height.max(10.0) } else { 0.0 },
@@ -637,6 +647,11 @@ impl Litho {
     /// A ready-made design from [`Self::PRESETS`], by name.
     pub fn preset(name: &str) -> Option<Litho> {
         let d = Litho::default();
+        // Plates face their relief out, as a plate picked as a shape does.
+        let plate = Litho {
+            relief_outside: true,
+            ..d.clone()
+        };
         let name = name.trim().to_ascii_lowercase().replace([' ', '_'], "-");
         Some(match name.as_str() {
             "photo" => Litho {
@@ -645,13 +660,13 @@ impl Litho {
                 frame_thick_mm: 4.0,
                 frame_style: FrameStyle::Rounded,
                 stand: Stand::Foot,
-                ..d
+                ..plate.clone()
             },
             "window" => Litho {
                 width_mm: 90.0,
                 corner_mm: 6.0,
                 hanger: Hanger::Hole,
-                ..d
+                ..plate.clone()
             },
             "ornament" => Litho {
                 width_mm: 75.0,
@@ -659,7 +674,7 @@ impl Litho {
                 outline: Outline::Oval,
                 frame_style: FrameStyle::Rounded,
                 hanger: Hanger::Loop,
-                ..d
+                ..plate.clone()
             },
             "heart" => Litho {
                 width_mm: 85.0,
@@ -667,14 +682,14 @@ impl Litho {
                 outline: Outline::Heart,
                 frame_style: FrameStyle::Rounded,
                 hanger: Hanger::Loop,
-                ..d
+                ..plate.clone()
             },
             "curved" => Litho {
                 shape: Shape::Curved,
                 width_mm: 130.0,
                 curve_deg: 120.0,
                 frame_mm: 4.0,
-                ..d
+                ..plate.clone()
             },
             "tealight" => Litho {
                 shape: Shape::Cylinder,
@@ -738,9 +753,32 @@ impl Litho {
                 socket: Socket::E26,
                 ..d
             },
+            // Plates face their relief toward whoever looks at them, with a
+            // flat back to the light, as Lithophane Maker's do: the picture
+            // shows on the plate even unlit, and the frame stands proud of
+            // it with a bevel down into it.
+            Shape::Flat | Shape::Curved => Litho {
+                shape,
+                relief_outside: true,
+                ..d
+            },
             _ => Litho { shape, ..d },
         }
         .with_look_of(look)
+    }
+
+    /// Settings saved by an older Amber, brought up to this round of
+    /// designs: the shape's own design, keeping how the picture was tuned,
+    /// with the finer detail unless another was chosen.
+    pub fn upgraded(self) -> Litho {
+        if self.design >= DESIGN {
+            return self;
+        }
+        let mut s = Litho::for_shape(self.shape, &self);
+        if (s.step_mm - 0.2).abs() < 1e-6 {
+            s.step_mm = Litho::default().step_mm;
+        }
+        s
     }
 
     /// The same design with `other`'s thickness, detail and picture
@@ -751,7 +789,6 @@ impl Litho {
             thickest_mm: other.thickest_mm,
             step_mm: other.step_mm,
             negative: other.negative,
-            relief_outside: other.relief_outside,
             tone: other.tone,
             fit: other.fit,
             vents: other.vents,

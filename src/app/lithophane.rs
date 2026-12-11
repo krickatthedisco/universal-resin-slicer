@@ -138,7 +138,7 @@ pub(super) struct Lithophane {
 
 impl Default for Lithophane {
     fn default() -> Self {
-        Self::with_settings(Litho::default())
+        Self::with_settings(Litho::for_shape(Shape::Flat, &Litho::default()))
     }
 }
 

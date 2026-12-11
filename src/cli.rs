@@ -2352,6 +2352,9 @@ amber lithophane <picture>... [options]    make a lithophane: a picture that
   --detail MM              distance between samples (default 0.15)
   --negative               thick where the picture is light
   --relief-outside         the relief outside, the smooth side to the light
+                           (a flat or curved plate's own design)
+  --relief-inside          the relief toward the light, smooth outside (a
+                           lamp's, cube's or globe's own design)
   --brightness N, --contrast N   from -1 to 1
   --gamma N                above 1 lightens the middle grays
   --auto-levels            stretch the picture to black and white
@@ -2452,9 +2455,14 @@ impl LithoJob {
             let name = args.get(at + 1).context("--preset needs a value")?;
             let names = Litho::PRESETS.map(|(n, _)| n).join(", ");
             job.settings = named("--preset", name, Litho::preset(name), &names)?;
-        } else if let Some(at) = args.iter().position(|a| a == "--shape") {
-            let name = args.get(at + 1).context("--shape needs a value")?;
-            let shape = named("--shape", name, Shape::from_name(name), &Shape::names())?;
+        } else {
+            let shape = match args.iter().position(|a| a == "--shape") {
+                Some(at) => {
+                    let name = args.get(at + 1).context("--shape needs a value")?;
+                    named("--shape", name, Shape::from_name(name), &Shape::names())?
+                }
+                None => Shape::Flat,
+            };
             job.settings = Litho::for_shape(shape, &job.settings);
         }
         let s = &mut job.settings;
@@ -2517,6 +2525,7 @@ impl LithoJob {
                 "--detail" => s.step_mm = number(arg, value()?)?,
                 "--negative" => s.negative = true,
                 "--relief-outside" => s.relief_outside = true,
+                "--relief-inside" => s.relief_outside = false,
                 "--brightness" => s.tone.brightness = number(arg, value()?)?,
                 "--contrast" => s.tone.contrast = number(arg, value()?)?,
                 "--gamma" => s.tone.gamma = number(arg, value()?)?,

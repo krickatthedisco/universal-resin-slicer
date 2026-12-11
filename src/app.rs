@@ -865,11 +865,19 @@ impl AmberApp {
             ),
             shape: crate::solids::Shape::default(),
             shape_use: ShapeUse::Model,
+            // Settings from an older Amber come up to date once: a cube
+            // saved without a floor or a lid becomes a light box.
             litho: lithophane::Lithophane::with_settings(
                 cc.storage
                     .and_then(|storage| storage.get_string("amber.litho"))
-                    .and_then(|raw| serde_json::from_str(&raw).ok())
-                    .unwrap_or_default(),
+                    .and_then(|raw| serde_json::from_str::<crate::litho::Litho>(&raw).ok())
+                    .map(crate::litho::Litho::upgraded)
+                    .unwrap_or_else(|| {
+                        crate::litho::Litho::for_shape(
+                            crate::litho::Shape::Flat,
+                            &crate::litho::Litho::default(),
+                        )
+                    }),
             ),
             printers: printers::Printers::default(),
             exposure_test: exposure::ExposureTest::default(),

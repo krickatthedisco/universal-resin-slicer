@@ -47,8 +47,15 @@
   light box takes pictures for its front, right and left and a fourth for
   the lid, and the lid takes the first picture unless it has its own.
   `--light-under` stands it open over its light instead; `--no-lid`.
+- Flat and curved plates face their relief toward you, with a flat back
+  to the light, as Lithophane Maker's do, so the picture shows on the plate
+  in the view and even unlit; lamps, cubes and globes keep it inside.
+  `--relief-inside` and `--relief-outside` choose.
 - Finer by default: samples every 0.15 mm (was 0.2), as Lithophane
   Maker's flat plates, with room for half again as many on big lamps.
+- Lithophane settings saved by an older Amber come up to date once when
+  it opens: a cube saved without a floor or a lid opens as the light box,
+  at the finer detail, keeping how its pictures were tuned.
 - Frames are 5 mm wide to start, and their inner edge slopes down to the
   picture at 45° on the relief's side, like Lithophane Maker's overhang
   angle: no frame hangs over the picture as it prints. `--no-bevel`.

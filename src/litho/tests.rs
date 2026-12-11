@@ -1168,3 +1168,29 @@ fn the_bevel_slopes_from_the_frame_and_leaves_the_picture_its_relief() {
     let flat = thick(m, x);
     assert!((flat - square.thinnest_mm).abs() < 0.05, "{flat}");
 }
+
+#[test]
+fn an_older_amber_s_cube_comes_back_as_a_light_box() {
+    // Saved before designs had a round: a cube with no floor, light or
+    // lid, at the old detail, and a picture tuned brighter.
+    let old = r#"{"shape":"Cube","lid":false,"light_back":false,"fitting":"Open",
+        "step_mm":0.2,"tone":{"brightness":0.3}}"#;
+    let saved: Litho = serde_json::from_str(old).unwrap();
+    assert_eq!(saved.design, 0);
+    let s = saved.clone().upgraded();
+    assert!(s.has_lid() && s.lit_from_back() && s.fitting == Fitting::Socket);
+    assert_eq!(s.step_mm, 0.15);
+    assert_eq!(s.tone.brightness, saved.tone.brightness);
+    assert_eq!(s.design, DESIGN);
+    // Settings saved now stay as they are.
+    let mine = Litho {
+        lid: false,
+        ..Litho::for_shape(Shape::Cube, &Litho::default())
+    };
+    assert_eq!(mine.clone().upgraded(), mine);
+    // Plates face their relief out; lamps keep it in.
+    assert!(Litho::for_shape(Shape::Flat, &Litho::default()).relief_outside);
+    assert!(!Litho::for_shape(Shape::Cylinder, &Litho::default()).relief_outside);
+    assert!(Litho::preset("photo").unwrap().relief_outside);
+    assert!(!Litho::preset("tealight").unwrap().relief_outside);
+}
