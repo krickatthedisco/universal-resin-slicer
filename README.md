@@ -23,7 +23,7 @@ copy it anywhere and double-click it.
 Windows Defender sometimes calls unsigned Rust programs
 `Trojan:Win32/Wacatac.B!ml`. That name is a machine-learning guess that also
 hits a hello-world built the same way. File Properties should show Amber,
-version 0.3.0, and Tyler Krick. If the download is blocked, open Properties
+version 0.3.1, and Tyler Krick. If the download is blocked, open Properties
 and check Unblock. If Defender already quarantined it, open Windows Security,
 Protection history, and choose Restore. SmartScreen may say the publisher is
 unrecognized because the file is not code-signed: More info, then Run anyway.
@@ -83,6 +83,16 @@ Help → How to print (F1) repeats the steps.
   tilted off the bed), drop to the bed, arrange the plate, fill it with
   copies, or make a set number of copies with a gap. Arrow keys nudge by
   1 mm (0.1 mm with Shift). Undo and redo cover every edit.
+- Arrange selected packs only the selected models into the room the others
+  leave. Set aside parks models in a strip beside the plate: they keep
+  their supports, show grey, and are not sliced until they go back.
+- Ctrl+C, Ctrl+X and Ctrl+V copy, cut and paste models with their supports
+  and holes. A pasted model stands where the original stood when that spot
+  is free, and in free space otherwise.
+- Keep several plates in one project, as tabs above the view. Each plate
+  has its own models, supports and undo history. Right-click a model to
+  move it to another plate, and Export all plates writes one print file
+  per plate into a folder.
 - Split a model into parts, assemble several into one, mark a part as a
   negative volume that cuts its siblings, and combine models exactly
   (union, subtract, intersect).
@@ -271,6 +281,7 @@ amber slice mini.stl --supports medium --raft grid --raft-thickness 1.2
 amber slice cup.stl --supports medium --vent-cups  # drill a vent into each suction cup
 amber slice bust.stl --hollow 2 --supports medium   # hollow, drained at the lowest point
 amber slice plate.amber -o plate.3mf            # the plate and its supports as a mesh
+amber slice project.amber --plate 2             # the second plate of a project
 amber slice model.stl --send "Workshop Saturn" --print
 amber info print.ctb --layers                   # what is in a print file
 amber convert print.pwmx --printer anycubic-photon-mono-m7 --exposure 2.2
