@@ -2352,9 +2352,9 @@ amber lithophane <picture>... [options]    make a lithophane: a picture that
   --detail MM              distance between samples (default 0.15)
   --negative               thick where the picture is light
   --relief-outside         the relief outside, the smooth side to the light
-                           (a flat or curved plate's own design)
+                           (every shape's own design but the cube's)
   --relief-inside          the relief toward the light, smooth outside (a
-                           lamp's, cube's or globe's own design)
+                           cube's own design)
   --brightness N, --contrast N   from -1 to 1
   --gamma N                above 1 lightens the middle grays
   --auto-levels            stretch the picture to black and white

@@ -92,11 +92,12 @@ the part you want is the part that is kept.
   lithophanes sample a little more coarsely so they stay quick to slice;
   finer than the picture's own pixels adds nothing.
 - **Negative** makes it thick where the picture is light.
-- A flat or curved plate faces its relief toward you, with a flat back to
-  the light, as Lithophane Maker's do: the picture shows on it even unlit,
-  and the frame stands proud of it with the bevel down into it. Lamps,
-  cubes and globes keep the relief inside, toward the light, and are
-  smooth outside. **Relief on the outside** switches either way.
+- Plates, lamps and globes face their relief toward you, with a smooth
+  side to the light, as Lithophane Maker's do: the picture shows on them
+  even unlit, and the frame or rims stand proud of it with the bevel down
+  into it. A light box keeps its relief inside, toward its light: its lid
+  prints face down and needs a flat face on the plate. **Relief on the
+  outside** switches either way.
 - **Picture** sets brightness, contrast, gamma, a stretch to black and
   white, mirror and quarter turns. A picture of another shape than its
   space fills it (cutting off the edges), fits inside it (with blank

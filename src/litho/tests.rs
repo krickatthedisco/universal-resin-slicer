@@ -1188,9 +1188,11 @@ fn an_older_amber_s_cube_comes_back_as_a_light_box() {
         ..Litho::for_shape(Shape::Cube, &Litho::default())
     };
     assert_eq!(mine.clone().upgraded(), mine);
-    // Plates face their relief out; lamps keep it in.
+    // Plates and lamps face their relief out; the light box keeps it in.
     assert!(Litho::for_shape(Shape::Flat, &Litho::default()).relief_outside);
-    assert!(!Litho::for_shape(Shape::Cylinder, &Litho::default()).relief_outside);
+    assert!(Litho::for_shape(Shape::Cylinder, &Litho::default()).relief_outside);
+    assert!(!Litho::for_shape(Shape::Cube, &Litho::default()).relief_outside);
     assert!(Litho::preset("photo").unwrap().relief_outside);
-    assert!(!Litho::preset("tealight").unwrap().relief_outside);
+    assert!(Litho::preset("tealight").unwrap().relief_outside);
+    assert!(!Litho::preset("box").unwrap().relief_outside);
 }

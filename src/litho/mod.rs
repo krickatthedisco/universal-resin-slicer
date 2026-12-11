@@ -646,11 +646,11 @@ impl Litho {
 
     /// A ready-made design from [`Self::PRESETS`], by name.
     pub fn preset(name: &str) -> Option<Litho> {
-        let d = Litho::default();
-        // Plates face their relief out, as a plate picked as a shape does.
-        let plate = Litho {
+        // Relief out, as a shape picked on its own has it; the light box
+        // keeps its own.
+        let d = Litho {
             relief_outside: true,
-            ..d.clone()
+            ..Litho::default()
         };
         let name = name.trim().to_ascii_lowercase().replace([' ', '_'], "-");
         Some(match name.as_str() {
@@ -660,13 +660,13 @@ impl Litho {
                 frame_thick_mm: 4.0,
                 frame_style: FrameStyle::Rounded,
                 stand: Stand::Foot,
-                ..plate.clone()
+                ..d.clone()
             },
             "window" => Litho {
                 width_mm: 90.0,
                 corner_mm: 6.0,
                 hanger: Hanger::Hole,
-                ..plate.clone()
+                ..d.clone()
             },
             "ornament" => Litho {
                 width_mm: 75.0,
@@ -674,7 +674,7 @@ impl Litho {
                 outline: Outline::Oval,
                 frame_style: FrameStyle::Rounded,
                 hanger: Hanger::Loop,
-                ..plate.clone()
+                ..d.clone()
             },
             "heart" => Litho {
                 width_mm: 85.0,
@@ -682,14 +682,14 @@ impl Litho {
                 outline: Outline::Heart,
                 frame_style: FrameStyle::Rounded,
                 hanger: Hanger::Loop,
-                ..plate.clone()
+                ..d.clone()
             },
             "curved" => Litho {
                 shape: Shape::Curved,
                 width_mm: 130.0,
                 curve_deg: 120.0,
                 frame_mm: 4.0,
-                ..plate.clone()
+                ..d.clone()
             },
             "tealight" => Litho {
                 shape: Shape::Cylinder,
@@ -753,16 +753,16 @@ impl Litho {
                 socket: Socket::E26,
                 ..d
             },
-            // Plates face their relief toward whoever looks at them, with a
-            // flat back to the light, as Lithophane Maker's do: the picture
-            // shows on the plate even unlit, and the frame stands proud of
-            // it with a bevel down into it.
-            Shape::Flat | Shape::Curved => Litho {
+            // The rest face their relief toward whoever looks at them, with
+            // a smooth side to the light, as Lithophane Maker's do: the
+            // picture shows even unlit, and the frame or rims stand proud
+            // of it with a bevel down into it. A cube keeps its relief in:
+            // its lid prints face down, and needs a flat face on the bed.
+            _ => Litho {
                 shape,
                 relief_outside: true,
                 ..d
             },
-            _ => Litho { shape, ..d },
         }
         .with_look_of(look)
     }
