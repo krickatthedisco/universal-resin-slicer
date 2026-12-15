@@ -81,6 +81,9 @@ pub struct SupportStats {
     pub on_model: usize,
 }
 
+/// Where a texture made away from the window lands: empty until done.
+type TextureJob = Arc<std::sync::Mutex<Option<Option<Arc<texture::Textured>>>>>;
+
 #[derive(Default)]
 struct Caches {
     shapes: HashMap<u64, Shape>,
@@ -90,6 +93,11 @@ struct Caches {
     /// Each model with its painted texture pressed in, keyed by
     /// [`texture_stamp`].
     textured: HashMap<u64, (u64, Option<Arc<texture::Textured>>)>,
+    /// Textures being pressed in away from the window for the view, one a
+    /// model: the stamp each is for, and where it lands when done.
+    texturing: HashMap<u64, (u64, TextureJob)>,
+    /// Counts textures arriving from those, so the view draws them.
+    textures_in: u64,
     /// Face neighbours for smart fill, keyed by `mesh_rev`.
     links: HashMap<u64, (u64, Arc<paint::Links>)>,
     /// Each model's exact box on the plate, keyed by [`placed_key`].
@@ -201,6 +209,9 @@ pub struct ModelSupport {
     pub braces_on: bool,
     pub brace_dist: f32,
     pub brace_angle: f32,
+    /// Continuous thin-fin edge support along sharp downward edges.
+    #[serde(default)]
+    pub edge_fin: supports::EdgeFin,
 }
 
 /// A part adds resin. A negative volume cuts it back out of the other parts
@@ -394,6 +405,8 @@ enum Undo {
         list: Vec<Support>,
         /// Positions from before a support pass lifted these models.
         lifted: Vec<(u64, Vec3)>,
+        /// Edge-fin settings from before a support pass or clear changed them.
+        fins: Vec<(u64, supports::EdgeFin)>,
     },
     Drains(Vec<DrainHole>),
     Deleted {
@@ -695,6 +708,7 @@ impl Document {
             braces_on: self.braces_on,
             brace_dist: self.brace_dist,
             brace_angle: self.brace_angle,
+            edge_fin: supports::EdgeFin::default(),
         }
     }
 
@@ -1078,6 +1092,66 @@ impl Document {
         made
     }
 
+    /// The model with its texture pressed in, for the view: made away from
+    /// the window, since a fine texture can take seconds. Until it is done
+    /// the last one made shows, or the plain surface; a change made while
+    /// one is under way waits for it, so a dragged slider does not start a
+    /// pile of them.
+    pub fn textured_view(&self, obj: &Object) -> Option<(u64, Arc<texture::Textured>)> {
+        obj.paint.as_ref()?;
+        let stamp = texture_stamp(obj);
+        let mut cache = self.cache.borrow_mut();
+        if let Some((made_for, made)) = cache.textured.get(&obj.id)
+            && *made_for == stamp
+        {
+            return made.clone().map(|m| (stamp, m));
+        }
+        if let std::collections::hash_map::Entry::Vacant(slot) = cache.texturing.entry(obj.id) {
+            let job: TextureJob = Arc::new(std::sync::Mutex::new(None));
+            let done = Arc::clone(&job);
+            let (mesh, paint) = (obj.mesh.clone(), obj.painted(paint::TEXTURE).cloned());
+            let (texture, scale) = (obj.texture, obj.scale);
+            std::thread::spawn(move || {
+                let made = paint
+                    .and_then(|paint| texture::apply(&mesh, &paint, &texture, scale))
+                    .map(Arc::new);
+                if let Ok(mut slot) = done.lock() {
+                    *slot = Some(made);
+                }
+            });
+            slot.insert((stamp, job));
+        }
+        cache
+            .textured
+            .get(&obj.id)
+            .and_then(|(made_for, made)| Some((*made_for, Arc::clone(made.as_ref()?))))
+    }
+
+    /// Takes in the textures made away from the window. Returns a count
+    /// that rises each time one arrives, for the view to draw it.
+    pub fn collect_textures(&self) -> u64 {
+        let mut cache = self.cache.borrow_mut();
+        let done: Vec<(u64, u64, Option<Arc<texture::Textured>>)> = cache
+            .texturing
+            .iter()
+            .filter_map(|(&id, (stamp, job))| {
+                let made = job.lock().ok()?.take()?;
+                Some((id, *stamp, made))
+            })
+            .collect();
+        for (id, stamp, made) in done {
+            cache.texturing.remove(&id);
+            cache.textured.insert(id, (stamp, made));
+            cache.textures_in = cache.textures_in.wrapping_add(1);
+        }
+        cache.textures_in
+    }
+
+    /// Some texture is still being made away from the window.
+    pub fn texturing(&self) -> bool {
+        !self.cache.borrow().texturing.is_empty()
+    }
+
     /// The last texture made for a model, even if its paint has changed
     /// since, with the stamp it was made for. The view shows it during a
     /// stroke instead of pressing the texture in again on every dab.
@@ -1243,6 +1317,11 @@ impl Document {
         }
     }
 
+    /// Snapshots the plate as one undo step before a multi-model edit.
+    pub fn remember_plate(&mut self) {
+        self.push_undo(self.plate_snapshot());
+    }
+
     pub fn remember_xform(&mut self, id: u64, position: Vec3, rotation_deg: Vec3, scale: Vec3) {
         self.push_undo(Undo::Xform {
             id,
@@ -1316,16 +1395,23 @@ impl Document {
                     scale: obj.scale,
                 })
             }
-            Undo::Supports { lifted, .. } => {
+            Undo::Supports { lifted, fins, .. } => {
                 let mut now = Vec::new();
                 for (id, _) in lifted {
                     if let Some(obj) = self.object(*id) {
                         now.push((*id, obj.position));
                     }
                 }
+                let mut now_fins = Vec::new();
+                for (id, _) in fins {
+                    if let Some(obj) = self.object(*id) {
+                        now_fins.push((*id, obj.support.edge_fin));
+                    }
+                }
                 Some(Undo::Supports {
                     list: self.supports.clone(),
                     lifted: now,
+                    fins: now_fins,
                 })
             }
             Undo::Drains(_) => Some(Undo::Drains(self.drains.clone())),
@@ -1406,11 +1492,16 @@ impl Document {
                     obj.scale = scale;
                 }
             }
-            Undo::Supports { list, lifted } => {
+            Undo::Supports { list, lifted, fins } => {
                 self.supports = list;
                 for (id, position) in lifted {
                     if let Some(obj) = self.object_mut(id) {
                         obj.position = position;
+                    }
+                }
+                for (id, fin) in fins {
+                    if let Some(obj) = self.object_mut(id) {
+                        obj.support.edge_fin = fin;
                     }
                 }
             }
@@ -2283,12 +2374,24 @@ impl Document {
     /// them all back. Returns how many models went on the plate and how
     /// many were set aside.
     pub fn arrange(&mut self, ids: &[u64], plate_x: f32, plate_y: f32) -> (usize, usize) {
+        self.arrange_with_gap(ids, plate_x, plate_y, LAYOUT_GAP_MM)
+    }
+
+    /// Like [`Document::arrange`], using a custom minimum gap between models.
+    pub fn arrange_with_gap(
+        &mut self,
+        ids: &[u64],
+        plate_x: f32,
+        plate_y: f32,
+        gap_mm: f32,
+    ) -> (usize, usize) {
         let groups = self.groups_of(ids);
         let undo_len = self.undo.len();
+        let gap = gap_mm.max(0.5);
         let plate = (glam::Vec2::ZERO, glam::Vec2::new(plate_x, plate_y));
         let aim = plate.1 * 0.5;
         let left = self.place_groups(&groups, |size, taken| {
-            free_spot(size, inset(plate, EDGE_MM), taken, LAYOUT_GAP_MM, aim)
+            free_spot(size, inset(plate, EDGE_MM), taken, gap, aim)
         });
         if !left.is_empty() {
             let still = self.place_groups(&left, aside_spot(plate_x, plate_y));
@@ -2663,6 +2766,86 @@ impl Document {
         self.grow_supports(true)
     }
 
+    /// Add continuous, closely spaced tips along every sharp downward-facing
+    /// edge of the selected model (for sharp-edged parts, bases and blades).
+    /// Returns how many tips were added.
+    pub fn add_edge_supports(
+        &mut self,
+        spacing_mm: f32,
+        min_angle_deg: f32,
+        tip_size: TipSize,
+    ) -> usize {
+        let Some(id) = self.edit_target() else {
+            return 0;
+        };
+        let id = self.owner(id);
+        let Some(profile) = self.object(id).map(|obj| obj.support) else {
+            return 0;
+        };
+        if self.object(id).map(|o| o.kind) == Some(VolumeKind::Negative) {
+            return 0;
+        }
+        let list = self.supports.clone();
+        let previous = self.raise_bottom(id, profile.lift_mm.max(0.0));
+        let Some(obj) = self.object(id) else {
+            return 0;
+        };
+        let kept: Vec<Vec3> = self
+            .supports
+            .iter()
+            .filter(|s| s.object_id == id)
+            .map(|s| self.support_world(s).0)
+            .collect();
+        let topo = self.topology(obj);
+        let (_, bvh) = self.shape(obj);
+        let spots = supports::detect::sharp_edge_candidates(
+            &topo,
+            &profile.style,
+            0.0,
+            spacing_mm,
+            min_angle_deg,
+        );
+        let spots = Self::painted_spots(obj, &bvh, &profile.style, spots);
+        let spots = supports::detect::drop_buried(spots, &bvh, BURIED_GAP_MM);
+        let mouths: Vec<(Vec3, f32)> = self
+            .drains
+            .iter()
+            .map(|drain| {
+                let reach = drain.radius_mm.max(drain.inner_radius()) + holes::TIP_CLEARANCE_MM;
+                (self.drain_world(drain).0, reach)
+            })
+            .collect();
+        let spots: Vec<_> = spots
+            .into_iter()
+            .filter(|spot| mouths.iter().all(|(m, r)| spot.pos.distance(*m) >= *r))
+            .collect();
+        let picked = supports::detect::select(&spots, &kept);
+        let mat = Self::matrix(obj);
+        let mut fresh = Vec::with_capacity(picked.len());
+        for spot in &picked {
+            let (p, n) = to_local(mat, spot.pos, spot.normal);
+            let sid = self.alloc();
+            fresh.push(Support::new_local(sid, id, p, n, tip_size, false));
+        }
+        if fresh.is_empty() {
+            if let Some(position) = previous
+                && let Some(obj) = self.object_mut(id)
+            {
+                obj.position = position;
+            }
+            return 0;
+        }
+        let mut lifted = Vec::new();
+        if let Some(position) = previous {
+            lifted.push((id, position));
+        }
+        let added = fresh.len();
+        self.supports.extend(fresh);
+        self.push_undo(Undo::Supports { list, lifted, fins: Vec::new() });
+        self.touch();
+        added
+    }
+
     /// Starts a paint stroke on a model, so the whole stroke undoes in one step.
     pub fn begin_paint(&mut self, id: u64) {
         let Some(obj) = self.object(id) else {
@@ -2973,7 +3156,7 @@ impl Document {
         let fresh_ids: HashSet<u64> = fresh.iter().map(|s| s.id).collect();
         self.supports.extend(fresh);
         self.move_stuck_tips(id, &spots, &fresh_ids);
-        self.push_undo(Undo::Supports { list, lifted });
+        self.push_undo(Undo::Supports { list, lifted, fins: Vec::new() });
         self.touch();
         added.max(1)
     }
@@ -3057,6 +3240,7 @@ impl Document {
         self.push_undo(Undo::Supports {
             list: self.supports.clone(),
             lifted: Vec::new(),
+            fins: Vec::new(),
         });
     }
 
@@ -3213,6 +3397,7 @@ impl Document {
         self.push_undo(Undo::Supports {
             list: self.supports.clone(),
             lifted: Vec::new(),
+            fins: Vec::new(),
         });
         let id = self.alloc();
         self.supports.push(Support::new_local(
@@ -3253,6 +3438,7 @@ impl Document {
         self.push_undo(Undo::Supports {
             list: self.supports.clone(),
             lifted: Vec::new(),
+            fins: Vec::new(),
         });
         let count = placed.len();
         for (object_id, lp, ln) in placed {
@@ -3300,6 +3486,7 @@ impl Document {
         self.push_undo(Undo::Supports {
             list: self.supports.clone(),
             lifted: Vec::new(),
+            fins: Vec::new(),
         });
         for (p, n) in &placed {
             let (lp, ln) = to_local(mat, *p, *n);
@@ -3330,32 +3517,180 @@ impl Document {
         true
     }
 
-    /// Remove supports that belong to the selected model.
+    /// Enable or update continuous thin-fin edge supports on `id`, lifting the
+    /// model above the bed if needed when turning fins on.
+    pub fn set_edge_fin(&mut self, id: u64, fin: supports::EdgeFin) -> bool {
+        let id = self.owner(id);
+        let Some(mut profile) = self.object(id).map(|o| o.support) else {
+            return false;
+        };
+        if self.object(id).map(|o| o.kind) == Some(VolumeKind::Negative) {
+            return false;
+        }
+        let fin = fin.sanitized();
+        let turning_on = fin.enabled && !profile.edge_fin.enabled;
+        if turning_on && profile.lift_mm > 0.0 {
+            let _ = self.raise_bottom(id, profile.lift_mm);
+        }
+        profile.edge_fin = fin;
+        if let Some(obj) = self.object_mut(id) {
+            obj.support = profile;
+        }
+        self.touch();
+        true
+    }
+
+    /// Remove all tips and continuous edge fins that belong to the selected model.
     pub fn clear_supports(&mut self) -> bool {
-        self.clear_supports_where(|_| true)
-    }
-
-    /// Remove the automatic supports on the selected model and keep the hand-placed ones.
-    pub fn clear_auto_supports(&mut self) -> bool {
-        self.clear_supports_where(|s| !s.manual)
-    }
-
-    fn clear_supports_where(&mut self, doomed: impl Fn(&Support) -> bool) -> bool {
         let Some(id) = self.edit_target() else {
             return false;
         };
-        if !self.supports.iter().any(|s| s.object_id == id && doomed(s)) {
+        self.clear_supports_for(&[id])
+    }
+
+    /// Remove all tips and continuous edge fins on every model in `ids` (resolving
+    /// child parts to their owning assembly).
+    pub fn clear_supports_for(&mut self, ids: &[u64]) -> bool {
+        let mut owners: HashSet<u64> = HashSet::new();
+        for &id in ids {
+            let owner = self.owner(id);
+            if self.object(owner).is_some() {
+                owners.insert(owner);
+            }
+        }
+        if owners.is_empty() {
+            return false;
+        }
+        let has_tips = self
+            .supports
+            .iter()
+            .any(|s| owners.contains(&self.owner(s.object_id)));
+        let fin_prev: Vec<(u64, supports::EdgeFin)> = self
+            .objects
+            .iter()
+            .filter(|o| {
+                (owners.contains(&o.id) || owners.contains(&self.owner(o.id)))
+                    && o.support.edge_fin.enabled
+            })
+            .map(|o| (o.id, o.support.edge_fin))
+            .collect();
+        if !has_tips && fin_prev.is_empty() {
             return false;
         }
         self.push_undo(Undo::Supports {
             list: self.supports.clone(),
             lifted: Vec::new(),
+            fins: fin_prev.clone(),
         });
-        self.supports.retain(|s| s.object_id != id || !doomed(s));
+        let tip_owners: HashMap<u64, u64> = self
+            .supports
+            .iter()
+            .map(|s| (s.object_id, self.owner(s.object_id)))
+            .collect();
+        self.supports
+            .retain(|s| !owners.contains(&tip_owners[&s.object_id]));
+        for (oid, _) in &fin_prev {
+            if let Some(obj) = self.object_mut(*oid) {
+                obj.support.edge_fin.enabled = false;
+            }
+        }
         if let Selection::Support(sid) = self.selection
             && !self.supports.iter().any(|s| s.id == sid)
         {
-            self.selection = Selection::Object(id);
+            self.selection = owners
+                .iter()
+                .copied()
+                .min()
+                .map_or(Selection::None, Selection::Object);
+        }
+        self.touch();
+        true
+    }
+
+    /// Remove the automatic supports on the selected model and keep the hand-placed ones.
+    pub fn clear_auto_supports(&mut self) -> bool {
+        let Some(id) = self.edit_target() else {
+            return false;
+        };
+        self.clear_auto_supports_for(&[id])
+    }
+
+    /// Remove automatic supports on every model in `ids`, keeping manual tips.
+    pub fn clear_auto_supports_for(&mut self, ids: &[u64]) -> bool {
+        let mut owners: HashSet<u64> = HashSet::new();
+        for &id in ids {
+            let owner = self.owner(id);
+            if self.object(owner).is_some() {
+                owners.insert(owner);
+            }
+        }
+        if owners.is_empty() {
+            return false;
+        }
+        let tip_owners: HashMap<u64, u64> = self
+            .supports
+            .iter()
+            .map(|s| (s.object_id, self.owner(s.object_id)))
+            .collect();
+        if !self
+            .supports
+            .iter()
+            .any(|s| !s.manual && owners.contains(&tip_owners[&s.object_id]))
+        {
+            return false;
+        }
+        self.push_undo(Undo::Supports {
+            list: self.supports.clone(),
+            lifted: Vec::new(),
+            fins: Vec::new(),
+        });
+        self.supports
+            .retain(|s| s.manual || !owners.contains(&tip_owners[&s.object_id]));
+        if let Selection::Support(sid) = self.selection
+            && !self.supports.iter().any(|s| s.id == sid)
+        {
+            self.selection = owners
+                .iter()
+                .copied()
+                .min()
+                .map_or(Selection::None, Selection::Object);
+        }
+        self.touch();
+        true
+    }
+
+    /// Remove every support tip and disable every continuous edge fin on the entire plate.
+    pub fn clear_all_plate_supports(&mut self) -> bool {
+        let fin_prev: Vec<(u64, supports::EdgeFin)> = self
+            .objects
+            .iter()
+            .filter(|o| o.support.edge_fin.enabled)
+            .map(|o| (o.id, o.support.edge_fin))
+            .collect();
+        if self.supports.is_empty() && fin_prev.is_empty() {
+            return false;
+        }
+        let fallback_obj = match self.selection {
+            Selection::Support(sid) => self
+                .supports
+                .iter()
+                .find(|s| s.id == sid)
+                .map(|s| self.owner(s.object_id)),
+            _ => None,
+        };
+        self.push_undo(Undo::Supports {
+            list: self.supports.clone(),
+            lifted: Vec::new(),
+            fins: fin_prev.clone(),
+        });
+        self.supports.clear();
+        for (oid, _) in &fin_prev {
+            if let Some(obj) = self.object_mut(*oid) {
+                obj.support.edge_fin.enabled = false;
+            }
+        }
+        if matches!(self.selection, Selection::Support(_)) {
+            self.selection = fallback_obj.map_or(Selection::None, Selection::Object);
         }
         self.touch();
         true
@@ -3414,6 +3749,7 @@ impl Document {
         h.u64(profile.braces_on as u64);
         h.f32(profile.brace_dist);
         h.f32(profile.brace_angle);
+        h.u64(profile.edge_fin.fingerprint());
         for s in mine {
             h.u64(s.id);
             h.f32(s.x);
@@ -3443,7 +3779,7 @@ impl Document {
     /// a forest routed for the same tips is reused and moved with the model,
     /// so the view keeps up. Returns the forest and the matrix that moves it.
     pub fn routed_view(&self, obj: &Object, live: bool) -> Option<(Arc<Routed>, Mat4)> {
-        if !self.supports.iter().any(|s| s.object_id == obj.id) {
+        if !self.supports.iter().any(|s| s.object_id == obj.id) && !obj.support.edge_fin.enabled {
             return None;
         }
         let (key, tips_key) = self.route_keys(obj);
@@ -3493,8 +3829,23 @@ impl Document {
             })
             .collect();
         let style = profile.style.sanitized();
-        let forest = supports::route::route(&tips, &bvh, &route_params(&profile));
-        let parts = forest.parts(&style);
+        let mut forest = supports::route::route(&tips, &bvh, &route_params(&profile));
+        let mut parts = forest.parts(&style);
+        if profile.edge_fin.enabled {
+            let topo = self.topology(obj);
+            let (fin_mesh, fin_bed) = supports::detect::build_edge_fins(
+                &topo,
+                &bvh,
+                &style,
+                &profile.edge_fin,
+                profile.platform_only,
+                0.0,
+            );
+            if !fin_mesh.indices.is_empty() {
+                parts.trunks.append(&fin_mesh);
+                forest.bed_points.extend(fin_bed.into_iter().map(|p| (p.x, p.y)));
+            }
+        }
         let raft = if profile.raft && !forest.bed_points.is_empty() {
             let foot = if style.foot_diam_mm > 0.05 {
                 style.foot_diam_mm
@@ -3596,6 +3947,7 @@ impl Document {
         self.push_undo(Undo::Supports {
             list: self.supports.clone(),
             lifted: Vec::new(),
+            fins: Vec::new(),
         });
         self.supports.retain(|s| s.id != id);
         if matches!(self.selection, Selection::Support(sid) if sid == id)
@@ -3616,6 +3968,7 @@ impl Document {
         self.push_undo(Undo::Supports {
             list: self.supports.clone(),
             lifted: Vec::new(),
+            fins: Vec::new(),
         });
         self.supports.retain(|s| !doomed.contains(&s.id));
         if let Selection::Support(sid) = self.selection
@@ -3654,7 +4007,10 @@ impl Document {
     pub fn routed_forests(&self) -> Vec<(u64, Arc<Routed>)> {
         self.objects
             .iter()
-            .filter(|obj| self.supports.iter().any(|s| s.object_id == obj.id))
+            .filter(|obj| {
+                self.supports.iter().any(|s| s.object_id == obj.id)
+                    || obj.support.edge_fin.enabled
+            })
             .map(|obj| (obj.id, self.routed(obj)))
             .collect()
     }
@@ -4057,12 +4413,35 @@ impl Document {
         plate_y: f32,
         plate_z: f32,
     ) -> Result<RerfSpread, &'static str> {
+        self.spread_on_rerf_with_times(id, plate_x, plate_y, plate_z, &[])
+    }
+
+    /// Copy the model into up to eight boxes of a 4 by 2 RERF grid, giving
+    /// each copy its own exposure from `times` when non-empty. Printers
+    /// without firmware RERF support (such as the UniFormation GK3 Ultra)
+    /// cure these copies in stacked same-Z steps.
+    pub fn spread_on_rerf_with_times(
+        &mut self,
+        id: u64,
+        plate_x: f32,
+        plate_y: f32,
+        plate_z: f32,
+        times: &[f32],
+    ) -> Result<RerfSpread, &'static str> {
         let obj = self.object(id).cloned().ok_or("No model selected")?;
         let source = self.printed_mesh(&obj);
         let (min, max) = source.bounds().ok_or("Model has no triangles")?;
         let slots = rerf_slots(plate_x, plate_y);
         if slots.len() < 2 {
             return Err("Plate too small for a RERF grid");
+        }
+        let count = if times.is_empty() {
+            slots.len()
+        } else {
+            slots.len().min(times.len())
+        };
+        if count == 0 {
+            return Err("No exposure times given for the RERF grid");
         }
         let width = (max[0] - min[0]).max(0.2);
         let depth = (max[1] - min[1]).max(0.2);
@@ -4078,8 +4457,7 @@ impl Document {
         let text = self.labels_on(id);
         self.objects.retain(|o| !text.contains(&o.id));
         let base = obj.name.clone();
-        let count = slots.len();
-        for (i, slot) in slots.iter().enumerate() {
+        for (i, slot) in slots.iter().take(count).enumerate() {
             let mut placed = source.clone();
             let center = [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5, min[2]];
             for v in &mut placed.vertices {
@@ -4087,12 +4465,23 @@ impl Document {
                 v[1] = slot.center_y + (v[1] - center[1]) * fit;
                 v[2] = (v[2] - center[2]) * fit;
             }
-            let name = format!("{base} {}", slot.index);
+            let step_time = times.get(i).copied();
+            let name = match step_time {
+                Some(t) => format!(
+                    "{base} {} ({})",
+                    slot.index,
+                    crate::exposure_test::label(t, &times[..count])
+                ),
+                None => format!("{base} {}", slot.index),
+            };
             if i == 0 {
                 if let Some(piece) = self.object_mut(id) {
                     set_world_mesh(piece, placed);
                     piece.assembly = 0;
                     piece.name = name;
+                    if step_time.is_some() {
+                        piece.exposure_s = step_time;
+                    }
                 }
             } else {
                 let new_id = self.alloc();
@@ -4102,6 +4491,9 @@ impl Document {
                 set_world_mesh(&mut piece, placed);
                 piece.assembly = 0;
                 piece.name = name;
+                if step_time.is_some() {
+                    piece.exposure_s = step_time;
+                }
                 self.objects.push(piece);
             }
         }
@@ -5950,6 +6342,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rerf_with_times_assigns_each_zone_its_own_exposure() {
+        let mut doc = Document::new();
+        let id = doc.add_mesh("cones".into(), box_mesh([0.0, 0.0, 0.0], [20.0, 15.0, 8.0]));
+        let times = crate::exposure_test::times(1.8, 3.2, 8);
+        let spread = doc
+            .spread_on_rerf_with_times(id, 302.4, 161.98, 300.0, &times)
+            .unwrap();
+        assert_eq!(spread.count, 8);
+        assert_eq!(doc.objects.len(), 8);
+        let got: Vec<f32> = doc.objects.iter().filter_map(|o| o.exposure_s).collect();
+        assert_eq!(got, times);
+        assert!(doc.objects[0].name.starts_with("cones 1 ("));
+    }
+
     fn supported_ball() -> (Document, u64) {
         let mut doc = Document::new();
         let id = doc.add_mesh("ball".into(), crate::shapes::sphere(6.0));
@@ -6309,6 +6716,43 @@ mod tests {
         let disc = std::f32::consts::PI * 16.0;
         assert!((area - disc).abs() < disc * 0.12, "{area} vs {disc}");
         assert!(far < 4.0 * 1.25, "paint reaches {far} mm out");
+    }
+
+    #[test]
+    fn clear_supports_for_multiple_models_and_entire_plate_undoes_cleanly() {
+        let mut doc = Document::new();
+        let a = doc.add_mesh("A".into(), crate::mesh::box_mesh([0.0; 3], [12.0, 12.0, 12.0]));
+        let b = doc.add_mesh("B".into(), crate::mesh::box_mesh([0.0; 3], [12.0, 12.0, 12.0]));
+        doc.object_mut(a).unwrap().rotation_deg = Vec3::new(35.0, 20.0, 0.0);
+        doc.object_mut(b).unwrap().rotation_deg = Vec3::new(35.0, 20.0, 0.0);
+        doc.selection = Selection::Object(a);
+        assert!(doc.add_auto_supports());
+        doc.selection = Selection::Object(b);
+        assert!(doc.add_auto_supports());
+        let mut fin = supports::EdgeFin::default();
+        fin.enabled = true;
+        assert!(doc.set_edge_fin(b, fin));
+
+        let total_before = doc.supports.len();
+        assert!(total_before >= 2);
+        assert!(doc.object(b).unwrap().support.edge_fin.enabled);
+
+        assert!(doc.clear_supports_for(&[a, b]));
+        assert!(doc.supports.is_empty());
+        assert!(!doc.object(b).unwrap().support.edge_fin.enabled);
+
+        assert!(doc.undo());
+        assert_eq!(doc.supports.len(), total_before);
+        assert!(doc.object(b).unwrap().support.edge_fin.enabled);
+
+        // Even with nothing selected, clear_all_plate_supports clears everything.
+        doc.selection = Selection::None;
+        assert!(doc.clear_all_plate_supports());
+        assert!(doc.supports.is_empty());
+        assert!(!doc.object(b).unwrap().support.edge_fin.enabled);
+        assert!(doc.undo());
+        assert_eq!(doc.supports.len(), total_before);
+        assert!(doc.object(b).unwrap().support.edge_fin.enabled);
     }
 
     #[test]

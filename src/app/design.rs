@@ -8,7 +8,7 @@ use crate::texture::{Category, Heightmap, Mapping, Pattern, Texture};
 
 /// Where pictures added as textures are kept between runs.
 pub(super) fn picture_dir() -> Option<PathBuf> {
-    eframe::storage_dir("Amber").map(|dir| dir.join("textures"))
+    crate::data_dir().map(|dir| dir.join("textures"))
 }
 
 fn shape_icon(kind: ShapeKind) -> &'static str {
@@ -38,7 +38,7 @@ pub(super) fn mm_field(
     ui.horizontal(|ui| {
         ui.label(label);
         ui.add(
-            egui::DragValue::new(value)
+            decimal_drag(value)
                 .update_while_editing(false)
                 .range(range)
                 .speed(0.1)
@@ -53,6 +53,11 @@ pub(super) fn mm_field(
 
 /// One tile of the texture library: the swatch with its name under it, in
 /// a box of fixed size so a shelf of them wraps cleanly.
+/// Pixels across a texture's swatch on this screen.
+fn swatch_px(ctx: &egui::Context) -> usize {
+    ((60.0 * ctx.pixels_per_point() * 2.0).round() as usize).clamp(96, 256)
+}
+
 fn texture_tile(
     ui: &mut egui::Ui,
     swatch: &egui::TextureHandle,
@@ -225,6 +230,17 @@ impl AmberApp {
                 let on = texture.pattern == pattern;
                 let response = texture_tile(ui, &swatch, &pattern.name(), on, tile).on_hover_text(pattern.about());
                 if response.clicked() {
+                    // The new pattern's own size, unless the size was set
+                    // by hand.
+                    if (texture.size_mm - texture.pattern.size_mm()).abs() < 1e-3 {
+                        texture.size_mm = pattern.size_mm();
+                    }
+                    // A picture starts out shown once, not as wallpaper.
+                    if matches!(pattern, Pattern::Custom(_))
+                        && !matches!(texture.pattern, Pattern::Custom(_))
+                    {
+                        texture.once = true;
+                    }
                     texture.pattern = pattern;
                 }
                 if let Pattern::Custom(id) = pattern {
@@ -254,6 +270,10 @@ impl AmberApp {
             ui.label(egui::RichText::new("No custom textures yet").weak());
         }
         if add && let Some(id) = self.add_picture() {
+            if (texture.size_mm - texture.pattern.size_mm()).abs() < 1e-3 {
+                texture.size_mm = Pattern::Custom(id).size_mm();
+            }
+            texture.once = true;
             texture.pattern = Pattern::Custom(id);
         }
         if let Some(id) = remove {
@@ -261,12 +281,16 @@ impl AmberApp {
         }
     }
 
-    /// The preview tile for a texture, drawn once and kept.
+    /// The preview tile for a texture, drawn once and kept: twice as many
+    /// pixels as the 60 point tile covers on this screen, so it stays sharp
+    /// when the window is scaled up.
     fn swatch(&mut self, ctx: &egui::Context, pattern: Pattern, dark: bool) -> egui::TextureHandle {
-        if let Some(handle) = self.swatches.get(&(pattern, dark)) {
+        if let Some(handle) = self.swatches.get(&(pattern, dark))
+            && handle.resolution()[0] >= swatch_px(ctx)
+        {
             return handle.clone();
         }
-        let px = 96;
+        let px = swatch_px(ctx);
         let rgba = texture::swatch(
             &Texture {
                 pattern,
@@ -394,7 +418,7 @@ impl AmberApp {
         };
         slider(
             ui,
-            egui::Slider::new(&mut texture.depth_mm, 0.05..=2.0)
+            decimal_slider(&mut texture.depth_mm, 0.05..=2.0)
                 .update_while_editing(false)
                 .logarithmic(true)
                 .text("depth")
@@ -402,14 +426,18 @@ impl AmberApp {
                 .max_decimals(2),
             "Raise or cut depth · 0.3 to 0.6 mm reads well and stays comfortable to hold",
         );
+        let picture = matches!(pattern, Pattern::Custom(_));
         let (size_label, size_tip) = if pattern == Pattern::Fuzzy {
             ("point spacing", "Distance between random points")
+        } else if picture && texture.once {
+            ("width", "How wide the picture is on the part")
         } else {
             ("repeat", "Size of one repeat on the part")
         };
+        let most = if picture { 150.0 } else { 20.0 };
         slider(
             ui,
-            egui::Slider::new(&mut texture.size_mm, 0.3..=20.0)
+            decimal_slider(&mut texture.size_mm, 0.3..=most)
                 .update_while_editing(false)
                 .logarithmic(true)
                 .text(size_label)
@@ -417,10 +445,16 @@ impl AmberApp {
                 .max_decimals(2),
             size_tip,
         );
+        if picture {
+            ui.checkbox(&mut texture.once, "Show it once")
+                .on_hover_text(
+                    "The picture once, at the middle of what is painted · the rest stays plain · off repeats it like a pattern",
+                );
+        }
         if pattern.turns() {
             slider(
                 ui,
-                egui::Slider::new(&mut texture.angle_deg, -90.0..=90.0)
+                decimal_slider(&mut texture.angle_deg, -90.0..=90.0)
                     .update_while_editing(false)
                     .text("angle")
                     .suffix("°")
@@ -432,7 +466,7 @@ impl AmberApp {
             let mut octaves = u32::from(texture.octaves);
             slider(
                 ui,
-                egui::Slider::new(&mut octaves, 1..=8)
+                decimal_slider(&mut octaves, 1..=8)
                     .update_while_editing(false)
                     .text("detail layers"),
                 "Layers of finer noise",
@@ -440,7 +474,7 @@ impl AmberApp {
             texture.octaves = octaves as u8;
             slider(
                 ui,
-                egui::Slider::new(&mut texture.persistence, 0.1..=0.9)
+                decimal_slider(&mut texture.persistence, 0.1..=0.9)
                     .update_while_editing(false)
                     .text("roughness")
                     .max_decimals(2),
@@ -484,7 +518,7 @@ impl AmberApp {
             if *deg > 0.0 {
                 let response = ui
                     .add(
-                        egui::Slider::new(deg, 1.0..=90.0)
+                        decimal_slider(deg, 1.0..=90.0)
                             .update_while_editing(false)
                             .text(format!("plain {which}, within"))
                             .suffix("°")
@@ -553,7 +587,7 @@ impl AmberApp {
             };
             slider(
                 ui,
-                egui::Slider::new(&mut texture.blend, 0.0..=1.0)
+                decimal_slider(&mut texture.blend, 0.0..=1.0)
                     .update_while_editing(false)
                     .text(label)
                     .max_decimals(2),
@@ -576,7 +610,7 @@ impl AmberApp {
             };
             slider(
                 ui,
-                egui::Slider::new(&mut texture.aim_turn_deg, -180.0..=180.0)
+                decimal_slider(&mut texture.aim_turn_deg, -180.0..=180.0)
                     .update_while_editing(false)
                     .text(format!("{what} turned"))
                     .suffix("°")
@@ -585,7 +619,7 @@ impl AmberApp {
             );
             slider(
                 ui,
-                egui::Slider::new(&mut texture.aim_tilt_deg, -90.0..=90.0)
+                decimal_slider(&mut texture.aim_tilt_deg, -90.0..=90.0)
                     .update_while_editing(false)
                     .text(format!("{what} tilted"))
                     .suffix("°")
@@ -616,7 +650,7 @@ impl AmberApp {
         if mapping.has_caps() {
             slider(
                 ui,
-                egui::Slider::new(&mut texture.cap_deg, 0.0..=90.0)
+                decimal_slider(&mut texture.cap_deg, 0.0..=90.0)
                     .update_while_editing(false)
                     .text("end caps within")
                     .suffix("°")
@@ -638,7 +672,7 @@ impl AmberApp {
                 if tall {
                     slider(
                         ui,
-                        egui::Slider::new(&mut texture.size_v_mm, 0.3..=20.0)
+                        decimal_slider(&mut texture.size_v_mm, 0.3..=20.0)
                             .update_while_editing(false)
                             .logarithmic(true)
                             .text("repeat height")
@@ -651,7 +685,7 @@ impl AmberApp {
                     let mut percent = texture.offset[k] * 100.0;
                     slider(
                         ui,
-                        egui::Slider::new(&mut percent, 0.0..=100.0)
+                        decimal_slider(&mut percent, 0.0..=100.0)
                             .update_while_editing(false)
                             .text(label)
                             .suffix("% of a repeat")
@@ -662,7 +696,7 @@ impl AmberApp {
                 }
                 slider(
                     ui,
-                    egui::Slider::new(&mut texture.soften, 0.0..=1.0)
+                    decimal_slider(&mut texture.soften, 0.0..=1.0)
                         .update_while_editing(false)
                         .text("soften")
                         .max_decimals(2),
@@ -851,7 +885,7 @@ impl AmberApp {
                 mm_field(ui, "height", &mut s.size.z, big.clone(), "Along Z.");
                 if s.kind == ShapeKind::Prism {
                     ui.add(
-                        egui::Slider::new(&mut s.sides, 3..=12)
+                        decimal_slider(&mut s.sides, 3..=12)
                             .update_while_editing(false)
                             .text("sides"),
                     );

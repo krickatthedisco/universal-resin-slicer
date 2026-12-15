@@ -273,6 +273,7 @@ impl AmberApp {
         }
         let mut vent = false;
         let mut go = None;
+        let mut clean_islands: Option<Option<u32>> = None;
         let p = &mut self.pixels;
         ui.horizontal_wrapped(|ui| {
             let was = p.on;
@@ -316,6 +317,20 @@ impl AmberApp {
                     .clicked()
                 {
                     go = up;
+                }
+                if ui
+                    .small_button("Clean tiny")
+                    .on_hover_text("Remove unsupported islands up to 16 pixels across all layers (Ctrl+Z undoes)")
+                    .clicked()
+                {
+                    clean_islands = Some(Some(16));
+                }
+                if ui
+                    .small_button("Remove all")
+                    .on_hover_text("Remove all unsupported islands across every layer (Ctrl+Z undoes)")
+                    .clicked()
+                {
+                    clean_islands = Some(None);
                 }
             } else {
                 ui.label(egui::RichText::new(format!("{} No islands", icon::ISLAND)).weak());
@@ -380,7 +395,7 @@ impl AmberApp {
                 if p.tool.sized() {
                     ui.label("Size");
                     ui.add(
-                        egui::DragValue::new(&mut p.size)
+                        decimal_drag(&mut p.size)
                             .range(1..=999)
                             .speed(0.25)
                             .suffix(" px"),
@@ -397,23 +412,15 @@ impl AmberApp {
                 }
                 if p.light {
                     ui.label("Gray");
-                    ui.add(egui::Slider::new(&mut p.gray, 17..=255).step_by(17.0))
+                    ui.add(decimal_slider(&mut p.gray, 17..=255).step_by(17.0))
                         .on_hover_text("Cure strength · 255 is full light · layers keep 16 levels");
                     ui.separator();
                 }
                 ui.label(format!("{} Also", icon::STACK))
                     .on_hover_text("Draw the same on this many layers below and above");
                 let most = count.saturating_sub(1) as u32;
-                ui.add(
-                    egui::DragValue::new(&mut p.below)
-                        .range(0..=most)
-                        .suffix(" below"),
-                );
-                ui.add(
-                    egui::DragValue::new(&mut p.above)
-                        .range(0..=most)
-                        .suffix(" above"),
-                );
+                ui.add(decimal_drag(&mut p.below).range(0..=most).suffix(" below"));
+                ui.add(decimal_drag(&mut p.above).range(0..=most).suffix(" above"));
             });
             ui.label(
                 egui::RichText::new(format!(
@@ -436,6 +443,37 @@ impl AmberApp {
         if vent {
             self.vent_cups();
         }
+        if let Some(max_px) = clean_islands {
+            self.erase_islands_job(max_px);
+        }
+    }
+
+    /// Removes unsupported islands across all layers in the background.
+    fn erase_islands_job(&mut self, max_area_px: Option<u32>) {
+        if self.pixels.drawing.is_some() {
+            return;
+        }
+        let Some(slice) = self.slice.clone() else {
+            return;
+        };
+        let layers = slice
+            .layers
+            .iter()
+            .filter(|l| {
+                l.islands
+                    .iter()
+                    .any(|isl| max_area_px.is_none_or(|m| isl.area_px <= m))
+            })
+            .count();
+        if layers == 0 {
+            self.status = "No matching islands to remove".into();
+            return;
+        }
+        let machine = self.layer_machine();
+        self.pixels.changes += 1;
+        let worker =
+            std::thread::spawn(move || layer_edit::erase_islands(&slice, machine, max_area_px));
+        self.pixels.drawing = Some(Drawing { worker, layers });
     }
 
     /// Look for islands on the layers, away from the window: layers from a

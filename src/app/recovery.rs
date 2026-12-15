@@ -85,7 +85,7 @@ impl Recovery {
     /// Uses the folder beside Amber's settings, and claims a copy a closed
     /// window left there.
     pub fn start() -> Self {
-        Self::in_folder(eframe::storage_dir("Amber").map(|dir| dir.join("recovery")))
+        Self::in_folder(crate::data_dir().map(|dir| dir.join("recovery")))
     }
 
     pub fn in_folder(dir: Option<PathBuf>) -> Self {
@@ -327,6 +327,8 @@ fn stamp() -> u64 {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as u64);
+    // Renamed try_update in newer Rust, past the oldest Amber builds with.
+    #[allow(deprecated)]
     let before = LAST
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
             Some(now.max(last + 1))

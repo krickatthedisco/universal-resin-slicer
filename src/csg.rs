@@ -375,7 +375,7 @@ pub fn section(mesh: &Mesh, frame: &Frame) -> Vec<[Vec2; 2]> {
     out
 }
 
-fn inside(p: Vec2, segments: &[[Vec2; 2]]) -> bool {
+pub(crate) fn inside(p: Vec2, segments: &[[Vec2; 2]]) -> bool {
     let mut odd = false;
     for [a, b] in segments {
         if (a.y > p.y) != (b.y > p.y) {
@@ -388,7 +388,7 @@ fn inside(p: Vec2, segments: &[[Vec2; 2]]) -> bool {
     odd
 }
 
-fn distance_to_edge(p: Vec2, segments: &[[Vec2; 2]]) -> f32 {
+pub(crate) fn distance_to_edge(p: Vec2, segments: &[[Vec2; 2]]) -> f32 {
     segments
         .iter()
         .map(|[a, b]| {

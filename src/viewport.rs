@@ -319,6 +319,7 @@ impl ViewCache {
         doc: &Document,
         plate: Vec3,
         selection: Selection,
+        picked: &HashSet<u64>,
         view: &PlateView,
         hidden: &HashSet<u64>,
         live: bool,
@@ -394,7 +395,10 @@ impl ViewCache {
             if hidden.contains(&obj.id) {
                 continue;
             }
-            let selected = selection == Selection::Object(obj.id);
+            let owner = doc.owner(obj.id);
+            let selected = selection == Selection::Object(obj.id)
+                || picked.contains(&obj.id)
+                || picked.contains(&owner);
             // Set aside beside the plate: kept, but not printed.
             let waiting = aside.contains(&obj.assembly_id());
             let outside = doc.placed_bounds(obj).is_some_and(|(min, max)| {
@@ -431,8 +435,7 @@ impl ViewCache {
                 if painting {
                     doc.textured_last(obj.id)
                 } else {
-                    doc.textured(obj)
-                        .map(|t| (crate::scene::texture_stamp(obj), t))
+                    doc.textured_view(obj)
                 }
             } else {
                 None
@@ -522,13 +525,20 @@ impl ViewCache {
                 }
             }
         }
+        let mut line_gen = doc.changed;
+        for &id in picked {
+            line_gen ^= id.wrapping_add(17).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+        for &id in hidden {
+            line_gen ^= id.wrapping_add(31).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        }
         PlateFrame {
             world_gen,
             world: self.world.clone(),
             bed: self.bed.clone(),
             lines,
             pins: Vec::new(),
-            line_gen: doc.changed,
+            line_gen,
             objects,
             supports: support_frames,
         }
@@ -2105,6 +2115,37 @@ pub type SharedRenderer = Arc<std::sync::Mutex<Renderer>>;
 mod tests {
     use super::{Camera, local_tris};
     use glam::Vec3;
+
+    #[test]
+    fn multi_select_draws_bounding_box_for_every_selected_model() {
+        use super::{Document, PlateView, Selection, ViewCache};
+        use std::collections::HashSet;
+        let mut doc = Document::new();
+        let plate = Vec3::new(200.0, 120.0, 200.0);
+        let a = doc.add_mesh("A".into(), crate::mesh::box_mesh([0.0; 3], [10.0, 10.0, 10.0]));
+        let b = doc.add_mesh("B".into(), crate::mesh::box_mesh([0.0; 3], [12.0, 12.0, 12.0]));
+        let c = doc.add_mesh("C".into(), crate::mesh::box_mesh([0.0; 3], [14.0, 14.0, 14.0]));
+        doc.object_mut(a).unwrap().position = Vec3::new(40.0, 60.0, 0.0);
+        doc.object_mut(b).unwrap().position = Vec3::new(100.0, 60.0, 0.0);
+        doc.object_mut(c).unwrap().position = Vec3::new(160.0, 60.0, 0.0);
+        let mut cache = ViewCache::new();
+        let view = PlateView::default();
+        let hidden = HashSet::new();
+
+        let single = cache.frame(&doc, plate, Selection::Object(a), &HashSet::new(), &view, &hidden, false);
+        let mut picked = HashSet::new();
+        picked.insert(a);
+        picked.insert(b);
+        picked.insert(c);
+        let all = cache.frame(&doc, plate, Selection::Object(a), &picked, &view, &hidden, false);
+
+        // Each bounding box pushes 12 edges * 2 vertices * 6 floats = 144 floats.
+        assert_eq!(all.lines.len(), single.lines.len() + 2 * 144);
+        assert_ne!(all.line_gen, single.line_gen);
+        for obj in &all.objects {
+            assert_eq!(obj.color, [0.93, 0.78, 0.52], "all selected models should highlight");
+        }
+    }
 
     #[test]
     fn orbit_can_drop_below_the_bed() {

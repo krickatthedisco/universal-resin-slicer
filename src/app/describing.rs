@@ -4,7 +4,7 @@
 
 use super::design::picture_dir;
 use super::*;
-use crate::ai;
+use crate::ai::{self, kit};
 use crate::csg::CancelToken;
 use crate::describe;
 use crate::texture::{Category, Heightmap, Pattern, Texture};
@@ -29,6 +29,14 @@ struct Drawing {
     started: Instant,
 }
 
+/// Amber's drawing model being fetched.
+struct Fetching {
+    progress: kit::Shared,
+    cancel: CancelToken,
+    done: Arc<Mutex<Option<Result<PathBuf, String>>>>,
+    speed: kit::Speed,
+}
+
 /// What the image model can use, looked up now and then rather than on
 /// every frame.
 #[derive(Default)]
@@ -36,6 +44,8 @@ struct Found {
     program: Option<PathBuf>,
     models: Vec<PathBuf>,
     model: Option<PathBuf>,
+    /// Amber's own drawing model, when all of it is here.
+    kit: Option<PathBuf>,
     looked: Option<Instant>,
     for_setup: Option<ai::Setup>,
 }
@@ -51,6 +61,9 @@ pub(super) struct Describe {
     drawn: Option<String>,
     pub(super) setup: ai::Setup,
     drawing: Option<Drawing>,
+    fetching: Option<Fetching>,
+    /// Asking whether to delete the drawing model.
+    deleting: bool,
     found: Found,
 }
 
@@ -77,6 +90,7 @@ impl Describe {
             program: ai::find_program(&self.setup, folder.as_deref()),
             models: folder.as_deref().map(ai::find_models).unwrap_or_default(),
             model: ai::find_model(&self.setup, folder.as_deref()),
+            kit: folder.as_deref().and_then(kit::model),
             looked: Some(Instant::now()),
             for_setup: Some(self.setup.clone()),
         };
@@ -97,11 +111,26 @@ fn open_folder(dir: &std::path::Path) -> Result<(), String> {
     } else {
         "xdg-open"
     };
-    std::process::Command::new(program)
-        .arg(dir)
+    // A full path, so a folder whose name starts with a dash is never read
+    // as an option.
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let mut child = std::process::Command::new(program)
+        .arg(&dir)
         .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Could not open {}: {e}", dir.display()))
+        .map_err(|e| format!("Could not open {}: {e}", dir.display()))?;
+    // Waited for out of the way, so it does not linger once it is done.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+/// A picture size, for the person.
+fn side_name(side: u32) -> String {
+    match side {
+        0 => "as the model likes".into(),
+        side => format!("{side} px"),
+    }
 }
 
 /// A path cut to its last few parts, to fit the panel.
@@ -122,6 +151,7 @@ impl AmberApp {
     pub(super) fn describe_ui(&mut self, ui: &mut egui::Ui, texture: &mut Texture) {
         use egui_phosphor::regular as icon;
         self.finish_drawing(ui.ctx(), texture);
+        self.finish_fetching(ui.ctx());
         self.describe.refresh(false);
         ui.label(egui::RichText::new(format!("{}  Describe a texture", icon::CHAT_TEXT)).strong());
         let example = EXAMPLES[(ui.input(|i| i.time) / 5.0) as usize % EXAMPLES.len()];
@@ -150,10 +180,10 @@ impl AmberApp {
                 draw = ui
                     .add_enabled(ready, egui::Button::new(format!("{} Draw with AI", icon::SPARKLE)))
                     .on_hover_text(
-                        "Local image model for bark, feathers, knots and other free-form textures · a few seconds · nothing leaves this computer",
+                        "Any texture you can describe, drawn by an image model on this computer · a few seconds · nothing leaves it",
                     )
                     .on_disabled_hover_text(
-                        "Needs stable-diffusion.cpp and a model · see AI setup",
+                        "Get Amber's drawing model under AI setup first",
                     )
                     .clicked();
             }
@@ -340,15 +370,205 @@ impl AmberApp {
         ctx.request_repaint();
     }
 
-    /// Where the image model and its program are, and how to run them.
+    /// Amber's own drawing model: fetching it, and throwing it away again.
+    fn ai_kit_ui(&mut self, ui: &mut egui::Ui) {
+        use egui_phosphor::regular as icon;
+        let gigabytes = |bytes: u64| format!("{:.1}", bytes as f64 / 1e9);
+        if let Some(fetching) = &mut self.describe.fetching {
+            let now = fetching
+                .progress
+                .lock()
+                .map(|p| p.clone())
+                .unwrap_or_default();
+            let speed = fetching.speed.seen(now.done);
+            let fraction = now.done as f32 / now.of.max(1) as f32;
+            let mut text = format!("{} of {} GB", gigabytes(now.done), gigabytes(now.of));
+            if speed > 1e4 {
+                let left = now.of.saturating_sub(now.done) as f64 / speed;
+                text.push_str(&format!(" · {:.0} MB/s", speed / 1e6));
+                text.push_str(&if left >= 90.0 {
+                    format!(" · about {:.0} min left", left / 60.0)
+                } else {
+                    format!(" · about {left:.0} s left")
+                });
+            }
+            let mut stop = false;
+            egui::Sides::new().shrink_left().wrap().show(
+                ui,
+                |ui| {
+                    ui.add(egui::ProgressBar::new(fraction).text(text));
+                },
+                |ui| {
+                    stop = ui
+                        .button("Stop")
+                        .on_hover_text("What came is kept, so it carries on next time")
+                        .clicked();
+                },
+            );
+            ui.weak(format!("Getting {}", now.what));
+            if stop {
+                fetching.cancel.cancel();
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+            return;
+        }
+        if self.describe.found.kit.is_some() {
+            egui::Sides::new().shrink_left().wrap().show(
+                ui,
+                |ui| {
+                    ui.label(format!(
+                        "{}  Amber's drawing model is ready",
+                        icon::CHECK_CIRCLE
+                    ))
+                    .on_hover_text(
+                        "FLUX.2 [klein] 4B by Black Forest Labs, run by stable-diffusion.cpp",
+                    );
+                },
+                |ui| {
+                    if ui
+                        .small_button("Delete…")
+                        .on_hover_text(format!(
+                            "Frees {} GB · it can be fetched again",
+                            gigabytes(kit::size())
+                        ))
+                        .clicked()
+                    {
+                        self.describe.deleting = true;
+                    }
+                },
+            );
+            if self.describe.deleting {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("Delete {} GB of files?", gigabytes(kit::size())));
+                    if ui.button("Delete").clicked() {
+                        self.describe.deleting = false;
+                        if let Some(folder) = ai::folder() {
+                            match kit::remove(&folder) {
+                                Ok(()) => self.status = "Drawing model deleted".into(),
+                                Err(err) => self.status = err,
+                            }
+                        }
+                        self.describe.refresh(true);
+                    }
+                    if ui.button("Keep it").clicked() {
+                        self.describe.deleting = false;
+                    }
+                });
+            }
+            return;
+        }
+        if kit::offered() {
+            let primary = egui::Color32::from_rgb(176, 92, 32);
+            if ui
+                .add(
+                    egui::Button::new(format!(
+                        "{}  Get Amber's drawing model · {} GB",
+                        icon::DOWNLOAD_SIMPLE,
+                        gigabytes(kit::size())
+                    ))
+                    .fill(primary),
+                )
+                .clicked()
+            {
+                self.start_fetching();
+            }
+            ui.weak(
+                "FLUX.2 [klein] 4B by Black Forest Labs, free for any use · from its makers' pages on Hugging Face and GitHub, checked byte for byte · best with a graphics card of 6 GB or more",
+            );
+        } else {
+            ui.weak("No ready-made drawing model for this system · set one up by hand below");
+        }
+    }
+
+    fn start_fetching(&mut self) {
+        let Some(folder) = ai::folder() else {
+            self.status = "No folder for Amber's files on this system".into();
+            return;
+        };
+        let progress = kit::Shared::default();
+        let cancel = CancelToken::new();
+        let done = Arc::new(Mutex::new(None));
+        let (p, c, d) = (Arc::clone(&progress), cancel.clone(), Arc::clone(&done));
+        std::thread::spawn(move || {
+            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                kit::fetch(&folder, &p, &c)
+            }))
+            .unwrap_or_else(|_| Err("Fetching the drawing model failed".into()));
+            if let Ok(mut slot) = d.lock() {
+                *slot = Some(answer);
+            }
+        });
+        self.describe.error = None;
+        self.describe.fetching = Some(Fetching {
+            progress,
+            cancel,
+            done,
+            speed: kit::Speed::new(),
+        });
+    }
+
+    /// Puts a drawing model that has just come to use.
+    fn finish_fetching(&mut self, ctx: &egui::Context) {
+        let Some(fetching) = &self.describe.fetching else {
+            return;
+        };
+        let Some(answer) = fetching.done.lock().ok().and_then(|mut slot| slot.take()) else {
+            return;
+        };
+        self.describe.fetching = None;
+        match answer {
+            Ok(_) => {
+                // The one asked for, at its own size and steps, whatever was
+                // set up before.
+                self.describe.setup = ai::Setup {
+                    seed: self.describe.setup.seed,
+                    ..ai::Setup::default()
+                };
+                self.status =
+                    "Drawing model ready · describe a texture and press Draw with AI".into();
+            }
+            Err(err) if err == "Stopped." => {
+                self.status = "Stopped · what came is kept, so it carries on next time".into();
+            }
+            Err(err) => {
+                self.status = err.clone();
+                self.describe.error = Some(err);
+            }
+        }
+        self.describe.refresh(true);
+        ctx.request_repaint();
+    }
+
+    /// The model that draws from words: Amber's own, or another one.
     fn ai_setup_ui(&mut self, ui: &mut egui::Ui) {
+        self.ai_kit_ui(ui);
+        let own = self.describe.found.kit.is_some();
+        egui::CollapsingHeader::new("Another model")
+            .id_salt("ai-other")
+            .default_open(!kit::offered())
+            .show(ui, |ui| self.ai_other_ui(ui, own));
+        self.ai_options_ui(ui);
+    }
+
+    /// Where the image model and its program are, when they are not
+    /// Amber's own.
+    fn ai_other_ui(&mut self, ui: &mut egui::Ui, own: bool) {
         use egui_phosphor::regular as icon;
         ui.label(
             egui::RichText::new(
-                "Runs stable-diffusion.cpp locally · nothing is sent anywhere · download both from their official pages into Amber's ai folder",
+                "Any model stable-diffusion.cpp runs, such as Stable Diffusion, FLUX.2 [klein] or Z-Image · put the program and the model's files in Amber's ai folder",
             )
             .weak(),
         );
+        if own && self.describe.setup.model.is_some() {
+            if ui
+                .small_button("Go back to Amber's drawing model")
+                .clicked()
+            {
+                self.describe.setup.model = None;
+                self.describe.setup.program = None;
+            }
+        }
         ui.horizontal_wrapped(|ui| {
             ui.hyperlink_to(format!("{} The program", icon::DOWNLOAD_SIMPLE), ai::PROGRAM_PAGE)
                 .on_hover_text("The build for this system and graphics card · unpack into the ai folder");
@@ -467,10 +687,14 @@ impl AmberApp {
         {
             self.describe.setup.model = Some(path);
         }
+    }
+
+    /// Steps, size and seed, for any model.
+    fn ai_options_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.label("Steps");
             ui.add(
-                egui::DragValue::new(&mut self.describe.setup.steps)
+                decimal_drag(&mut self.describe.setup.steps)
                     .range(0..=60)
                     .custom_formatter(|v, _| {
                         if v == 0.0 {
@@ -480,21 +704,21 @@ impl AmberApp {
                         }
                     }),
             )
-            .on_hover_text("0: by model name · 1 for SDXS, 4 for Turbo, 20 for full models");
+            .on_hover_text("0: what the model needs · more rarely helps the quick ones");
             ui.label("Size");
             egui::ComboBox::from_id_salt("ai-side")
-                .selected_text(format!("{} px", self.describe.setup.side))
+                .selected_text(side_name(self.describe.setup.side))
                 .show_ui(ui, |ui| {
-                    for side in [384, 512, 640, 768, 1024] {
+                    for side in [0, 512, 768, 1024, 1536] {
                         ui.selectable_value(
                             &mut self.describe.setup.side,
                             side,
-                            format!("{side} px"),
+                            side_name(side),
                         );
                     }
                 })
                 .response
-                .on_hover_text("Small models are made for 512 · bigger is slower and may repeat");
+                .on_hover_text("Best left to the model · bigger is finer and slower, and small models start to repeat themselves");
         });
         let mut same = self.describe.setup.seed.is_some();
         ui.horizontal_wrapped(|ui| {
@@ -507,7 +731,7 @@ impl AmberApp {
             }
             if let Some(seed) = &mut self.describe.setup.seed {
                 ui.label("Seed");
-                ui.add(egui::DragValue::new(seed).range(0..=999_999_999));
+                ui.add(decimal_drag(seed).range(0..=999_999_999));
             }
         });
     }

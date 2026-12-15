@@ -29,6 +29,42 @@ pub(super) fn slab(
     sheet::mesh(&grid, &samples, |u, v, d| [u, v, z1 - d])
 }
 
+/// A straight bar: the convex outline `section`, in (across, up) millimetres
+/// of the plane through `origin` spanned by `across` and `up`, carried
+/// along `along` for `length` millimetres.
+pub(super) fn prism(
+    section: &[[f32; 2]],
+    origin: [f32; 3],
+    across: [f32; 3],
+    up: [f32; 3],
+    along: [f32; 3],
+    length: f32,
+) -> Mesh {
+    let n = section.len();
+    let mut mesh = Mesh::empty();
+    for end in [0.0, length] {
+        for &[a, b] in section {
+            mesh.vertices.push(std::array::from_fn(|k| {
+                origin[k] + across[k] * a + up[k] * b + along[k] * end
+            }));
+        }
+    }
+    let n32 = n as u32;
+    for j in 1..n as u32 - 1 {
+        mesh.indices.extend_from_slice(&[0, j + 1, j]);
+        mesh.indices.extend_from_slice(&[n32, n32 + j, n32 + j + 1]);
+    }
+    for j in 0..n as u32 {
+        let k = (j + 1) % n32;
+        mesh.indices
+            .extend_from_slice(&[j, k, n32 + k, j, n32 + k, n32 + j]);
+    }
+    if mesh.signed_volume_mm3() < 0.0 {
+        mesh.flip_winding();
+    }
+    mesh
+}
+
 /// A ring round `centre` in the plane of the unit directions `a` and `b`:
 /// `major` to the middle of its tube, which is `minor` thick each side.
 pub(super) fn torus(centre: [f32; 3], a: [f32; 3], b: [f32; 3], major: f32, minor: f32) -> Mesh {
@@ -85,6 +121,17 @@ mod tests {
         let full = PI * (100.0 - 25.0) * 3.0;
         let v = washer.signed_volume_mm3();
         assert!(v > 0.85 * full && v < full, "{v} of {full}");
+        let bar = prism(
+            &[[0.0, 0.0], [2.0, 0.0], [2.0, 1.0], [0.0, 3.0]],
+            [1.0, 2.0, 3.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0],
+            10.0,
+        );
+        let health = bar.health();
+        assert!(health.closed() && health.flipped == 0, "{health:?}");
+        assert!((bar.signed_volume_mm3() - 40.0).abs() < 1e-3);
         let ring = torus([0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 6.0, 1.5);
         let health = ring.health();
         assert!(health.closed() && health.flipped == 0, "{health:?}");

@@ -1,15 +1,17 @@
-//! Textures drawn from words by a small image model that runs on this
-//! computer.
+//! Textures drawn from words by an image model that runs on this computer.
 //!
-//! Amber does not come with the model or the program that runs it, and it
-//! never downloads either. The person gets stable-diffusion.cpp's `sd-cli`
-//! and a model from their official pages and puts them in Amber's `ai`
-//! folder (or anywhere, and picks them). Amber then runs the program the way
-//! that model needs, asks for a picture that repeats without a seam, and
-//! turns the picture into heights: light stands up, dark sinks in.
+//! The model is too big to come with Amber. When the person asks for it,
+//! [`kit`] fetches one that anybody may use, FLUX.2 [klein] 4B, and
+//! stable-diffusion.cpp's `sd-cli` to run it, into Amber's `ai` folder.
+//! Other models work too: put them in that folder, or pick them anywhere.
+//! Amber runs the program the way the model needs, asks for a picture that
+//! repeats without a seam, and turns the picture into heights: light stands
+//! up, dark sinks in.
 //!
-//! Nothing leaves the computer: the words go to the program as an argument
-//! and the picture comes back as a file.
+//! The words never leave the computer: they go to the program as an
+//! argument and the picture comes back as a file.
+
+pub mod kit;
 
 use crate::csg::CancelToken;
 use crate::texture::Heightmap;
@@ -29,14 +31,24 @@ pub const MODELS_PAGE: &str =
 
 /// What the words are wrapped in, so the model draws a heightmap rather
 /// than a photo: seen from straight above, light for high, dark for low.
+/// Short, since Stable Diffusion reads only the first 70 words or so.
 const PROMPT: &str = "top-down orthographic grayscale heightmap displacement texture of {}, \
 flat lighting, no shadows, white raised black recessed, seamless pattern";
 const NEGATIVE: &str = "perspective, shadows, shading, highlights, reflections, colour, photo, \
 3d render, blurry, noise, frame, border, vignette, watermark, signature";
 
+/// The same for models that read whole sentences, which do best when told
+/// plainly what every shade means.
+const LONG_PROMPT: &str = "A greyscale height map for embossing, seen from straight above and \
+filling the whole square edge to edge: {}. Brightness is height: the highest points are pure \
+white, and the deepest gaps and the ground behind everything are pure black, with smooth \
+gradients between them, so every form is rounded like relief sculpted in soft clay. Pure height \
+data, like a depth map: no directional light, no cast shadows, no reflections, no colour, no \
+writing, no border. An even, repeating pattern that covers the whole surface.";
+
 /// Amber's own folder for the program and models.
 pub fn folder() -> Option<PathBuf> {
-    eframe::storage_dir("Amber").map(|dir| dir.join("ai"))
+    crate::data_dir().map(|dir| dir.join("ai"))
 }
 
 /// The person's choices, kept between runs.
@@ -49,7 +61,7 @@ pub struct Setup {
     pub model: Option<PathBuf>,
     /// Steps to take; 0 lets the model's name decide.
     pub steps: u32,
-    /// The picture's side in pixels. Small models are trained at 512.
+    /// The picture's side in pixels; 0 for the size the model draws best.
     pub side: u32,
     /// The same seed draws the same picture from the same words; `None`
     /// draws a new one each time.
@@ -62,10 +74,22 @@ impl Default for Setup {
             program: None,
             model: None,
             steps: 0,
-            side: 512,
+            side: 0,
             seed: None,
         }
     }
+}
+
+/// How a model comes, which decides what the program is given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    /// All in one file: Stable Diffusion 1.5 and its quick kinds.
+    OneFile,
+    /// In three: the model, the language model that reads the words for
+    /// it, and the decoder that turns what it drew into a picture.
+    Klein4,
+    Klein9,
+    ZImage,
 }
 
 /// How a model wants to be run, which its name tells.
@@ -76,6 +100,9 @@ pub struct Tuning {
     /// as the one-step models need.
     pub cfg: f32,
     pub sampler: Option<&'static str>,
+    /// The side of the pictures it was trained on, in pixels.
+    pub side: u32,
+    pub layout: Layout,
     /// What kind of model it is, for the person.
     pub kind: &'static str,
 }
@@ -86,11 +113,38 @@ pub fn tuning(model: &Path) -> Tuning {
         .map(|n| n.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     let has = |word: &str| name.contains(word);
-    if has("sdxs") {
+    if has("klein") {
+        let (steps, cfg) = if has("base") { (20, 4.0) } else { (4, 1.0) };
+        let nine = has("9b");
+        Tuning {
+            steps,
+            cfg,
+            sampler: None,
+            side: 1024,
+            layout: if nine { Layout::Klein9 } else { Layout::Klein4 },
+            kind: if nine {
+                "FLUX.2 [klein] 9B: draws what you describe, not for commercial use"
+            } else {
+                "FLUX.2 [klein] 4B: draws what you describe, ten seconds or so on a recent graphics card"
+            },
+        }
+    } else if has("z_image") || has("z-image") || has("zimage") {
+        let (steps, cfg) = if has("turbo") { (8, 1.0) } else { (25, 5.0) };
+        Tuning {
+            steps,
+            cfg,
+            sampler: None,
+            side: 1024,
+            layout: Layout::ZImage,
+            kind: "Z-Image: draws what you describe, twenty seconds or so on a recent graphics card",
+        }
+    } else if has("sdxs") {
         Tuning {
             steps: 1,
             cfg: 1.0,
             sampler: None,
+            side: 512,
+            layout: Layout::OneFile,
             kind: "SDXS: one step, a second or two",
         }
     } else if has("turbo") {
@@ -98,6 +152,8 @@ pub fn tuning(model: &Path) -> Tuning {
             steps: 4,
             cfg: 1.0,
             sampler: None,
+            side: 512,
+            layout: Layout::OneFile,
             kind: "Turbo: four steps",
         }
     } else if has("lcm") {
@@ -105,6 +161,8 @@ pub fn tuning(model: &Path) -> Tuning {
             steps: 6,
             cfg: 1.5,
             sampler: Some("lcm"),
+            side: 512,
+            layout: Layout::OneFile,
             kind: "LCM: six steps",
         }
     } else if has("lightning") || has("hyper") {
@@ -112,6 +170,8 @@ pub fn tuning(model: &Path) -> Tuning {
             steps: 6,
             cfg: 1.0,
             sampler: None,
+            side: 512,
+            layout: Layout::OneFile,
             kind: "Lightning: six steps",
         }
     } else {
@@ -119,6 +179,8 @@ pub fn tuning(model: &Path) -> Tuning {
             steps: 20,
             cfg: 7.0,
             sampler: None,
+            side: 512,
+            layout: Layout::OneFile,
             kind: "a full model: twenty steps, slow without a graphics card",
         }
     }
@@ -160,6 +222,7 @@ pub fn find_program(setup: &Setup, folder: Option<&Path>) -> Option<PathBuf> {
     let mut own = Vec::new();
     if let Some(dir) = folder {
         own.extend(with_subfolders(dir));
+        own.extend(with_subfolders(&kit::dir(dir)));
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
@@ -195,8 +258,14 @@ pub fn find_program(setup: &Setup, folder: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
-/// Parts of a model that are not a whole model on their own.
+/// Parts of a model that are not a whole model on their own, such as the
+/// language models that read the words for it.
 const NOT_A_MODEL: &[&str] = &[
+    "qwen",
+    "mistral",
+    "gemma",
+    "llm",
+    "decoder",
     "vae",
     "taesd",
     "lora",
@@ -221,7 +290,8 @@ pub fn find_models(folder: &Path) -> Vec<PathBuf> {
             let model_file = [".gguf", ".safetensors", ".ckpt"]
                 .iter()
                 .any(|ext| name.ends_with(ext));
-            if model_file && path.is_file() && !NOT_A_MODEL.iter().any(|w| name.contains(w)) {
+            let part = name.starts_with("ae.") || NOT_A_MODEL.iter().any(|w| name.contains(w));
+            if model_file && path.is_file() && !part {
                 found.push(path);
             }
         }
@@ -232,12 +302,92 @@ pub fn find_models(folder: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// The model to use: the one picked, else the quickest in the folder.
+/// The model to use: the one picked, else the one Amber fetched, else the
+/// quickest in the folder.
 pub fn find_model(setup: &Setup, folder: Option<&Path>) -> Option<PathBuf> {
     if let Some(path) = &setup.model {
         return path.is_file().then(|| path.clone());
     }
-    folder.and_then(|dir| find_models(dir).into_iter().next())
+    let folder = folder?;
+    kit::model(folder).or_else(|| find_models(folder).into_iter().next())
+}
+
+/// The two files a model in three parts needs beside itself.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Parts {
+    /// Reads the words.
+    pub reader: PathBuf,
+    /// Turns what the model drew into a picture.
+    pub decoder: PathBuf,
+}
+
+/// Finds a model's other parts, beside it or in Amber's `ai` folder. A
+/// model in one file has none.
+pub fn find_parts(
+    model: &Path,
+    layout: Layout,
+    folder: Option<&Path>,
+) -> Result<Option<Parts>, String> {
+    let reader_size = match layout {
+        Layout::OneFile => return Ok(None),
+        Layout::Klein4 | Layout::ZImage => "4b",
+        Layout::Klein9 => "8b",
+    };
+    let mut dirs: Vec<PathBuf> = model.parent().map(Path::to_path_buf).into_iter().collect();
+    if let Some(folder) = folder {
+        dirs.extend(with_subfolders(folder));
+    }
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut here: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .map(|e| {
+                (
+                    e.file_name().to_string_lossy().to_ascii_lowercase(),
+                    e.path(),
+                )
+            })
+            .filter(|(name, _)| {
+                [".gguf", ".safetensors", ".sft"]
+                    .iter()
+                    .any(|ext| name.ends_with(ext))
+            })
+            .collect();
+        here.sort();
+        files.extend(here);
+    }
+    let find = |fits: &dyn Fn(&str) -> bool| {
+        files
+            .iter()
+            .find(|(name, path)| fits(name) && path.is_file())
+            .map(|(_, path)| path.clone())
+    };
+    let reader = find(&|n| n.contains("qwen") && n.contains(reader_size));
+    let decoder = find(&|n| {
+        let flux2 = n.contains("flux2") || n.contains("flux-2") || n.contains("flux.2");
+        let decodes = n.contains("vae") || n.contains("decoder") || n.contains("_ae");
+        match layout {
+            Layout::ZImage => n.starts_with("ae.") || (decodes && !flux2),
+            _ => decodes && flux2 && !n.contains("klein"),
+        }
+    });
+    match (reader, decoder) {
+        (Some(reader), Some(decoder)) => Ok(Some(Parts { reader, decoder })),
+        (reader, _) => {
+            let missing = match (reader.is_some(), layout) {
+                (false, Layout::Klein9) => "Qwen3 8B, which reads the words",
+                (false, _) => "Qwen3 4B, which reads the words",
+                (true, Layout::ZImage) => "its picture decoder, ae.safetensors",
+                (true, _) => "its picture decoder, the FLUX.2 VAE",
+            };
+            Err(format!(
+                "This model comes in three files, and {missing}, is not beside it"
+            ))
+        }
+    }
 }
 
 /// A tiny decoder beside the models makes the last step quicker.
@@ -257,8 +407,12 @@ fn find_tiny_decoder(model: &Path) -> Option<PathBuf> {
     found.into_iter().next()
 }
 
-pub fn prompt_for(words: &str) -> String {
-    PROMPT.replace("{}", words.trim())
+pub fn prompt_for(words: &str, layout: Layout) -> String {
+    let wrap = match layout {
+        Layout::OneFile => PROMPT,
+        _ => LONG_PROMPT,
+    };
+    wrap.replace("{}", words.trim())
 }
 
 /// The program's arguments for one picture.
@@ -268,6 +422,7 @@ pub fn arguments(
     output: &Path,
     setup: &Setup,
     seed: u32,
+    parts: Option<&Parts>,
     tiny_decoder: Option<&Path>,
 ) -> Vec<OsString> {
     let tune = tuning(model);
@@ -276,14 +431,26 @@ pub fn arguments(
     } else {
         tune.steps
     };
-    let side = setup.side.clamp(256, 1024) / 64 * 64;
-    let mut args: Vec<OsString> = vec![
-        "-m".into(),
-        model.into(),
+    let side = if setup.side == 0 {
+        tune.side
+    } else {
+        setup.side
+    };
+    let side = side.clamp(256, 1536) / 64 * 64;
+    let mut args: Vec<OsString> = match parts {
+        Some(parts) => vec![
+            "--diffusion-model".into(),
+            model.into(),
+            "--llm".into(),
+            parts.reader.clone().into(),
+            "--vae".into(),
+            parts.decoder.clone().into(),
+        ],
+        None => vec!["-m".into(), model.into()],
+    };
+    args.extend([
         "-p".into(),
-        prompt_for(words).into(),
-        "-n".into(),
-        NEGATIVE.into(),
+        prompt_for(words, tune.layout).into(),
         "-o".into(),
         output.into(),
         "-W".into(),
@@ -299,7 +466,12 @@ pub fn arguments(
         // Wraps the picture round both ways as it is drawn, so its edges
         // meet without a seam.
         "--circular".into(),
-    ];
+    ]);
+    // What to keep away from only counts with guidance on.
+    if tune.cfg > 1.0 || tune.layout == Layout::OneFile {
+        args.push("-n".into());
+        args.push(NEGATIVE.into());
+    }
     if let Some(sampler) = tune.sampler {
         args.push("--sampling-method".into());
         args.push(sampler.into());
@@ -374,7 +546,11 @@ fn read_progress(chunk: &str, progress: &mut Progress) {
 
 /// Collects one of the program's streams: counts go to the progress, and
 /// the last lines are kept to explain a failure.
-fn listen(mut stream: impl Read + Send + 'static, progress: Shared, tail: Arc<Mutex<Vec<String>>>) {
+fn listen(
+    mut stream: impl Read + Send + 'static,
+    progress: Shared,
+    tail: Arc<Mutex<Vec<String>>>,
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         let mut line = String::new();
@@ -404,7 +580,7 @@ fn listen(mut stream: impl Read + Send + 'static, progress: Shared, tail: Arc<Mu
                 }
             }
         }
-    });
+    })
 }
 
 /// A file name in the temporary folder that nothing else is using.
@@ -447,11 +623,11 @@ pub fn draw(
         return Err("No description".into());
     }
     let program = find_program(setup, folder).ok_or_else(|| {
-        "sd-cli (stable-diffusion.cpp) not found · put it in the ai folder or pick it under AI setup".to_string()
+        "The drawing program (stable-diffusion.cpp's sd-cli) is not here · get Amber's drawing model under AI setup".to_string()
     })?;
-    let model = find_model(setup, folder).ok_or_else(|| {
-        "No image model · put one (SDXS-512, SD-Turbo) in the ai folder or pick it under AI setup".to_string()
-    })?;
+    let model = find_model(setup, folder)
+        .ok_or_else(|| "No image model · get Amber's drawing model under AI setup".to_string())?;
+    let parts = find_parts(&model, tuning(&model).layout, folder)?;
     let seed = setup.seed.unwrap_or_else(|| {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -460,7 +636,15 @@ pub fn draw(
     });
     let output = scratch_file();
     let decoder = find_tiny_decoder(&model);
-    let args = arguments(&model, words, &output, setup, seed, decoder.as_deref());
+    let args = arguments(
+        &model,
+        words,
+        &output,
+        setup,
+        seed,
+        parts.as_ref(),
+        decoder.as_deref(),
+    );
     if let Ok(mut p) = progress.lock() {
         *p = Progress {
             phase: "Starting".into(),
@@ -488,12 +672,19 @@ pub fn draw(
         .spawn()
         .map_err(|e| format!("Could not start {}: {e}", program.display()))?;
     let tail = Arc::new(Mutex::new(Vec::new()));
-    if let Some(out) = child.stdout.take() {
-        listen(out, Arc::clone(progress), Arc::clone(&tail));
-    }
-    if let Some(err) = child.stderr.take() {
-        listen(err, Arc::clone(progress), Arc::clone(&tail));
-    }
+    let readers: Vec<std::thread::JoinHandle<()>> = [
+        child
+            .stdout
+            .take()
+            .map(|out| listen(out, Arc::clone(progress), Arc::clone(&tail))),
+        child
+            .stderr
+            .take()
+            .map(|err| listen(err, Arc::clone(progress), Arc::clone(&tail))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     let started = Instant::now();
     let status = loop {
         if cancel.is_cancelled() {
@@ -508,8 +699,11 @@ pub fn draw(
             Err(e) => return Err(format!("Lost track of the program: {e}")),
         }
     };
-    // Let the readers take the last of the output.
-    std::thread::sleep(Duration::from_millis(60));
+    // The readers end when the program's output closes: wait for them, so
+    // the last lines are there to explain a failure.
+    for reader in readers {
+        let _ = reader.join();
+    }
     let tail = tail.lock().map(|t| t.clone()).unwrap_or_default();
     if !status.success() {
         let _ = std::fs::remove_file(&output);
@@ -656,6 +850,76 @@ mod tests {
             tuning(Path::new("v1-5-pruned-emaonly.safetensors")).steps,
             20
         );
+        // Z-Image-Turbo is not SD-Turbo, and the 9B [klein] wants another
+        // reader than the 4B.
+        assert_eq!(
+            tuning(Path::new("z_image_turbo-Q4_0.gguf")).layout,
+            Layout::ZImage
+        );
+        let klein = tuning(Path::new("flux-2-klein-4b-Q4_0.gguf"));
+        assert_eq!(
+            (klein.layout, klein.steps, klein.cfg),
+            (Layout::Klein4, 4, 1.0)
+        );
+        assert_eq!(
+            tuning(Path::new("flux-2-klein-base-9b.safetensors")),
+            Tuning {
+                steps: 20,
+                cfg: 4.0,
+                layout: Layout::Klein9,
+                ..tuning(Path::new("flux-2-klein-9b.safetensors"))
+            }
+        );
+    }
+
+    #[test]
+    fn a_model_in_three_parts_finds_the_other_two() {
+        let dir = std::env::temp_dir().join(format!("amber-ai-parts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("flux")).unwrap();
+        let model = dir.join("flux").join("flux-2-klein-4b-Q4_0.gguf");
+        for path in [
+            &model,
+            &dir.join("flux").join("flux2-small-decoder.safetensors"),
+            &dir.join("ae.safetensors"),
+        ] {
+            std::fs::write(path, b"x").unwrap();
+        }
+        let err = find_parts(&model, Layout::Klein4, Some(&dir)).unwrap_err();
+        assert!(err.contains("Qwen3 4B"), "{err}");
+        std::fs::write(dir.join("Qwen3-4B-Q4_K_M.gguf"), b"x").unwrap();
+        let parts = find_parts(&model, Layout::Klein4, Some(&dir))
+            .unwrap()
+            .unwrap();
+        assert_eq!(parts.reader, dir.join("Qwen3-4B-Q4_K_M.gguf"));
+        assert_eq!(
+            parts.decoder,
+            dir.join("flux").join("flux2-small-decoder.safetensors")
+        );
+        let z = find_parts(&dir.join("z_image.gguf"), Layout::ZImage, Some(&dir));
+        assert_eq!(z.unwrap().unwrap().decoder, dir.join("ae.safetensors"));
+        assert_eq!(find_parts(&model, Layout::OneFile, None), Ok(None));
+        // None of the parts is offered as a model of its own.
+        assert_eq!(find_models(&dir), vec![model.clone()]);
+        // Told in whole sentences, at the size it draws best.
+        let args = arguments(
+            &model,
+            "tree bark",
+            Path::new("/tmp/out.png"),
+            &Setup::default(),
+            7,
+            Some(&parts),
+            None,
+        );
+        let text: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(text[0], "--diffusion-model");
+        assert!(text.contains(&"--llm".to_string()) && text.contains(&"1024".to_string()));
+        assert!(text.iter().any(|a| a.contains("edge to edge: tree bark.")));
+        assert!(!text.contains(&"-n".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -667,6 +931,7 @@ mod tests {
             Path::new("/tmp/out.png"),
             &setup,
             7,
+            None,
             None,
         );
         let text: Vec<String> = args

@@ -1,5 +1,6 @@
 //! Prepare, design and preview window.
 
+mod carrying;
 mod describing;
 mod design;
 mod exposure;
@@ -79,6 +80,8 @@ enum Tool {
     Combine,
     /// Drills holes for magnets, screws and nuts (Design).
     Drill,
+    /// Makes a soft TPU block with a pocket for each mini (Design).
+    Carry,
     /// Repairs, simplifies and smooths a model's mesh (Design).
     Mesh,
     /// Makes a plate from a picture that shows it when lit from behind
@@ -445,6 +448,9 @@ pub struct AmberApp {
     island_stamp: u64,
     island_gen: u64,
     island_drawn: u64,
+    picked_drawn: u64,
+    /// Textures made away from the window that the view has drawn.
+    textures_drawn: u64,
     preview_index: usize,
     /// 0 fits the whole plate. Otherwise, screen pixels per printer pixel.
     preview_zoom: f32,
@@ -519,6 +525,16 @@ pub struct AmberApp {
     support_anchor: Option<[f32; 2]>,
     /// Room between tips placed along a line or over an area.
     support_spacing_mm: f32,
+    /// Spacing between continuous edge-support tips along sharp edges.
+    edge_spacing_mm: f32,
+    /// Minimum dihedral angle (degrees) treated as a sharp edge.
+    edge_angle_deg: f32,
+    /// Use continuous thin-fin blade (true) or dense tip row (false) for edge supports.
+    edge_fin_mode: bool,
+    /// Step size (degrees) for the Rotate panel +/- buttons.
+    rotate_step_deg: f32,
+    /// Lock X/Y/Z aspect ratio when editing dimensions in the Scale panel.
+    uniform_scale: bool,
     erase_mm: f32,
     /// True after this drag has already stored one undo snapshot.
     stroke_saved: bool,
@@ -545,6 +561,8 @@ pub struct AmberApp {
     light_scheme: Scheme,
     /// Shift-clicked models. Assemble and the booleans use this set.
     picked: HashSet<u64>,
+    /// Where a Ctrl-drag box that picks models started, in the view.
+    marquee: Option<egui::Pos2>,
     /// The last plate frame moved a dragged model's old supports along.
     frame_live: bool,
     support_cache: Option<SupportCache>,
@@ -599,6 +617,7 @@ pub struct AmberApp {
     shape_use: ShapeUse,
     /// The Lithophane tool's settings and picture.
     litho: lithophane::Lithophane,
+    carrying: carrying::CarryingCase,
     /// Printers on the network, and the window that shows them.
     printers: printers::Printers,
     exposure_test: exposure::ExposureTest,
@@ -628,6 +647,13 @@ impl AmberApp {
         }
         let mut fonts = egui::FontDefinitions::default();
         egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+        // The menu font has no arrows or mathematical signs; the font of
+        // numbers and code has, so it fills in for what is missing.
+        if let Some(menus) = fonts.families.get_mut(&egui::FontFamily::Proportional)
+            && !menus.iter().any(|name| name == "Hack")
+        {
+            menus.push("Hack".into());
+        }
         cc.egui_ctx.set_fonts(fonts);
         // For working on the panels: marks any widget that pushes its
         // panel wider than it was given. egui has this in debug builds only.
@@ -765,6 +791,8 @@ impl AmberApp {
             island_stamp: 0,
             island_gen: 0,
             island_drawn: 0,
+            picked_drawn: u64::MAX,
+            textures_drawn: 0,
             preview_index: 0,
             preview_zoom: 0.0,
             preview_center: [0.0, 0.0],
@@ -813,6 +841,11 @@ impl AmberApp {
             support_draw: SupportDraw::Single,
             support_anchor: None,
             support_spacing_mm: 2.5,
+            edge_spacing_mm: 0.8,
+            edge_angle_deg: 40.0,
+            edge_fin_mode: true,
+            rotate_step_deg: 45.0,
+            uniform_scale: true,
             erase_mm: 3.0,
             stroke_saved: false,
             tip_field_for: None,
@@ -829,6 +862,7 @@ impl AmberApp {
             dark_scheme,
             light_scheme,
             picked: HashSet::new(),
+            marquee: None,
             frame_live: false,
             support_cache: None,
             failed_cursor: 0,
@@ -862,9 +896,23 @@ impl AmberApp {
             ),
             shape: crate::solids::Shape::default(),
             shape_use: ShapeUse::Model,
+            // Settings from an older Amber come up to date once: a cube
+            // saved without a floor or a lid becomes a light box.
             litho: lithophane::Lithophane::with_settings(
                 cc.storage
                     .and_then(|storage| storage.get_string("amber.litho"))
+                    .and_then(|raw| serde_json::from_str::<crate::litho::Litho>(&raw).ok())
+                    .map(crate::litho::Litho::upgraded)
+                    .unwrap_or_else(|| {
+                        crate::litho::Litho::for_shape(
+                            crate::litho::Shape::Flat,
+                            &crate::litho::Litho::default(),
+                        )
+                    }),
+            ),
+            carrying: carrying::CarryingCase::with_params(
+                cc.storage
+                    .and_then(|storage| storage.get_string("amber.carrying"))
                     .and_then(|raw| serde_json::from_str(&raw).ok())
                     .unwrap_or_default(),
             ),
@@ -2161,19 +2209,23 @@ impl AmberApp {
         });
     }
 
-    fn pick_model(&mut self, id: u64, shift: bool) {
-        if shift {
-            if self.picked.contains(&id) && self.picked.len() > 1 {
-                // Let go of it: another picked model becomes the selection,
-                // or this one would be picked again through it.
+    fn pick_model(&mut self, id: u64, multi: bool) {
+        if multi {
+            if self.picked.contains(&id) {
                 self.picked.remove(&id);
-                if let Some(&other) = self.picked.iter().min() {
-                    self.doc.selection = Selection::Object(other);
-                }
+                self.doc.selection = self
+                    .picked
+                    .iter()
+                    .min()
+                    .copied()
+                    .map_or(Selection::None, Selection::Object);
                 self.doc.touch_xform();
                 return;
             }
             self.picked.insert(id);
+            if self.cad.base.is_none() {
+                self.cad.base = Some(id);
+            }
         } else {
             self.picked.clear();
             self.picked.insert(id);
@@ -2182,6 +2234,103 @@ impl AmberApp {
         }
         self.doc.selection = Selection::Object(id);
         self.doc.touch_xform();
+    }
+
+    /// Selects every visible top-level model on the active plate.
+    fn select_all_models(&mut self) {
+        let mut ids: Vec<u64> = Vec::new();
+        for obj in &self.doc.objects {
+            if self.hidden_models.contains(&obj.id) {
+                continue;
+            }
+            let owner = self.doc.owner(obj.id);
+            if !self.hidden_models.contains(&owner) && !ids.contains(&owner) {
+                ids.push(owner);
+            }
+        }
+        self.picked.clear();
+        self.picked.extend(ids.iter().copied());
+        self.cad.base = ids.first().copied();
+        self.doc.selection = ids
+            .first()
+            .copied()
+            .map_or(Selection::None, Selection::Object);
+        self.doc.touch_xform();
+        self.status = if ids.is_empty() {
+            "No visible models to select".into()
+        } else {
+            format!("Selected {}", plural(ids.len(), "model", "models"))
+        };
+    }
+
+    /// Clears the current model or support selection.
+    fn clear_selection(&mut self) {
+        self.picked.clear();
+        self.doc.selection = Selection::None;
+        self.doc.touch_xform();
+    }
+
+    /// Picks the models whose middle shows inside `area` of the view, with
+    /// those picked already when `add`. Text goes with its model.
+    fn pick_in_box(&mut self, response: &egui::Response, area: egui::Rect, add: bool) {
+        let rect = response.rect;
+        let aspect = (rect.width() / rect.height().max(1.0)).clamp(0.2, 5.0);
+        let view_proj = self.camera.view_proj(aspect);
+        let mut ids: Vec<u64> = Vec::new();
+        for obj in &self.doc.objects {
+            if self.hidden_models.contains(&obj.id) {
+                continue;
+            }
+            let Some((lo, hi)) = Document::world_bounds(obj) else {
+                continue;
+            };
+            let clip = view_proj * ((lo + hi) * 0.5).extend(1.0);
+            if clip.w <= 1e-6 {
+                continue;
+            }
+            let ndc = clip.truncate() / clip.w;
+            let at = egui::pos2(
+                rect.left() + (ndc.x + 1.0) * 0.5 * rect.width(),
+                rect.top() + (1.0 - ndc.y) * 0.5 * rect.height(),
+            );
+            let id = self.doc.owner(obj.id);
+            if area.contains(at) && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        if !add {
+            self.picked.clear();
+            self.cad.base = ids.first().copied();
+        }
+        self.picked.extend(ids.iter().copied());
+        match ids.first() {
+            Some(&id) => self.doc.selection = Selection::Object(id),
+            None if !add => self.doc.selection = Selection::None,
+            None => {}
+        }
+        self.doc.touch_xform();
+        self.part_menu = None;
+        let n = self.picked_ids().len();
+        self.status = if n == 0 {
+            "No models in the box".into()
+        } else {
+            format!("{} picked", plural(n, "model", "models"))
+        };
+    }
+
+    /// Keeps the point the view turns round within reach of the plate, so
+    /// zooming toward the pointer cannot lose the plate.
+    fn keep_target_near_plate(&mut self) {
+        let (x, y, z) = (
+            self.machine.size_x,
+            self.machine.size_y,
+            self.machine.size_z,
+        );
+        let margin = x.max(y) * 0.5;
+        let t = &mut self.camera.target;
+        t.x = t.x.clamp(-margin, x + margin);
+        t.y = t.y.clamp(-margin, y + margin);
+        t.z = t.z.clamp(-margin.min(100.0), z + margin);
     }
 
     fn picked_ids(&self) -> Vec<u64> {
@@ -2201,16 +2350,150 @@ impl AmberApp {
         ids
     }
 
+    fn picked_stamp(&self) -> u64 {
+        let mut h = self.picked.len() as u64;
+        for &id in &self.picked {
+            h ^= id.wrapping_add(17).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+        h
+    }
+
+    /// All top-level target model IDs for the current selection (all picked
+    /// models when multi-selecting, or the single active edit target).
+    fn selected_targets(&self) -> Vec<u64> {
+        let picked = self.picked_ids();
+        if !picked.is_empty() {
+            let mut out = Vec::with_capacity(picked.len());
+            for id in picked {
+                let owner = self.doc.owner(id);
+                if !out.contains(&owner) {
+                    out.push(owner);
+                }
+            }
+            return out;
+        }
+        self.doc
+            .edit_target()
+            .map(|id| vec![self.doc.owner(id)])
+            .unwrap_or_default()
+    }
+
+    fn delete_selected(&mut self) {
+        let picked = self.picked_ids();
+        if picked.len() > 1 && matches!(self.doc.selection, Selection::Object(_)) {
+            let carried = self.doc.lift(&picked, None);
+            self.picked.clear();
+            self.invalidate_slice();
+            self.status = format!("Deleted {}", plural(carried.models(), "model", "models"));
+        } else {
+            self.doc.delete_selection();
+            self.picked.retain(|id| self.doc.object(*id).is_some());
+            self.invalidate_slice();
+        }
+    }
+
+    fn duplicate_selected(&mut self) {
+        let picked = self.picked_ids();
+        if picked.len() > 1 {
+            let carried = self.doc.carry(&picked);
+            if !carried.is_empty() {
+                let (x, y) = (self.machine.size_x, self.machine.size_y);
+                let added = self.doc.put(&carried, x, y, None);
+                self.picked = added
+                    .iter()
+                    .copied()
+                    .filter(|&id| {
+                        self.doc
+                            .object(id)
+                            .is_some_and(|o| o.label_host().is_none())
+                    })
+                    .collect();
+                if let Some(&first) = self.picked.iter().min() {
+                    self.doc.selection = Selection::Object(first);
+                }
+                self.doc.touch_xform();
+                self.invalidate_slice();
+                self.status = format!(
+                    "Duplicated {}",
+                    plural(carried.models(), "model", "models")
+                );
+            }
+        } else if let Selection::Object(id) = self.doc.selection {
+            if let Some(copy_id) = self.doc.duplicate(id) {
+                self.picked.clear();
+                self.picked.insert(copy_id);
+                self.doc.touch_xform();
+            }
+            self.invalidate_slice();
+        }
+    }
+
+    fn clear_selected_supports(&mut self, auto_only: bool) {
+        let targets = self.selected_targets();
+        if targets.is_empty() {
+            self.status = "No model selected".into();
+            return;
+        }
+        let changed = if auto_only {
+            self.doc.clear_auto_supports_for(&targets)
+        } else {
+            self.doc.clear_supports_for(&targets)
+        };
+        if changed {
+            self.invalidate_slice();
+            self.status = if auto_only {
+                if targets.len() > 1 {
+                    format!("Automatic tips removed on {} models", targets.len())
+                } else {
+                    "Automatic tips removed".into()
+                }
+            } else if targets.len() > 1 {
+                format!("All supports removed on {} models", targets.len())
+            } else {
+                "All supports removed".into()
+            };
+        } else {
+            self.status = if auto_only {
+                "No automatic tips to remove".into()
+            } else {
+                "No supports to remove".into()
+            };
+        }
+    }
+
+    fn clear_all_plate_supports(&mut self) {
+        if self.doc.clear_all_plate_supports() {
+            self.invalidate_slice();
+            self.status = "Removed all supports on the plate".into();
+        } else {
+            self.status = "No supports on the plate".into();
+        }
+    }
+
     fn arrange_rerf(&mut self, id: u64) {
         let plate = self.plate();
-        match self.doc.spread_on_rerf(id, plate.x, plate.y, plate.z) {
+        let format = self.chosen_format();
+        let anycubic = crate::exposure_test::runs_rerf(self.machine);
+        let stepped = !anycubic && self.machine.stacks_exposures(format);
+        let times = if stepped {
+            let (lo, hi) = crate::exposure_test::range_round(self.settings.exposure_s);
+            crate::exposure_test::times(lo, hi, 8)
+        } else {
+            Vec::new()
+        };
+        match self
+            .doc
+            .spread_on_rerf_with_times(id, plate.x, plate.y, plate.z, &times)
+        {
             Ok(spread) => {
                 self.picked.clear();
                 self.picked.insert(id);
                 self.invalidate_slice();
-                let anycubic = self.machine.vendor.eq_ignore_ascii_case("Anycubic");
+                let ext = self.machine.format_extension(format);
                 if anycubic {
-                    self.export_name = format!("R_E_R_F.{}", self.machine.extension);
+                    self.export_name = format!("R_E_R_F.{ext}");
+                } else if stepped {
+                    self.export_name = format!("exposure test.{ext}");
                 }
                 let scale = if spread.scale < 0.99 {
                     format!(" · scaled to {:.0}% to fit", spread.scale * 100.0)
@@ -2222,6 +2505,13 @@ impl AmberApp {
                     format!(
                         "Placed {} copies on the 4 × 2 RERF grid · zone 1 front left at {exposure:.2} s · saves as R_E_R_F{scale}",
                         spread.count
+                    )
+                } else if stepped {
+                    format!(
+                        "Placed {} copies on the 4 × 2 RERF grid · stepped {} to {} (zone 1 front left){scale}",
+                        spread.count,
+                        crate::exposure_test::label(times[0], &times),
+                        crate::exposure_test::label(times[times.len() - 1], &times),
                     )
                 } else {
                     format!(
@@ -2250,19 +2540,41 @@ impl AmberApp {
         let redo = shortcut(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
             | shortcut(Modifiers::COMMAND, Key::Y);
         let undo = shortcut(Modifiers::COMMAND, Key::Z);
+        let deselect_all = shortcut(Modifiers::COMMAND | Modifiers::SHIFT, Key::A);
+        let select_all = shortcut(Modifiers::COMMAND, Key::A);
         let duplicate = shortcut(Modifiers::COMMAND, Key::D);
         let open = shortcut(Modifiers::COMMAND, Key::O);
         let slice_now = shortcut(Modifiers::COMMAND, Key::Enter);
         let delete = ctx.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace));
         let help = ctx.input(|i| i.key_pressed(Key::F1));
-        let fit = ctx.input(|i| i.key_pressed(Key::F) && !i.modifiers.command);
+        let fit = ctx.input(|i| i.key_pressed(Key::F) && !i.modifiers.command && !i.modifiers.alt);
+        let escape = ctx.input(|i| i.key_pressed(Key::Escape));
+        let mut escape_handled = false;
         if help {
             self.help_open = true;
-        } else if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        } else if escape && self.help_open {
             self.help_open = false;
+            escape_handled = true;
         }
         if fit {
             self.fit_view();
+        }
+        if self.view != View::Preview
+            && ctx.input(|i| i.modifiers.alt && !i.modifiers.command)
+        {
+            for (key, yaw, pitch) in [
+                (Key::Num1, 32.0, 28.0),
+                (Key::Num2, 0.0, 89.0),
+                (Key::Num3, 0.0, -80.0),
+                (Key::Num4, 0.0, 0.0),
+                (Key::Num5, 180.0, 0.0),
+                (Key::Num6, -90.0, 0.0),
+                (Key::Num7, 90.0, 0.0),
+            ] {
+                if ctx.input(|i| i.key_pressed(key)) {
+                    self.set_camera_view(yaw, pitch);
+                }
+            }
         }
         if open {
             self.open_dialog();
@@ -2278,6 +2590,13 @@ impl AmberApp {
         }
         // In Preview, undo takes back pixel edits first.
         let in_preview = self.view == View::Preview;
+        if !in_preview && select_all {
+            self.select_all_models();
+        }
+        if !in_preview && deselect_all {
+            self.clear_selection();
+            self.status = "Selection cleared".into();
+        }
         if undo && !(in_preview && self.undo_pixels()) {
             self.undo_edit();
         }
@@ -2285,20 +2604,20 @@ impl AmberApp {
             self.redo_edit();
         }
         if in_preview && self.pixels.on {
-            let (smaller, bigger, escape) = ctx.input(|i| {
+            let (smaller, bigger) = ctx.input(|i| {
                 (
                     i.key_pressed(Key::OpenBracket),
                     i.key_pressed(Key::CloseBracket),
-                    i.key_pressed(Key::Escape),
                 )
             });
             if smaller || bigger {
                 self.pixels.resize(bigger);
             }
-            if escape && self.pixels.cancel() {
+            if escape && !escape_handled && self.pixels.cancel() {
                 self.preview_plate = None;
                 self.preview_stamp = None;
                 self.status = "Stroke cancelled".into();
+                escape_handled = true;
             }
         }
         // Ctrl+C, Ctrl+X and Ctrl+V reach egui as clipboard events.
@@ -2319,21 +2638,77 @@ impl AmberApp {
             self.paste_models(&copied);
         }
         if delete {
-            self.doc.delete_selection();
-            self.invalidate_slice();
+            self.delete_selected();
         }
-        if let Selection::Object(id) = self.doc.selection
-            && duplicate
-        {
-            self.doc.duplicate(id);
-            self.invalidate_slice();
+        if duplicate {
+            self.duplicate_selected();
         }
-        if self.view != View::Preview {
-            let step = if ctx.input(|i| i.modifiers.shift) {
-                0.1
-            } else {
-                1.0
-            };
+        if !in_preview {
+            let plain = ctx.input(|i| !i.modifiers.command && !i.modifiers.alt);
+            let shift = ctx.input(|i| i.modifiers.shift);
+            if plain && ctx.input(|i| i.key_pressed(Key::H)) {
+                if shift {
+                    if !self.hidden_models.is_empty() {
+                        self.hidden_models.clear();
+                        self.touch_view();
+                        self.status = "All models shown".into();
+                    }
+                } else {
+                    let picked = self.picked_ids();
+                    if !picked.is_empty() {
+                        let n = picked.len();
+                        for id in picked {
+                            self.hidden_models.insert(id);
+                        }
+                        self.clear_selection();
+                        self.touch_view();
+                        self.status = format!(
+                            "Hidden {} · Shift+H to show all",
+                            plural(n, "model", "models")
+                        );
+                    }
+                }
+            }
+            if plain
+                && self.tool != Tool::Support
+                && ctx.input(|i| i.key_pressed(Key::R))
+            {
+                let picked = self.picked_ids();
+                if !picked.is_empty() {
+                    let delta = if shift { -90.0 } else { 90.0 };
+                    if picked.len() > 1 {
+                        self.doc.remember_plate();
+                    } else {
+                        self.doc.push_xform_undo(picked[0]);
+                    }
+                    for &id in &picked {
+                        let id = self.doc.owner(id);
+                        self.doc.keep_floor(id, |obj| {
+                            obj.rotation_deg.z = (obj.rotation_deg.z + delta) % 360.0;
+                        });
+                    }
+                    self.doc.touch_xform();
+                    self.invalidate_slice();
+                    self.status = format!(
+                        "Rotated {} {:+.0}°",
+                        plural(picked.len(), "model", "models"),
+                        delta
+                    );
+                }
+            }
+            if escape
+                && !escape_handled
+                && !(self.view == View::Prepare && self.tool == Tool::Support)
+            {
+                if self.tool != Tool::Select {
+                    self.tool = Tool::Select;
+                    self.status = "Select tool".into();
+                } else if !self.picked_ids().is_empty() {
+                    self.clear_selection();
+                    self.status = "Selection cleared".into();
+                }
+            }
+            let step = if shift { 0.1 } else { 1.0 };
             let dx = if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
                 -step
             } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
@@ -2352,10 +2727,21 @@ impl AmberApp {
                 match self.doc.selection {
                     Selection::Object(id) => {
                         self.tip_field_for = None;
-                        self.doc.push_xform_undo(id);
-                        if let Some(obj) = self.doc.object_mut(id) {
-                            obj.position.x += dx;
-                            obj.position.y += dy;
+                        let picked = self.picked_ids();
+                        if picked.len() > 1 {
+                            self.doc.remember_plate();
+                            for pid in picked {
+                                if let Some(obj) = self.doc.object_mut(pid) {
+                                    obj.position.x += dx;
+                                    obj.position.y += dy;
+                                }
+                            }
+                        } else {
+                            self.doc.push_xform_undo(id);
+                            if let Some(obj) = self.doc.object_mut(id) {
+                                obj.position.x += dx;
+                                obj.position.y += dy;
+                            }
                         }
                         self.doc.touch_xform();
                         self.invalidate_slice();
@@ -2386,17 +2772,33 @@ impl AmberApp {
         {
             let count = slice.layers.len();
             if count > 0 {
+                let shift = ctx.input(|i| i.modifiers.shift);
+                let step = if shift { 10 } else { 1 };
                 let up = ctx.input(|i| {
                     i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::ArrowRight)
                 });
                 let down = ctx.input(|i| {
                     i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::ArrowLeft)
                 });
+                let page_up = ctx.input(|i| i.key_pressed(egui::Key::PageUp));
+                let page_down = ctx.input(|i| i.key_pressed(egui::Key::PageDown));
+                let home = ctx.input(|i| i.key_pressed(egui::Key::Home));
+                let end = ctx.input(|i| i.key_pressed(egui::Key::End));
                 if up {
-                    self.preview_index = (self.preview_index + 1).min(count - 1);
+                    self.preview_index = (self.preview_index + step).min(count - 1);
+                } else if page_up {
+                    self.preview_index = (self.preview_index + 10).min(count - 1);
                 }
                 if down {
-                    self.preview_index = self.preview_index.saturating_sub(1);
+                    self.preview_index = self.preview_index.saturating_sub(step);
+                } else if page_down {
+                    self.preview_index = self.preview_index.saturating_sub(10);
+                }
+                if home {
+                    self.preview_index = 0;
+                }
+                if end {
+                    self.preview_index = count - 1;
                 }
             }
         }
@@ -2581,6 +2983,9 @@ impl eframe::App for AmberApp {
         if let Ok(raw) = serde_json::to_string(&self.describe.setup) {
             storage.set_string("amber.ai", raw);
         }
+        if let Ok(raw) = serde_json::to_string(&self.carrying.params) {
+            storage.set_string("amber.carrying", raw);
+        }
         if let Ok(raw) = serde_json::to_string(&self.litho.settings) {
             storage.set_string("amber.litho", raw);
         }
@@ -2624,6 +3029,7 @@ impl eframe::App for AmberApp {
         self.poll_shape_job(&ctx);
         self.poll_mesh_check(&ctx);
         self.poll_lithophane(&ctx);
+        self.poll_carrying(&ctx);
         self.poll_recovery(&ctx);
         let title = self.window_title();
         if title != self.title {
@@ -2685,22 +3091,34 @@ impl eframe::App for AmberApp {
         } else {
             0
         };
+        // Textures made away from the window come into the view as they
+        // are done.
+        let textures_in = self.doc.collect_textures();
+        if self.doc.texturing() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(120));
+        }
+        let picked_now = self.picked_stamp();
         if self.draw_gen != self.doc.changed
+            || self.textures_drawn != textures_in
             || self.frame.is_none()
             || self.cad.drawn != cut_key
             || self.measure_drawn != self.measure_gen
             || self.view_drawn != self.view_rev
             || self.island_drawn != self.island_gen
+            || self.picked_drawn != picked_now
             || self.frame_live != live
         {
             let mut frame = self.view_cache.frame(
                 &self.doc,
                 self.plate(),
                 self.doc.selection,
+                &self.picked,
                 &self.plate_view,
                 &self.hidden_models,
                 live,
             );
+            self.picked_drawn = picked_now;
             self.frame_live = live;
             self.paint_measure(&mut frame);
             self.paint_cut(&mut frame);
@@ -2721,6 +3139,7 @@ impl eframe::App for AmberApp {
             self.measure_drawn = self.measure_gen;
             self.view_drawn = self.view_rev;
             self.island_drawn = self.island_gen;
+            self.textures_drawn = textures_in;
         }
 
         egui::Panel::top("menu").show(ui, |ui| self.menu(ui));
@@ -2865,7 +3284,7 @@ impl AmberApp {
                         ("Cone", || shapes::cone(10.0, 20.0)),
                         ("Pyramid", || shapes::pyramid(16.0, 16.0)),
                         ("Torus", || shapes::torus(10.0, 3.0)),
-                        ("Tube", || shapes::tube(10.0, 7.0, 20.0, 32)),
+                        ("Tube", || shapes::tube(10.0, 7.0, 20.0, 180)),
                         ("Capsule", || shapes::capsule(6.0, 16.0)),
                         ("Wedge", || shapes::wedge(16.0, 12.0, 10.0)),
                         ("Hex prism", || shapes::hex_prism(12.0, 16.0)),
@@ -2933,11 +3352,18 @@ impl AmberApp {
                     self.redo_edit();
                     ui.close();
                 }
-                if ui.button("Duplicate").clicked() {
-                    if let Selection::Object(id) = self.doc.selection {
-                        self.doc.duplicate(id);
-                        self.invalidate_slice();
-                    }
+                ui.separator();
+                if ui.button("Select all  (Ctrl+A)").clicked() {
+                    self.select_all_models();
+                    ui.close();
+                }
+                if ui.button("Deselect all  (Ctrl+Shift+A)").clicked() {
+                    self.clear_selection();
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Duplicate  (Ctrl+D)").clicked() {
+                    self.duplicate_selected();
                     ui.close();
                 }
                 let picked = !self.picked_ids().is_empty();
@@ -2968,8 +3394,7 @@ impl AmberApp {
                     ui.close();
                 }
                 if ui.button("Delete").clicked() {
-                    self.doc.delete_selection();
-                    self.invalidate_slice();
+                    self.delete_selected();
                     ui.close();
                 }
             });
@@ -3226,6 +3651,12 @@ impl AmberApp {
                     icon::CROSSHAIR,
                     "Drill",
                     "Click a model: drill a hole for a magnet, screw or nut",
+                ),
+                (
+                    Tool::Carry,
+                    icon::PACKAGE,
+                    "Case",
+                    "A soft TPU carrying case with a pocket shaped to each mini on the plate",
                 ),
                 (
                     Tool::Mesh,
@@ -4068,7 +4499,7 @@ impl AmberApp {
                 ui.label("Letter height");
                 changed |= ui
                     .add(
-                        egui::DragValue::new(&mut label.style.height_mm)
+                        decimal_drag(&mut label.style.height_mm)
                             .update_while_editing(false)
                             .range(0.5..=300.0)
                             .speed(0.05)
@@ -4080,7 +4511,7 @@ impl AmberApp {
                 ui.label(if *engrave { "Depth" } else { "Raised by" });
                 changed |= ui
                     .add(
-                        egui::DragValue::new(&mut label.depth_mm)
+                        decimal_drag(&mut label.depth_mm)
                             .update_while_editing(false)
                             .range(0.1..=30.0)
                             .speed(0.02)
@@ -4098,7 +4529,7 @@ impl AmberApp {
                     };
                     if ui
                         .add(
-                            egui::Slider::new(&mut weight, lo..=hi)
+                            decimal_slider(&mut weight, lo..=hi)
                                 .update_while_editing(false)
                                 .step_by(10.0),
                         )
@@ -4113,7 +4544,7 @@ impl AmberApp {
                 ui.label("Letter spacing");
                 changed |= ui
                     .add(
-                        egui::DragValue::new(&mut label.style.spacing_mm)
+                        decimal_drag(&mut label.style.spacing_mm)
                             .update_while_editing(false)
                             .range(-5.0..=20.0)
                             .speed(0.02)
@@ -4125,7 +4556,7 @@ impl AmberApp {
                     ui.label("Line spacing");
                     changed |= ui
                         .add(
-                            egui::DragValue::new(&mut label.style.line_gap)
+                            decimal_drag(&mut label.style.line_gap)
                                 .update_while_editing(false)
                                 .range(0.5..=3.0)
                                 .speed(0.01)
@@ -4137,7 +4568,7 @@ impl AmberApp {
                 ui.label("Slant");
                 changed |= ui
                     .add(
-                        egui::DragValue::new(&mut label.style.skew_deg)
+                        decimal_drag(&mut label.style.skew_deg)
                             .update_while_editing(false)
                             .range(-30.0..=30.0)
                             .speed(0.2)
@@ -4150,7 +4581,7 @@ impl AmberApp {
                     ui.label("Turn");
                     changed |= ui
                         .add(
-                            egui::Slider::new(&mut label.angle_deg, -180.0..=180.0)
+                            decimal_slider(&mut label.angle_deg, -180.0..=180.0)
                                 .update_while_editing(false)
                                 .step_by(1.0)
                                 .suffix("°"),
@@ -4476,7 +4907,7 @@ impl AmberApp {
                 ui.label("Width");
                 changed |= ui
                     .add(
-                        egui::DragValue::new(&mut art.width_mm)
+                        decimal_drag(&mut art.width_mm)
                             .update_while_editing(false)
                             .range(1.0..=500.0)
                             .speed(0.1)
@@ -4489,7 +4920,7 @@ impl AmberApp {
                 let mut height = art.width_mm * aspect;
                 if ui
                     .add(
-                        egui::DragValue::new(&mut height)
+                        decimal_drag(&mut height)
                             .update_while_editing(false)
                             .range(0.5..=500.0)
                             .speed(0.1)
@@ -4507,7 +4938,7 @@ impl AmberApp {
                 ui.label(if *engrave { "Depth" } else { "Raised by" });
                 changed |= ui
                     .add(
-                        egui::DragValue::new(depth_mm)
+                        decimal_drag(depth_mm)
                             .update_while_editing(false)
                             .range(0.1..=30.0)
                             .speed(0.02)
@@ -4520,7 +4951,7 @@ impl AmberApp {
                     ui.label("Turn");
                     changed |= ui
                         .add(
-                            egui::Slider::new(angle_deg, -180.0..=180.0)
+                            decimal_slider(angle_deg, -180.0..=180.0)
                                 .update_while_editing(false)
                                 .step_by(1.0)
                                 .suffix("°"),
@@ -4803,7 +5234,7 @@ impl AmberApp {
             .collect();
         let mut select = None;
         let mut toggle = None;
-        let shift = ui.input(|i| i.modifiers.shift);
+        let multi = ui.input(|i| i.modifiers.shift || i.modifiers.command);
         for (id, name, n, _) in rows {
             let selected = self.doc.selection == Selection::Object(id) || self.picked.contains(&id);
             let label = if n > 0 {
@@ -4822,10 +5253,10 @@ impl AmberApp {
                 }
                 if ui
                     .selectable_label(selected, label)
-                    .on_hover_text("Shift-click to multi-select")
+                    .on_hover_text("Ctrl-click or Shift-click to multi-select")
                     .clicked()
                 {
-                    select = Some((id, shift));
+                    select = Some((id, multi));
                 }
             });
         }
@@ -4915,7 +5346,7 @@ impl AmberApp {
             started |= check.changed();
             let field = ui.add_enabled(
                 own,
-                egui::DragValue::new(&mut time)
+                decimal_drag(&mut time)
                     .update_while_editing(false)
                     .speed(0.05)
                     .range(crate::slice::stack::OWN_EXPOSURE_S)
@@ -5027,17 +5458,31 @@ impl AmberApp {
     }
 
     fn grow_supports(&mut self, platform_only: bool) {
-        let Some(id) = self.doc.edit_target() else {
+        let targets = self.selected_targets();
+        if targets.is_empty() {
             self.status = "No model selected".into();
             return;
-        };
-        if let Some(obj) = self.doc.object_mut(id) {
-            obj.support.platform_only = platform_only;
         }
-        self.doc.sync_defaults_from(id);
-        if self.doc.add_auto_supports() {
+        let orig = self.doc.selection;
+        let mut added_any = false;
+        for &tid in &targets {
+            if let Some(obj) = self.doc.object_mut(tid) {
+                obj.support.platform_only = platform_only;
+            }
+            self.doc.sync_defaults_from(tid);
+            self.doc.selection = Selection::Object(tid);
+            if self.doc.add_auto_supports() {
+                added_any = true;
+            }
+        }
+        self.doc.selection = orig;
+        if added_any {
             self.invalidate_slice();
-            self.status = "Supports added".into();
+            self.status = if targets.len() > 1 {
+                format!("Supports added on {} models", targets.len())
+            } else {
+                "Supports added".into()
+            };
         } else {
             self.status = "No overhangs need supports".into();
         }
@@ -5124,6 +5569,7 @@ impl AmberApp {
             Tool::Cut => self.cut_ui(ui),
             Tool::Combine => self.combine_ui(ui),
             Tool::Drill => self.drill_ui(ui),
+            Tool::Carry => self.carrying_ui(ui),
             Tool::Mesh => self.mesh_ui(ui),
             Tool::Lithophane => self.lithophane_ui(ui),
             Tool::LayFlat => self.lay_flat_ui(ui),
@@ -5181,9 +5627,13 @@ impl AmberApp {
             {
                 self.tool = Tool::Support;
             }
-            if stats.tips > 0 && ui.button("Remove").clicked() && self.doc.clear_supports() {
-                self.invalidate_slice();
-                self.status = "Supports removed".into();
+            let targets = self.selected_targets();
+            let any_supports = targets.iter().any(|&tid| {
+                self.doc.supports.iter().any(|s| self.doc.owner(s.object_id) == tid)
+                    || self.doc.object(tid).is_some_and(|o| o.support.edge_fin.enabled)
+            });
+            if any_supports && ui.button("Remove").clicked() {
+                self.clear_selected_supports(false);
             }
         });
         if stats.tips > 0 {
@@ -5275,14 +5725,14 @@ impl AmberApp {
             ui.horizontal(|ui| {
                 ui.label("X");
                 let rx = ui.add(
-                    egui::DragValue::new(&mut x)
+                    decimal_drag(&mut x)
                         .update_while_editing(false)
                         .speed(0.05)
                         .suffix(" mm"),
                 );
                 ui.label("Y");
                 let ry = ui.add(
-                    egui::DragValue::new(&mut y)
+                    decimal_drag(&mut y)
                         .update_while_editing(false)
                         .speed(0.05)
                         .suffix(" mm"),
@@ -5375,19 +5825,82 @@ impl AmberApp {
             return;
         };
         self.edit_vec(ui, id, "pos", 0.1, "mm");
-        ui.horizontal(|ui| {
+        let picked = self.picked_ids();
+        let targets: Vec<u64> = if picked.len() > 1 { picked } else { vec![id] };
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Drop to bed").clicked() {
-                self.doc.push_xform_undo(id);
-                self.doc.drop_object(id);
+                if targets.len() > 1 {
+                    self.doc.remember_plate();
+                } else {
+                    self.doc.push_xform_undo(id);
+                }
+                for &tid in &targets {
+                    self.doc.drop_object(tid);
+                }
                 self.invalidate_slice();
             }
             if ui.button("Center").clicked() {
-                self.doc.push_xform_undo(id);
-                self.doc
-                    .center_on_plate(id, self.machine.size_x, self.machine.size_y);
+                if targets.len() > 1 {
+                    self.doc.remember_plate();
+                } else {
+                    self.doc.push_xform_undo(id);
+                }
+                for &tid in &targets {
+                    self.doc
+                        .center_on_plate(tid, self.machine.size_x, self.machine.size_y);
+                }
                 self.invalidate_slice();
             }
         });
+        if targets.len() > 1 {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Align");
+                if ui
+                    .small_button("X")
+                    .on_hover_text("Align selected models to the same X center")
+                    .clicked()
+                {
+                    let xs: Vec<f32> = targets
+                        .iter()
+                        .filter_map(|&tid| self.doc.object(tid).map(|o| o.position.x))
+                        .collect();
+                    if !xs.is_empty() {
+                        let mean = xs.iter().sum::<f32>() / xs.len() as f32;
+                        self.doc.remember_plate();
+                        for &tid in &targets {
+                            if let Some(obj) = self.doc.object_mut(tid) {
+                                obj.position.x = mean;
+                            }
+                        }
+                        self.doc.touch_xform();
+                        self.invalidate_slice();
+                        self.status = format!("Aligned {} on X", plural(targets.len(), "model", "models"));
+                    }
+                }
+                if ui
+                    .small_button("Y")
+                    .on_hover_text("Align selected models to the same Y center")
+                    .clicked()
+                {
+                    let ys: Vec<f32> = targets
+                        .iter()
+                        .filter_map(|&tid| self.doc.object(tid).map(|o| o.position.y))
+                        .collect();
+                    if !ys.is_empty() {
+                        let mean = ys.iter().sum::<f32>() / ys.len() as f32;
+                        self.doc.remember_plate();
+                        for &tid in &targets {
+                            if let Some(obj) = self.doc.object_mut(tid) {
+                                obj.position.y = mean;
+                            }
+                        }
+                        self.doc.touch_xform();
+                        self.invalidate_slice();
+                        self.status = format!("Aligned {} on Y", plural(targets.len(), "model", "models"));
+                    }
+                }
+            });
+        }
     }
 
     /// Turns a model the way up with the fewest supports, and says what
@@ -5462,6 +5975,8 @@ impl AmberApp {
             ui.weak("No model selected");
             return;
         };
+        let picked = self.picked_ids();
+        let targets: Vec<u64> = if picked.len() > 1 { picked } else { vec![id] };
         self.edit_vec(ui, id, "rot", 0.5, "°");
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -5469,26 +5984,95 @@ impl AmberApp {
                 .on_hover_text(ORIENT_HINT)
                 .clicked()
             {
-                self.orient_for_supports(id);
+                if targets.len() > 1 {
+                    self.doc.remember_plate();
+                    let mut turned = 0usize;
+                    for &tid in &targets {
+                        if self.doc.auto_orient(tid).is_some_and(|f| f.turned) {
+                            turned += 1;
+                        }
+                    }
+                    self.invalidate_slice();
+                    self.status = format!(
+                        "Oriented {} ({turned} turned)",
+                        plural(targets.len(), "model", "models")
+                    );
+                } else {
+                    self.orient_for_supports(id);
+                }
             }
             if ui.button("Largest face down").clicked() {
-                self.doc.place_on_largest_face(id);
+                if targets.len() > 1 {
+                    self.doc.remember_plate();
+                }
+                for &tid in &targets {
+                    self.doc.place_on_largest_face(tid);
+                }
+                self.invalidate_slice();
+            }
+            if ui
+                .button("Reset 0°")
+                .on_hover_text("Reset rotation to 0° on X, Y and Z")
+                .clicked()
+            {
+                if targets.len() > 1 {
+                    self.doc.remember_plate();
+                } else {
+                    self.doc.push_xform_undo(id);
+                }
+                for &tid in &targets {
+                    self.doc.keep_floor(tid, |obj| obj.rotation_deg = Vec3::ZERO);
+                }
+                self.doc.touch_xform();
                 self.invalidate_slice();
             }
         });
-        ui.label("Quarter turns");
+        ui.separator();
+        ui.label("Step size");
         ui.horizontal_wrapped(|ui| {
-            for (label, axis, deg) in [
-                ("−90° X", 0, -90.0),
-                ("+90° X", 0, 90.0),
-                ("−90° Y", 1, -90.0),
-                ("+90° Y", 1, 90.0),
-                ("−90° Z", 2, -90.0),
-                ("+90° Z", 2, 90.0),
+            for (deg, label) in [
+                (5.0f32, "5°"),
+                (15.0, "15°"),
+                (45.0, "45°"),
+                (90.0, "90°"),
             ] {
-                if ui.button(label).clicked() {
-                    self.turn(id, axis, deg);
+                let on = (self.rotate_step_deg - deg).abs() < 0.01;
+                if ui.selectable_label(on, label).clicked() {
+                    self.rotate_step_deg = deg;
                 }
+            }
+        });
+        let step = self.rotate_step_deg;
+        let step_label = if (step - step.round()).abs() < 0.01 {
+            format!("{:.0}°", step)
+        } else {
+            format!("{:.1}°", step)
+        };
+        ui.horizontal_wrapped(|ui| {
+            for (axis, name) in [(0, "X"), (1, "Y"), (2, "Z")] {
+                if ui.button(format!("−{step_label} {name}")).clicked() {
+                    self.turn_many(&targets, axis, -step);
+                }
+                if ui.button(format!("+{step_label} {name}")).clicked() {
+                    self.turn_many(&targets, axis, step);
+                }
+            }
+        });
+        // Optimal arctan tilt for flat surfaces based on layer height and pixel pitch.
+        let pixel_mm = self.machine.pixel_mm().max(0.001);
+        let optimal_deg = (self.settings.layer_mm / pixel_mm).atan().to_degrees();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("Optimal tilt ({optimal_deg:.1}°)"))
+                .on_hover_text(format!(
+                    "arctan({:.3} mm layer / {:.1} µm pixel) minimizes layer stepping on flat faces",
+                    self.settings.layer_mm,
+                    self.machine.pixel_um
+                ));
+            if ui.small_button("Tilt X").clicked() {
+                self.turn_many(&targets, 0, optimal_deg);
+            }
+            if ui.small_button("Tilt Y").clicked() {
+                self.turn_many(&targets, 1, optimal_deg);
             }
         });
         ui.separator();
@@ -5505,13 +6089,23 @@ impl AmberApp {
         }
     }
 
-    fn turn(&mut self, id: u64, axis: usize, deg: f32) {
-        self.doc.push_xform_undo(id);
-        self.doc.keep_floor(id, |obj| match axis {
-            0 => obj.rotation_deg.x += deg,
-            1 => obj.rotation_deg.y += deg,
-            _ => obj.rotation_deg.z += deg,
-        });
+    fn turn_many(&mut self, ids: &[u64], axis: usize, deg: f32) {
+        if ids.is_empty() {
+            return;
+        }
+        if ids.len() > 1 {
+            self.doc.remember_plate();
+        } else {
+            self.doc.push_xform_undo(ids[0]);
+        }
+        for &id in ids {
+            let id = self.doc.owner(id);
+            self.doc.keep_floor(id, |obj| match axis {
+                0 => obj.rotation_deg.x += deg,
+                1 => obj.rotation_deg.y += deg,
+                _ => obj.rotation_deg.z += deg,
+            });
+        }
         self.doc.touch_xform();
         self.invalidate_slice();
     }
@@ -5523,13 +6117,97 @@ impl AmberApp {
             ui.weak("No model selected");
             return;
         };
+        let picked = self.picked_ids();
+        let targets: Vec<u64> = if picked.len() > 1 { picked } else { vec![id] };
+        ui.checkbox(&mut self.uniform_scale, "Uniform scale (lock aspect ratio)")
+            .on_hover_text("Changing X, Y, or Z size scales all three axes proportionally");
         self.edit_vec(ui, id, "scale", 0.005, "");
-        if ui.button("Reset to 100%").clicked() {
-            self.doc.push_xform_undo(id);
-            self.doc.keep_floor(id, |obj| obj.scale = Vec3::ONE);
-            self.doc.touch_xform();
-            self.invalidate_slice();
-        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Reset 100%").clicked() {
+                if targets.len() > 1 {
+                    self.doc.remember_plate();
+                } else {
+                    self.doc.push_xform_undo(id);
+                }
+                for &tid in &targets {
+                    self.doc.keep_floor(tid, |obj| obj.scale = Vec3::ONE);
+                }
+                self.doc.touch_xform();
+                self.invalidate_slice();
+            }
+            if ui
+                .button("Fit to bed")
+                .on_hover_text("Scales proportionally to fit inside the build volume with 2 mm margin")
+                .clicked()
+            {
+                let max_x = (self.machine.size_x - 4.0).max(5.0);
+                let max_y = (self.machine.size_y - 4.0).max(5.0);
+                let max_z = (self.machine.size_z - 4.0).max(5.0);
+                if targets.len() > 1 {
+                    self.doc.remember_plate();
+                } else {
+                    self.doc.push_xform_undo(id);
+                }
+                for &tid in &targets {
+                    if let Some((lo, hi)) = self.doc.object(tid).and_then(Document::world_bounds) {
+                        let span = (hi - lo).max(Vec3::splat(1e-3));
+                        let k = (max_x / span.x).min(max_y / span.y).min(max_z / span.z);
+                        self.doc.keep_floor(tid, |obj| obj.scale *= k);
+                        self.doc.center_on_plate(tid, self.machine.size_x, self.machine.size_y);
+                    }
+                }
+                self.doc.touch_xform();
+                self.invalidate_slice();
+                self.status = "Scaled to fit build volume".into();
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Quick");
+            for (factor, label) in [
+                (0.5f32, "50%"),
+                (0.75, "75%"),
+                (1.25, "125%"),
+                (1.5, "150%"),
+                (2.0, "200%"),
+            ] {
+                if ui.small_button(label).clicked() {
+                    if targets.len() > 1 {
+                        self.doc.remember_plate();
+                    } else {
+                        self.doc.push_xform_undo(id);
+                    }
+                    for &tid in &targets {
+                        self.doc.keep_floor(tid, |obj| {
+                            let sx = obj.scale.x.signum();
+                            let sy = obj.scale.y.signum();
+                            let sz = obj.scale.z.signum();
+                            obj.scale = Vec3::new(sx * factor, sy * factor, sz * factor);
+                        });
+                    }
+                    self.doc.touch_xform();
+                    self.invalidate_slice();
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Shrinkage")
+                .on_hover_text("Multiply current scale to compensate for resin cure shrinkage");
+            for (mul, label) in [(1.005f32, "+0.5%"), (1.01, "+1%"), (1.02, "+2%")] {
+                if ui.small_button(label).clicked() {
+                    if targets.len() > 1 {
+                        self.doc.remember_plate();
+                    } else {
+                        self.doc.push_xform_undo(id);
+                    }
+                    for &tid in &targets {
+                        self.doc.keep_floor(tid, |obj| obj.scale *= mul);
+                    }
+                    self.doc.touch_xform();
+                    self.invalidate_slice();
+                    self.status = format!("Applied {label} shrinkage compensation");
+                }
+            }
+        });
         self.size_editors(ui, id);
         self.size_label(ui, id);
     }
@@ -5548,17 +6226,18 @@ impl AmberApp {
             obj.scale.y.signum(),
             obj.scale.z.signum(),
         ];
-        let mut size = Vec3::new(
+        let orig = Vec3::new(
             local[0] * obj.scale.x.abs(),
             local[1] * obj.scale.y.abs(),
             local[2] * obj.scale.z.abs(),
         );
+        let mut size = orig;
         let before_pos = obj.position;
         let before_rot = obj.rotation_deg;
         let before_scale = obj.scale;
         ui.label("Size along the model axes");
         let mut started = false;
-        let mut changed = false;
+        let mut changed_axis: Option<usize> = None;
         for (axis, label) in [(0, "X"), (1, "Y"), (2, "Z")] {
             let value = match axis {
                 0 => &mut size.x,
@@ -5568,14 +6247,16 @@ impl AmberApp {
             ui.horizontal(|ui| {
                 ui.label(label);
                 let response = ui.add(
-                    egui::DragValue::new(value)
+                    decimal_drag(value)
                         .update_while_editing(false)
                         .speed(0.1)
                         .range(0.1..=2000.0)
                         .suffix(" mm"),
                 );
                 started |= response.drag_started();
-                changed |= response.changed();
+                if response.changed() {
+                    changed_axis = Some(axis);
+                }
             });
         }
         if started && !self.gesture {
@@ -5583,15 +6264,31 @@ impl AmberApp {
                 .remember_xform(id, before_pos, before_rot, before_scale);
             self.gesture = true;
         }
-        if changed {
+        if let Some(axis) = changed_axis {
             let sign = |s: f32| if s < 0.0 { -1.0 } else { 1.0 };
-            self.doc.keep_floor(id, |obj| {
-                obj.scale = Vec3::new(
-                    sign(signs[0]) * (size.x / local[0]).max(0.01),
-                    sign(signs[1]) * (size.y / local[1]).max(0.01),
-                    sign(signs[2]) * (size.z / local[2]).max(0.01),
-                );
-            });
+            if self.uniform_scale {
+                let ratio = match axis {
+                    0 => size.x / orig.x.max(1e-4),
+                    1 => size.y / orig.y.max(1e-4),
+                    _ => size.z / orig.z.max(1e-4),
+                }
+                .max(0.001);
+                self.doc.keep_floor(id, |obj| {
+                    obj.scale = Vec3::new(
+                        sign(signs[0]) * (before_scale.x.abs() * ratio).max(0.01),
+                        sign(signs[1]) * (before_scale.y.abs() * ratio).max(0.01),
+                        sign(signs[2]) * (before_scale.z.abs() * ratio).max(0.01),
+                    );
+                });
+            } else {
+                self.doc.keep_floor(id, |obj| {
+                    obj.scale = Vec3::new(
+                        sign(signs[0]) * (size.x / local[0]).max(0.01),
+                        sign(signs[1]) * (size.y / local[1]).max(0.01),
+                        sign(signs[2]) * (size.z / local[2]).max(0.01),
+                    );
+                });
+            }
             self.doc.touch_xform();
             self.invalidate_slice();
         }
@@ -5678,7 +6375,7 @@ impl AmberApp {
         ui.add_enabled_ui(self.doc.hole_keep, |ui| {
             ui.label("Plug fit (mm)");
             ui.add(
-                egui::DragValue::new(&mut self.doc.plug_fit_mm)
+                decimal_drag(&mut self.doc.plug_fit_mm)
                     .update_while_editing(false)
                     .speed(0.01)
                     .range(0.0..=1.0)
@@ -6116,7 +6813,7 @@ impl AmberApp {
         });
         if self.paint_fill {
             ui.add(
-                egui::Slider::new(&mut self.paint_angle, 1.0..=60.0)
+                decimal_slider(&mut self.paint_angle, 1.0..=60.0)
                     .update_while_editing(false)
                     .text("edge angle")
                     .suffix("°")
@@ -6127,7 +6824,7 @@ impl AmberApp {
             let mut size = self.paint_radius * 2.0;
             if ui
                 .add(
-                    egui::Slider::new(&mut size, 0.4..=40.0)
+                    decimal_slider(&mut size, 0.4..=40.0)
                         .update_while_editing(false)
                         .logarithmic(true)
                         .text("brush size")
@@ -6412,10 +7109,34 @@ impl AmberApp {
 
     /// Generate supports for the selected model with its own settings.
     fn generate_supports(&mut self) {
-        let Some(id) = self.doc.edit_target() else {
+        let targets = self.selected_targets();
+        if targets.is_empty() {
             self.status = "No model selected".into();
             return;
-        };
+        }
+        if targets.len() > 1 {
+            let orig = self.doc.selection;
+            let mut supported_models = 0usize;
+            for &tid in &targets {
+                self.doc.sync_defaults_from(tid);
+                self.doc.selection = Selection::Object(tid);
+                if self.doc.add_auto_supports() {
+                    supported_models += 1;
+                }
+            }
+            self.doc.selection = orig;
+            if supported_models > 0 {
+                self.invalidate_slice();
+                self.status = format!(
+                    "Generated supports on {}",
+                    plural(supported_models, "model", "models")
+                );
+            } else {
+                self.status = "No supports needed".into();
+            }
+            return;
+        }
+        let id = targets[0];
         self.doc.sync_defaults_from(id);
         if self.doc.add_auto_supports() {
             self.invalidate_slice();
@@ -6453,10 +7174,21 @@ impl AmberApp {
     }
 
     fn fill_gaps(&mut self) {
-        let n = self.doc.fill_support_gaps();
-        if n > 0 {
+        let targets = self.selected_targets();
+        if targets.is_empty() {
+            self.status = "No model selected".into();
+            return;
+        }
+        let orig = self.doc.selection;
+        let mut total = 0usize;
+        for &tid in &targets {
+            self.doc.selection = Selection::Object(tid);
+            total += self.doc.fill_support_gaps();
+        }
+        self.doc.selection = orig;
+        if total > 0 {
             self.invalidate_slice();
-            self.status = format!("Added {}", plural(n, "tip", "tips"));
+            self.status = format!("Added {}", plural(total, "tip", "tips"));
         } else {
             self.status = "No gaps".into();
         }
@@ -6466,6 +7198,11 @@ impl AmberApp {
         ui.heading("Supports");
         let Some(id) = self.doc.edit_target() else {
             ui.weak("No model selected · settings are per model");
+            let plate_has_supports = !self.doc.supports.is_empty()
+                || self.doc.objects.iter().any(|o| o.support.edge_fin.enabled);
+            if plate_has_supports && ui.button("Remove all supports on plate").clicked() {
+                self.clear_all_plate_supports();
+            }
             self.support_view_ui(ui);
             return;
         };
@@ -6551,23 +7288,71 @@ impl AmberApp {
             {
                 self.fill_gaps();
             }
-            ui.menu_button("Remove", |ui| {
-                if ui.button("Automatic tips").on_hover_text("Keeps manual tips").clicked() {
-                    if self.doc.clear_auto_supports() {
-                        self.invalidate_slice();
-                        self.status = "Automatic tips removed".into();
-                    } else {
-                        self.status = "No automatic tips".into();
+            if ui
+                .button("Edge supports")
+                .on_hover_text(if self.edge_fin_mode {
+                    "Generate a continuous thin fin along sharp downward edges (customize features below)"
+                } else {
+                    "Place dense fine tips along every sharp downward edge to prevent warping"
+                })
+                .clicked()
+            {
+                let picked = self.picked_ids();
+                let targets: Vec<u64> = if picked.len() > 1 { picked } else { vec![id] };
+                if self.edge_fin_mode {
+                    let mut count = 0usize;
+                    for &tid in &targets {
+                        if let Some(obj) = self.doc.object(tid) {
+                            let mut fin = obj.support.edge_fin;
+                            fin.enabled = true;
+                            fin.min_angle_deg = self.edge_angle_deg;
+                            if self.doc.set_edge_fin(tid, fin) {
+                                count += 1;
+                            }
+                        }
                     }
+                    self.invalidate_slice();
+                    self.status = if count == 1 {
+                        "Continuous thin-fin edge support enabled (adjust features under Continuous edge supports)".into()
+                    } else {
+                        format!("Continuous thin-fin edge support enabled on {count} models")
+                    };
+                } else {
+                    let mut added = 0usize;
+                    for &tid in &targets {
+                        self.doc.selection = Selection::Object(tid);
+                        added += self.doc.add_edge_supports(
+                            self.edge_spacing_mm,
+                            self.edge_angle_deg,
+                            TipSize::Fine,
+                        );
+                    }
+                    self.doc.selection = Selection::Object(id);
+                    if added > 0 {
+                        self.invalidate_slice();
+                        self.status = format!(
+                            "Added {} edge {} ({:.1} mm spacing)",
+                            added,
+                            if added == 1 { "tip" } else { "tips" },
+                            self.edge_spacing_mm
+                        );
+                    } else {
+                        self.status = "No new sharp downward edges found to support".into();
+                    }
+                }
+            }
+            ui.menu_button("Remove", |ui| {
+                if ui.button("Automatic tips").on_hover_text("Removes auto tips on selected model(s), keeping manual tips").clicked() {
+                    self.clear_selected_supports(true);
                     ui.close();
                 }
-                if ui.button("Every tip").clicked() {
-                    if self.doc.clear_supports() {
-                        self.invalidate_slice();
-                        self.status = "All tips removed".into();
-                    } else {
-                        self.status = "No supports on this model".into();
-                    }
+                if ui.button("All supports (selected)").on_hover_text("Removes every tip and continuous edge fin on selected model(s)").clicked() {
+                    self.clear_selected_supports(false);
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("All supports (entire plate)").on_hover_text("Removes every tip and continuous edge fin on every model").clicked() {
+                    self.clear_all_plate_supports();
                     ui.close();
                 }
             });
@@ -6586,6 +7371,120 @@ impl AmberApp {
             self.write_support(id, profile);
             self.invalidate_slice();
         }
+        egui::CollapsingHeader::new("Continuous edge supports")
+            .default_open(profile.edge_fin.enabled)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.edge_fin_mode, true, "Thin fin");
+                    ui.selectable_value(&mut self.edge_fin_mode, false, "Dense tips");
+                });
+                if self.edge_fin_mode {
+                    let mut fin = profile.edge_fin;
+                    let mut changed = false;
+                    changed |= ui
+                        .checkbox(&mut fin.enabled, "Enable continuous thin fin")
+                        .on_hover_text("Live thin-blade support along sharp convex downward edges")
+                        .changed();
+                    changed |= drag_f32(
+                        ui,
+                        "Contact thickness",
+                        &mut fin.contact_mm,
+                        0.02,
+                        0.10,
+                        1.0,
+                        "mm",
+                    );
+                    changed |= drag_f32(
+                        ui,
+                        "Fin thickness",
+                        &mut fin.body_mm,
+                        0.05,
+                        0.25,
+                        2.5,
+                        "mm",
+                    );
+                    changed |= drag_f32(
+                        ui,
+                        "Taper height",
+                        &mut fin.taper_mm,
+                        0.1,
+                        0.3,
+                        8.0,
+                        "mm",
+                    );
+                    changed |= drag_f32(
+                        ui,
+                        "Base foot width",
+                        &mut fin.base_mm,
+                        0.1,
+                        0.5,
+                        8.0,
+                        "mm",
+                    );
+                    changed |= drag_f32(
+                        ui,
+                        "Tip embed",
+                        &mut fin.penetration_mm,
+                        0.02,
+                        0.0,
+                        0.8,
+                        "mm",
+                    );
+                    changed |= drag_f32(
+                        ui,
+                        "Sharpness angle",
+                        &mut fin.min_angle_deg,
+                        1.0,
+                        15.0,
+                        120.0,
+                        "°",
+                    );
+                    changed |= ui
+                        .checkbox(&mut fin.perforated, "Breakaway notches")
+                        .on_hover_text("Micro-perforated contact teeth along the top of the fin for clean peel-off")
+                        .changed();
+                    if fin.perforated {
+                        changed |= drag_f32(
+                            ui,
+                            "Notch spacing",
+                            &mut fin.tooth_spacing_mm,
+                            0.1,
+                            0.8,
+                            8.0,
+                            "mm",
+                        );
+                    }
+                    if changed {
+                        self.edge_angle_deg = fin.min_angle_deg;
+                        let picked = self.picked_ids();
+                        let targets: Vec<u64> = if picked.len() > 1 { picked } else { vec![id] };
+                        for &tid in &targets {
+                            self.doc.set_edge_fin(tid, fin);
+                        }
+                        self.invalidate_slice();
+                    }
+                } else {
+                    let _ = drag_f32(
+                        ui,
+                        "Edge spacing",
+                        &mut self.edge_spacing_mm,
+                        0.05,
+                        0.35,
+                        3.0,
+                        "mm",
+                    );
+                    let _ = drag_f32(
+                        ui,
+                        "Sharpness angle",
+                        &mut self.edge_angle_deg,
+                        1.0,
+                        15.0,
+                        120.0,
+                        "°",
+                    );
+                    ui.weak("Places a dense row of fine tips along sharp convex downward edges");
+                }
+            });
 
         // What the supports look like now.
         let (stats, gaps) = self.support_numbers(id);
@@ -6692,10 +7591,22 @@ impl AmberApp {
                 "Spacing",
                 &mut self.support_spacing_mm,
                 0.05,
-                0.8,
+                0.35,
                 15.0,
                 "mm",
             );
+            if self.support_draw == SupportDraw::Line {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .small_button("Continuous (0.6 mm, Fine)")
+                        .on_hover_text("Dense line of fine tips for sharp edges")
+                        .clicked()
+                    {
+                        self.support_spacing_mm = 0.6;
+                        self.pick_tip_size(TipSize::Fine);
+                    }
+                });
+            }
             ui.label(if self.support_draw == SupportDraw::Line {
                 "Click the start, then the end · Esc to restart"
             } else {
@@ -6944,7 +7855,7 @@ impl AmberApp {
         let mut max_tips = style.max_tips_per_trunk;
         if ui
             .add(
-                egui::Slider::new(&mut max_tips, 1..=32)
+                decimal_slider(&mut max_tips, 1..=32)
                     .update_while_editing(false)
                     .text("Tips per trunk")
                     .clamping(egui::SliderClamping::Always),
@@ -7791,27 +8702,60 @@ impl AmberApp {
         if response.hovered() {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll != 0.0 {
-                self.camera.distance =
-                    (self.camera.distance * (-scroll * 0.0015).exp()).clamp(30.0, 2500.0);
+                let before = self.camera.distance;
+                let after = (before * (-scroll * 0.0015).exp()).clamp(30.0, 2500.0);
+                // Toward what is under the pointer, a model or else the
+                // plate, which stays where it is on screen.
+                if let Some(pos) = response.hover_pos() {
+                    let (origin, dir) = self.ray_at(&response, pos);
+                    let under = self
+                        .visible_hit(origin, dir)
+                        .map(|(_, p, _)| p)
+                        .or_else(|| hit_z(origin, dir, 0.0));
+                    if let Some(p) = under {
+                        self.camera.target = p + (self.camera.target - p) * (after / before);
+                        self.keep_target_near_plate();
+                    }
+                }
+                self.camera.distance = after;
             }
         }
         let shift = ui.input(|i| i.modifiers.shift);
         // Combine moves models the way Select does, to set them into each other.
         let selecting = matches!(self.tool, Tool::Select | Tool::Combine);
+        // Ctrl-drag draws a box: the models whose middle is in it are picked,
+        // with Shift as well as those picked already.
+        if selecting
+            && response.drag_started_by(egui::PointerButton::Primary)
+            && ui.input(|i| i.modifiers.command)
+        {
+            self.marquee = ui.input(|i| i.pointer.press_origin());
+        }
+        if let Some(start) = self.marquee
+            && !response.dragged_by(egui::PointerButton::Primary)
+        {
+            if let Some(end) = response.interact_pointer_pos().or(response.hover_pos()) {
+                self.pick_in_box(&response, egui::Rect::from_two_pos(start, end), shift);
+            }
+            self.marquee = None;
+        }
+        let boxing = self.marquee.is_some();
         let select_move = selecting
             && matches!(self.doc.selection, Selection::Object(_))
             && response.dragged_by(egui::PointerButton::Primary)
-            && !shift;
+            && !shift
+            && !boxing;
         if response.dragged_by(egui::PointerButton::Secondary)
             || (response.dragged_by(egui::PointerButton::Primary)
                 && selecting
                 && !select_move
-                && !shift)
+                && !shift
+                && !boxing)
         {
             self.orbit(response.drag_delta());
         }
         if response.dragged_by(egui::PointerButton::Middle)
-            || (response.dragged_by(egui::PointerButton::Primary) && shift && selecting)
+            || (response.dragged_by(egui::PointerButton::Primary) && shift && selecting && !boxing)
         {
             let d = response.drag_delta();
             self.camera.pan(d.x, d.y);
@@ -7963,6 +8907,18 @@ impl AmberApp {
             }
             ui.painter().circle_filled(start, 4.0, stroke.color);
         }
+        if let (Some(start), Some(pointer)) = (self.marquee, response.hover_pos()) {
+            let area = egui::Rect::from_two_pos(start, pointer);
+            let tint = egui::Color32::from_rgb(255, 196, 96);
+            ui.painter()
+                .rect_filled(area, 0.0, tint.gamma_multiply(0.12));
+            ui.painter().rect_stroke(
+                area,
+                0.0,
+                egui::Stroke::new(1.5, tint),
+                egui::StrokeKind::Middle,
+            );
+        }
         if self.doc.objects.is_empty() {
             ui.painter().text(
                 rect.center(),
@@ -7974,7 +8930,12 @@ impl AmberApp {
         }
     }
 
-    fn fit_view(&mut self) {
+    pub(super) fn set_camera_view(&mut self, yaw: f32, pitch: f32) {
+        self.camera.yaw = yaw;
+        self.camera.pitch = pitch;
+    }
+
+    pub(super) fn fit_view(&mut self) {
         let bounds = if let Selection::Object(id) = self.doc.selection {
             self.doc.object(id).and_then(Document::display_bounds)
         } else {
@@ -8005,9 +8966,17 @@ impl AmberApp {
         };
         // Text rides on its model: dragging it moves the model.
         let id = self.doc.owner(id);
+        let picked = self.picked_ids();
+        let move_group = matches!(self.tool, Tool::Move | Tool::Select | Tool::Combine)
+            && picked.len() > 1
+            && picked.contains(&id);
         let delta = response.drag_delta();
         if response.drag_started() && !self.gesture {
-            self.doc.push_xform_undo(id);
+            if move_group {
+                self.doc.remember_plate();
+            } else {
+                self.doc.push_xform_undo(id);
+            }
             self.gesture = true;
         }
         let aspect = (response.rect.width() / response.rect.height().max(1.0)).clamp(0.2, 5.0);
@@ -8016,9 +8985,12 @@ impl AmberApp {
                 let shift = response.ctx.input(|i| i.modifiers.shift);
                 if shift {
                     // Lifts by the floor, which never goes below the plate.
-                    let floor = self.doc.object(id).and_then(Document::floor_z);
-                    if let (Some(floor), Some(obj)) = (floor, self.doc.object_mut(id)) {
-                        obj.position.z += (floor - delta.y * 0.05).max(0.0) - floor;
+                    let targets: Vec<u64> = if move_group { picked } else { vec![id] };
+                    for tid in targets {
+                        let floor = self.doc.object(tid).and_then(Document::floor_z);
+                        if let (Some(floor), Some(obj)) = (floor, self.doc.object_mut(tid)) {
+                            obj.position.z += (floor - delta.y * 0.05).max(0.0) - floor;
+                        }
                     }
                 } else if let Some(pointer) = response.interact_pointer_pos() {
                     let rel_x = (pointer.x - response.rect.left()) / response.rect.width().max(1.0);
@@ -8031,14 +9003,19 @@ impl AmberApp {
                     let z = self.doc.object(id).map(|o| o.position.z).unwrap_or(0.0);
                     let (o0, d0) = self.camera.ray(prev_rel_x, prev_rel_y, aspect);
                     let (o1, d1) = self.camera.ray(rel_x, rel_y, aspect);
-                    if let (Some(a), Some(b)) = (hit_z(o0, d0, z), hit_z(o1, d1, z))
-                        && let Some(obj) = self.doc.object_mut(id)
-                    {
-                        obj.position.x += b.x - a.x;
-                        obj.position.y += b.y - a.y;
-                        if self.snap_mm {
-                            obj.position.x = obj.position.x.round();
-                            obj.position.y = obj.position.y.round();
+                    if let (Some(a), Some(b)) = (hit_z(o0, d0, z), hit_z(o1, d1, z)) {
+                        let dx = b.x - a.x;
+                        let dy = b.y - a.y;
+                        let targets: Vec<u64> = if move_group { picked } else { vec![id] };
+                        for tid in targets {
+                            if let Some(obj) = self.doc.object_mut(tid) {
+                                obj.position.x += dx;
+                                obj.position.y += dy;
+                                if self.snap_mm && !move_group {
+                                    obj.position.x = obj.position.x.round();
+                                    obj.position.y = obj.position.y.round();
+                                }
+                            }
                         }
                     }
                 }
@@ -8742,9 +9719,13 @@ impl AmberApp {
                     &[
                         ("Right-drag", "Orbit, also under the bed"),
                         ("Shift-drag, middle-drag", "Pan"),
+                        ("Scroll", "Zoom toward the pointer"),
+                        ("Ctrl-click, Shift-click", "Add or remove a model from selection"),
+                        ("Ctrl-drag", "Pick the models in a box · Shift adds"),
                         ("Right-click a model", "Model menu"),
-                        ("Arrows", "Nudge 1 mm · Shift: 0.1 mm"),
+                        ("Arrows", "Nudge selected 1 mm · Shift: 0.1 mm"),
                         ("F", "Fit the view"),
+                        ("Alt+1 .. Alt+7", "Camera views: Iso, Top, Bottom, Front, Back, Left, Right"),
                         ("Section bar", "Top and bottom cuts of the view (Prepare)"),
                         (
                             "Red marks",
@@ -8777,9 +9758,14 @@ impl AmberApp {
                         ("Ctrl+Enter", "Slice"),
                         ("Ctrl+Z", "Undo"),
                         ("Ctrl+Shift+Z, Ctrl+Y", "Redo"),
-                        ("Ctrl+D", "Duplicate"),
-                        ("Delete", "Remove"),
-                        ("Arrows", "Step layers (layer view)"),
+                        ("Ctrl+A", "Select all models"),
+                        ("Ctrl+Shift+A, Esc", "Deselect / Select tool"),
+                        ("Ctrl+D", "Duplicate selected"),
+                        ("R / Shift+R", "Rotate selected ±90° around Z"),
+                        ("H / Shift+H", "Hide selected / Show all"),
+                        ("Delete", "Remove selected"),
+                        ("Arrows, PgUp/PgDn", "Step 1 or 10 layers (layer view)"),
+                        ("Home / End", "First / last layer (layer view)"),
                         ("F1", "This page"),
                     ],
                 );
@@ -8993,12 +9979,62 @@ impl AmberApp {
             self.invalidate_slice();
             close = true;
         }
+        if click(ui, "Drop to bed") {
+            for &pid in &picked {
+                self.doc.drop_object(pid);
+            }
+            self.invalidate_slice();
+            close = true;
+        }
+        if click(ui, "+45° Z") {
+            self.turn_many(&picked, 2, 45.0);
+            close = true;
+        }
         if click(ui, "+90° Z") {
-            self.turn(id, 2, 90.0);
+            self.turn_many(&picked, 2, 90.0);
             close = true;
         }
         if click(ui, "−90° Z") {
-            self.turn(id, 2, -90.0);
+            self.turn_many(&picked, 2, -90.0);
+            close = true;
+        }
+        if click(ui, "Continuous edge supports") {
+            if self.edge_fin_mode {
+                let mut count = 0usize;
+                for &pid in &picked {
+                    if let Some(obj) = self.doc.object(pid) {
+                        let mut fin = obj.support.edge_fin;
+                        fin.enabled = !fin.enabled;
+                        fin.min_angle_deg = self.edge_angle_deg;
+                        if self.doc.set_edge_fin(pid, fin) {
+                            count += 1;
+                        }
+                    }
+                }
+                self.invalidate_slice();
+                self.status = format!("Toggled continuous thin-fin edge support on {count} model(s)");
+            } else {
+                let mut added = 0usize;
+                for &pid in &picked {
+                    self.doc.selection = Selection::Object(pid);
+                    added += self.doc.add_edge_supports(
+                        self.edge_spacing_mm,
+                        self.edge_angle_deg,
+                        TipSize::Fine,
+                    );
+                }
+                self.doc.selection = Selection::Object(id);
+                if added > 0 {
+                    self.invalidate_slice();
+                    self.status = format!(
+                        "Added {} edge {}",
+                        added,
+                        plural(added, "tip", "tips")
+                    );
+                } else {
+                    self.status = "No new sharp downward edges found to support".into();
+                }
+            }
             close = true;
         }
         if click(ui, "Cut in half on Z") {
@@ -9114,9 +10150,7 @@ impl AmberApp {
             close = true;
         }
         if click(ui, "Clear supports") {
-            if self.doc.clear_supports() {
-                self.invalidate_slice();
-            }
+            self.clear_selected_supports(false);
             close = true;
         }
         let raft = self.doc.object(id).is_some_and(|obj| obj.support.raft);
@@ -9128,15 +10162,17 @@ impl AmberApp {
                 "Turn raft on"
             },
         ) {
-            if let Some(obj) = self.doc.object_mut(id) {
-                obj.support.raft = !raft;
+            let targets = self.selected_targets();
+            for &tid in &targets {
+                if let Some(obj) = self.doc.object_mut(tid) {
+                    obj.support.raft = !raft;
+                }
             }
             self.doc.sync_defaults_from(id);
             self.doc.touch();
             self.invalidate_slice();
             close = true;
         }
-        ui.separator();
         ui.separator();
         if click(ui, "Split into objects") {
             match self.doc.split_shells(id, false) {
@@ -9245,8 +10281,7 @@ impl AmberApp {
             close = true;
         }
         if click(ui, "Duplicate") {
-            self.doc.duplicate(id);
-            self.invalidate_slice();
+            self.duplicate_selected();
             close = true;
         }
         if click(ui, "Repair") {
@@ -9259,8 +10294,7 @@ impl AmberApp {
             close = true;
         }
         if click(ui, "Delete") {
-            self.doc.delete_selection();
-            self.invalidate_slice();
+            self.delete_selected();
             close = true;
         }
         close
@@ -9339,10 +10373,10 @@ impl AmberApp {
             Tool::Drill => self.drill_click(origin, dir),
             Tool::LayFlat => self.lay_flat_click(origin, dir),
             _ => {
-                let shift = response.ctx.input(|i| i.modifiers.shift);
+                let multi = response.ctx.input(|i| i.modifiers.shift || i.modifiers.command);
                 if let Some((id, _, _)) = self.visible_hit(origin, dir) {
-                    self.pick_model(self.doc.owner(id), shift);
-                } else if !shift {
+                    self.pick_model(self.doc.owner(id), multi);
+                } else if !multi {
                     self.picked.clear();
                     self.doc.selection = Selection::None;
                     self.doc.touch_xform();
@@ -9465,7 +10499,7 @@ impl AmberApp {
         ui.spacing_mut().slider_width = slider_h;
         let mut layer = self.preview_index;
         let slider = ui.add(
-            egui::Slider::new(&mut layer, 0..=count - 1)
+            decimal_slider(&mut layer, 0..=count - 1)
                 .update_while_editing(false)
                 .vertical()
                 .show_value(false),
@@ -9935,7 +10969,7 @@ fn grid_drag(
         ] {
             ui.label(label);
             let response = ui.add(
-                egui::DragValue::new(slot)
+                decimal_drag(slot)
                     .update_while_editing(false)
                     .speed(speed)
                     .suffix(unit(suffix)),
@@ -9965,7 +10999,7 @@ fn help_rows(ui: &mut egui::Ui, id: &str, rows: &[(&str, &str)]) {
 fn hole_field(ui: &mut egui::Ui, label: &str, value: &mut f32, min: f32, max: f32) -> bool {
     ui.label(label);
     ui.add(
-        egui::DragValue::new(value)
+        decimal_drag(value)
             .update_while_editing(false)
             .speed(0.01)
             .range(min..=max)
@@ -9987,7 +11021,7 @@ fn drag_f32(
     ui.horizontal(|ui| {
         ui.label(label);
         ui.add(
-            egui::DragValue::new(value)
+            decimal_drag(value)
                 .update_while_editing(false)
                 .speed(speed)
                 .range(min..=max)
@@ -10025,7 +11059,7 @@ fn variable_layers_ui(
             ui.label("Detail");
             changed |= ui
                 .add(
-                    egui::Slider::new(&mut s.layer_detail, 0.0..=1.0)
+                    decimal_slider(&mut s.layer_detail, 0.0..=1.0)
                         .show_value(false)
                         .update_while_editing(false),
                 )
@@ -10104,7 +11138,7 @@ fn drag_int<T: egui::emath::Numeric>(
     ui.horizontal(|ui| {
         ui.label(label);
         ui.add(
-            egui::DragValue::new(value)
+            decimal_drag(value)
                 .update_while_editing(false)
                 .speed(speed)
                 .range(min..=max)
@@ -10113,6 +11147,36 @@ fn drag_int<T: egui::emath::Numeric>(
         .changed()
     })
     .inner
+}
+
+/// A number field that also reads a decimal comma, so "0,05" is 0.05.
+fn decimal_drag<N: egui::emath::Numeric>(value: &mut N) -> egui::DragValue<'_> {
+    egui::DragValue::new(value).custom_parser(read_number)
+}
+
+/// A slider whose number also reads a decimal comma.
+fn decimal_slider<N: egui::emath::Numeric>(
+    value: &mut N,
+    range: std::ops::RangeInclusive<N>,
+) -> egui::Slider<'_> {
+    egui::Slider::new(value, range).custom_parser(read_number)
+}
+
+/// A typed number, with a decimal point or a decimal comma. A comma beside
+/// a point, or more than one comma, separates thousands. Spaces are
+/// ignored, and so is a leading plus; the minus sign may be typographic.
+fn read_number(text: &str) -> Option<f64> {
+    let text: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '+')
+        .map(|c| if c == '\u{2212}' { '-' } else { c })
+        .collect();
+    let text = if text.contains('.') || text.matches(',').count() > 1 {
+        text.replace(',', "")
+    } else {
+        text.replace(',', ".")
+    };
+    text.parse().ok()
 }
 
 fn hit_z(origin: Vec3, dir: Vec3, z: f32) -> Option<Vec3> {
@@ -10147,11 +11211,134 @@ fn sanitize_filename(name: &str, ext: &str) -> String {
     {
         stem = left.to_string();
     }
-    stem.retain(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    // Printers' screens and file systems show plain ASCII: accents and
+    // other alphabets are spelt in Latin letters, and spaces become
+    // underscores.
+    let mut clean = String::new();
+    for c in stem.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+            clean.push(c);
+        } else if c.is_whitespace() {
+            if !clean.is_empty() && !clean.ends_with('_') {
+                clean.push('_');
+            }
+        } else if let Some(spelt) = latin(c) {
+            clean.push_str(&spelt);
+        }
+    }
+    let mut stem = clean.trim_matches('_').to_string();
     if stem.is_empty() {
         stem = "print".into();
     }
     format!("{stem}.{ext}")
+}
+
+/// A letter spelt in plain Latin letters: accents dropped, umlauts and
+/// ligatures written out, Cyrillic and Greek transliterated. `None` for
+/// anything else.
+fn latin(c: char) -> Option<String> {
+    if c == 'ß' {
+        return Some("ss".into());
+    }
+    let mut upper = c.to_uppercase();
+    let capital = upper.next()?;
+    if upper.next().is_some() {
+        return None;
+    }
+    let spelt = latin_capital(capital)?;
+    Some(if c.is_lowercase() {
+        spelt.to_lowercase()
+    } else {
+        spelt.to_string()
+    })
+}
+
+/// [`latin`] for capital letters.
+fn latin_capital(c: char) -> Option<&'static str> {
+    Some(match c {
+        'À' | 'Á' | 'Â' | 'Ã' | 'Å' | 'Ā' | 'Ă' | 'Ą' => "A",
+        'Ä' => "Ae",
+        'Æ' => "AE",
+        'Ç' | 'Ć' | 'Ĉ' | 'Ċ' | 'Č' => "C",
+        'Ď' | 'Đ' | 'Ð' => "D",
+        'È' | 'É' | 'Ê' | 'Ë' | 'Ē' | 'Ĕ' | 'Ė' | 'Ę' | 'Ě' => "E",
+        'Ĝ' | 'Ğ' | 'Ġ' | 'Ģ' => "G",
+        'Ĥ' | 'Ħ' => "H",
+        'Ì' | 'Í' | 'Î' | 'Ï' | 'Ĩ' | 'Ī' | 'Ĭ' | 'Į' | 'İ' => "I",
+        'Ĵ' => "J",
+        'Ķ' => "K",
+        'Ĺ' | 'Ļ' | 'Ľ' | 'Ŀ' | 'Ł' => "L",
+        'Ñ' | 'Ń' | 'Ņ' | 'Ň' => "N",
+        'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ō' | 'Ŏ' | 'Ő' | 'Ø' => "O",
+        'Ö' => "Oe",
+        'Œ' => "OE",
+        'Ŕ' | 'Ŗ' | 'Ř' => "R",
+        'Ś' | 'Ŝ' | 'Ş' | 'Š' | 'Ș' => "S",
+        'Ţ' | 'Ť' | 'Ŧ' | 'Ț' => "T",
+        'Þ' => "Th",
+        'Ù' | 'Ú' | 'Û' | 'Ũ' | 'Ū' | 'Ŭ' | 'Ů' | 'Ű' | 'Ų' => "U",
+        'Ü' => "Ue",
+        'Ŵ' => "W",
+        'Ý' | 'Ÿ' | 'Ŷ' => "Y",
+        'Ź' | 'Ż' | 'Ž' => "Z",
+        // Cyrillic, Russian and Ukrainian.
+        'А' => "A",
+        'Б' => "B",
+        'В' => "V",
+        'Г' | 'Ґ' => "G",
+        'Д' => "D",
+        'Е' | 'Э' => "E",
+        'Ё' => "Yo",
+        'Є' => "Ye",
+        'Ж' => "Zh",
+        'З' => "Z",
+        'И' | 'І' => "I",
+        'Ї' => "Yi",
+        'Й' | 'Ы' => "Y",
+        'К' => "K",
+        'Л' => "L",
+        'М' => "M",
+        'Н' => "N",
+        'О' => "O",
+        'П' => "P",
+        'Р' => "R",
+        'С' => "S",
+        'Т' => "T",
+        'У' => "U",
+        'Ф' => "F",
+        'Х' => "Kh",
+        'Ц' => "Ts",
+        'Ч' => "Ch",
+        'Ш' => "Sh",
+        'Щ' => "Shch",
+        'Ъ' | 'Ь' => "",
+        'Ю' => "Yu",
+        'Я' => "Ya",
+        // Greek.
+        'Α' | 'Ά' => "A",
+        'Β' => "V",
+        'Γ' => "G",
+        'Δ' => "D",
+        'Ε' | 'Έ' => "E",
+        'Ζ' => "Z",
+        'Η' | 'Ή' | 'Ι' | 'Ί' | 'Ϊ' => "I",
+        'Θ' => "Th",
+        'Κ' => "K",
+        'Λ' => "L",
+        'Μ' => "M",
+        'Ν' => "N",
+        'Ξ' => "X",
+        'Ο' | 'Ό' | 'Ω' | 'Ώ' => "O",
+        'Π' => "P",
+        'Ρ' => "R",
+        'Σ' => "S",
+        'Τ' => "T",
+        'Υ' | 'Ύ' | 'Ϋ' => "Y",
+        'Φ' => "F",
+        'Χ' => "Ch",
+        'Ψ' => "Ps",
+        _ => return None,
+    })
 }
 
 fn with_amber_extension(path: PathBuf) -> PathBuf {
@@ -10438,6 +11625,13 @@ pub fn run(files: Vec<PathBuf>) -> eframe::Result {
         stencil_buffer: 8,
         // Left at 0 so a machine without multisample still opens the window.
         multisampling: 0,
+        persistence_path: std::env::var_os("AMBER_DATA")
+            .filter(|dir| !dir.is_empty())
+            .and_then(|_| crate::data_dir())
+            .inspect(|dir| {
+                let _ = std::fs::create_dir_all(dir);
+            })
+            .map(|dir| dir.join("app.ron")),
         ..Default::default()
     };
     eframe::run_native(
@@ -10453,7 +11647,38 @@ pub fn run(files: Vec<PathBuf>) -> eframe::Result {
 
 #[cfg(test)]
 mod tests {
-    use super::{keys, mac_keys};
+    use super::{keys, mac_keys, read_number, sanitize_filename};
+
+    #[test]
+    fn print_file_names_are_plain_ascii() {
+        assert_eq!(
+            sanitize_filename("Drachenkönig", "ctb"),
+            "Drachenkoenig.ctb"
+        );
+        assert_eq!(sanitize_filename("Straße.stl", "goo"), "Strasse.goo");
+        assert_eq!(sanitize_filename("Чайка", "ctb"), "Chayka.ctb");
+        assert_eq!(sanitize_filename("Ωμέγα", "ctb"), "Omega.ctb");
+        assert_eq!(
+            sanitize_filename("  my  model (2)  ", "sl1"),
+            "my_model_2.sl1"
+        );
+        assert_eq!(sanitize_filename("Æsir Łódź", "pm3m"), "AEsir_Lodz.pm3m");
+        assert_eq!(sanitize_filename("🐉", "ctb"), "print.ctb");
+    }
+
+    #[test]
+    fn numbers_read_with_a_decimal_comma_or_point() {
+        assert_eq!(read_number("0,05"), Some(0.05));
+        assert_eq!(read_number("0.05"), Some(0.05));
+        assert_eq!(read_number(" 12,5 "), Some(12.5));
+        assert_eq!(read_number("\u{2212}3,5"), Some(-3.5));
+        assert_eq!(read_number("+7"), Some(7.0));
+        assert_eq!(read_number("1,234.5"), Some(1234.5));
+        assert_eq!(read_number("1,234,567"), Some(1234567.0));
+        assert_eq!(read_number("1 234,5"), Some(1234.5));
+        assert_eq!(read_number("abc"), None);
+        assert_eq!(read_number(""), None);
+    }
 
     #[test]
     fn shortcuts_name_the_command_key_on_a_mac() {

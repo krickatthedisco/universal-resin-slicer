@@ -484,6 +484,82 @@ impl Document {
         out
     }
 
+    /// Puts the pieces of a model cut apart where it was: the first keeps
+    /// the model's id and settings, the others are new models like it,
+    /// each standing on the plate. The model's supports, holes and
+    /// lettering go, since the pieces need their own. Loose pins stand
+    /// beside them. Returns the pieces' ids, in order, and the pins'.
+    pub fn finish_split(
+        &mut self,
+        id: u64,
+        parts: Vec<(String, Mesh)>,
+        pins: Vec<Mesh>,
+    ) -> (Vec<u64>, Vec<u64>) {
+        let Some(obj) = self.object(id).cloned() else {
+            return (Vec::new(), Vec::new());
+        };
+        if parts.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        self.push_undo(self.plate_snapshot());
+        self.objects.retain(|o| o.label_host() != Some(id));
+        self.supports.retain(|s| s.object_id != id);
+        self.drains.retain(|d| d.object_id != Some(id));
+        let mut ids = Vec::with_capacity(parts.len());
+        for (k, (name, mesh)) in parts.into_iter().enumerate() {
+            let piece_id = if k == 0 {
+                self.put_world_mesh(id, mesh);
+                if let Some(o) = self.object_mut(id) {
+                    o.name = name;
+                }
+                id
+            } else {
+                let mut piece = obj.clone();
+                piece.id = self.alloc();
+                piece.assembly = 0;
+                piece.label = None;
+                piece.paint = None;
+                piece.name = name;
+                set_world_mesh(&mut piece, mesh);
+                let piece_id = piece.id;
+                self.objects.push(piece);
+                piece_id
+            };
+            // Standing on the plate.
+            let low = self
+                .object(piece_id)
+                .and_then(Self::world_bounds)
+                .map(|(lo, _)| lo.z);
+            if let (Some(low), Some(o)) = (low, self.object_mut(piece_id)) {
+                o.position.z -= low;
+            }
+            ids.push(piece_id);
+        }
+        let base = obj.name.clone();
+        let mut pin_ids = Vec::with_capacity(pins.len());
+        for (i, pin) in pins.into_iter().enumerate() {
+            let mut piece = obj.clone();
+            piece.id = self.alloc();
+            piece.mesh = pin;
+            piece.assembly = 0;
+            piece.label = None;
+            piece.paint = None;
+            piece.hollow = false;
+            piece.kind = VolumeKind::Part;
+            piece.rotation_deg = Vec3::ZERO;
+            piece.scale = Vec3::ONE;
+            piece.position = Vec3::ZERO;
+            piece.mesh_rev = next_mesh_rev();
+            piece.name = format!("{base} pin {}", i + 1);
+            cache_bounds(&mut piece);
+            pin_ids.push(piece.id);
+            self.objects.push(piece);
+        }
+        self.selection = Selection::Object(id);
+        self.touch();
+        (ids, pin_ids)
+    }
+
     /// Turns a model so the face looking along `face` looks straight
     /// down, then sets it on the plate.
     fn turn_face_down(&mut self, id: u64, face: Vec3) {

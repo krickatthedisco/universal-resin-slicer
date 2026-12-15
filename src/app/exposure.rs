@@ -13,6 +13,9 @@ pub(super) struct ExposureTest {
     from: f32,
     to: f32,
     count: usize,
+    /// Copy the selected model onto the 4 × 2 RERF grid with stepped times
+    /// instead of generating Amber's built-in test cards.
+    use_selected: bool,
     /// Take the plate's other models off first.
     clear: bool,
     /// Why the test could not go on the plate, until a choice changes.
@@ -27,6 +30,7 @@ impl Default for ExposureTest {
             from: 1.5,
             to: 3.5,
             count: 8,
+            use_selected: false,
             clear: true,
             trouble: None,
         }
@@ -95,8 +99,15 @@ impl AmberApp {
         let step_trouble = (!self.machine.stacks_exposures(format))
             .then(|| formats::no_steps(self.machine, format));
         let printer = self.machine.name;
+        let selected_name = match self.doc.selection {
+            Selection::Object(id) => self.doc.object(id).map(|o| o.name.clone()),
+            _ => None,
+        };
         let test = &mut self.exposure_test;
-        let before = (test.plan, test.from, test.to, test.count);
+        if selected_name.is_none() {
+            test.use_selected = false;
+        }
+        let before = (test.plan, test.from, test.to, test.count, test.use_selected);
 
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(can_step, |ui| {
@@ -125,7 +136,7 @@ impl AmberApp {
                     .show(ui, |ui| {
                         ui.label("From");
                         ui.add(
-                            egui::DragValue::new(&mut test.from)
+                            decimal_drag(&mut test.from)
                                 .speed(0.05)
                                 .range(crate::slice::stack::OWN_EXPOSURE_S)
                                 .max_decimals(2)
@@ -134,22 +145,41 @@ impl AmberApp {
                         ui.end_row();
                         ui.label("To");
                         ui.add(
-                            egui::DragValue::new(&mut test.to)
+                            decimal_drag(&mut test.to)
                                 .speed(0.05)
                                 .range(crate::slice::stack::OWN_EXPOSURE_S)
                                 .max_decimals(2)
                                 .suffix(" s"),
                         );
                         ui.end_row();
-                        ui.label("Cards");
+                        let max_count = if test.use_selected {
+                            8
+                        } else {
+                            exposure_test::MOST.min(room.max(2))
+                        };
+                        test.count = test.count.clamp(2, max_count);
+                        ui.label(if test.use_selected { "Zones" } else { "Cards" });
                         ui.add(
-                            egui::DragValue::new(&mut test.count)
+                            decimal_drag(&mut test.count)
                                 .speed(0.1)
-                                .range(2..=exposure_test::MOST.min(room.max(2))),
+                                .range(2..=max_count),
                         )
-                        .on_hover_text(format!("{room} fit this plate"));
+                        .on_hover_text(if test.use_selected {
+                            String::from("Up to 8 zones on the 4 × 2 RERF grid")
+                        } else {
+                            format!("{room} fit this plate")
+                        });
                         ui.end_row();
                     });
+                if let Some(name) = &selected_name {
+                    ui.checkbox(
+                        &mut test.use_selected,
+                        format!("Use selected model ({name}) on 4 × 2 RERF grid"),
+                    )
+                    .on_hover_text(
+                        "Copies the selected model into stepped RERF zones instead of Amber's built-in test cards",
+                    );
+                }
                 if ui
                     .small_button(format!("Around {plate_s:.2} s"))
                     .on_hover_text("0.5× to 1.5× the plate's time")
@@ -188,9 +218,11 @@ impl AmberApp {
             }
         }
         ui.add_space(6.0);
-        ui.checkbox(&mut test.clear, "Clear the plate")
-            .on_hover_text("Removes the other models");
-        if before != (test.plan, test.from, test.to, test.count) {
+        if !(test.plan == Plan::Steps && test.use_selected) {
+            ui.checkbox(&mut test.clear, "Clear the plate")
+                .on_hover_text("Removes the other models");
+        }
+        if before != (test.plan, test.from, test.to, test.count, test.use_selected) {
             test.trouble = None;
         }
         if let Some(why) = &test.trouble {
@@ -203,9 +235,50 @@ impl AmberApp {
 
     fn place_exposure_test(&mut self) {
         let plate = self.plate();
-        let test = &self.exposure_test;
-        let (plan, clear) = (test.plan, test.clear);
-        let times = exposure_test::times(test.from, test.to, test.count);
+        let (plan, clear, use_selected, from, to, count) = {
+            let test = &self.exposure_test;
+            (
+                test.plan,
+                test.clear,
+                test.use_selected,
+                test.from,
+                test.to,
+                test.count,
+            )
+        };
+        if plan == Plan::Steps && use_selected {
+            let Selection::Object(id) = self.doc.selection else {
+                self.exposure_test.trouble = Some("Select a model on the plate first".into());
+                return;
+            };
+            let times = exposure_test::times(from, to, count.clamp(2, 8));
+            match self
+                .doc
+                .spread_on_rerf_with_times(id, plate.x, plate.y, plate.z, &times)
+            {
+                Ok(spread) => {
+                    self.picked.clear();
+                    self.picked.insert(id);
+                    self.invalidate_slice();
+                    self.view = View::Prepare;
+                    self.tool = Tool::Select;
+                    let ext = self.machine.format_extension(self.chosen_format());
+                    self.export_name = format!("exposure test.{ext}");
+                    self.status = format!(
+                        "Placed {} copies on the 4 × 2 RERF grid · {} to {}",
+                        spread.count,
+                        exposure_test::label(times[0], &times),
+                        exposure_test::label(times[times.len() - 1], &times),
+                    );
+                    self.exposure_test.open = false;
+                }
+                Err(why) => {
+                    self.exposure_test.trouble = Some(why.into());
+                }
+            }
+            return;
+        }
+        let times = exposure_test::times(from, to, count);
         let models = match exposure_test::models(plan, &times, &self.settings, [plate.x, plate.y]) {
             Ok(models) => models,
             Err(why) => {

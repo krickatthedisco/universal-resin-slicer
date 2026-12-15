@@ -20,7 +20,7 @@
 use super::{SupportStyle, needs_support};
 use crate::bvh::Bvh;
 use crate::mesh::Mesh;
-use glam::Vec3;
+use glam::{Vec2, Vec3};
 use std::collections::HashMap;
 
 /// Why a spot needs support, most important first.
@@ -660,6 +660,550 @@ pub fn select(spots: &[Spot], existing: &[Vec3]) -> Vec<Spot> {
     out
 }
 
+/// Dense continuous support spots along sharp downward-facing convex edges
+/// (boxes, armor plates, bases, blades, brackets). Places tips at both
+/// endpoints of each sharp edge and continuously along it at `spacing_mm`.
+pub fn sharp_edge_candidates(
+    topo: &Topology,
+    style: &SupportStyle,
+    bed_z: f32,
+    spacing_mm: f32,
+    min_angle_deg: f32,
+) -> Vec<Spot> {
+    let style = style.sanitized();
+    let spacing = spacing_mm.clamp(0.35, 5.0);
+    let max_dot = min_angle_deg.clamp(15.0, 120.0).to_radians().cos();
+    let floor = bed_z + 0.05;
+    let mut out = Vec::new();
+    if topo.tris.is_empty() {
+        return out;
+    }
+
+    for (f, t) in topo.tris.iter().enumerate() {
+        for k in 0..3 {
+            let g = topo.adj[f][k];
+            if g == NONE || (g as usize) < f {
+                continue;
+            }
+            let nf = topo.normals[f];
+            let ng = topo.normals[g as usize];
+            if nf.length_squared() < 0.5 || ng.length_squared() < 0.5 {
+                continue;
+            }
+            // Must be a sharp crease (dihedral angle >= min_angle_deg).
+            if nf.dot(ng) > max_dot {
+                continue;
+            }
+            let u = topo.verts[t[k] as usize];
+            let v = topo.verts[t[(k + 1) % 3] as usize];
+            let len = (v - u).length();
+            if len < 1e-4 || u.z.min(v.z) <= floor {
+                continue;
+            }
+            // Convex outer edge check: opposite vertex of face f lies behind face g.
+            let opp = topo.verts[t[(k + 2) % 3] as usize];
+            if (opp - u).dot(ng) >= -1e-4 {
+                continue;
+            }
+            // Edge must belong to an underside / downward-facing rim.
+            let down_f = needs_support(nf.to_array(), style.overhang_deg);
+            let down_g = needs_support(ng.to_array(), style.overhang_deg);
+            let both_downish = nf.z <= 0.25 && ng.z <= 0.25 && (nf + ng).z < -0.15;
+            if !((down_f || down_g) && nf.z <= 0.35 && ng.z <= 0.35) && !both_downish {
+                continue;
+            }
+            let mut normal = (nf + ng).normalize_or_zero();
+            if normal.length_squared() < 0.25 || normal.z > -0.1 {
+                normal = Vec3::new(normal.x, normal.y, normal.z.min(-0.35)).normalize_or_zero();
+            }
+            let radius = (spacing * 0.85).max(0.3);
+            let steps = (len / spacing).ceil().max(1.0) as usize;
+            for i in 0..=steps {
+                let frac = i as f32 / steps as f32;
+                let pos = u.lerp(v, frac);
+                if pos.z <= floor {
+                    continue;
+                }
+                out.push(Spot {
+                    pos,
+                    normal,
+                    reason: Reason::Ridge,
+                    radius,
+                });
+            }
+        }
+    }
+    out
+}
+
+
+/// A sharp downward-facing convex edge segment on a model.
+#[derive(Clone, Copy, Debug)]
+pub struct EdgeSegment {
+    pub a: Vec3,
+    pub b: Vec3,
+    pub normal: Vec3,
+}
+
+/// Extract sharp downward-facing convex edge segments suitable for continuous
+/// thin-fin edge supports.
+pub fn sharp_edge_segments(
+    topo: &Topology,
+    style: &SupportStyle,
+    bed_z: f32,
+    min_angle_deg: f32,
+) -> Vec<EdgeSegment> {
+    let style = style.sanitized();
+    let max_dot = min_angle_deg.clamp(15.0, 120.0).to_radians().cos();
+    let floor = bed_z + 0.05;
+    let mut out = Vec::new();
+    if topo.tris.is_empty() {
+        return out;
+    }
+    for (f, t) in topo.tris.iter().enumerate() {
+        for k in 0..3 {
+            let g = topo.adj[f][k];
+            if g == NONE || (g as usize) < f {
+                continue;
+            }
+            let nf = topo.normals[f];
+            let ng = topo.normals[g as usize];
+            if nf.length_squared() < 0.5 || ng.length_squared() < 0.5 {
+                continue;
+            }
+            if nf.dot(ng) > max_dot {
+                continue;
+            }
+            let u = topo.verts[t[k] as usize];
+            let v = topo.verts[t[(k + 1) % 3] as usize];
+            let delta = v - u;
+            let len = delta.length();
+            if len < 0.15 || u.z.min(v.z) <= floor {
+                continue;
+            }
+            // Skip nearly vertical edges that do not form downward overhangs.
+            if (delta.z / len).abs() > 0.92 {
+                continue;
+            }
+            let opp = topo.verts[t[(k + 2) % 3] as usize];
+            if (opp - u).dot(ng) >= -1e-4 {
+                continue;
+            }
+            let down_f = needs_support(nf.to_array(), style.overhang_deg);
+            let down_g = needs_support(ng.to_array(), style.overhang_deg);
+            let both_downish = nf.z <= 0.25 && ng.z <= 0.25 && (nf + ng).z < -0.15;
+            if !((down_f || down_g) && nf.z <= 0.35 && ng.z <= 0.35) && !both_downish {
+                continue;
+            }
+            let mut normal = (nf + ng).normalize_or_zero();
+            if normal.length_squared() < 0.25 || normal.z > -0.1 {
+                normal = Vec3::new(normal.x, normal.y, normal.z.min(-0.35)).normalize_or_zero();
+            }
+            out.push(EdgeSegment { a: u, b: v, normal });
+        }
+    }
+    out
+}
+
+/// Quantize a 3D vertex coordinate to 0.01 mm for polyline chaining.
+fn quantize_v3(p: Vec3) -> [i32; 3] {
+    [
+        (p.x * 100.0).round() as i32,
+        (p.y * 100.0).round() as i32,
+        (p.z * 100.0).round() as i32,
+    ]
+}
+
+/// Chain individual sharp edge segments into continuous polylines (and closed loops)
+/// so curved rims and multi-segment corners extrude as one smooth mitered fin.
+fn chain_edge_segments(segs: &[EdgeSegment]) -> Vec<(Vec<Vec3>, bool)> {
+    if segs.is_empty() {
+        return Vec::new();
+    }
+    let mut adj: HashMap<[i32; 3], Vec<usize>> = HashMap::new();
+    for (idx, s) in segs.iter().enumerate() {
+        adj.entry(quantize_v3(s.a)).or_default().push(idx);
+        adj.entry(quantize_v3(s.b)).or_default().push(idx);
+    }
+    let mut used = vec![false; segs.len()];
+    let mut chains: Vec<(Vec<Vec3>, bool)> = Vec::new();
+
+    for start in 0..segs.len() {
+        if used[start] {
+            continue;
+        }
+        used[start] = true;
+        let mut pts = vec![segs[start].a, segs[start].b];
+
+        // Extend forward from the tail.
+        loop {
+            let tail = *pts.last().unwrap();
+            let key = quantize_v3(tail);
+            let prev = pts[pts.len() - 2];
+            let dir_prev = (tail - prev).normalize_or_zero();
+            let mut best: Option<(usize, Vec3, f32)> = None;
+            if let Some(cands) = adj.get(&key) {
+                for &ci in cands {
+                    if used[ci] {
+                        continue;
+                    }
+                    let next = if quantize_v3(segs[ci].a) == key {
+                        segs[ci].b
+                    } else {
+                        segs[ci].a
+                    };
+                    let d = (next - tail).normalize_or_zero();
+                    let align = dir_prev.dot(d);
+                    if best.is_none_or(|b| align > b.2) {
+                        best = Some((ci, next, align));
+                    }
+                }
+            }
+            if let Some((ci, next, _)) = best {
+                used[ci] = true;
+                pts.push(next);
+            } else {
+                break;
+            }
+        }
+
+        // Extend backward from the head.
+        pts.reverse();
+        loop {
+            let tail = *pts.last().unwrap();
+            let key = quantize_v3(tail);
+            let prev = pts[pts.len() - 2];
+            let dir_prev = (tail - prev).normalize_or_zero();
+            let mut best: Option<(usize, Vec3, f32)> = None;
+            if let Some(cands) = adj.get(&key) {
+                for &ci in cands {
+                    if used[ci] {
+                        continue;
+                    }
+                    let next = if quantize_v3(segs[ci].a) == key {
+                        segs[ci].b
+                    } else {
+                        segs[ci].a
+                    };
+                    let d = (next - tail).normalize_or_zero();
+                    let align = dir_prev.dot(d);
+                    if best.is_none_or(|b| align > b.2) {
+                        best = Some((ci, next, align));
+                    }
+                }
+            }
+            if let Some((ci, next, _)) = best {
+                used[ci] = true;
+                pts.push(next);
+            } else {
+                break;
+            }
+        }
+        pts.reverse();
+
+        let closed = pts.len() >= 4 && quantize_v3(pts[0]) == quantize_v3(*pts.last().unwrap());
+        if closed {
+            pts.pop();
+        }
+        chains.push((pts, closed));
+    }
+    chains
+}
+
+/// Append a closed, outward-wound tapered fin prism spanning `a` to `b`
+/// with per-end horizontal offset vectors `wa` and `wb` across stacked Z-profile
+/// tiers `(z_a, z_b, half_width)` ordered from bottom to top.
+fn push_fin_prism(
+    mesh: &mut Mesh,
+    a_xy: Vec2,
+    b_xy: Vec2,
+    wa: Vec2,
+    wb: Vec2,
+    tiers: &[(f32, f32, f32)],
+) {
+    let n = tiers.len();
+    if n < 2 {
+        return;
+    }
+    // Closed cross-section loop: right side bottom->top, then left side top->bottom.
+    let m = 2 * n;
+    let base = mesh.vertices.len() as u32;
+    let mut ring_a = Vec::with_capacity(m);
+    let mut ring_b = Vec::with_capacity(m);
+    for &(za, zb, hw) in tiers {
+        let oa = a_xy + wa * hw;
+        let ob = b_xy + wb * hw;
+        ring_a.push([oa.x, oa.y, za]);
+        ring_b.push([ob.x, ob.y, zb]);
+    }
+    for &(za, zb, hw) in tiers.iter().rev() {
+        let oa = a_xy - wa * hw;
+        let ob = b_xy - wb * hw;
+        ring_a.push([oa.x, oa.y, za]);
+        ring_b.push([ob.x, ob.y, zb]);
+    }
+    mesh.vertices.extend_from_slice(&ring_a);
+    mesh.vertices.extend_from_slice(&ring_b);
+
+    let m32 = m as u32;
+    let mut tris: Vec<[u32; 3]> = Vec::with_capacity(m * 2 + (m - 2) * 2);
+    for i in 0..m32 {
+        let j = (i + 1) % m32;
+        let a0 = base + i;
+        let a1 = base + j;
+        let b0 = base + m32 + i;
+        let b1 = base + m32 + j;
+        tris.push([a0, b0, b1]);
+        tris.push([a0, b1, a1]);
+    }
+    for k in 0..(n - 1) as u32 {
+        let r0 = k;
+        let r1 = k + 1;
+        let l0 = m32 - 1 - k;
+        let l1 = m32 - 2 - k;
+        tris.push([base + r0, base + r1, base + l1]);
+        tris.push([base + r0, base + l1, base + l0]);
+        tris.push([base + m32 + r0, base + m32 + l1, base + m32 + r1]);
+        tris.push([base + m32 + r0, base + m32 + l0, base + m32 + l1]);
+    }
+    let mut vol = 0.0f32;
+    for &[i0, i1, i2] in &tris {
+        let p0 = Vec3::from_array(mesh.vertices[i0 as usize]);
+        let p1 = Vec3::from_array(mesh.vertices[i1 as usize]);
+        let p2 = Vec3::from_array(mesh.vertices[i2 as usize]);
+        vol += p0.dot(p1.cross(p2));
+    }
+    if vol < 0.0 {
+        for tri in &mut tris {
+            tri.swap(1, 2);
+        }
+    }
+    for tri in tris {
+        mesh.indices.extend_from_slice(&tri);
+    }
+}
+
+/// Raycast straight down from `p` to find where a fin can land without piercing
+/// model geometry. Returns `Some((z_bot, on_bed))` or `None` if blocked.
+fn fin_clearance(p: Vec3, bvh: &Bvh, platform_only: bool, bed_z: f32) -> Option<(f32, bool)> {
+    let max_drop = (p.z - bed_z).max(0.0);
+    if max_drop < 0.35 {
+        return None;
+    }
+    let probe = p - Vec3::Z * 0.25;
+    if let Some(hit) = bvh.raycast(probe, -Vec3::Z, max_drop - 0.25) {
+        if platform_only {
+            return None;
+        }
+        let hit_z = probe.z - hit.t;
+        if p.z - hit_z < 0.65 {
+            return None;
+        }
+        Some(((hit_z - 0.12).max(bed_z), false))
+    } else {
+        Some((bed_z, true))
+    }
+}
+
+/// Compute clamped 2D miter offset vector between two consecutive unit normals.
+fn miter_2d(n0: Vec2, n1: Vec2) -> Vec2 {
+    let sum = n0 + n1;
+    let len_sq = sum.length_squared();
+    if len_sq < 1e-4 {
+        return n0;
+    }
+    let dir = sum / len_sq.sqrt();
+    let cos_half = dir.dot(n0).max(0.55); // clamp miter length to <= 1.82x
+    dir / cos_half
+}
+
+/// Build continuous thin-fin edge supports along all sharp downward convex
+/// edges of a model, chaining contiguous edges into smooth mitered fin ribbons
+/// and returning the watertight fin mesh plus bed-contact points for rafts.
+pub fn build_edge_fins(
+    topo: &Topology,
+    bvh: &Bvh,
+    style: &SupportStyle,
+    fin: &super::EdgeFin,
+    platform_only: bool,
+    bed_z: f32,
+) -> (Mesh, Vec<glam::Vec2>) {
+    let fin = fin.sanitized();
+    let mut mesh = Mesh::empty();
+    let mut bed_points = Vec::new();
+    if !fin.enabled {
+        return (mesh, bed_points);
+    }
+    let segs = sharp_edge_segments(topo, style, bed_z, fin.min_angle_deg);
+    let chains = chain_edge_segments(&segs);
+    let hw_tip = fin.contact_mm * 0.5;
+    let hw_body = fin.body_mm * 0.5;
+    let hw_base = fin.base_mm * 0.5;
+    let base_h_full = ((fin.base_mm - fin.body_mm) * 0.5).clamp(0.35, 2.5);
+    let notch_drop = (fin.taper_mm * 0.35).clamp(0.30, 0.70);
+    let subdiv_step = if fin.perforated {
+        fin.tooth_spacing_mm
+    } else {
+        1.8
+    };
+
+    for (raw_pts, closed) in chains {
+        // Subdivide long segments while preserving exact vertices/corners.
+        let mut pts: Vec<Vec3> = Vec::new();
+        let seg_count = if closed { raw_pts.len() } else { raw_pts.len().saturating_sub(1) };
+        for i in 0..seg_count {
+            let a = raw_pts[i];
+            let b = raw_pts[(i + 1) % raw_pts.len()];
+            let len_xy = Vec2::new(b.x - a.x, b.y - a.y).length();
+            if len_xy < 0.08 {
+                continue;
+            }
+            let n_sub = (len_xy / subdiv_step).ceil().max(1.0) as usize;
+            for k in 0..n_sub {
+                pts.push(a.lerp(b, k as f32 / n_sub as f32));
+            }
+        }
+        if !closed && let Some(&last) = raw_pts.last() {
+            pts.push(last);
+        }
+        let n_pts = pts.len();
+        if n_pts < 2 {
+            continue;
+        }
+        let n_segs = if closed { n_pts } else { n_pts - 1 };
+
+        // Compute per-segment XY unit normal.
+        let mut seg_n: Vec<Vec2> = Vec::with_capacity(n_segs);
+        for i in 0..n_segs {
+            let a = pts[i];
+            let b = pts[(i + 1) % n_pts];
+            let d = Vec2::new(b.x - a.x, b.y - a.y);
+            let l = d.length();
+            if l > 1e-5 {
+                seg_n.push(Vec2::new(-d.y / l, d.x / l));
+            } else {
+                seg_n.push(Vec2::X);
+            }
+        }
+
+        // Compute smooth mitered offset vector at each vertex.
+        let mut vert_w: Vec<Vec2> = Vec::with_capacity(n_pts);
+        for i in 0..n_pts {
+            if closed {
+                let n0 = seg_n[(i + n_segs - 1) % n_segs];
+                let n1 = seg_n[i];
+                vert_w.push(miter_2d(n0, n1));
+            } else if i == 0 {
+                vert_w.push(seg_n[0]);
+            } else if i == n_pts - 1 {
+                vert_w.push(seg_n[n_segs - 1]);
+            } else {
+                vert_w.push(miter_2d(seg_n[i - 1], seg_n[i]));
+            }
+        }
+
+        for i in 0..n_segs {
+            let i_next = (i + 1) % n_pts;
+            let p0 = pts[i];
+            let p1 = pts[i_next];
+            let mid = p0.lerp(p1, 0.5);
+            let len_xy = Vec2::new(p1.x - p0.x, p1.y - p0.y).length();
+            if len_xy < 0.08 {
+                continue;
+            }
+            // Strict 3-point clearance check so fins never pierce lower geometry.
+            let Some((z0_bot, on_bed0)) = fin_clearance(p0, bvh, platform_only, bed_z) else {
+                continue;
+            };
+            let Some((zm_bot, on_bedm)) = fin_clearance(mid, bvh, platform_only, bed_z) else {
+                continue;
+            };
+            let Some((z1_bot, on_bed1)) = fin_clearance(p1, bvh, platform_only, bed_z) else {
+                continue;
+            };
+            let on_bed = on_bed0 && on_bedm && on_bed1;
+            let za_bot = if on_bed { bed_z } else { z0_bot.max(zm_bot) };
+            let zb_bot = if on_bed { bed_z } else { z1_bot.max(zm_bot) };
+
+            let dir_xy = Vec2::new(p1.x - p0.x, p1.y - p0.y) / len_xy;
+            // Slightly extend open chain endpoints so 3+ facet fins meeting at a
+            // die corner (such as a D6 or D20 bottom vertex) fuse cleanly.
+            let ext = (hw_body * 0.6).min(0.25);
+            let a_xy = Vec2::new(p0.x, p0.y) - if !closed && i == 0 { dir_xy * ext } else { Vec2::ZERO };
+            let b_xy = Vec2::new(p1.x, p1.y) + if !closed && i + 1 == n_segs { dir_xy * ext } else { Vec2::ZERO };
+            let wa = vert_w[i];
+            let wb = vert_w[i_next];
+
+            let za_top = p0.z + fin.penetration_mm;
+            let zb_top = p1.z + fin.penetration_mm;
+            let h_min = (za_top - za_bot).min(zb_top - zb_bot).max(0.2);
+            let base_h = if on_bed {
+                base_h_full.min(h_min * 0.35)
+            } else {
+                0.0
+            };
+            let foot_hw = if on_bed { hw_base } else { hw_body };
+            let taper = fin.taper_mm.min((h_min - base_h).max(0.15));
+
+            if on_bed {
+                bed_points.push(Vec2::new(mid.x, mid.y));
+            }
+
+            if !fin.perforated || len_xy < 0.70 {
+                let mut tiers = Vec::with_capacity(4);
+                tiers.push((za_bot, zb_bot, foot_hw));
+                if base_h > 0.05 {
+                    tiers.push((za_bot + base_h, zb_bot + base_h, hw_body));
+                }
+                let za_neck = (za_top - taper).max(za_bot + base_h + 0.05);
+                let zb_neck = (zb_top - taper).max(zb_bot + base_h + 0.05);
+                if za_neck < za_top - 0.05 && zb_neck < zb_top - 0.05 {
+                    tiers.push((za_neck, zb_neck, hw_body));
+                }
+                tiers.push((za_top, zb_top, hw_tip));
+                push_fin_prism(&mut mesh, a_xy, b_xy, wa, wb, &tiers);
+            } else {
+                // Continuous unbroken thin fin below + 80% sleek breakaway contact blade on top.
+                let za_cut = (za_top - notch_drop).max(za_bot + base_h + 0.1);
+                let zb_cut = (zb_top - notch_drop).max(zb_bot + base_h + 0.1);
+                let cut_hw = hw_tip
+                    + (hw_body - hw_tip) * (notch_drop / taper.max(0.1)).clamp(0.0, 1.0);
+                let mut body_tiers = Vec::with_capacity(4);
+                body_tiers.push((za_bot, zb_bot, foot_hw));
+                if base_h > 0.05 {
+                    body_tiers.push((za_bot + base_h, zb_bot + base_h, hw_body));
+                }
+                let za_neck = (za_top - taper).max(za_bot + base_h + 0.05);
+                let zb_neck = (zb_top - taper).max(zb_bot + base_h + 0.05);
+                if za_neck < za_cut - 0.05 && zb_neck < zb_cut - 0.05 {
+                    body_tiers.push((za_neck, zb_neck, hw_body));
+                }
+                body_tiers.push((za_cut, zb_cut, cut_hw));
+                push_fin_prism(&mut mesh, a_xy, b_xy, wa, wb, &body_tiers);
+
+                let ta = p0.lerp(p1, 0.10);
+                let tb = p0.lerp(p1, 0.90);
+                let w_mid = seg_n[i];
+                let ta_cut = (ta.z + fin.penetration_mm - notch_drop - 0.05).max(za_bot + base_h);
+                let tb_cut = (tb.z + fin.penetration_mm - notch_drop - 0.05).max(zb_bot + base_h);
+                let tooth_tiers = [
+                    (ta_cut, tb_cut, cut_hw),
+                    (ta.z + fin.penetration_mm, tb.z + fin.penetration_mm, hw_tip),
+                ];
+                push_fin_prism(
+                    &mut mesh,
+                    Vec2::new(ta.x, ta.y),
+                    Vec2::new(tb.x, tb.y),
+                    w_mid,
+                    w_mid,
+                    &tooth_tiers,
+                );
+            }
+        }
+    }
+    (mesh, bed_points)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -871,5 +1415,117 @@ mod tests {
         let topo = Topology::build(&soup);
         assert_eq!(topo.verts.len(), 8);
         assert!(topo.adj.iter().all(|a| a.iter().all(|&g| g != NONE)));
+    }
+
+    #[test]
+    fn sharp_edge_candidates_cover_tilted_box_bottom_edges_continuously() {
+        let mut mesh = crate::mesh::box_mesh([-10.0, -10.0, 0.0], [10.0, 10.0, 10.0]);
+        let rot = glam::Quat::from_euler(glam::EulerRot::XYZ, 0.45, 0.35, 0.0);
+        for v in &mut mesh.vertices {
+            let p = rot * Vec3::from_array(*v) + Vec3::new(0.0, 0.0, 12.0);
+            *v = p.to_array();
+        }
+        let topo = Topology::build(&mesh);
+        let style = SupportStyle::from_preset(&crate::supports::PRESETS[1]);
+        let spots = sharp_edge_candidates(&topo, &style, 0.0, 0.8, 40.0);
+        let selected = select(&spots, &[]);
+        // A 20 mm tilted box has several long sharp bottom edges; 0.8 mm spacing
+        // produces a dense continuous line of tips along them.
+        assert!(
+            selected.len() >= 40,
+            "expected continuous edge tips along tilted box, got {}",
+            selected.len()
+        );
+    }
+
+    #[test]
+    fn continuous_edge_fins_are_watertight_and_respect_user_controls() {
+        let mut m = box_mesh([-8.0, -8.0, -8.0], [8.0, 8.0, 8.0]);
+        // Tilt 35° around X and lift 6 mm off the bed so bottom edges hang cleanly.
+        let rot = glam::Quat::from_rotation_x(35.0_f32.to_radians());
+        let mut min_z = f32::INFINITY;
+        for v in &mut m.vertices {
+            let p = rot * Vec3::from_array(*v);
+            *v = p.to_array();
+            min_z = min_z.min(p.z);
+        }
+        for v in &mut m.vertices {
+            v[2] += 6.0 - min_z;
+        }
+        let topo = Topology::build(&m);
+        let bvh = crate::bvh::Bvh::build(&m.vertices, &m.indices);
+        let style = SupportStyle::from_preset(&PRESETS[1]);
+
+        for perforated in [false, true] {
+            let fin = crate::supports::EdgeFin {
+                enabled: true,
+                perforated,
+                contact_mm: 0.25,
+                body_mm: 0.75,
+                base_mm: 2.4,
+                taper_mm: 2.0,
+                ..crate::supports::EdgeFin::default()
+            };
+            let (mesh, bed) = build_edge_fins(&topo, &bvh, &style, &fin, true, 0.0);
+            assert!(mesh.triangle_count() > 0, "fin should have triangles");
+            assert!(!bed.is_empty(), "fin should record bed points for raft");
+            let health = mesh.health();
+            assert!(health.closed() && health.flipped == 0, "perforated={perforated}: {health:?}");
+            assert!(mesh.signed_volume_mm3() > 0.0, "fin must be outward wound");
+            let (lo, _) = mesh.bounds().unwrap();
+            assert!(lo[2].abs() < 0.05, "fin should reach bed, lo_z={}", lo[2]);
+        }
+    }
+
+    #[test]
+    fn d20_dice_facet_edge_fins_align_with_lower_edges_and_stay_watertight() {
+        // Build a 22 mm regular icosahedron (D20) resting on a vertex, lifted 5 mm above the bed.
+        let phi = (1.0 + 5.0_f32.sqrt()) * 0.5;
+        let raw_v = [
+            [-1.0, phi, 0.0], [1.0, phi, 0.0], [-1.0, -phi, 0.0], [1.0, -phi, 0.0],
+            [0.0, -1.0, phi], [0.0, 1.0, phi], [0.0, -1.0, -phi], [0.0, 1.0, -phi],
+            [phi, 0.0, -1.0], [phi, 0.0, 1.0], [-phi, 0.0, -1.0], [-phi, 0.0, 1.0],
+        ];
+        let faces: [[u32; 3]; 20] = [
+            [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11],
+            [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
+            [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9],
+            [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
+        ];
+        let r = 11.0_f32;
+        // Rotate vertex 0 to point straight down (-Z) so 5 facet edges radiate from the bottom tip.
+        let v0 = Vec3::from_array(raw_v[0]).normalize();
+        let rot = glam::Quat::from_rotation_arc(v0, -Vec3::Z);
+        let mut verts: Vec<[f32; 3]> = raw_v
+            .iter()
+            .map(|&p| (rot * (Vec3::from_array(p).normalize() * r)).to_array())
+            .collect();
+        let min_z = verts.iter().map(|v| v[2]).fold(f32::MAX, f32::min);
+        for v in &mut verts {
+            v[2] += 5.0 - min_z;
+        }
+        let indices: Vec<u32> = faces.iter().flat_map(|f| *f).collect();
+        let d20 = Mesh { vertices: verts, indices };
+        let topo = Topology::build(&d20);
+        let bvh = Bvh::build(&d20.vertices, &d20.indices);
+        let fin = super::super::EdgeFin {
+            enabled: true,
+            ..Default::default()
+        };
+        let (mesh, bed_pts) = build_edge_fins(&topo, &bvh, &PRESETS[1].style, &fin, true, 0.0);
+        assert!(!mesh.indices.is_empty(), "D20 must generate facet edge fins");
+        assert!(!bed_pts.is_empty(), "D20 fins must reach the build plate");
+        let (lo, hi) = mesh.bounds().unwrap();
+        assert!(lo[2] <= 0.01, "fins must sit on bed: {lo:?}");
+        assert!(hi[2] > 5.0, "fins must reach up to the lower D20 facet edges: {hi:?}");
+        // Verify positive signed volume (outward winding).
+        let mut vol = 0.0f32;
+        for tri in mesh.indices.chunks_exact(3) {
+            let a = Vec3::from_array(mesh.vertices[tri[0] as usize]);
+            let b = Vec3::from_array(mesh.vertices[tri[1] as usize]);
+            let c = Vec3::from_array(mesh.vertices[tri[2] as usize]);
+            vol += a.dot(b.cross(c));
+        }
+        assert!(vol > 0.0, "fin mesh must have positive outward volume");
     }
 }

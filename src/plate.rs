@@ -165,9 +165,7 @@ pub fn write_copy(path: &Path, plate: &PlateData, from: Option<&Path>) -> Result
 /// The plate is written beside the file and moved over it once whole, so a
 /// crash or a full disk never leaves half a plate where the old one was.
 fn write_whole(path: &Path, plate: &PlateData, note: Option<&Note>) -> Result<()> {
-    let mut part = path.as_os_str().to_owned();
-    part.push(".part");
-    let part = PathBuf::from(part);
+    let part = crate::mesh::staging_path(path, "part");
     let written = write_zip(&part, plate, note).and_then(|()| {
         std::fs::rename(&part, path).with_context(|| format!("could not write {}", path.display()))
     });
@@ -368,22 +366,35 @@ pub fn read_plate(path: &Path) -> Result<PlateData> {
 }
 
 /// The objects plate.json lists, with their meshes and paint from the zip.
+/// The most one part of a plate file may unpack to: far more than any
+/// mesh Amber can show, and little enough that a damaged or crafted file
+/// cannot make it read without end.
+const MOST_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Reads an entry of a plate file whole, refusing one past the limit.
+fn read_entry(entry: impl Read, name: &str) -> Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    entry.take(MOST_ENTRY_BYTES + 1).read_to_end(&mut raw)?;
+    if raw.len() as u64 > MOST_ENTRY_BYTES {
+        return Err(anyhow!("{name} unpacks to more than 512 MiB"));
+    }
+    Ok(raw)
+}
+
 fn read_objects(zip: &mut ZipArchive<std::fs::File>, list: Vec<ObjectJson>) -> Result<Vec<Object>> {
     let mut objects = Vec::with_capacity(list.len());
     for saved in list {
         let mesh = {
-            let mut entry = zip
+            let entry = zip
                 .by_name(&saved.mesh)
                 .with_context(|| format!("missing mesh {}", saved.mesh))?;
-            let mut raw = Vec::new();
-            entry.read_to_end(&mut raw)?;
+            let raw = read_entry(entry, &saved.mesh)?;
             decode_mesh(&raw).with_context(|| format!("bad mesh {}", saved.mesh))?
         };
         // Paint that cannot be read, or no longer fits its mesh, is left
         // off rather than failing the whole plate.
         let paint = saved.paint.as_ref().and_then(|entry| {
-            let mut raw = Vec::new();
-            zip.by_name(entry).ok()?.read_to_end(&mut raw).ok()?;
+            let raw = read_entry(zip.by_name(entry).ok()?, entry).ok()?;
             Paint::from_bytes(&raw).filter(|paint| paint.fits(&mesh))
         });
         objects.push(Object {
@@ -417,7 +428,7 @@ fn read_objects(zip: &mut ZipArchive<std::fs::File>, list: Vec<ObjectJson>) -> R
 }
 
 fn encode_mesh(mesh: &Mesh) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(8 + mesh.vertices.len() * 12 + mesh.indices.len() * 4);
+    let mut buf = Vec::with_capacity(12 + mesh.vertices.len() * 12 + mesh.indices.len() * 4);
     buf.extend_from_slice(b"AMSH");
     buf.extend_from_slice(&(mesh.vertices.len() as u32).to_le_bytes());
     buf.extend_from_slice(&(mesh.indices.len() as u32).to_le_bytes());
@@ -438,7 +449,11 @@ fn decode_mesh(raw: &[u8]) -> Result<Mesh> {
     }
     let verts = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
     let indices = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
-    let need = 12 + verts * 12 + indices * 4;
+    let need = verts
+        .checked_mul(12)
+        .zip(indices.checked_mul(4))
+        .and_then(|(v, i)| v.checked_add(i)?.checked_add(12))
+        .ok_or_else(|| anyhow!("mesh header counts are too large"))?;
     if raw.len() < need {
         return Err(anyhow!("mesh is shorter than its header claims"));
     }
@@ -472,6 +487,26 @@ mod tests {
     use super::*;
     use crate::mesh::box_mesh;
     use crate::scene::Document;
+
+    #[test]
+    fn a_mesh_whose_header_claims_too_much_is_refused() {
+        // Counts whose sizes overflow, and counts past the bytes there are.
+        for (verts, indices) in [(u32::MAX, u32::MAX), (10, 0), (0, 300)] {
+            let mut raw = b"AMSH".to_vec();
+            raw.extend_from_slice(&verts.to_le_bytes());
+            raw.extend_from_slice(&indices.to_le_bytes());
+            raw.extend_from_slice(&[0u8; 64]);
+            assert!(decode_mesh(&raw).is_err(), "{verts} {indices}");
+        }
+        // A mesh still goes round whole.
+        let mesh = box_mesh([0.0; 3], [1.0, 2.0, 3.0]);
+        let raw = encode_mesh(&mesh);
+        assert_eq!(
+            raw.len(),
+            12 + mesh.vertices.len() * 12 + mesh.indices.len() * 4
+        );
+        assert_eq!(decode_mesh(&raw).unwrap().indices, mesh.indices);
+    }
 
     #[test]
     fn a_project_of_several_plates_round_trips_each_with_its_name() {

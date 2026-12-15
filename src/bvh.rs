@@ -168,15 +168,15 @@ impl Bvh {
                         }
                         sp += 2;
                     }
-                    (Some(_), None) => {
+                    (Some(_), None) if sp < stack.len() => {
                         stack[sp] = l as u32;
                         sp += 1;
                     }
-                    (None, Some(_)) => {
+                    (None, Some(_)) if sp < stack.len() => {
                         stack[sp] = l as u32 + 1;
                         sp += 1;
                     }
-                    (None, None) => {}
+                    _ => {}
                 }
             }
         }

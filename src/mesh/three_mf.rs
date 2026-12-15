@@ -19,6 +19,10 @@ const DEEPEST: u32 = 32;
 /// Each object the package builds, placed as the file places it and named
 /// by its object (`model` when the object has no name). A package with no
 /// build gives every object that has a mesh, where its mesh lies.
+/// The most a 3MF's model part and its relationships may unpack to.
+const MOST_MODEL_BYTES: u64 = 512 * 1024 * 1024;
+const MOST_RELS_BYTES: u64 = 1024 * 1024;
+
 pub(super) fn load(path: &Path) -> Result<Vec<(String, Mesh)>> {
     let file = std::fs::File::open(path)?;
     let mut zip = zip::ZipArchive::new(file).map_err(|err| anyhow!("3MF zip: {err}"))?;
@@ -28,17 +32,29 @@ pub(super) fn load(path: &Path) -> Result<Vec<(String, Mesh)>> {
         let mut entry = zip.by_index(i).map_err(|err| anyhow!("3MF entry: {err}"))?;
         let name = entry.name().map(|n| n.to_string()).unwrap_or_default();
         let key = part_key(&name);
+        // Each part read up to a limit, so a small file that unpacks to
+        // gigabytes is refused before it fills the memory.
         if key.ends_with(".model") {
             let mut xml = String::new();
-            entry
+            (&mut entry)
+                .take(MOST_MODEL_BYTES + 1)
                 .read_to_string(&mut xml)
                 .map_err(|err| anyhow!("3MF read {name}: {err}"))?;
+            ensure!(
+                xml.len() as u64 <= MOST_MODEL_BYTES,
+                "3MF part {name} unpacks to more than 512 MiB"
+            );
             let part = read_part(&xml).with_context(|| format!("3MF part {name}"))?;
             parts.insert(key, part);
         } else if key == "/_rels/.rels" {
-            entry
+            (&mut entry)
+                .take(MOST_RELS_BYTES + 1)
                 .read_to_string(&mut rels)
                 .map_err(|err| anyhow!("3MF read {name}: {err}"))?;
+            ensure!(
+                rels.len() as u64 <= MOST_RELS_BYTES,
+                "3MF relationships part unpacks to more than 1 MiB"
+            );
         }
     }
     build(&parts, &rels)

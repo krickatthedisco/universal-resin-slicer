@@ -431,7 +431,7 @@ pub fn open(printer: &Printer) -> Result<Box<dyn Link>, String> {
 /// Where the printers Amber knows are kept, for the window and the command
 /// line alike.
 pub fn saved_path() -> Option<PathBuf> {
-    eframe::storage_dir("Amber").map(|dir| dir.join("printers.json"))
+    crate::data_dir().map(|dir| dir.join("printers.json"))
 }
 
 /// The saved printers; none when there are none or the file is unreadable.

@@ -205,9 +205,9 @@ impl AmberApp {
 
                 ui.label("Screen");
                 ui.horizontal(|ui| {
-                    ui.add(egui::DragValue::new(&mut p.res_x).range(16..=65_536).speed(8.0));
+                    ui.add(decimal_drag(&mut p.res_x).range(16..=65_536).speed(8.0));
                     ui.label("×");
-                    ui.add(egui::DragValue::new(&mut p.res_y).range(16..=65_536).speed(8.0));
+                    ui.add(decimal_drag(&mut p.res_y).range(16..=65_536).speed(8.0));
                     ui.label("pixels");
                 });
                 ui.end_row();
@@ -215,7 +215,7 @@ impl AmberApp {
                 ui.label("Lit area");
                 ui.horizontal(|ui| {
                     ui.add(
-                        egui::DragValue::new(&mut p.size_x)
+                        decimal_drag(&mut p.size_x)
                             .range(5.0..=2000.0)
                             .speed(0.1)
                             .max_decimals(3)
@@ -223,7 +223,7 @@ impl AmberApp {
                     );
                     ui.label("×");
                     ui.add(
-                        egui::DragValue::new(&mut p.size_y)
+                        decimal_drag(&mut p.size_y)
                             .range(5.0..=2000.0)
                             .speed(0.1)
                             .max_decimals(3)
@@ -245,7 +245,7 @@ impl AmberApp {
 
                 ui.label("Build height");
                 ui.add(
-                    egui::DragValue::new(&mut p.size_z)
+                    decimal_drag(&mut p.size_z)
                         .range(5.0..=2000.0)
                         .speed(0.5)
                         .suffix(" mm"),
@@ -264,10 +264,10 @@ impl AmberApp {
 
                 ui.label("Lift");
                 ui.horizontal(|ui| {
-                    ui.add(egui::DragValue::new(&mut p.lift_mm).range(0.5..=50.0).speed(0.1).suffix(" mm"));
+                    ui.add(decimal_drag(&mut p.lift_mm).range(0.5..=50.0).speed(0.1).suffix(" mm"));
                     ui.label("at");
                     ui.add(
-                        egui::DragValue::new(&mut p.lift_speed)
+                        decimal_drag(&mut p.lift_speed)
                             .range(0.05..=50.0)
                             .speed(0.05)
                             .suffix(" mm/s"),
@@ -278,14 +278,14 @@ impl AmberApp {
                 ui.label("Back down");
                 ui.horizontal(|ui| {
                     ui.add(
-                        egui::DragValue::new(&mut p.retract_speed)
+                        decimal_drag(&mut p.retract_speed)
                             .range(0.05..=50.0)
                             .speed(0.05)
                             .suffix(" mm/s"),
                     );
                     ui.label("· light off");
                     ui.add(
-                        egui::DragValue::new(&mut p.light_off_s)
+                        decimal_drag(&mut p.light_off_s)
                             .range(0.0..=60.0)
                             .speed(0.05)
                             .suffix(" s"),

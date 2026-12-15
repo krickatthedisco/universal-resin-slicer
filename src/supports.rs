@@ -104,6 +104,82 @@ impl TipSize {
     }
 }
 
+/// User-configurable continuous thin-fin edge support along sharp downward
+/// convex edges (for blades, bases, armor plates and crisp geometric rims).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EdgeFin {
+    /// Generate continuous thin fins along sharp downward edges of this model.
+    pub enabled: bool,
+    /// Minimum dihedral angle (degrees) between adjacent faces treated as sharp.
+    pub min_angle_deg: f32,
+    /// Breakaway knife-edge thickness where the fin touches the model edge (mm).
+    pub contact_mm: f32,
+    /// Rigid fin body thickness below the upper taper (mm).
+    pub body_mm: f32,
+    /// Height over which the fin tapers from `body_mm` to `contact_mm` (mm).
+    pub taper_mm: f32,
+    /// Overlap into the sharp model edge for reliable adhesion (mm).
+    pub penetration_mm: f32,
+    /// Flared base foot width where the fin meets the build plate (mm).
+    pub base_mm: f32,
+    /// Add micro-perforated breakaway notches along the top contact neck so
+    /// the fin peels off in one clean strip.
+    pub perforated: bool,
+    /// Spacing between breakaway teeth when `perforated` is enabled (mm).
+    pub tooth_spacing_mm: f32,
+}
+
+impl Default for EdgeFin {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_angle_deg: 30.0,
+            contact_mm: 0.20,
+            body_mm: 0.55,
+            taper_mm: 1.8,
+            penetration_mm: 0.10,
+            base_mm: 2.0,
+            perforated: false,
+            tooth_spacing_mm: 2.5,
+        }
+    }
+}
+
+impl EdgeFin {
+    pub fn sanitized(mut self) -> Self {
+        let fix = |v: f32, lo: f32, hi: f32, d: f32| {
+            if v.is_finite() { v.clamp(lo, hi) } else { d }
+        };
+        let d = Self::default();
+        self.min_angle_deg = fix(self.min_angle_deg, 15.0, 120.0, d.min_angle_deg);
+        self.contact_mm = fix(self.contact_mm, 0.10, 1.0, d.contact_mm);
+        self.body_mm = fix(self.body_mm, self.contact_mm.max(0.25), 2.5, d.body_mm);
+        self.taper_mm = fix(self.taper_mm, 0.3, 8.0, d.taper_mm);
+        self.penetration_mm = fix(self.penetration_mm, 0.0, 0.8, d.penetration_mm);
+        self.base_mm = fix(self.base_mm, self.body_mm, 8.0, d.base_mm);
+        self.tooth_spacing_mm = fix(self.tooth_spacing_mm, 0.8, 8.0, d.tooth_spacing_mm);
+        self
+    }
+
+    pub fn fingerprint(&self) -> u64 {
+        let s = self.sanitized();
+        let mut h = Fnv::new();
+        h.u64(s.enabled as u64);
+        if s.enabled {
+            h.f32(s.min_angle_deg);
+            h.f32(s.contact_mm);
+            h.f32(s.body_mm);
+            h.f32(s.taper_mm);
+            h.f32(s.penetration_mm);
+            h.f32(s.base_mm);
+            h.u64(s.perforated as u64);
+            h.f32(s.tooth_spacing_mm);
+        }
+        h.finish()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SupportStyle {
     /// Faces steeper than this from vertical get support. A higher angle

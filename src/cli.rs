@@ -141,6 +141,8 @@ amber exposure-test [options]              cards of pins, fins, slits and
                            exposure to half again)
   --cards N                how many cards, up to 16 (default 8, or as many
                            as fit the plate)
+  --model FILE             copy this model onto the 4 × 2 RERF grid with
+                           stepped times instead of Amber's built-in cards
   --rerf                   eight cards numbered by zone, in a file named
                            R_E_R_F that an Anycubic printer cures a little
                            longer zone by zone (the default on Anycubic)
@@ -188,14 +190,46 @@ amber texture <words>... [options]         draw a texture from a description,
                                            stands up, dark sinks in
   -o, --output FILE        where to write (default: the words, shortened)
   --ai                     draw it with the image model on this computer
-                           (stable-diffusion.cpp) instead of Amber's own
-                           pattern maker; for anything Amber cannot draw
-  --program FILE           sd-cli to run (default: found in Amber's ai
-                           folder, beside Amber or on the search path)
-  --model FILE             the model (default: the quickest in the ai folder)
+                           instead of Amber's own pattern maker; for
+                           anything Amber cannot draw
+  --get-model              fetch Amber's drawing model first, FLUX.2 [klein]
+                           4B by Black Forest Labs (Apache 2.0), about 5 GB
+                           from Hugging Face and GitHub
+  --program FILE           sd-cli (stable-diffusion.cpp) to run instead of
+                           the one Amber fetched
+  --model FILE             another model to draw with
   --steps N                steps to take (default: what the model needs)
   --seed N                 the same seed draws the same picture again
-  --size PX                picture side for --ai (default 512)";
+  --size PX                picture side for --ai (default: what the model
+                           draws best)";
+
+const CASE_HELP: &str = "\
+amber case <model>... [options]            make a carrying case for miniatures:
+                                           a block to print in soft TPU on a
+                                           filament printer, open at the top,
+                                           with a pocket shaped to each mini
+  -o, --output FILE        where to write, .3mf or .stl (default: case.3mf)
+  --preset NAME            start from everyday, display, travel or simple
+  --lay                    lay each mini down with its best side up
+  --keep-place             leave the minis where their files put them, instead
+                           of packing them side by side
+  --fit PERCENT            how closely the pockets follow the minis, from 0, a
+                           plain rounded pocket, to 100, a tight shrink-wrap
+                           (default 70)
+  --clearance MM           gap all round each mini (default 0.5)
+  --bumps off|light|normal|firm   bumps the minis click past, to hold them
+                           in (default normal)
+  --base loose|snug|tight  how closely round bases are gripped (default snug)
+  --scoops N               finger scoops beside each mini, 0 to 4 (default 1)
+  --walls MM               TPU round the outside (default 4)
+  --between MM             least TPU between two pockets (default 2)
+  --floor MM               TPU under the deepest pocket (default 2)
+  --size LxWxH             an exact size for the block, in mm
+  --box LxWxH              the inside of a box or drawer the case slides into
+  --label TEXT             letters sunk into the front
+  --magnets                holes in the top corners for 6 x 3 mm magnets
+  --plan FILE.png          a picture of the case from above, pockets numbered
+amber case <project.json> [-o FOLDER]      make the cases of a saved project";
 
 const PRINT_FILE_HELP: &str = "\
 amber info <print file>... [--layers]      describe print files that Amber or
@@ -226,7 +260,7 @@ amber convert <print file> [options]       save a print file again: in another
 
 pub fn help() -> String {
     format!(
-        "{HELP}\n\n{EXPOSURE_TEST_HELP}\n\n{PRINT_FILE_HELP}\n\n{REPAIR_HELP}\n\n{TEXTURE_HELP}\n\n{}\n\n{}",
+        "{HELP}\n\n{EXPOSURE_TEST_HELP}\n\n{PRINT_FILE_HELP}\n\n{REPAIR_HELP}\n\n{TEXTURE_HELP}\n\n{}\n\n{CASE_HELP}\n\n{}",
         lithophane_help(),
         network::HELP
     )
@@ -290,6 +324,7 @@ struct TestOptions {
     from: Option<f32>,
     to: Option<f32>,
     cards: Option<usize>,
+    model: Option<PathBuf>,
     plan: Option<exposure_test::Plan>,
 }
 
@@ -511,7 +546,9 @@ impl Options {
                 }
                 "--send" => o.send = Some(value()?.to_string()),
                 "--print" => o.print = true,
-                "--from" | "--to" | "--cards" | "--rerf" | "--one" if o.test.is_some() => {
+                "--from" | "--to" | "--cards" | "--model" | "--rerf" | "--one"
+                    if o.test.is_some() =>
+                {
                     let test = o.test.get_or_insert_default();
                     match arg {
                         "--from" => test.from = Some(number(arg, value()?)?),
@@ -523,6 +560,7 @@ impl Options {
                             }
                             test.cards = Some(cards);
                         }
+                        "--model" => test.model = Some(PathBuf::from(value()?)),
                         "--rerf" => test.plan = Some(exposure_test::Plan::Rerf),
                         _ => test.plan = Some(exposure_test::Plan::One),
                     }
@@ -1142,13 +1180,52 @@ fn place_test(
             );
         }
     }
-    let cards = test
-        .cards
-        .unwrap_or_else(|| exposure_test::room_for(plate).clamp(1, 8));
+    let cards = if test.model.is_some() {
+        test.cards.unwrap_or(8).clamp(1, 8)
+    } else {
+        test.cards
+            .unwrap_or_else(|| exposure_test::room_for(plate).clamp(1, 8))
+    };
     let times = exposure_test::times(from, to, cards);
-    let models = exposure_test::models(plan, &times, settings, plate).map_err(|e| anyhow!(e))?;
-    let count = models.len();
-    doc.add_models(models, true);
+    let count = if let Some(path) = &test.model {
+        let ids = doc
+            .import(path)
+            .with_context(|| format!("could not open {}", path.display()))?;
+        let id = *ids
+            .first()
+            .with_context(|| format!("{} held no model", path.display()))?;
+        match plan {
+            Plan::Steps => {
+                let spread = doc
+                    .spread_on_rerf_with_times(
+                        id,
+                        machine.size_x,
+                        machine.size_y,
+                        machine.size_z,
+                        &times,
+                    )
+                    .map_err(|e| anyhow!(e))?;
+                spread.count as usize
+            }
+            Plan::Rerf => {
+                let spread = doc
+                    .spread_on_rerf(id, machine.size_x, machine.size_y, machine.size_z)
+                    .map_err(|e| anyhow!(e))?;
+                spread.count as usize
+            }
+            Plan::One => {
+                doc.center_on_plate(id, machine.size_x, machine.size_y);
+                doc.drop_object(id);
+                1
+            }
+        }
+    } else {
+        let models =
+            exposure_test::models(plan, &times, settings, plate).map_err(|e| anyhow!(e))?;
+        let n = models.len();
+        doc.add_models(models, true);
+        n
+    };
     let shown: Vec<String> = times
         .iter()
         .map(|&t| exposure_test::label(t, &times))
@@ -2164,6 +2241,243 @@ fn file_name_for(words: &str) -> String {
 }
 
 /// `amber texture "hexagons with eagles in each one" [-o file.png] [--ai]`
+/// Fetches Amber's drawing model into its `ai` folder, a line at a time.
+fn fetch_drawing_model() -> Result<()> {
+    use crate::ai::{self, kit};
+    let folder = ai::folder().context("there is no folder for Amber's files on this system")?;
+    let progress = kit::Shared::default();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (watch, finished) = (
+        std::sync::Arc::clone(&progress),
+        std::sync::Arc::clone(&done),
+    );
+    let reporter = std::thread::spawn(move || {
+        let mut last = (String::new(), u64::MAX);
+        while !finished.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Ok(p) = watch.lock().map(|p| p.clone()) {
+                // A line for each new file and each tenth of the way.
+                let tenth = p.done * 10 / p.of.max(1);
+                if !p.what.is_empty() && (p.what.clone(), tenth) != last {
+                    eprintln!(
+                        "{:5.1} of {:.1} GB  {}",
+                        p.done as f64 / 1e9,
+                        p.of as f64 / 1e9,
+                        p.what
+                    );
+                    last = (p.what, tenth);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    });
+    let answer = kit::fetch(&folder, &progress, &crate::csg::CancelToken::new());
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = reporter.join();
+    let model = answer.map_err(|err| anyhow::anyhow!(err))?;
+    println!(
+        "Drawing model ready in {}",
+        model.parent().unwrap_or(&model).display()
+    );
+    Ok(())
+}
+
+/// `amber case`: a soft TPU block with a pocket for each mini.
+pub fn case(args: &[String]) -> Result<()> {
+    use crate::case::{
+        self, BaseFit, BlockSizeMode, GlobalParams, LabelStyle, NamedPreset, RetentionLevel,
+    };
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{CASE_HELP}");
+        return Ok(());
+    }
+    let size = |flag: &str, text: &str| -> Result<[f32; 3]> {
+        let parts: Vec<f32> = text
+            .split(['x', 'X', '×'])
+            .map(|part| number(flag, part))
+            .collect::<Result<_>>()?;
+        <[f32; 3]>::try_from(parts)
+            .ok()
+            .filter(|p| p.iter().all(|v| *v > 0.0))
+            .with_context(|| {
+                format!("{flag} takes length x width x height in mm, such as 120x80x40")
+            })
+    };
+    // The preset first, so the other options change it wherever it stands.
+    let mut params = GlobalParams::default();
+    if let Some(at) = args.iter().position(|a| a == "--preset") {
+        let name = args.get(at + 1).context("--preset needs a value")?;
+        let wanted = name.to_ascii_lowercase();
+        params = NamedPreset::built_ins()
+            .into_iter()
+            .find(|p| p.name.to_ascii_lowercase().starts_with(&wanted))
+            .with_context(|| {
+                format!("no preset called {name} · try everyday, display, travel or simple")
+            })?
+            .params;
+    }
+    let (mut inputs, mut output, mut plan) = (Vec::new(), None, None);
+    let (mut lay, mut keep_place) = (false, false);
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let mut value = || -> Result<&str> {
+            i += 1;
+            args.get(i)
+                .map(String::as_str)
+                .with_context(|| format!("{arg} needs a value"))
+        };
+        match arg {
+            "-o" | "--output" => output = Some(PathBuf::from(value()?)),
+            "--plan" => plan = Some(with_suffix(PathBuf::from(value()?), "png")),
+            "--preset" => {
+                value()?;
+            }
+            "--lay" => lay = true,
+            "--keep-place" => keep_place = true,
+            "--fit" => params.conformity_pct = number(arg, value()?)?,
+            "--clearance" => params.clearance_mm = number(arg, value()?)?,
+            "--bumps" => {
+                params.retention_level = match value()? {
+                    "off" => RetentionLevel::Off,
+                    "light" => RetentionLevel::Light,
+                    "normal" => RetentionLevel::Normal,
+                    "firm" => RetentionLevel::Firm,
+                    other => bail!("--bumps takes off, light, normal or firm, not {other}"),
+                }
+            }
+            "--base" => {
+                params.base_fit = match value()? {
+                    "loose" => BaseFit::Loose,
+                    "snug" => BaseFit::Snug,
+                    "tight" => BaseFit::Friction,
+                    other => bail!("--base takes loose, snug or tight, not {other}"),
+                }
+            }
+            "--scoops" => params.finger_notches = number(arg, value()?)?,
+            "--walls" => params.side_margin_mm = number(arg, value()?)?,
+            "--between" => params.wall_between_voids_mm = number(arg, value()?)?,
+            "--floor" => params.floor_thickness_mm = number(arg, value()?)?,
+            "--size" => {
+                let [length_mm, width_mm, height_mm] = size(arg, value()?)?;
+                params.block_size_mode = BlockSizeMode::Fixed {
+                    length_mm,
+                    width_mm,
+                    height_mm,
+                };
+            }
+            "--box" => {
+                let [inside_length_mm, inside_width_mm, inside_height_mm] = size(arg, value()?)?;
+                params.block_size_mode = BlockSizeMode::MatchContainer {
+                    inside_length_mm,
+                    inside_width_mm,
+                    inside_height_mm,
+                    fit_tolerance_mm: -0.5,
+                };
+            }
+            "--label" => {
+                params.addons.labels.side_label = Some(value()?.to_string());
+                params.addons.labels.style = LabelStyle::Debossed;
+            }
+            "--magnets" => params.addons.magnet_pockets = Some(Default::default()),
+            flag if flag.starts_with('-') && flag.len() > 1 => bail!("unknown option {flag}"),
+            file => inputs.push(PathBuf::from(file)),
+        }
+        i += 1;
+    }
+    let is_project = |p: &PathBuf| {
+        p.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+    };
+    if inputs.iter().any(is_project) {
+        let [project] = inputs.as_slice() else {
+            bail!("a saved project goes on its own: amber case project.json -o folder");
+        };
+        let folder = output.unwrap_or_else(|| project.with_extension(""));
+        let cases = case::run_headless(project, Some(&folder), plan.is_some(), None)?;
+        for made in &cases {
+            print_case(made, &[]);
+        }
+        println!("Saved in {}", folder.display());
+        return Ok(());
+    }
+    if inputs.is_empty() {
+        bail!("name the models to case.\n\n{CASE_HELP}");
+    }
+    let output = with_suffix(output.unwrap_or_else(|| PathBuf::from("case")), "3mf");
+    let (mut layer, mut meshes) = (
+        case::CaseLayer {
+            name: "Carrying case".into(),
+            params,
+            miniatures: Vec::new(),
+        },
+        std::collections::BTreeMap::new(),
+    );
+    let mut names = Vec::new();
+    for (k, path) in inputs.iter().enumerate() {
+        let loaded = case::import_miniature(path)?;
+        let name = path.file_stem().map_or_else(
+            || format!("Mini {}", k + 1),
+            |s| s.to_string_lossy().into_owned(),
+        );
+        if let Some(warning) = &loaded.unit_warning {
+            eprintln!("{name}: {}", warning.message);
+        }
+        let mut transform = case::Transform3D::default();
+        if lay {
+            transform.rotation_deg = case::lay_flat_face_up(&loaded.mesh);
+        }
+        let id = k as u64 + 1;
+        layer.miniatures.push(case::MiniatureEntry {
+            id,
+            name: name.clone(),
+            source_path: Some(path.clone()),
+            transform,
+            overrides: case::MiniOverrides::default(),
+            paint_zones: Vec::new(),
+            custom_notches: Vec::new(),
+            detected_base: None,
+        });
+        meshes.insert(id, loaded.mesh);
+        names.push(name);
+    }
+    if !keep_place && layer.miniatures.len() > 1 {
+        case::auto_arrange(&mut layer, &meshes, case::ArrangeOptions::default())?;
+    }
+    let made = case::generate_layer(&layer, &meshes, None, None, None, None)?;
+    print_case(&made, &names);
+    case::export_case_mesh(&made, "Carrying case", &output)?;
+    println!("Saved {}", output.display());
+    if let Some(plan) = plan {
+        case::export_layout_sheet_png(&made, &plan)?;
+        println!("Saved {}", plan.display());
+    }
+    Ok(())
+}
+
+/// What a case came out as: its size, its pockets, and anything to mind.
+fn print_case(made: &crate::case::CaseOutput, names: &[String]) {
+    let [x, y, z] = made.block_dims_mm;
+    println!(
+        "{x:.1} x {y:.1} x {z:.1} mm, {:.0} g of TPU if printed solid",
+        made.material.mass_g
+    );
+    for (i, pocket) in made.pockets.iter().enumerate() {
+        println!(
+            "  {} {}: {:.0} mm deep, {}, {}",
+            i + 1,
+            names
+                .get(i)
+                .map_or(pocket.mini_name.as_str(), String::as_str),
+            pocket.pocket_depth_mm,
+            plural(pocket.retention_features.len(), "bump", "bumps"),
+            plural(pocket.notches.len(), "finger scoop", "finger scoops"),
+        );
+    }
+    for issue in &made.report.issues {
+        println!("  {}", issue.message);
+    }
+}
+
 pub fn texture(args: &[String]) -> Result<()> {
     use crate::ai;
     use crate::describe;
@@ -2175,6 +2489,7 @@ pub fn texture(args: &[String]) -> Result<()> {
     let mut words = Vec::new();
     let mut output = None;
     let mut use_ai = false;
+    let mut get_model = false;
     let mut setup = ai::Setup::default();
     let mut i = 0;
     while i < args.len() {
@@ -2188,6 +2503,7 @@ pub fn texture(args: &[String]) -> Result<()> {
         match arg {
             "-o" | "--output" => output = Some(PathBuf::from(value()?)),
             "--ai" => use_ai = true,
+            "--get-model" => get_model = true,
             "--program" => setup.program = Some(PathBuf::from(value()?)),
             "--model" => setup.model = Some(PathBuf::from(value()?)),
             "--steps" => setup.steps = number(arg, value()?)?,
@@ -2198,8 +2514,14 @@ pub fn texture(args: &[String]) -> Result<()> {
         }
         i += 1;
     }
+    if get_model {
+        fetch_drawing_model()?;
+    }
     let words = words.join(" ");
     if words.trim().is_empty() {
+        if get_model {
+            return Ok(());
+        }
         bail!("describe the texture.\n\n{TEXTURE_HELP}");
     }
     let output = with_suffix(
@@ -2312,7 +2634,10 @@ amber lithophane <picture>... [options]    make a lithophane: a picture that
                            picture's name with -lithophane added); a cube's
                            lid goes beside it with -lid added
   --preset NAME            start from a ready-made design: {PRESETS}
-  --shape NAME             {SHAPES} (default flat)
+  --shape NAME             {SHAPES}
+                           (default flat); each starts from its own design:
+                           a cube is a light box with a floor, a lid and a
+                           lamp socket in its back
   --preview FILE           also save how it looks lit from behind, as a PNG
 
   Size, in millimetres; frames and rims included
@@ -2321,15 +2646,24 @@ amber lithophane <picture>... [options]    make a lithophane: a picture that
   --height MM              its height (default: follows the picture)
   --outline NAME           a plate's outline: {OUTLINES}
   --corner MM              rounds a rectangle's corners
+  --points N, --inner N    a star's points, and how far out its inner
+                           corners are, from 0.1 to 0.95 (default 5, 0.45)
   --curve DEG              how far a curved plate bends round (default 120)
   --diameter MM            a cylinder's or a globe's outside diameter
   --bottom MM, --top MM    a lampshade's outside diameter at each end, as
                            it stands in use
   --sides N, --side MM     a prism's sides, 3 to 12, and the width of each
-  --cube WxD               a cube's width and depth (default 80x80)
+  --cube WxD               a cube's width and depth (default 100x100)
   --panorama               one picture all the way round a prism or cube
-  --lid                    a lid for the cube, printed beside it
-  --lid-picture FILE       a lid with a picture of its own
+  --lid, --no-lid          a lid for the cube, printed beside it (a cube
+                           has one unless --no-lid)
+  --lid-picture FILE       a picture of its own on the lid (otherwise the
+                           lid takes the first picture); a light box takes
+                           pictures for its front, right and left side,
+                           and a fourth for the lid
+  --lid-turn N, --lid-crop X,Y   turn or crop the lid's picture
+  --lid-fit MM             room above and below the lid in its groove
+                           (default 0.4)
   --opening MM             a globe's opening underneath (default 60)
   --globe-top NAME         {TOPS} (default vent)
   --vent MM                the vent hole at a globe's top (default 8)
@@ -2339,23 +2673,33 @@ amber lithophane <picture>... [options]    make a lithophane: a picture that
   Relief and picture
   --thinnest MM            where the picture is white (default 0.8)
   --thickest MM            where it is black (default 3)
-  --detail MM              distance between samples (default 0.2)
+  --detail MM              distance between samples (default 0.15)
   --negative               thick where the picture is light
   --relief-outside         the relief outside, the smooth side to the light
+                           (every shape's own design but the cube's)
+  --relief-inside          the relief toward the light, smooth outside (a
+                           cube's own design)
   --brightness N, --contrast N   from -1 to 1
   --gamma N                above 1 lightens the middle grays
   --auto-levels            stretch the picture to black and white
   --mirror                 flip left for right
   --turn N                 quarter turns clockwise
+  --turns N,N,...          more quarter turns for each side's picture, in
+                           order round the prism or cube
+  --crop X,Y               which part shows when filling cuts some off:
+                           -1 to 1 left to right, and bottom to top
   --fit NAME               fill, fit or stretch, when the picture is another
                            shape than its space (default fill)
   --repeat N               times the picture goes round a lamp or globe
 
   Frame
-  --frame MM               a plate's border, or a lamp's rims (default 3)
+  --frame MM               a plate's border, or a lamp's rims (default 5;
+                           8 round a cube's sides)
   --frame-thickness MM     (default 3)
   --frame-style NAME       {FRAMES}
   --raise MM               how far a raised frame stands out (default 1)
+  --no-bevel               a square step from the frame to the picture
+                           instead of a 45° bevel
 
   Plates
   --stand foot|none        a foot to stand on
@@ -2363,6 +2707,16 @@ amber lithophane <picture>... [options]    make a lithophane: a picture that
   --hanger NAME            {HANGERS}
   --hanger-size MM         across the hole or the loop's inside; also a
                            globe's loop (default 5)
+  --light-box              a box behind a flat plate that holds a light,
+                           printed beside it; the plate presses into it
+  --box-depth MM           room for the light behind the plate (default 25)
+  --box-wall MM            the box's walls and back (default 2)
+  --box-fit MM             room round the plate in the box (default 0.3)
+  --cord MM                a hole for the cord in the right side, by the
+                           back, 0 for none
+                           (default 6)
+  --keyhole                a keyhole high in the back to hang it on a screw
+  --no-foot                no flat foot under a box with a round bottom
 
   Lamps
   --fitting NAME           open, light (a base holding a light) or socket
@@ -2377,7 +2731,18 @@ amber lithophane <picture>... [options]    make a lithophane: a picture that
   --ring MM, --ring-thickness MM   the socket ring (default 6 and 3)
   --spokes N, --spoke MM   spokes from the ring to the wall; 0 makes a
                            solid plate (default 3 of 6 mm)
-  --notch WxH              a notch at the back for a cord";
+  --notch WxH              a notch at the back for a cord
+  --no-vents               leaves out the small vents where lamps, globes
+                           and boxes meet the bed (they keep the inside
+                           from pulling like a suction cup as it prints)
+  --light-back             a cube's light comes in through its back wall:
+                           a hole for the socket, a doorway for a light, or
+                           the whole back open; the floor is closed (a
+                           cube's own design)
+  --light-under            a cube open underneath, over its light, like a
+                           lamp, with a picture on the back too
+  --bulb DxL               the bulb's width and how far it reaches in, to
+                           check it fits a cube lit from the back";
 
 /// Two sizes written as `20x30`.
 fn two_sizes(flag: &str, value: &str) -> Result<[f32; 2]> {
@@ -2408,10 +2773,21 @@ impl LithoJob {
         }
         let mut job = LithoJob::default();
         // A design first, whatever the order: the other flags change it.
+        // A shape alone starts from its own design, as picking it in the
+        // window does: a cube is a light box.
         if let Some(at) = args.iter().position(|a| a == "--preset") {
             let name = args.get(at + 1).context("--preset needs a value")?;
             let names = Litho::PRESETS.map(|(n, _)| n).join(", ");
             job.settings = named("--preset", name, Litho::preset(name), &names)?;
+        } else {
+            let shape = match args.iter().position(|a| a == "--shape") {
+                Some(at) => {
+                    let name = args.get(at + 1).context("--shape needs a value")?;
+                    named("--shape", name, Shape::from_name(name), &Shape::names())?
+                }
+                None => Shape::Flat,
+            };
+            job.settings = Litho::for_shape(shape, &job.settings);
         }
         let s = &mut job.settings;
         let mut i = 0;
@@ -2441,6 +2817,8 @@ impl LithoJob {
                     s.outline = named(arg, v, Outline::from_name(v), &names)?;
                 }
                 "--corner" => s.corner_mm = number(arg, value()?)?,
+                "--points" => s.star_points = number(arg, value()?)?,
+                "--inner" => s.star_inner = number(arg, value()?)?,
                 "--curve" => s.curve_deg = number(arg, value()?)?,
                 "--diameter" => {
                     let d = number(arg, value()?)?;
@@ -2454,6 +2832,7 @@ impl LithoJob {
                 "--cube" => s.cube_mm = two_sizes(arg, value()?)?,
                 "--panorama" => s.panorama = true,
                 "--lid" => s.lid = true,
+                "--no-lid" => s.lid = false,
                 "--lid-picture" => {
                     job.lid = Some(PathBuf::from(value()?));
                     s.lid = true;
@@ -2470,12 +2849,37 @@ impl LithoJob {
                 "--detail" => s.step_mm = number(arg, value()?)?,
                 "--negative" => s.negative = true,
                 "--relief-outside" => s.relief_outside = true,
+                "--relief-inside" => s.relief_outside = false,
                 "--brightness" => s.tone.brightness = number(arg, value()?)?,
                 "--contrast" => s.tone.contrast = number(arg, value()?)?,
                 "--gamma" => s.tone.gamma = number(arg, value()?)?,
                 "--auto-levels" => s.tone.auto_levels = true,
                 "--mirror" => s.tone.mirror = true,
                 "--turn" => s.tone.turn = (number::<u32>(arg, value()?)? % 4) as u8,
+                "--turns" => {
+                    let v = value()?;
+                    s.turns = v
+                        .split(',')
+                        .map(|t| number::<u32>(arg, t.trim()).map(|t| (t % 4) as u8))
+                        .collect::<Result<_>>()?;
+                }
+                "--crop" => s.crops = vec![two_sizes(arg, value()?)?; 12],
+                "--lid-turn" => s.lid_turn = (number::<u32>(arg, value()?)? % 4) as u8,
+                "--lid-crop" => s.lid_crop = two_sizes(arg, value()?)?,
+                "--lid-fit" => s.lid_fit_mm = number(arg, value()?)?,
+                "--light-back" => s.light_back = true,
+                "--light-under" => s.light_back = false,
+                "--bulb" => s.bulb_mm = two_sizes(arg, value()?)?,
+                "--light-box" => s.light_box = true,
+                "--box-depth" => {
+                    s.box_depth_mm = number(arg, value()?)?;
+                    s.light_box = true;
+                }
+                "--box-wall" => s.box_wall_mm = number(arg, value()?)?,
+                "--box-fit" => s.box_fit_mm = number(arg, value()?)?,
+                "--cord" => s.cord_mm = number(arg, value()?)?,
+                "--keyhole" => s.keyhole = true,
+                "--no-foot" => s.box_foot = false,
                 "--fit" => {
                     let v = value()?;
                     s.fit = named(arg, v, Fit::from_name(v), &Fit::names())?;
@@ -2488,6 +2892,7 @@ impl LithoJob {
                     s.frame_style = named(arg, v, FrameStyle::from_name(v), &FrameStyle::names())?;
                 }
                 "--raise" => s.raise_mm = number(arg, value()?)?,
+                "--no-bevel" => s.bevel = false,
                 "--stand" => {
                     let v = value()?;
                     s.stand = named(arg, v, Stand::from_name(v), &Stand::names())?;
@@ -2548,6 +2953,7 @@ impl LithoJob {
                     s.notch_mm = two_sizes(arg, value()?)?;
                     s.notch = true;
                 }
+                "--no-vents" => s.vents = false,
                 flag if flag.starts_with('-') && flag.len() > 1 => bail!("unknown option {flag}"),
                 picture => job.pictures.push(PathBuf::from(picture)),
             }
@@ -2589,12 +2995,27 @@ pub fn lithophane(args: &[String]) -> Result<()> {
         return Ok(());
     }
     let job = LithoJob::parse(args)?;
-    let pictures = job
+    let mut pictures = job
         .pictures
         .iter()
         .map(|path| Picture::open(path))
         .collect::<Result<Vec<_>>>()?;
-    let lid = job.lid.as_deref().map(Picture::open).transpose()?;
+    let mut lid = job.lid.as_deref().map(Picture::open).transpose()?;
+    let s = job.settings.sanitized();
+    // A light box's pictures go round the sides that show one, front,
+    // right and left, and a fourth on the lid; the back lets the light in.
+    if s.lit_from_back() && !s.panorama {
+        if pictures.len() >= 4 && lid.is_none() && s.has_lid() {
+            lid = Some(pictures.remove(3));
+        }
+        if pictures.len() >= 3 {
+            pictures.insert(2, pictures[0].clone());
+        }
+    }
+    // A lid without a picture of its own takes the first, as a side does.
+    if s.has_lid() && lid.is_none() {
+        lid = pictures.first().cloned();
+    }
     let made = litho::make(&pictures, lid.as_ref(), &job.settings)?;
     let output = job.output.clone().unwrap_or_else(|| {
         let first = &job.pictures[0];
@@ -2614,15 +3035,20 @@ pub fn lithophane(args: &[String]) -> Result<()> {
             let ext = output
                 .extension()
                 .map_or_else(|| "stl".into(), |e| e.to_string_lossy().into_owned());
-            output.with_file_name(format!("{stem}-{}.{ext}", piece.name.to_lowercase()))
+            let name = piece.name.to_lowercase().replace(' ', "-");
+            output.with_file_name(format!("{stem}-{name}.{ext}"))
         };
         crate::mesh::save_mesh(&piece.mesh, &path)
             .with_context(|| format!("could not write {}", path.display()))?;
         let (lo, hi) = piece.mesh.bounds().unwrap_or(([0.0; 3], [0.0; 3]));
+        let what = if i == 0 {
+            format!("{} lithophane", piece.name.to_lowercase())
+        } else {
+            piece.name.to_lowercase()
+        };
         println!(
-            "Saved {}: {} lithophane, {:.0} × {:.0} × {:.0} mm, {} triangles.",
+            "Saved {}: {what}, {:.0} × {:.0} × {:.0} mm, {} triangles.",
             path.display(),
-            piece.name.to_lowercase(),
             hi[0] - lo[0],
             hi[1] - lo[1],
             hi[2] - lo[2],
@@ -2633,7 +3059,7 @@ pub fn lithophane(args: &[String]) -> Result<()> {
         println!("Note: {note}");
     }
     if let Some(path) = &job.preview {
-        let look = litho::preview(&pictures, &job.settings, 800)?;
+        let look = litho::preview_with_lid(&pictures, lid.as_ref(), &job.settings, 800)?;
         let [w, h] = look.size;
         let image = image::RgbaImage::from_raw(w as u32, h as u32, look.rgba)
             .context("the preview came out the wrong size")?;
@@ -2818,6 +3244,46 @@ mod tests {
         assert_eq!(shade.settings.socket, Socket::Custom);
         assert_eq!(shade.settings.hole_mm, 33.0);
         assert!(shade.settings.at_top && shade.settings.fitting == Fitting::Socket);
+        let cube = LithoJob::parse(&args(&[
+            "a.png",
+            "--shape",
+            "cube",
+            "--turns",
+            "0,1,2,7",
+            "--crop",
+            "-0.5,1",
+            "--lid-turn",
+            "3",
+            "--lid-fit",
+            "0.5",
+            "--socket",
+            "e26",
+            "--light-back",
+            "--bulb",
+            "60x90",
+        ]))
+        .unwrap()
+        .settings;
+        assert_eq!(cube.turns, vec![0, 1, 2, 3]);
+        assert_eq!(
+            (cube.crop_of(3), cube.crop_of(11)),
+            ([-0.5, 1.0], [-0.5, 1.0])
+        );
+        assert_eq!((cube.lid_turn, cube.lid_fit_mm), (3, 0.5));
+        assert!(cube.lit_from_back() && cube.bulb_mm == [60.0, 90.0]);
+        let boxed = LithoJob::parse(&args(&[
+            "a.png",
+            "--box-depth",
+            "30",
+            "--cord",
+            "0",
+            "--keyhole",
+            "--no-foot",
+        ]))
+        .unwrap()
+        .settings;
+        assert!(boxed.boxed() && boxed.keyhole && !boxed.box_foot);
+        assert_eq!((boxed.box_depth_mm, boxed.cord_mm), (30.0, 0.0));
         for bad in [
             &["a.png", "--shape", "teapot"][..],
             &["a.png", "--light", "lava"],
@@ -2825,6 +3291,8 @@ mod tests {
             &["a.png", "--wobble"],
             &["--shape", "cube"],
             &["a.png", "--preset", "spaceship"],
+            &["a.png", "--turns", "1,x"],
+            &["a.png", "--crop", "0.5"],
         ] {
             assert!(LithoJob::parse(&args(bad)).is_err(), "{bad:?}");
         }
@@ -2995,6 +3463,8 @@ mod tests {
         assert!(Options::parse_with(&args(&["--cards", "17"]), test()).is_err());
         let rerf = Options::parse_with(&args(&["--rerf"]), test()).unwrap();
         assert_eq!(rerf.test.unwrap().plan, Some(exposure_test::Plan::Rerf));
+        let custom = Options::parse_with(&args(&["--model", "cones.stl"]), test()).unwrap();
+        assert_eq!(custom.test.unwrap().model, Some(PathBuf::from("cones.stl")));
         assert!(exposure_test(&args(&["cube.stl"])).is_err());
         assert!(exposure_test(&args(&["--supports", "light"])).is_err());
     }

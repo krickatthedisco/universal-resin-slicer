@@ -514,6 +514,149 @@ pub fn find_islands(
         .collect()
 }
 
+/// Darken every unsupported island (or only tiny ones up to `max_area_px`)
+/// across all layers of `slice`, returning a single undoable [`Redrawn`].
+pub fn erase_islands(
+    slice: &Slice,
+    machine: Machine,
+    max_area_px: Option<u32>,
+) -> Result<Option<Redrawn>, String> {
+    let n = slice.layers.len();
+    if n < 2 {
+        return Ok(None);
+    }
+    let (w, h) = (slice.width, slice.height);
+    let (wi, hi) = (w as usize, h as usize);
+    let total = wi * hi;
+    let layers = &slice.layers;
+    let targets: Vec<usize> = (1..n)
+        .filter(|&i| {
+            layers[i]
+                .islands
+                .iter()
+                .any(|isl| max_area_px.is_none_or(|m| isl.area_px <= m))
+        })
+        .collect();
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    let pixels: Vec<(usize, Pixels)> = targets
+        .into_par_iter()
+        .map(|i| -> Result<Option<(usize, Pixels)>, String> {
+            let mut img = slice::decode_rle(&layers[i].rle, w, h)?;
+            let prev = slice::decode_rle(&layers[i - 1].rle, w, h)?;
+            let mut visited = vec![false; total];
+            let mut queue: Vec<usize> = Vec::new();
+            let mut comp: Vec<usize> = Vec::new();
+            let mut changed = false;
+            for isl in &layers[i].islands {
+                if max_area_px.is_some_and(|m| isl.area_px > m) {
+                    continue;
+                }
+                let x0 = isl.bbox[0].clamp(0, w as i32 - 1) as usize;
+                let y0 = isl.bbox[1].clamp(0, h as i32 - 1) as usize;
+                let x1 = isl.bbox[2].clamp(0, w as i32 - 1) as usize;
+                let y1 = isl.bbox[3].clamp(0, h as i32 - 1) as usize;
+                for y in y0..=y1 {
+                    for x in x0..=x1 {
+                        let idx = y * wi + x;
+                        if img[idx] == 0 || visited[idx] {
+                            continue;
+                        }
+                        visited[idx] = true;
+                        queue.clear();
+                        comp.clear();
+                        queue.push(idx);
+                        let mut supported = false;
+                        let mut qi = 0;
+                        while qi < queue.len() {
+                            let cur = queue[qi];
+                            qi += 1;
+                            comp.push(cur);
+                            if prev[cur] != 0 {
+                                supported = true;
+                            }
+                            let cx = cur % wi;
+                            let cy = cur / wi;
+                            if cx > 0 {
+                                let nb = cur - 1;
+                                if img[nb] != 0 && !visited[nb] {
+                                    visited[nb] = true;
+                                    queue.push(nb);
+                                }
+                            }
+                            if cx + 1 < wi {
+                                let nb = cur + 1;
+                                if img[nb] != 0 && !visited[nb] {
+                                    visited[nb] = true;
+                                    queue.push(nb);
+                                }
+                            }
+                            if cy > 0 {
+                                let nb = cur - wi;
+                                if img[nb] != 0 && !visited[nb] {
+                                    visited[nb] = true;
+                                    queue.push(nb);
+                                }
+                            }
+                            if cy + 1 < hi {
+                                let nb = cur + wi;
+                                if img[nb] != 0 && !visited[nb] {
+                                    visited[nb] = true;
+                                    queue.push(nb);
+                                }
+                            }
+                        }
+                        if !supported && max_area_px.is_none_or(|m| comp.len() as u32 <= m) {
+                            for &p in &comp {
+                                img[p] = 0;
+                            }
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                return Ok(None);
+            }
+            let mut runs = Runs::new(total);
+            runs.push_image(&img);
+            Ok(Some((i, runs.finish())))
+        })
+        .collect::<Result<Vec<_>, String>>()?
+        .into_iter()
+        .flatten()
+        .collect();
+    if pixels.is_empty() {
+        return Ok(None);
+    }
+    let mut touched: Vec<usize> = pixels
+        .iter()
+        .flat_map(|&(i, _)| [i, i + 1])
+        .filter(|&i| i < n)
+        .collect();
+    touched.sort_unstable();
+    touched.dedup();
+    let runs_of = |i: usize| -> &[u8] {
+        match pixels.binary_search_by_key(&i, |(j, _)| *j) {
+            Ok(k) => &pixels[k].1.rle,
+            Err(_) => &layers[i].rle,
+        }
+    };
+    let islands = touched
+        .par_iter()
+        .map(|&i| {
+            if i == 0 {
+                return Ok((i, Vec::new()));
+            }
+            let layer = &layers[i];
+            let z = layer.z_top_mm - layer.thickness_mm * 0.5;
+            slice::islands_in(runs_of(i), runs_of(i - 1), w, h, machine, z).map(|found| (i, found))
+        })
+        .collect::<Result<_, String>>()?;
+    Ok(Some(Redrawn { pixels, islands }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

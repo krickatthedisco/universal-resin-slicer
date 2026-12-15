@@ -5,7 +5,7 @@ use super::outline;
 use super::parts;
 use super::picture::Picture;
 use super::sheet::{self, Grid};
-use super::{Detail, Fit, Fitting, FrameStyle, Hanger, Litho, Shape, Stand, Top};
+use super::{Detail, Fit, Fitting, FrameStyle, Hanger, Litho, Outline, Shape, Stand, Top};
 use crate::mesh::Mesh;
 use anyhow::Result;
 use rayon::prelude::*;
@@ -13,8 +13,8 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 /// Most corners on a sheet whose plain faces are drawn as strips, and on a
 /// ball, where every cell has its own triangles.
-const MOST_CORNERS: f32 = 1_600_000.0;
-const MOST_CORNERS_BALL: f32 = 800_000.0;
+const MOST_CORNERS: f32 = 2_400_000.0;
+const MOST_CORNERS_BALL: f32 = 1_200_000.0;
 
 /// A sampled sheet: its corners, what is known at each, and how it bends.
 pub(super) struct Body {
@@ -56,8 +56,12 @@ pub(super) struct Built {
     pub body: Body,
     /// Solids printed with the sheet, overlapping it.
     pub parts: Vec<Mesh>,
-    /// A piece of its own: the cube's lid.
-    pub lid: Option<Mesh>,
+    /// Pieces printed on their own: the cube's lid, the plate's light box.
+    pub pieces: Vec<(&'static str, Mesh)>,
+    /// The u from and to of each flat side that shows a picture, round a
+    /// cube or prism, for a preview that lays them out apart. Empty for
+    /// other shapes and a picture all the way round.
+    pub panels: Vec<[f32; 2]>,
     /// The boxes the parts fill, low and high corners, worked out at any
     /// detail: a preview has no parts, but knows how big they make it.
     pub boxes: Vec<([f32; 3], [f32; 3])>,
@@ -101,6 +105,11 @@ struct Look {
     thick: f32,
     style: FrameStyle,
     raise: f32,
+    /// How fast the picture may thin in from the frame, mm per mm, or 0
+    /// for as fast as it likes. A wall leaning out as it prints needs
+    /// this: a sudden step there leaves a lip on the inside that closes a
+    /// groove all round, which pulls like a suction cup.
+    taper: f32,
 }
 
 impl Look {
@@ -114,7 +123,44 @@ impl Look {
             thick: s.frame_thick_mm,
             style: s.frame_style,
             raise: s.raise_mm,
+            // A 45° bevel: a millimetre thinner each millimetre in. With no
+            // frame there is nothing to bevel.
+            taper: if s.bevel && s.frame_mm > 0.0 {
+                1.0
+            } else {
+                0.0
+            },
         }
+    }
+
+    /// How far in from the frame the bevel reaches before the picture is
+    /// its own thickness everywhere.
+    fn bevel_reach(&self) -> f32 {
+        if self.taper > 0.0 {
+            (self.thick.max(self.thickest) - self.thinnest).max(0.0) / self.taper
+        } else {
+            0.0
+        }
+    }
+
+    /// Tapers the picture in from the frame for a wall that leans out by
+    /// `lean` radians from upright as it prints: gentler than the bevel
+    /// where it has to be.
+    fn lean_out(&mut self, lean: f32) {
+        if !self.outside && lean > 1f32.to_radians() {
+            let most = 0.8 / lean.tan();
+            self.taper = if self.taper > 0.0 {
+                self.taper.min(most)
+            } else {
+                most
+            };
+        }
+    }
+
+    /// The flat back plane when relief faces outside: deep enough to hold
+    /// both the frame and the thickest dark pixels without an inside step.
+    fn back_plane(&self) -> f32 {
+        self.thick.max(self.thickest)
     }
 
     /// Front and back depth where the picture is `gray`.
@@ -122,7 +168,8 @@ impl Look {
         let dark = if self.negative { gray } else { 1.0 - gray };
         let depth = self.thinnest + dark.clamp(0.0, 1.0) * (self.thickest - self.thinnest);
         if self.outside {
-            [self.thickest - depth, self.thickest]
+            let back = self.back_plane();
+            [back - depth, back]
         } else {
             [0.0, depth]
         }
@@ -131,9 +178,15 @@ impl Look {
     /// Front and back depth in the frame, `inset` in from its outer edge.
     fn frame_at(&self, inset: f32) -> [f32; 2] {
         let t = self.thick;
+        let (front_base, back) = if self.outside {
+            let b = self.back_plane();
+            (b - t, b)
+        } else {
+            (0.0, t)
+        };
         match self.style {
-            FrameStyle::Flat => [0.0, t],
-            FrameStyle::Raised => [-self.raise, t],
+            FrameStyle::Flat => [front_base, back],
+            FrameStyle::Raised => [front_base - self.raise, back],
             FrameStyle::Rounded | FrameStyle::Beveled => {
                 let x = if self.frame > 0.0 {
                     (inset / self.frame).clamp(0.0, 1.0)
@@ -146,19 +199,36 @@ impl Look {
                     x
                 };
                 let edge = (t * 0.4).max(self.thinnest.min(t));
-                [(t - edge) * (1.0 - p), t]
+                [front_base + (t - edge) * (1.0 - p), back]
             }
         }
     }
 
-    /// Front and back depth `inset` in from the edge, where the picture is
-    /// `gray`, or `None` where there is no picture.
-    fn at(&self, inset: f32, gray: Option<f32>) -> [f32; 2] {
+    /// Front and back depth with separate outer-edge and picture-window
+    /// insets: `outer_inset` shapes the outer frame edge, while `inner_inset`
+    /// drives the 45° inner bevel from the frame down into the picture.
+    fn at_window(&self, outer_inset: f32, inner_inset: f32, gray: Option<f32>) -> [f32; 2] {
         match gray {
-            Some(g) if inset >= self.frame => self.relief(g),
-            _ => self.frame_at(inset.max(0.0)),
+            Some(g) if inner_inset >= self.frame => {
+                let [front, back] = self.relief(g);
+                if self.taper <= 0.0 {
+                    return [front, back];
+                }
+                // In from the frame, the relief steps down from the frame's
+                // inner crest no faster than the 45° taper allows.
+                let reach = (inner_inset - self.frame) * self.taper;
+                let [frame_f, frame_b] = self.frame_at(self.frame);
+                if self.outside {
+                    [front.min(frame_f + reach), back]
+                } else {
+                    [front, back.max(frame_b - reach)]
+                }
+            }
+            _ => self.frame_at(outer_inset.max(0.0)),
         }
     }
+
+
 }
 
 /// Where a picture shows on a sheet: a rectangle of u and v.
@@ -173,14 +243,19 @@ struct Canvas {
     /// Fitting: the part of the rectangle the picture covers.
     scale: [f32; 2],
     fit: Fit,
+    /// Filling: which part shows, -1 to 1 across (left to right) and up
+    /// (bottom to top).
+    focus: [f32; 2],
 }
 
 impl Canvas {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         picture: &Picture,
         rect: [f32; 4],
         repeat: u32,
         fit: Fit,
+        focus: [f32; 2],
         period: Option<f32>,
         step: f32,
     ) -> Canvas {
@@ -212,6 +287,7 @@ impl Canvas {
             period,
             scale,
             fit,
+            focus,
         }
     }
 
@@ -234,10 +310,13 @@ impl Canvas {
         };
         let (x, y) = match self.fit {
             Fit::Stretch => (x, y),
-            Fit::Fill => (
-                0.5 + (x - 0.5) * self.scale[0],
-                0.5 + (y - 0.5) * self.scale[1],
-            ),
+            Fit::Fill => {
+                let [sx, sy] = self.scale;
+                (
+                    0.5 + (x - 0.5) * sx + self.focus[0] * (1.0 - sx) * 0.5,
+                    0.5 + (y - 0.5) * sy - self.focus[1] * (1.0 - sy) * 0.5,
+                )
+            }
             Fit::Fit => {
                 let x = 0.5 + (x - 0.5) / self.scale[0];
                 let y = 0.5 + (y - 0.5) / self.scale[1];
@@ -251,12 +330,15 @@ impl Canvas {
     }
 }
 
-/// Samples for every corner of `grid`: `region` gives the distance to the
-/// edge, below 0 inside; `gray` the picture there, if any.
-fn sample(
+/// [`sample_cut`], with explicit `(outer_inset, inner_inset)` per sample so
+/// multi-panel shapes bevel all four sides of every picture window while
+/// keeping corners, socket holes and slots at full frame thickness.
+fn sample_window(
     grid: &Grid,
     look: &Look,
     region: impl Fn(usize, f32, f32) -> f32 + Sync,
+    cut: impl Fn(f32, f32) -> f32 + Sync,
+    insets: impl Fn(usize, f32, f32, f32) -> (f32, f32) + Sync,
     gray: impl Fn(f32, f32) -> Option<f32> + Sync,
 ) -> Vec<[f32; 3]> {
     let (nu, nv) = (grid.nu(), grid.nv());
@@ -264,9 +346,10 @@ fn sample(
         .into_par_iter()
         .map(|n| {
             let (u, v) = (grid.us[n % nu], grid.vs[n / nu]);
-            let d = region(n, u, v);
-            let [front, back] = look.at(-d, gray(u, v));
-            [d, front, back]
+            let edge = region(n, u, v);
+            let (outer_in, inner_in) = insets(n, u, v, edge);
+            let [front, back] = look.at_window(outer_in, inner_in, gray(u, v));
+            [edge.max(cut(u, v)), front, back]
         })
         .collect();
     // Just outside the edge, carry on the depths from inside, so the cut
@@ -310,6 +393,44 @@ fn sample(
     out
 }
 
+/// How the light gets into a cube lit through its back wall, in the
+/// back's u and v.
+enum WayIn {
+    /// A round hole for a lamp socket.
+    Hole { centre: [f32; 2], radius: f32 },
+    /// The whole back open inside its frame.
+    Door { centre: [f32; 2], half: [f32; 2] },
+    /// A doorway with a half-oval arch `rise` tall on top.
+    Arch {
+        centre: [f32; 2],
+        half: [f32; 2],
+        rise: f32,
+    },
+}
+
+impl WayIn {
+    /// Signed distance from (u, v) to the opening, below 0 inside it.
+    fn distance(&self, p: [f32; 2]) -> f32 {
+        match *self {
+            WayIn::Hole { centre, radius } => outline::circle(p, centre, radius),
+            WayIn::Door { centre, half } => {
+                outline::boxed(p, centre, half, half[0].min(half[1]).min(3.0))
+            }
+            WayIn::Arch { centre, half, rise } => {
+                let door = outline::boxed(p, centre, half, 0.0);
+                if rise < 0.5 {
+                    return door;
+                }
+                // Near enough a distance for an oval this flat.
+                let top = [centre[0], centre[1] + half[1]];
+                let (x, y) = ((p[0] - top[0]) / half[0], (p[1] - top[1]) / rise);
+                let arch = (x.hypot(y) - 1.0) * half[0].min(rise);
+                door.min(if p[1] >= top[1] { arch } else { f32::MAX })
+            }
+        }
+    }
+}
+
 /// Signed distance to an arched notch `w` wide and `h` tall, rising from
 /// `v0` at `uc` round a loop `period` long, where one u is `scale` mm.
 #[allow(clippy::too_many_arguments)]
@@ -331,6 +452,56 @@ fn slot(p: [f32; 2], angle: f32, w: f32, far: f32) -> f32 {
     let x = p[0] * c + p[1] * s;
     let y = -p[0] * s + p[1] * c;
     outline::boxed([x, y], [far * 0.5, 0.0], [far * 0.5, w * 0.5], 0.0)
+}
+
+/// Vents where a lamp's wall meets the bed: wide, and tall to the top of
+/// their arch, low enough to stay in the frame.
+const VENT_MM: [f32; 2] = [4.0, 2.5];
+/// A slot under a socket ring, from its hole out to a vent: wide and tall.
+const SLOT_MM: [f32; 2] = [3.0, 1.5];
+
+/// Which ways on the bed a lamp's vents face, from the axis: one into each
+/// gap between a socket ring's spokes, else two either side of the back.
+/// A slot under the fitting leads out to the first.
+fn vent_angles(s: &Litho, back: f32) -> Vec<f32> {
+    if !s.vents {
+        Vec::new()
+    } else if s.fitting == Fitting::Socket && s.spokes > 0 {
+        let n = s.spokes as f32;
+        (0..s.spokes).map(|k| back + TAU * k as f32 / n).collect()
+    } else {
+        vec![back - TAU / 16.0, back + TAU / 16.0]
+    }
+}
+
+/// A slab from `z0` to `z1` with slots through its bottom from its middle
+/// out along each of `slots`, `far` long, `size` wide and tall.
+#[allow(clippy::too_many_arguments)]
+fn slotted_slab(
+    lo: [f32; 2],
+    hi: [f32; 2],
+    z0: f32,
+    z1: f32,
+    slots: &[f32],
+    [w, h]: [f32; 2],
+    far: f32,
+    sdf: impl Fn([f32; 2]) -> f32 + Sync,
+) -> Mesh {
+    if slots.is_empty() {
+        return parts::slab(lo, hi, z0, z1, sdf);
+    }
+    let cut = |p: [f32; 2]| {
+        slots
+            .iter()
+            .map(|&a| slot(p, a, w, far))
+            .fold(f32::MAX, f32::min)
+    };
+    let top = (z0 + h).min(z1);
+    let mut mesh = parts::slab(lo, hi, z0, top, |p| sdf(p).max(-cut(p)));
+    if z1 > top + 0.05 {
+        mesh.append(&parts::slab(lo, hi, top - 0.05, z1, &sdf));
+    }
+    mesh
 }
 
 /// Signed distance to a socket ring: a ring round the hole with spokes out
@@ -375,11 +546,12 @@ fn plate(s: &Litho, pics: &[Picture], detail: Detail) -> Result<Built> {
     };
     look.frame = fw.min(h * 0.3);
     let fw = look.frame;
-    let poly = s.outline.polygon(w, h, s.corner_mm);
+    let poly = s.outline.polygon(w, h, s.form());
     let top_mid = outline::top_at(&poly, w * 0.5).unwrap_or(h);
     // A tab with a hole above the middle of the top: its centre, the
     // hole's radius and the tab's.
-    let tab = (s.hanger == Hanger::Hole).then(|| {
+    let boxed = s.boxed();
+    let tab = (s.hanger == Hanger::Hole && !boxed).then(|| {
         let r = s.hanger_mm * 0.5;
         ([w * 0.5, top_mid + r + 1.0], r, r + fw.max(2.5))
     });
@@ -393,9 +565,18 @@ fn plate(s: &Litho, pics: &[Picture], detail: Detail) -> Result<Built> {
         poles: [false; 2],
         straight: true,
     };
-    let field = outline::field(&poly, &grid, fw + 4.0 * step);
-    let canvas = Canvas::new(pic, [fw, w - fw, fw, h - fw], 1, s.fit, None, step);
-    let samples = sample(
+    // Measured far enough in to reach past the frame and its bevel.
+    let field = outline::field(&poly, &grid, fw + look.bevel_reach() + 4.0 * step);
+    let canvas = Canvas::new(
+        pic,
+        [fw, w - fw, fw, h - fw],
+        1,
+        s.fit,
+        s.crop_of(0),
+        None,
+        step,
+    );
+    let samples = sample_window(
         &grid,
         &look,
         |n, u, v| match tab {
@@ -403,6 +584,16 @@ fn plate(s: &Litho, pics: &[Picture], detail: Detail) -> Result<Built> {
                 .min(outline::circle([u, v], c, outer))
                 .max(-outline::circle([u, v], c, r)),
             None => field[n],
+        },
+        |_, _| f32::MIN,
+        |n, u, v, edge| match tab {
+            // Keep the hanger tab hole rim at full frame thickness while
+            // beveling the plate's outer outline cleanly.
+            Some((c, _, outer)) => {
+                let outer_sdf = field[n].min(outline::circle([u, v], c, outer));
+                (-outer_sdf, -field[n])
+            }
+            None => (-edge, -edge),
         },
         |u, v| canvas.gray(u, v),
     );
@@ -436,7 +627,7 @@ fn plate(s: &Litho, pics: &[Picture], detail: Detail) -> Result<Built> {
     let mut boxes = Vec::new();
     let [f, b] = look.frame_at(fw);
     let mid = (f + b) * 0.5;
-    if s.stand == Stand::Foot {
+    if s.stand == Stand::Foot && !boxed {
         let [depth, tall] = s.stand_mm;
         // Deep enough in the foot to hold a third of the plate's width.
         let sink = outline::rise_to_width(&poly, w / 3.0, h * 0.3)
@@ -477,7 +668,7 @@ fn plate(s: &Litho, pics: &[Picture], detail: Detail) -> Result<Built> {
             }
         }
     }
-    if s.hanger == Hanger::Loop {
+    if s.hanger == Hanger::Loop && !boxed {
         let minor = (look.thick * 0.5).clamp(1.0, 2.5);
         let major = s.hanger_mm * 0.5 + minor;
         let centre = [0.0, mid, top_mid + major - 1.0];
@@ -492,6 +683,24 @@ fn plate(s: &Litho, pics: &[Picture], detail: Detail) -> Result<Built> {
             ));
         }
     }
+    let mut pieces = Vec::new();
+    if boxed {
+        // How far the relief stands out behind the frame, into the box.
+        let behind = if look.outside {
+            0.0
+        } else {
+            (s.thickest_mm - look.thick).max(0.0)
+        };
+        let plate_thick = if look.outside {
+            look.back_plane()
+        } else {
+            look.thick
+        };
+        let made = light_box(s, &poly, [w, h], fw, plate_thick, behind, print, &mut notes);
+        if let Some(mesh) = made {
+            pieces.push(("Light box", mesh));
+        }
+    }
     Ok(Built {
         body: Body {
             grid,
@@ -499,10 +708,159 @@ fn plate(s: &Litho, pics: &[Picture], detail: Detail) -> Result<Built> {
             place,
         },
         parts,
-        lid: None,
+        pieces,
+        panels: Vec::new(),
         boxes,
         notes,
     })
+}
+
+/// A box behind a flat plate that holds a light: a back, walls that follow
+/// the plate's outline, and a ledge the plate's frame rests on, so the
+/// plate presses in flush with the front. It prints on its back, open side
+/// up. `behind` is how far the relief stands out behind the frame, which
+/// is `thick` deep. The mesh is only made for printing.
+#[allow(clippy::too_many_arguments)]
+fn light_box(
+    s: &Litho,
+    poly: &[[f32; 2]],
+    [w, h]: [f32; 2],
+    fw: f32,
+    thick: f32,
+    behind: f32,
+    print: bool,
+    notes: &mut Vec<String>,
+) -> Option<Mesh> {
+    let (wall, fit, depth) = (s.box_wall_mm, s.box_fit_mm, s.box_depth_mm);
+    if depth < behind + 3.0 {
+        notes.push(format!(
+            "The relief stands {behind:.1} mm behind the frame, nearly the box's {depth:.0} mm · a deeper box leaves room for the light"
+        ));
+    }
+    if !print {
+        return None;
+    }
+    // A coarser outline is plenty for the box, and quicker to measure.
+    let every = poly.len().div_ceil(240).max(1);
+    let poly: Vec<[f32; 2]> = poly
+        .iter()
+        .step_by(every)
+        .map(|p| [p[0] - w * 0.5, p[1] - h * 0.5])
+        .collect();
+    let bottom = poly.iter().map(|p| p[1]).fold(f32::MAX, f32::min);
+    let out = |p: [f32; 2]| outline::polygon(p, &poly);
+    // A flat foot when the outline has no flat bottom to stand on.
+    let foot_w = (w * 0.6).clamp(20.0_f32.min(w), w);
+    let flat = outline::rise_to_width(&poly, w * 0.3, h) < 0.5;
+    let foot = (s.box_foot && !flat).then(|| {
+        let rise = outline::rise_to_width(&poly, foot_w, h * 0.45);
+        let lo = bottom - fit - wall;
+        (
+            [0.0, lo + (rise + fit + wall) * 0.5],
+            [foot_w * 0.5, (rise + fit + wall) * 0.5],
+        )
+    });
+    let outer = |p: [f32; 2]| {
+        let d = out(p) - fit - wall;
+        match foot {
+            Some((c, half)) => d.min(outline::boxed(p, c, half, 0.0)),
+            None => d,
+        }
+    };
+    // The keyhole high up, under the top's middle.
+    let key = if s.keyhole {
+        outline::top_at(&poly, 0.0).map(|top| [0.0, top - 16.0])
+    } else {
+        None
+    };
+    let back_sdf = |p: [f32; 2]| {
+        let mut d = outer(p);
+        if let Some(c) = key {
+            // A head 9 mm across, and a slot 4.5 mm wide up from it.
+            let head = outline::circle(p, c, 4.5);
+            let slot = outline::boxed(p, [c[0], c[1] + 4.0], [2.25, 4.0], 2.25);
+            d = d.max(-head.min(slot));
+        }
+        d
+    };
+    let rest = (fw - 0.8).max(1.0);
+    let ledge = 1.5;
+    let top_back = wall + depth;
+    let top = top_back + thick;
+    let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+    for p in &poly {
+        for a in 0..2 {
+            lo[a] = lo[a].min(p[a] - fit - wall - 1.0);
+            hi[a] = hi[a].max(p[a] + fit + wall + 1.0);
+        }
+    }
+    if let Some((c, half)) = foot {
+        lo[1] = lo[1].min(c[1] - half[1] - 1.0);
+    }
+    let mut mesh = parts::slab(lo, hi, 0.0, wall, back_sdf);
+    // Openings low in its sides, on the back: the cord's on the right, a
+    // small vent on the left, and on the right too without a cord. While it
+    // prints, the inside is open to the vat through them instead of
+    // pulling like a suction cup.
+    let side = |sign: f32| {
+        let far = poly.iter().map(|p| sign * p[0]).fold(f32::MIN, f32::max);
+        let ys: Vec<f32> = poly
+            .iter()
+            .filter(|p| sign * p[0] > far - 0.5)
+            .map(|p| p[1])
+            .collect();
+        [sign * far, ys.iter().sum::<f32>() / ys.len() as f32]
+    };
+    // Where, how wide and how tall.
+    let mut openings: Vec<([f32; 2], f32, f32)> = Vec::new();
+    if s.vents {
+        openings.push((side(-1.0), VENT_MM[0], VENT_MM[1]));
+    }
+    let cord = s.cord_mm.min(depth - 1.0);
+    if cord > 0.5 {
+        openings.push((side(1.0), cord, cord));
+    } else if s.vents {
+        openings.push((side(1.0), VENT_MM[0], VENT_MM[1]));
+    }
+    let ring = |p: [f32; 2]| outer(p).max(-(out(p) - fit));
+    // From the back up, a band to the top of each opening in turn, cut by
+    // the openings that reach that high.
+    let mut tops: Vec<f32> = openings.iter().map(|o| o.2).collect();
+    tops.sort_by(f32::total_cmp);
+    tops.dedup();
+    let mut z = wall - 0.2;
+    for &up in &tops {
+        let open: Vec<_> = openings.iter().filter(|o| o.2 >= up).collect();
+        mesh.append(&parts::slab(lo, hi, z, wall + up, |p| {
+            open.iter().fold(ring(p), |d, &&(c, w, _)| {
+                d.max(-outline::boxed(p, c, [fit + wall + 1.5, w * 0.5], 0.0))
+            })
+        }));
+        z = wall + up - 0.05;
+    }
+    mesh.append(&parts::slab(lo, hi, z, top, ring));
+    mesh.append(&parts::slab(lo, hi, top_back - ledge, top_back, |p| {
+        outer(p).max(-(out(p) + rest))
+    }));
+    // Under the ledge, steps that slope in at 45°, so it builds out from
+    // the wall a little each layer and needs no supports.
+    let reach = fit + rest;
+    let steps = (reach / 0.5).ceil().max(1.0) as usize;
+    let dz = reach / steps as f32;
+    for k in 1..steps {
+        // Step k down from the ledge reaches in one part in `steps` less
+        // than the one above it.
+        let edge = fit - reach * (steps - k) as f32 / steps as f32;
+        let z1 = top_back - ledge - dz * (k - 1) as f32;
+        let z0 = (z1 - dz - 0.05).max(wall - 0.2);
+        if z0 < z1 {
+            mesh.append(&parts::slab(lo, hi, z0, z1, |p| {
+                outer(p).max(-(out(p) - edge))
+            }));
+        }
+    }
+    // Built lying on its back, open side up: the way it prints.
+    Some(mesh)
 }
 
 /// The box round an upright ring across the x axis: a hanging loop.
@@ -533,7 +891,6 @@ enum Wall {
     Panels {
         pts: Vec<[f32; 2]>,
         at: Vec<f32>,
-        normals: Vec<[f32; 2]>,
         miters: Vec<[f32; 2]>,
         height: f32,
     },
@@ -560,7 +917,6 @@ impl Wall {
         Wall::Panels {
             pts,
             at,
-            normals,
             miters,
             height,
         }
@@ -621,26 +977,21 @@ impl Wall {
             Wall::Panels {
                 pts,
                 at,
-                normals,
                 miters,
                 ..
             } => {
                 let n = pts.len();
                 let u = u.rem_euclid(at[n]);
                 let j = at.partition_point(|&a| a <= u).saturating_sub(1).min(n - 1);
-                let (p, off) = if (u - at[j]).abs() < 1e-4 {
-                    (pts[j], miters[j])
-                } else if (at[j + 1] - u).abs() < 1e-4 {
-                    (pts[(j + 1) % n], miters[(j + 1) % n])
-                } else {
-                    let f = (u - at[j]) / (at[j + 1] - at[j]);
-                    let (a, b) = (pts[j], pts[(j + 1) % n]);
-                    (
-                        [a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1])],
-                        normals[j],
-                    )
-                };
-                [p[0] - t * off[0], p[1] - t * off[1], v]
+                let f = ((u - at[j]) / (at[j + 1] - at[j])).clamp(0.0, 1.0);
+                let (a, b) = (pts[j], pts[(j + 1) % n]);
+                let (ma, mb) = (miters[j], miters[(j + 1) % n]);
+                // Interpolate between the two mitered corners at depth `t`:
+                // perpendicular distance stays exact `t` across the whole face
+                // and inner walls never fold back or self-intersect at corners.
+                let pa = [a[0] - t * ma[0], a[1] - t * ma[1]];
+                let pb = [b[0] - t * mb[0], b[1] - t * mb[1]];
+                [pa[0] + f * (pb[0] - pa[0]), pa[1] + f * (pb[1] - pa[1]), v]
             }
         }
     }
@@ -697,6 +1048,33 @@ impl Wall {
         (u, p[1].atan2(p[0]))
     }
 
+    /// The u where the wall's bottom lies along `angle` on the bed, seen
+    /// from its axis.
+    fn u_toward(&self, angle: f32) -> f32 {
+        match self {
+            Wall::Round { rref, .. } => ((angle - FRAC_PI_2) * rref).rem_euclid(self.period()),
+            Wall::Panels { pts, at, .. } => {
+                let d = [angle.cos(), angle.sin()];
+                let cross = |a: [f32; 2], b: [f32; 2]| a[0] * b[1] - a[1] * b[0];
+                let n = pts.len();
+                (0..n)
+                    .find_map(|j| {
+                        let (a, b) = (pts[j], pts[(j + 1) % n]);
+                        let e = [b[0] - a[0], b[1] - a[1]];
+                        let den = cross(e, d);
+                        if den.abs() < 1e-9 {
+                            return None;
+                        }
+                        let t = -cross(a, d) / den;
+                        let along = (a[0] + t * e[0]) * d[0] + (a[1] + t * e[1]) * d[1];
+                        ((-1e-4..=1.0 + 1e-4).contains(&t) && along > 0.0)
+                            .then(|| at[j] + t.clamp(0.0, 1.0) * (at[j + 1] - at[j]))
+                    })
+                    .unwrap_or(0.0)
+            }
+        }
+    }
+
     /// Millimetres round the bottom for one u.
     fn u_scale(&self) -> f32 {
         match self {
@@ -716,6 +1094,108 @@ impl Wall {
                 at[j]
             }
         }
+    }
+}
+
+/// The groove a cube's lid slides along, as Lithophane Maker's light box
+/// has: round the top of the front and both sides, with the back wall
+/// stopping at its floor so the lid slides in over it from behind.
+struct Slide {
+    /// How far the walls' inside face is from their outside, at the top.
+    face: f32,
+    /// The groove's floor and ceiling, up the wall.
+    floor: f32,
+    ceiling: f32,
+}
+
+/// How deep the groove reaches in from the wall, how far the lid's edge
+/// keeps from the wall in it, and how much of the groove's ceiling is flat
+/// before it slopes up at 45° to print without supports.
+const GROOVE_MM: f32 = 2.5;
+const LID_PLAY_MM: f32 = 1.0;
+const GROOVE_FLAT_MM: f32 = 1.5;
+/// The lip over the groove, up the wall.
+const LIP_MM: f32 = 2.0;
+
+impl Slide {
+    fn new(s: &Litho, top: f32) -> Slide {
+        let face = s.frame_thick_mm.max(s.thickest_mm);
+        let ceiling = top - LIP_MM;
+        Slide {
+            face,
+            floor: ceiling - (lid_thick(s) + 2.0 * s.lid_fit_mm),
+            ceiling,
+        }
+    }
+
+    /// Bars along the inside of a wall that make the groove: one under it
+    /// with a 45° slope beneath, and the lip over it. `origin` is the wall's
+    /// outside at the bed where the bars start, `along` its direction and
+    /// `inward` the way in, both unit; `length` how far they run.
+    fn bars(&self, origin: [f32; 3], along: [f32; 3], inward: [f32; 3], length: f32) -> Mesh {
+        // Across is in from the outside, up is up: into the wall a little,
+        // so the bars and the wall are one.
+        let (f, g, top) = (
+            self.face - 0.3,
+            self.face + GROOVE_MM,
+            self.ceiling + LIP_MM,
+        );
+        let under = [
+            [f, self.floor - GROOVE_MM - 0.3],
+            [g, self.floor],
+            [f, self.floor],
+        ];
+        let flat = self.face + GROOVE_FLAT_MM;
+        let lip = [
+            [f, self.ceiling],
+            [flat, self.ceiling],
+            [g, self.ceiling + (g - flat)],
+            [g, top],
+            [f, top],
+        ];
+        let mut mesh = parts::prism(&under, origin, inward, [0.0, 0.0, 1.0], along, length);
+        mesh.append(&parts::prism(
+            &lip,
+            origin,
+            inward,
+            [0.0, 0.0, 1.0],
+            along,
+            length,
+        ));
+        mesh
+    }
+}
+
+/// How thick a cube's lid is at most: its frame or its relief.
+fn lid_thick(s: &Litho) -> f32 {
+    s.frame_thick_mm.max(s.thickest_mm)
+}
+
+/// A cube's sliding lid, across and front to back: in the grooves at the
+/// front and sides, and over the back wall to its outside.
+pub(super) fn lid_size(s: &Litho) -> [f32; 2] {
+    let [w, d] = s.cube_mm;
+    let face = s.frame_thick_mm.max(s.thickest_mm);
+    [w - 2.0 * (face + LID_PLAY_MM), d - face - LID_PLAY_MM]
+}
+
+/// The settings for a cube's lid: a flat plate the lid's size, with the
+/// cube's look and its own crop. The picture comes already turned.
+pub(super) fn lid_plate(s: &Litho) -> Litho {
+    let [w, d] = lid_size(s);
+    Litho {
+        shape: Shape::Flat,
+        outline: Outline::Rectangle,
+        corner_mm: 0.0,
+        width_mm: w,
+        height_mm: d,
+        frame_style: FrameStyle::Flat,
+        stand: Stand::None,
+        hanger: Hanger::None,
+        light_box: false,
+        turns: Vec::new(),
+        crops: vec![s.lid_crop],
+        ..s.clone()
     }
 }
 
@@ -770,7 +1250,7 @@ fn tube(s: &Litho, pics: &[Picture], lid_pic: Option<&Picture>, detail: Detail) 
             if s.panorama {
                 perimeter / repeat
             } else {
-                (first - fw).max(1.0)
+                (first - 2.0 * fw.min(first * 0.3)).max(1.0)
             }
         }
     };
@@ -792,6 +1272,9 @@ fn tube(s: &Litho, pics: &[Picture], lid_pic: Option<&Picture>, detail: Detail) 
             rref: r0.max(r1),
         },
     };
+    if r1 > r0 {
+        look.lean_out((r1 - r0).atan2(height));
+    }
     if rise > 0.0 {
         let lean = rise.atan2(height).to_degrees();
         if lean > 35.0 {
@@ -804,7 +1287,14 @@ fn tube(s: &Litho, pics: &[Picture], lid_pic: Option<&Picture>, detail: Detail) 
     let length = wall.length();
     look.frame = fw.min(length * 0.3);
     let fw = look.frame;
-    let step = step_for(s, detail, period, length, MOST_CORNERS);
+    // A preview of separate sides gives each its own share of samples.
+    let step = match (&wall, detail) {
+        (Wall::Panels { at, .. }, Detail::Preview(side)) if !s.panorama => {
+            let widest = at.windows(2).map(|p| p[1] - p[0]).fold(0.0, f32::max);
+            widest.max(length) / side.max(10.0)
+        }
+        _ => step_for(s, detail, period, length, MOST_CORNERS),
+    };
     let m = 2.5 * step;
     let grid = Grid {
         us: wall.columns(step),
@@ -821,7 +1311,10 @@ fn tube(s: &Litho, pics: &[Picture], lid_pic: Option<&Picture>, detail: Detail) 
         light_h + 1.0
     };
     let overlap = (base_h * 0.5).min(1.0);
-    let sunk = if s.fitting == Fitting::Light {
+    // A cube lit through its back stands on a floor of its own, and its
+    // back wall has the way in for the light.
+    let from_back = s.lit_from_back();
+    let sunk = if s.fitting == Fitting::Light && !from_back {
         base_h - overlap
     } else {
         0.0
@@ -830,14 +1323,98 @@ fn tube(s: &Litho, pics: &[Picture], lid_pic: Option<&Picture>, detail: Detail) 
     let [notch_w, notch_h] = s.notch_mm;
     let body_notch = notch_h - sunk;
     let u_scale = wall.u_scale();
+    let floor = look.back_plane();
+    let way_in = match &wall {
+        Wall::Panels { at, .. } if from_back && at.len() == 5 => {
+            let (u0, u1) = (at[2], at[3]);
+            let uc = (u0 + u1) * 0.5;
+            Some(match s.fitting {
+                // A doorway on the floor the light slides in through. Its
+                // top is a low arch, so the wall over it builds up a little
+                // each layer instead of spanning the gap at once.
+                Fitting::Light => {
+                    let w = (light_d + s.clearance_mm).min(u1 - u0 - 2.0 * fw);
+                    let h = (light_h + s.clearance_mm).max(8.0);
+                    let rise = (w * 0.35).min(length - floor - fw - h).max(0.0);
+                    let h = h.min(length - floor - fw);
+                    WayIn::Arch {
+                        centre: [uc, floor + h * 0.5],
+                        half: [w * 0.5, h * 0.5],
+                        rise,
+                    }
+                }
+                Fitting::Socket => WayIn::Hole {
+                    centre: [uc, length * 0.5],
+                    radius: s.socket_hole() * 0.5,
+                },
+                // The whole back open inside its frame.
+                Fitting::Open => WayIn::Door {
+                    centre: [uc, length * 0.5],
+                    half: [
+                        ((u1 - u0) * 0.5 - fw).max(1.0),
+                        (length * 0.5 - fw).max(1.0),
+                    ],
+                },
+            })
+        }
+        _ => None,
+    };
+    // A lid slides in along a groove round the top: the back stops at the
+    // groove's floor.
+    let slide = match &wall {
+        Wall::Panels { pts, .. } if s.has_lid() && pts.len() == 4 => Some(Slide::new(s, length)),
+        _ => None,
+    };
+    let back_cut = |u: f32, v: f32| match (&slide, &wall) {
+        (Some(sl), Wall::Panels { at, .. }) => {
+            // Leave the left and right side walls intact all the way to the top
+            // at the back corners, cutting a clean slide-in slot between them.
+            let slot_lo = at[2] + sl.face;
+            let slot_hi = at[3] - sl.face;
+            if slot_hi > slot_lo + 1.0 {
+                (sl.floor - v).max(slot_lo - u).max(u - slot_hi)
+            } else {
+                (sl.floor - v).max(at[2] - u).max(u - at[3])
+            }
+        }
+        _ => f32::MAX,
+    };
+    // Vents where the wall meets the bed, or the floor, so the inside is
+    // never a pocket closed all round while it prints. A doorway on the
+    // floor or an open back lets resin in already, and a light's base has
+    // a slot of its own under the wall.
+    let angles = match (&way_in, s.fitting) {
+        (Some(_), Fitting::Light | Fitting::Open) => Vec::new(),
+        // Lit through the back with a socket there: two vents near the
+        // back, at the floor.
+        (Some(_), _) if s.vents => vec![back_angle - TAU / 16.0, back_angle + TAU / 16.0],
+        (Some(_), _) => Vec::new(),
+        _ => vent_angles(s, back_angle),
+    };
+    let wall_vents: Vec<f32> = if s.fitting == Fitting::Light && way_in.is_none() {
+        Vec::new()
+    } else {
+        angles.iter().map(|&a| wall.u_toward(a)).collect()
+    };
+    let vent_v = if way_in.is_some() { floor } else { 0.0 };
+    let first = &angles[..angles.len().min(1)];
     let region = |_: usize, u: f32, v: f32| {
-        let band = (-v).max(v - length);
-        if s.notch && body_notch > 0.5 {
+        let band = (-v).max(v - length).max(-back_cut(u, v));
+        if let Some(way) = &way_in {
+            band.max(-way.distance([u, v]))
+        } else if s.notch && body_notch > 0.5 {
             let cut = notch(u, v, back_u, period, u_scale, notch_w, body_notch, 0.0);
             band.max(-cut)
         } else {
             band
         }
+    };
+    let vents = |u: f32, v: f32| {
+        wall_vents.iter().fold(f32::MIN, |d, &uc| {
+            d.max(-notch(
+                u, v, uc, period, u_scale, VENT_MM[0], VENT_MM[1], vent_v,
+            ))
+        })
     };
     // Pictures as the lamp stands in use: turned over with it when it
     // hangs.
@@ -850,11 +1427,12 @@ fn tube(s: &Litho, pics: &[Picture], lid_pic: Option<&Picture>, detail: Detail) 
         }
     };
     let (rows_lo, rows_hi) = (fw, length - fw);
-    // Bars of frame at the corners between pictures.
+    // Equal frame borders on all four sides of each panel picture, so a
+    // square cube face holds a centered square picture with matching borders.
     let bar = match &wall {
         Wall::Panels { at, .. } if !s.panorama => {
             let shortest = at.windows(2).map(|p| p[1] - p[0]).fold(f32::MAX, f32::min);
-            (fw * 0.5).min(shortest * 0.2)
+            fw.min(shortest * 0.3)
         }
         _ => 0.0,
     };
@@ -865,6 +1443,7 @@ fn tube(s: &Litho, pics: &[Picture], lid_pic: Option<&Picture>, detail: Detail) 
                 [0.0, period, rows_lo, rows_hi],
                 s.repeat,
                 s.fit,
+                s.crop_of(0),
                 Some(period),
                 step,
             )],
@@ -883,6 +1462,7 @@ fn tube(s: &Litho, pics: &[Picture], lid_pic: Option<&Picture>, detail: Detail) 
                     ],
                     s.repeat,
                     s.fit,
+                    s.crop_of(0),
                     Some(period),
                     step,
                 )],
@@ -891,12 +1471,15 @@ fn tube(s: &Litho, pics: &[Picture], lid_pic: Option<&Picture>, detail: Detail) 
         }
         Wall::Panels { at, .. } => {
             let canvases = (0..at.len() - 1)
+                // Lit through its back, a cube's back is plain.
+                .filter(|&j| !(way_in.is_some() && j == 2))
                 .map(|j| {
                     Canvas::new(
                         &pics[j % pics.len()],
                         [at[j] + bar, at[j + 1] - bar, rows_lo, rows_hi],
                         1,
                         s.fit,
+                        s.crop_of(j),
                         None,
                         step,
                     )
@@ -905,98 +1488,214 @@ fn tube(s: &Litho, pics: &[Picture], lid_pic: Option<&Picture>, detail: Detail) 
             (canvases, at.clone())
         }
     };
-    let samples = sample(&grid, &look, region, |u, v| {
-        // The bars at the corners between pictures are frame.
-        let near_corner = corners.iter().any(|&c| {
-            let d = (u - c).rem_euclid(period);
-            d.min(period - d) < bar
-        });
-        if near_corner {
-            return None;
-        }
-        let (u, v) = in_use(u, v);
-        canvases.iter().find_map(|c| c.gray(u, v))
-    });
+    let samples = sample_window(
+        &grid,
+        &look,
+        region,
+        vents,
+        |_, u, v, _| {
+            // Keep outer rims, corners, socket holes and the rear lid slot
+            // flush at full outer dimensions on the bed while beveling all
+            // four inner edges of every picture window at 45°.
+            let v_inset = v.min(length - v);
+            let inner_inset = if corners.is_empty() {
+                v_inset
+            } else {
+                let u_dist = corners
+                    .iter()
+                    .map(|&c| {
+                        let d = (u - c).rem_euclid(period);
+                        d.min(period - d)
+                    })
+                    .fold(f32::MAX, f32::min);
+                v_inset.min(u_dist + (fw - bar))
+            };
+            (fw, inner_inset)
+        },
+        |u, v| {
+            // The bars at the corners between pictures are frame.
+            let near_corner = corners.iter().any(|&c| {
+                let d = (u - c).rem_euclid(period);
+                d.min(period - d) < bar
+            });
+            if near_corner {
+                return None;
+            }
+            let (u, v) = in_use(u, v);
+            canvases.iter().find_map(|c| c.gray(u, v))
+        },
+    );
     let print = matches!(detail, Detail::Print);
     let mut parts = Vec::new();
     let mut boxes = Vec::new();
-    let mut lid = None;
-    let [f0, b0] = look.frame_at(0.0);
+    let mut pieces = Vec::new();
+    let [f0, b0] = look.frame_at(fw);
     let mid = wall.across((f0 + b0) * 0.5);
     let far = wall.outer_reach() + s.rim_mm + 2.0;
-    match s.fitting {
-        Fitting::Open => {}
-        Fitting::Light => {
-            let hole = (light_d + s.clearance_mm) * 0.5;
-            if hole > wall.inner_reach(b0) {
+    if let Some(way) = &way_in {
+        let (lo, hi) = wall.footprint();
+        boxes.push(([lo[0], lo[1], 0.0], [hi[0], hi[1], floor]));
+        if print {
+            parts.push(parts::slab(lo, hi, 0.0, floor, |p| wall.section(p)));
+        }
+        let inside = [
+            (hi[0] - lo[0]) - 2.0 * b0,
+            (hi[1] - lo[1]) - 2.0 * b0,
+            length - floor,
+        ];
+        match (s.fitting, way) {
+            (Fitting::Socket, _) => {
+                let [across, reach] = s.bulb_mm;
+                if reach + 5.0 > inside[1] {
+                    notes.push(format!(
+                        "Bulb reaches {reach:.0} mm in, the cube is {:.0} mm deep inside · a deeper cube or a shorter bulb",
+                        inside[1]
+                    ));
+                }
+                if across + 4.0 > inside[0].min(inside[2]) {
+                    notes.push(format!(
+                        "Bulb {across:.0} mm across, the inside is {:.0} mm · a bigger cube or a smaller bulb",
+                        inside[0].min(inside[2])
+                    ));
+                }
+            }
+            (Fitting::Light, WayIn::Arch { half, .. })
+                if light_d + s.clearance_mm > half[0] * 2.0 + 0.01 =>
+            {
                 notes.push(
-                    "Light wider than the inside of the lamp · pick a wider lamp or a smaller light"
+                    "Light wider than the back wall · pick a wider cube or a smaller light"
                         .to_string(),
                 );
             }
-            let reach = far.max(hole + 5.0 + s.rim_mm);
-            let (lo, hi) = wall.footprint();
-            let round = hole + 4.0;
-            boxes.push((
-                [
-                    (lo[0] - s.rim_mm).min(-round),
-                    (lo[1] - s.rim_mm).min(-round),
-                    -sunk,
-                ],
-                [
-                    (hi[0] + s.rim_mm).max(round),
-                    (hi[1] + s.rim_mm).max(round),
-                    overlap,
-                ],
-            ));
-            if print {
-                parts.push(parts::slab(
-                    [-reach, -reach],
-                    [reach, reach],
-                    -sunk,
-                    overlap,
-                    |p| {
-                        let outer =
-                            (wall.section(p) - s.rim_mm).min(outline::circle(p, [0.0, 0.0], round));
-                        let ring = outer.max(-outline::circle(p, [0.0, 0.0], hole));
-                        if s.notch {
-                            ring.max(-slot(p, back_angle, notch_w, reach + 2.0))
-                        } else {
-                            ring
-                        }
-                    },
-                ));
-            }
+            _ => {}
         }
-        Fitting::Socket => {
-            let hole = s.socket_hole() * 0.5;
-            if hole + 1.0 >= wall.inner_reach(b0) {
-                notes.push(format!(
+    } else {
+        match s.fitting {
+            Fitting::Open => {}
+            Fitting::Light => {
+                let hole = (light_d + s.clearance_mm) * 0.5;
+                if hole > wall.inner_reach(b0) {
+                    notes.push(
+                    "Light wider than the inside of the lamp · pick a wider lamp or a smaller light"
+                        .to_string(),
+                );
+                }
+                let reach = far.max(hole + 5.0 + s.rim_mm);
+                let (lo, hi) = wall.footprint();
+                let round = hole + 4.0;
+                boxes.push((
+                    [
+                        (lo[0] - s.rim_mm).min(-round),
+                        (lo[1] - s.rim_mm).min(-round),
+                        -sunk,
+                    ],
+                    [
+                        (hi[0] + s.rim_mm).max(round),
+                        (hi[1] + s.rim_mm).max(round),
+                        overlap,
+                    ],
+                ));
+                if print {
+                    parts.push(slotted_slab(
+                        [-reach, -reach],
+                        [reach, reach],
+                        -sunk,
+                        overlap,
+                        first,
+                        VENT_MM,
+                        reach + 2.0,
+                        |p| {
+                            let outer = (wall.section(p) - s.rim_mm).min(outline::circle(
+                                p,
+                                [0.0, 0.0],
+                                round,
+                            ));
+                            let ring = outer.max(-outline::circle(p, [0.0, 0.0], hole));
+                            if s.notch {
+                                ring.max(-slot(p, back_angle, notch_w, reach + 2.0))
+                            } else {
+                                ring
+                            }
+                        },
+                    ));
+                }
+            }
+            Fitting::Socket => {
+                let hole = s.socket_hole() * 0.5;
+                if hole + 1.0 >= wall.inner_reach(b0) {
+                    notes.push(format!(
                     "Socket hole ({:.0} mm) as wide as the inside of the lamp · no ring to hold it",
                     hole * 2.0
                 ));
-            } else if print {
-                parts.push(parts::slab(
-                    [-far, -far],
-                    [far, far],
-                    0.0,
-                    s.ring_thick_mm,
-                    |p| socket_ring(p, s, back_angle, far).max(wall.section(p) + mid),
-                ));
+                } else if print {
+                    parts.push(slotted_slab(
+                        [-far, -far],
+                        [far, far],
+                        0.0,
+                        s.ring_thick_mm,
+                        first,
+                        SLOT_MM,
+                        far + 2.0,
+                        |p| socket_ring(p, s, back_angle, far).max(wall.section(p) + mid),
+                    ));
+                }
             }
         }
     }
     if print
-        && s.has_lid()
-        && let Some(pts) = match &wall {
-            Wall::Panels { pts, .. } => Some(pts),
-            Wall::Round { .. } => None,
-        }
+        && let Some(sl) = &slide
+        && let Wall::Panels { pts, .. } = &wall
     {
-        let w = pts[1][0] - pts[0][0];
-        let d = pts[2][1] - pts[1][1];
-        lid = Some(cube_lid(s, &look, w, d, lid_pic, step));
+        // The groove's bars along the front and both sides, inside. Each
+        // runs on into the wall it meets, so the bars overlap at the front
+        // corners instead of touching along an edge; the sides' stop at the
+        // back wall's inside.
+        let [w, d] = [pts[1][0] - pts[0][0], pts[2][1] - pts[1][1]];
+        let (x0, y0) = (pts[0][0], pts[0][1]);
+        let face = sl.face;
+        parts.push(sl.bars(
+            [x0 + 0.5, y0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            w - 1.0,
+        ));
+        parts.push(sl.bars(
+            [x0 + w, y0 + 0.7, 0.0],
+            [0.0, 1.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            d - face - 0.7,
+        ));
+        parts.push(sl.bars(
+            [x0, y0 + 0.7, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            d - face - 0.7,
+        ));
+        // The lid: a flat lithophane that slides in over the back wall,
+        // and prints standing up like any plate. Without a picture of its
+        // own it is plain and solid.
+        let plain = Picture::from_gray(2, 2, vec![0.0; 4])?;
+        let plate_s = lid_plate(s);
+        let made = plate(
+            &plate_s,
+            std::slice::from_ref(lid_pic.unwrap_or(&plain)),
+            detail,
+        )?;
+        let mut mesh = made.body.mesh();
+        for part in &made.parts {
+            mesh.append(part);
+        }
+        pieces.push(("Lid", mesh));
+        notes.extend(made.notes);
     }
+    // The sides that show a picture, for a preview of each.
+    let panels = match &wall {
+        Wall::Panels { at, .. } if !s.panorama => (0..at.len() - 1)
+            .filter(|&j| !(way_in.is_some() && j == 2))
+            .map(|j| [at[j], at[j + 1]])
+            .collect(),
+        _ => Vec::new(),
+    };
     let place = Box::new(move |u, v, t| wall.place(u, v, t));
     Ok(Built {
         body: Body {
@@ -1005,68 +1704,11 @@ fn tube(s: &Litho, pics: &[Picture], lid_pic: Option<&Picture>, detail: Detail) 
             place,
         },
         parts,
-        lid,
+        pieces,
+        panels,
         boxes,
         notes,
     })
-}
-
-/// A lid for a cube `w` by `d`: a plate, with a picture if there is one,
-/// and a ridge under it that fits inside the walls. It prints top down.
-fn cube_lid(s: &Litho, look: &Look, w: f32, d: f32, pic: Option<&Picture>, step: f32) -> Mesh {
-    let t = look.thick;
-    let clearance = 0.3;
-    let ridge = 2.0;
-    let drop = 4.0;
-    let mut mesh = match pic {
-        Some(pic) => {
-            let fw = t + clearance + ridge + 1.0;
-            let look = Look {
-                frame: fw,
-                style: FrameStyle::Flat,
-                ..*look
-            };
-            let m = 2.5 * step;
-            let grid = Grid {
-                us: Grid::even(-m, w + m, step),
-                vs: Grid::even(-m, d + m, step),
-                period: None,
-                poles: [false; 2],
-                straight: true,
-            };
-            let canvas = Canvas::new(pic, [fw, w - fw, fw, d - fw], 1, s.fit, None, step);
-            let half = [w * 0.5, d * 0.5];
-            let samples = sample(
-                &grid,
-                &look,
-                |_, u, v| outline::boxed([u, v], half, half, 0.0),
-                |u, v| canvas.gray(u, v),
-            );
-            sheet::mesh(&grid, &samples, |u, v, depth| {
-                [u - half[0], v - half[1], -depth]
-            })
-        }
-        None => parts::slab([-w * 0.5, -d * 0.5], [w * 0.5, d * 0.5], -t, 0.0, |p| {
-            outline::boxed(p, [0.0, 0.0], [w * 0.5, d * 0.5], 0.0)
-        }),
-    };
-    let half = [
-        (w * 0.5 - t - clearance).max(ridge + 1.0),
-        (d * 0.5 - t - clearance).max(ridge + 1.0),
-    ];
-    let inner = [half[0] - ridge, half[1] - ridge];
-    mesh.append(&parts::slab(
-        [-half[0], -half[1]],
-        half,
-        -t - drop,
-        -t + 0.3,
-        |p| {
-            outline::boxed(p, [0.0, 0.0], half, 0.0).max(-outline::boxed(p, [0.0, 0.0], inner, 0.0))
-        },
-    ));
-    // Top down on the bed: turned over about X, which keeps it inside out
-    // the right way.
-    mesh.transformed(|p| [p[0], -p[1], -p[2]])
 }
 
 // ---------------------------------------------------------------------------
@@ -1092,6 +1734,9 @@ fn globe(s: &Litho, pics: &[Picture], detail: Detail) -> Result<Built> {
         r * (vent / r).acos()
     };
     look.frame = look.frame.max(1.5).min((v_top - v_open) * 0.2);
+    // Below the middle the shell leans out as it prints, most at the
+    // opening.
+    look.lean_out(-phi0);
     let fw = look.frame;
     let m = 2.5 * step;
     let grid = Grid {
@@ -1120,6 +1765,17 @@ fn globe(s: &Litho, pics: &[Picture], detail: Detail) -> Result<Built> {
     let [notch_w, notch_h] = s.notch_mm;
     let body_notch = notch_h - sunk;
     let rim_scale = phi0.cos();
+    // Vents where the shell meets the bed, and a slot under the fitting,
+    // as for lamps; a light's base has the slot alone.
+    let angles = vent_angles(s, FRAC_PI_2);
+    let shell_vents: Vec<f32> = if s.fitting == Fitting::Light {
+        Vec::new()
+    } else {
+        angles
+            .iter()
+            .map(|&a| ((a - FRAC_PI_2) * r).rem_euclid(period))
+            .collect()
+    };
     let region = |_: usize, u: f32, v: f32| {
         let band = if closed {
             v_open - v
@@ -1134,12 +1790,20 @@ fn globe(s: &Litho, pics: &[Picture], detail: Detail) -> Result<Built> {
             band
         }
     };
+    let vents = |u: f32, v: f32| {
+        shell_vents.iter().fold(f32::MIN, |d, &uc| {
+            d.max(-notch(
+                u, v, uc, period, rim_scale, VENT_MM[0], VENT_MM[1], v_open,
+            ))
+        })
+    };
     let canvas = if s.whole_sphere {
         Canvas::new(
             pic,
             [0.0, period, -r * FRAC_PI_2, r * FRAC_PI_2],
             s.repeat,
             Fit::Stretch,
+            [0.0, 0.0],
             Some(period),
             step,
         )
@@ -1150,18 +1814,26 @@ fn globe(s: &Litho, pics: &[Picture], detail: Detail) -> Result<Built> {
             [0.0, period, v_open + fw, top],
             s.repeat,
             s.fit,
+            s.crop_of(0),
             Some(period),
             step,
         )
     };
-    let samples = sample(&grid, &look, region, |u, v| {
-        let (u, v) = if hangs {
-            ((period * 0.5 - u).rem_euclid(period), -v)
-        } else {
-            (u, v)
-        };
-        canvas.gray(u, v)
-    });
+    let samples = sample_window(
+        &grid,
+        &look,
+        region,
+        vents,
+        |_, _, _, edge| (fw, -edge),
+        |u, v| {
+            let (u, v) = if hangs {
+                ((period * 0.5 - u).rem_euclid(period), -v)
+            } else {
+                (u, v)
+            };
+            canvas.gray(u, v)
+        },
+    );
     let place = Box::new(move |u: f32, v: f32, t: f32| {
         let (lon, lat) = (u / r + FRAC_PI_2, v / r);
         let k = r - t;
@@ -1177,7 +1849,7 @@ fn globe(s: &Litho, pics: &[Picture], detail: Detail) -> Result<Built> {
             "Shell only {lean:.0}° from flat near the opening · prints poorly without supports · a wider opening helps"
         ));
     }
-    if closed && !s.notch {
+    if closed && !s.notch && !s.vents {
         notes.push(
             "Closed top makes a sealed hollow · suction on every layer, trapped resin · add a vent hole, a notch at the opening, or supports"
                 .to_string(),
@@ -1187,7 +1859,7 @@ fn globe(s: &Litho, pics: &[Picture], detail: Detail) -> Result<Built> {
     let mut parts = Vec::new();
     let mut boxes = Vec::new();
     // A ring under the opening's edge, so it stands flat on the bed.
-    let [f0, b0] = look.frame_at(0.0);
+    let [f0, b0] = look.frame_at(fw);
     let (c, sn) = (phi0.cos(), phi0.sin());
     let (r_out, z_out) = ((r - f0) * c, (r - f0) * sn);
     let (r_in, z_in) = ((r - b0) * c, (r - b0) * sn);
@@ -1200,12 +1872,23 @@ fn globe(s: &Litho, pics: &[Picture], detail: Detail) -> Result<Built> {
             d
         }
     };
+    // Each gap between a socket ring's spokes needs its own way out under
+    // the edge; under a light's base it is off the bed, with none.
+    let first = &angles[..angles.len().min(1)];
+    let under_edge: &[f32] = if s.fitting == Fitting::Light {
+        &[]
+    } else {
+        &angles
+    };
     if print {
-        parts.push(parts::slab(
+        parts.push(slotted_slab(
             [-r_out, -r_out],
             [r_out, r_out],
             z_out,
             z_in + 0.3,
+            under_edge,
+            SLOT_MM,
+            reach + 2.0,
             |p| {
                 let d = p[0].hypot(p[1]);
                 cut(p, (d - (r_out - 0.05)).max(r_in - d))
@@ -1229,11 +1912,14 @@ fn globe(s: &Litho, pics: &[Picture], detail: Detail) -> Result<Built> {
                 [outer, outer, z_out + overlap],
             ));
             if print {
-                parts.push(parts::slab(
+                parts.push(slotted_slab(
                     [-reach, -reach],
                     [reach, reach],
                     z_out - sunk,
                     z_out + overlap,
+                    first,
+                    VENT_MM,
+                    reach + 2.0,
                     |p| {
                         let d = p[0].hypot(p[1]);
                         cut(p, (d - outer).max(hole - d))
@@ -1249,11 +1935,14 @@ fn globe(s: &Litho, pics: &[Picture], detail: Detail) -> Result<Built> {
                     hole * 2.0
                 ));
             } else if print {
-                parts.push(parts::slab(
+                parts.push(slotted_slab(
                     [-r_out, -r_out],
                     [r_out, r_out],
                     z_out,
                     z_out + s.ring_thick_mm,
+                    first,
+                    SLOT_MM,
+                    r_out + 2.0,
                     |p| socket_ring(p, s, back, r_out).max(p[0].hypot(p[1]) - (r_out - 0.3)),
                 ));
             }
@@ -1281,7 +1970,8 @@ fn globe(s: &Litho, pics: &[Picture], detail: Detail) -> Result<Built> {
             place,
         },
         parts,
-        lid: None,
+        pieces: Vec::new(),
+        panels: Vec::new(),
         boxes,
         notes,
     })

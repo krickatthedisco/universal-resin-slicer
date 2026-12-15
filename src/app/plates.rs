@@ -346,6 +346,30 @@ impl AmberApp {
             {
                 export_all = true;
             }
+            if self.view != View::Preview {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("Fit")
+                        .on_hover_text("Fit view (F)")
+                        .clicked()
+                    {
+                        self.fit_view();
+                    }
+                    for (label, yaw, pitch, tip) in [
+                        ("Right", 90.0, 0.0, "Right view (Alt+7)"),
+                        ("Left", -90.0, 0.0, "Left view (Alt+6)"),
+                        ("Back", 180.0, 0.0, "Back view (Alt+5)"),
+                        ("Front", 0.0, 0.0, "Front view (Alt+4)"),
+                        ("Bot", 0.0, -80.0, "Bottom view through plate (Alt+3)"),
+                        ("Top", 0.0, 89.0, "Top view (Alt+2)"),
+                        ("Iso", 32.0, 28.0, "Isometric view (Alt+1)"),
+                    ] {
+                        if ui.small_button(label).on_hover_text(tip).clicked() {
+                            self.set_camera_view(yaw, pitch);
+                        }
+                    }
+                });
+            }
         });
         if stop {
             self.stop_all_plates();

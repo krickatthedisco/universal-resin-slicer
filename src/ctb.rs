@@ -52,6 +52,14 @@ const ENC_CHECKSUM: u64 = 0xCAFE_BABE;
 
 const RESIN_BLOCK: usize = 40;
 
+/// Chitu boards clamp a zero per-layer lift back to the global lift,
+/// forcing a full peel between same-Z steps. A 0.1 mm lift satisfies the
+/// firmware while keeping the part on the film between exposures.
+const CHITU_STEP_LIFT_MM: f32 = 0.1;
+
+/// Maximum rest before cure (and light-off) on an intermediate same-Z step.
+const CHITU_STEP_WAIT_S: f32 = 1.0;
+
 const KEY: [u8; 32] = [
     0xd0, 0x5b, 0x8e, 0x33, 0x71, 0xde, 0x3d, 0x1a, 0xe5, 0x4f, 0x22, 0xdd, 0xdf, 0x5b, 0xfd, 0x94,
     0xab, 0x5d, 0x64, 0x3a, 0x9d, 0x7e, 0xbf, 0xaf, 0x42, 0x03, 0xf3, 0x10, 0xd8, 0x52, 0x2a, 0xea,
@@ -249,6 +257,24 @@ impl<'a> Job<'a> {
             self.slice
                 .written_move(layer, &self.s, self.support, TripAt::After),
         )
+    }
+
+    /// The trip and pauses written for one layer record. Intermediate steps
+    /// of a stacked layer get a minimal 0.1 mm lift (so Chitu firmware does
+    /// not fall back to the full global lift), zero second stage, zero
+    /// after-lift pause, and a capped settle wait before the next exposure.
+    fn layer_motion(&self, layer: &crate::slice::Layer) -> (Stages, Waits) {
+        let mut m = self.stages(layer);
+        let mut w = self.waits;
+        if self.support.per_layer && m.lift <= 0.0 {
+            m.lift = CHITU_STEP_LIFT_MM;
+            m.lift2 = 0.0;
+            m.retract2 = 0.0;
+            w.after_lift = 0.0;
+            w.before_cure = w.before_cure.min(CHITU_STEP_WAIT_S);
+            w.light_off = w.light_off.min(CHITU_STEP_WAIT_S);
+        }
+        (m, w)
     }
 
     fn total_height(&self) -> f32 {
@@ -462,17 +488,17 @@ fn write_classic<W: Write + Seek>(out: &mut Out<W>, job: &Job) -> io::Result<()>
     let mut table = Vec::with_capacity(LAYER_DEF * n);
     job.for_each_layer(0, |i, blob| {
         let layer = &job.slice.layers[i];
+        let (m, w) = job.layer_motion(layer);
         let data_at = out.pos + if v >= 3 { LAYER_DEF_EX as u64 } else { 0 };
         let mut def = Rec::new(LAYER_DEF);
         def.f32(0, layer.z_top_mm)
             .f32(4, layer.exposure_s)
-            .f32(8, job.waits.light_off)
+            .f32(8, w.light_off)
             .u32(12, (data_at % PAGE) as u32)
             .u32(16, blob.len() as u32)
             .u32(20, (data_at / PAGE) as u32)
             .u32(24, def_size as u32);
         if v >= 3 {
-            let m = job.stages(layer);
             let mut ex = Rec::new(LAYER_DEF_EX);
             ex.0[..LAYER_DEF].copy_from_slice(&def.0);
             ex.u32(36, (LAYER_DEF_EX + blob.len()) as u32)
@@ -485,8 +511,8 @@ fn write_classic<W: Write + Seek>(out: &mut Out<W>, job: &Job) -> io::Result<()>
                     .f32(52, m.lift2_speed)
                     .f32(60, m.retract2)
                     .f32(64, m.retract2_speed)
-                    .f32(72, job.waits.after_lift)
-                    .f32(76, job.waits.before_cure);
+                    .f32(72, w.after_lift)
+                    .f32(76, w.before_cure);
             }
             out.put(&ex.0)?;
         }
@@ -704,7 +730,7 @@ fn write_encrypted<W: Write + Seek>(out: &mut Out<W>, job: &Job) -> io::Result<(
     let mut pointers = Vec::with_capacity(ENC_POINTER * n);
     job.for_each_layer(ENC_LAYER_KEY, |i, blob| {
         let layer = &job.slice.layers[i];
-        let m = job.stages(layer);
+        let (m, w) = job.layer_motion(layer);
         let at = out.pos;
         let data_at = at + ENC_LAYER as u64;
         let mut pointer = Rec::new(ENC_POINTER);
@@ -717,7 +743,7 @@ fn write_encrypted<W: Write + Seek>(out: &mut Out<W>, job: &Job) -> io::Result<(
         def.u32(0, ENC_LAYER as u32)
             .f32(4, layer.z_top_mm)
             .f32(8, layer.exposure_s)
-            .f32(12, job.waits.light_off)
+            .f32(12, w.light_off)
             .u32(16, (data_at % PAGE) as u32)
             .u32(20, (data_at / PAGE) as u32)
             .u32(24, blob.len() as u32)
@@ -728,8 +754,8 @@ fn write_encrypted<W: Write + Seek>(out: &mut Out<W>, job: &Job) -> io::Result<(
             .f32(56, m.retract_speed)
             .f32(60, m.retract2)
             .f32(64, m.retract2_speed)
-            .f32(72, job.waits.after_lift)
-            .f32(76, job.waits.before_cure)
+            .f32(72, w.after_lift)
+            .f32(76, w.before_cure)
             .f32(80, 255.0);
         out.put(&def.0)?;
         out.put(blob)?;
@@ -1726,5 +1752,54 @@ pub(crate) mod tests {
         // Every pw0 run is honoured even on a plate this small.
         let pixels = decode_rle(&slice.layers[1].rle, 64, 40).unwrap();
         assert_eq!(a[1], expect_gray(&pixels));
+    }
+
+    #[test]
+    fn stacked_steps_write_a_minimal_lift_so_chitu_boards_do_not_peel() {
+        let (mut slice, _) = sample_slice();
+        let mut s = settings();
+        s.rest_before_s = 2.0;
+        s.rest_after_lift_s = 1.5;
+        // Two same-Z steps at layer 1 (0.10 mm): intermediate step stays put,
+        // final step performs the full peel lift.
+        let mut step1 = slice.layers[1].clone();
+        step1.exposure_s = 1.5;
+        step1.motion = s.layer_move(1);
+        let mut step2 = slice.layers[1].clone();
+        step2.thickness_mm = 0.0;
+        step2.exposure_s = 0.5;
+        step2.motion = s.layer_move(1);
+        let mut top = slice.layers[2].clone();
+        top.index = 3;
+        slice.layers = vec![slice.layers[0].clone(), step1, step2, top];
+        for (i, l) in slice.layers.iter_mut().enumerate() {
+            l.index = i as u32;
+        }
+        let gk3 = Machine::from_profile(crate::catalog::find("uniformation-gk3-ultra").unwrap());
+        assert!(gk3.stacks_exposures(crate::printer::PrintFormat::CtbEncrypted));
+        assert_eq!(
+            gk3.ctb_kind(crate::printer::PrintFormat::CtbEncrypted),
+            CtbKind::Encrypted(5)
+        );
+        let mut m = machine(64, 40);
+        m.format_name = gk3.format_name;
+        m.ctb_version = gk3.ctb_version;
+        let enc = encode_ctb(&slice, m, &s, CtbKind::Encrypted(5)).unwrap();
+        let (_, set, _) = read_encrypted(&enc);
+        assert_eq!(set[171], 0x40, "per-layer settings flag must be set");
+        let pointers = rd32(&set, 8) as usize;
+        let def_at = |i: usize| rd32(&enc, pointers + i * ENC_POINTER) as usize;
+        let first = def_at(1);
+        let second = def_at(2);
+        // Intermediate same-Z step gets minimal 0.1 mm lift, no second stage,
+        // no after-lift pause, and capped before-cure rest.
+        assert!((rdf(&enc, first + 40) - CHITU_STEP_LIFT_MM).abs() < 1e-5);
+        assert_eq!(rdf(&enc, first + 48), 0.0);
+        assert_eq!(rdf(&enc, first + 60), 0.0);
+        assert_eq!(rdf(&enc, first + 72), 0.0);
+        assert!((rdf(&enc, first + 76) - CHITU_STEP_WAIT_S).abs() < 1e-5);
+        // Final step of that height keeps the full peel lift and rest times.
+        assert!((rdf(&enc, second + 40) - s.lift_mm).abs() < 1e-5);
+        assert!((rdf(&enc, second + 72) - s.rest_after_lift_s).abs() < 1e-5);
     }
 }

@@ -8,6 +8,15 @@ use crate::mesh::{Mesh, box_mesh, mesh_from_stl_bytes};
 
 const TAU: f32 = std::f32::consts::TAU;
 
+/// Corners round a circle of this radius: about a third of a millimetre
+/// apart, as the Design tab's solids have, so a round side prints and
+/// takes a texture smooth instead of in flat bands. A multiple of four, so
+/// a sphere has a ring at its equator.
+fn round_segments(radius: f32) -> usize {
+    let n = (TAU * radius.abs() / 0.35).round() as usize;
+    n.clamp(48, 360).div_ceil(4) * 4
+}
+
 pub fn benchy() -> Mesh {
     let mut mesh = mesh_from_stl_bytes(include_bytes!("../assets/3DBenchy.stl"))
         .expect("the bundled #3DBenchy STL is a binary mesh");
@@ -21,13 +30,15 @@ pub fn cube(size: f32) -> Mesh {
 }
 
 pub fn sphere(radius: f32) -> Mesh {
-    let mut mesh = uv_sphere([0.0, 0.0, radius], radius, 16, 24);
+    let seg = round_segments(radius);
+    let mut mesh = uv_sphere([0.0, 0.0, radius], radius, seg / 2, seg);
     seat(&mut mesh);
     mesh
 }
 
 pub fn hemisphere(radius: f32) -> Mesh {
-    let mesh = uv_sphere([0.0, 0.0, 0.0], radius, 12, 24);
+    let seg = round_segments(radius);
+    let mesh = uv_sphere([0.0, 0.0, 0.0], radius, seg / 2, seg);
     let mut kept = Mesh::empty();
     for tri in mesh.indices.chunks_exact(3) {
         let a = mesh.vertices[tri[0] as usize];
@@ -37,13 +48,13 @@ pub fn hemisphere(radius: f32) -> Mesh {
             push_tri(&mut kept, a, b, c);
         }
     }
-    kept.append(&disk([0.0, 0.0, 0.0], radius, 24, false));
+    kept.append(&disk([0.0, 0.0, 0.0], radius, seg, false));
     seat(&mut kept);
     joined(kept)
 }
 
 pub fn cylinder(radius: f32, height: f32) -> Mesh {
-    tube(radius, 0.0, height, 24)
+    tube(radius, 0.0, height, round_segments(radius))
 }
 
 pub fn tube(outer: f32, inner: f32, height: f32, seg: usize) -> Mesh {
@@ -62,7 +73,7 @@ pub fn tube(outer: f32, inner: f32, height: f32, seg: usize) -> Mesh {
 }
 
 pub fn cone(radius: f32, height: f32) -> Mesh {
-    let seg = 24;
+    let seg = round_segments(radius);
     let mut mesh = Mesh::empty();
     let apex = [0.0, 0.0, height];
     for i in 0..seg {
@@ -88,8 +99,8 @@ pub fn pyramid(size: f32, height: f32) -> Mesh {
 }
 
 pub fn torus(major: f32, minor: f32) -> Mesh {
-    let seg_u = 24;
-    let seg_v = 12;
+    let seg_u = round_segments(major + minor);
+    let seg_v = round_segments(minor).min(120);
     let mut vertices = Vec::new();
     for u in 0..seg_u {
         let theta = TAU * u as f32 / seg_u as f32;
@@ -114,8 +125,9 @@ pub fn torus(major: f32, minor: f32) -> Mesh {
 }
 
 pub fn capsule(radius: f32, height: f32) -> Mesh {
-    let mut mesh = cylinder_wall(radius, 0.0, height, 24, true);
-    let top = uv_sphere([0.0, 0.0, height], radius, 10, 24);
+    let seg = round_segments(radius);
+    let mut mesh = cylinder_wall(radius, 0.0, height, seg, true);
+    let top = uv_sphere([0.0, 0.0, height], radius, seg / 2, seg);
     for tri in top.indices.chunks_exact(3) {
         let a = top.vertices[tri[0] as usize];
         let b = top.vertices[tri[1] as usize];
@@ -124,7 +136,7 @@ pub fn capsule(radius: f32, height: f32) -> Mesh {
             push_tri(&mut mesh, a, b, c);
         }
     }
-    let bottom = uv_sphere([0.0, 0.0, 0.0], radius, 10, 24);
+    let bottom = uv_sphere([0.0, 0.0, 0.0], radius, seg / 2, seg);
     for tri in bottom.indices.chunks_exact(3) {
         let a = bottom.vertices[tri[0] as usize];
         let b = bottom.vertices[tri[1] as usize];

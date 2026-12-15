@@ -7,6 +7,17 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `packaging/licenses.py` writes the file from Cargo.lock.
 pub const LICENSES: &str = include_str!("../assets/licenses.txt");
 
+/// Where Amber keeps its settings, printers, textures, models and unsaved
+/// work: the folder named by `AMBER_DATA`, for a copy that travels on a USB
+/// stick or is being tried out, or else this computer's usual place for
+/// them.
+pub fn data_dir() -> Option<std::path::PathBuf> {
+    match std::env::var_os("AMBER_DATA") {
+        Some(dir) if !dir.is_empty() => Some(dir.into()),
+        _ => eframe::storage_dir("Amber"),
+    }
+}
+
 pub mod ai;
 pub mod anet;
 pub mod anycubic_zip;
@@ -14,11 +25,13 @@ pub mod app;
 pub mod archive;
 pub mod art;
 pub mod bvh;
+pub mod case;
 pub mod catalog;
 pub mod cli;
 pub mod community;
 pub mod csg;
 pub mod ctb;
+pub mod cutting;
 pub mod cws;
 pub mod cxdlp;
 pub mod describe;
@@ -75,6 +88,7 @@ const COMMANDS: &[&str] = &[
     "repair",
     "texture",
     "lithophane",
+    "case",
     "remote",
     "--version",
     "-V",
@@ -121,6 +135,7 @@ pub fn start() -> anyhow::Result<()> {
         Some("repair") => return cli::repair(&args[1..]),
         Some("texture") => return cli::texture(&args[1..]),
         Some("lithophane") => return cli::lithophane(&args[1..]),
+        Some("case") => return cli::case(&args[1..]),
         Some("remote") => return cli::network::run(&args[1..]),
         Some("--version" | "-V") => {
             println!("Amber {VERSION}");

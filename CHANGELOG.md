@@ -1,5 +1,170 @@
 # Changelog
 
+## Unreleased
+
+### Textures drawn from words, on your own computer
+
+- **Get Amber's drawing model** under Describe a texture → AI setup sets up
+  FLUX.2 [klein] 4B by Black Forest Labs, which anybody may use (Apache
+  2.0), in one click: about 5 GB from its makers' pages, checked byte for
+  byte, carrying on after an interruption. Type `dragon scales`, `rounded
+  cobblestones` or `sci-fi hull panels with hexagons` and it draws a
+  seamless height map in about ten seconds on a recent graphics card.
+  Nothing leaves the computer. `amber texture --get-model` and `--ai` on the
+  command line.
+- Models in three parts (FLUX.2 [klein] and Z-Image) work alongside Stable
+  Diffusion ones; Amber finds their parts beside them.
+
+### Carrying cases for miniatures
+
+- **Design → Case** makes a block to print in soft TPU on a filament
+  printer, with a pocket for each mini on the plate, like the tray inside
+  an action figure's box. Each pocket follows its mini seen from above and
+  opens straight up, so swords, wings and capes never catch. **Fit** goes
+  from a tight shrink-wrap to a plain rounded pocket; clearance, smoothing,
+  flare, walls, floor, corners and chamfers are all set in millimetres.
+- Small bumps on the pocket walls click past the mini and hold it until it
+  is pulled out. They give by a set distance, never press on the mini at
+  rest, and stay off parts thinner than you say. The grip round a mini's
+  base is loose, snug or tight, and finger scoops beside the pockets make
+  it easy to lift minis out.
+- The panel shows the case from above as the settings change, and **View in
+  3D** puts it on a plate of its own that keeps up with them. Saves as 3MF
+  or STL. The block can be an exact size or fit a box or drawer, and can
+  take labels, magnet holes and weight-saving holes.
+- `amber case minis... --lay -o case.3mf` does the same from the command
+  line, with a numbered plan as a picture (`--plan`). See
+  [docs/carrying-cases.md](docs/carrying-cases.md).
+- Set the `AMBER_DATA` environment variable to keep Amber's settings,
+  printers and textures in a folder of your choice, such as on a USB stick.
+
+### Lithophanes
+
+- Light boxes: a flat plate of any outline can sit in a box of the same
+  outline that it presses into from the front, for an LED strip, puck or
+  tea light. The box's depth, wall, press fit and cord hole (in its side,
+  next to the back) are set in millimetres; it can have a keyhole to hang
+  it and, for outlines without
+  a flat bottom, a flat foot to stand on. The plate rests on a ledge that
+  slopes in at 45° underneath, so the box prints on its back with no
+  supports. `--light-box`, `--box-depth`, `--box-wall`, `--box-fit`,
+  `--cord`, `--keyhole` and `--no-foot` on the command line.
+- A cube can be lit through its back wall: it stands on a floor of its
+  own, the back is plain, and the light comes in through an arched doorway
+  on the floor, a lamp socket's hole or a back open inside its frame. The
+  notes say when the bulb is too long or too wide for the cube.
+  `--light-back` and `--bulb DxL`.
+- Each side's picture, and the lid's, turns on its own a quarter at a time,
+  and **Which part shows** slides a picture that fills its space to the
+  part you want. The lid's press fit can be set. `--turns`, `--crop`,
+  `--lid-turn`, `--lid-crop` and `--lid-fit`.
+- Eleven more outlines for plates: triangle, pentagon, capsule, egg,
+  teardrop, crescent moon, cloud, flower, butterfly, cross and Christmas
+  tree. A star takes 3 to 24 points and a depth for its inner corners
+  (`--points`, `--inner`).
+- Vents at the bed, on by default: lamps, globes, cubes, lids and light
+  boxes stood on the plate were each one big suction cup inside while they
+  printed (Amber's own slice said so: a plain cube lamp from 0 to 80 mm).
+  Small arched gaps where the wall meets the plate, with slots under the
+  fittings and one vent between each pair of a socket ring's spokes, let
+  resin in instead. Walls that lean out as they print thin gradually from
+  the frame into the picture, so no lip closes a groove inside. A test
+  slices every lamp, globe, cube and box and finds no suction cups.
+  `--no-vents` leaves them out.
+
+### Lithophanes, sharper and more like Lithophane Maker
+
+- The cube is a light box from the start, as Lithophane Maker's four-sided
+  box: pictures on the outside of the front and both sides, a picture lid
+  that slides into a groove round the top, a closed floor, and a hole for
+  an E26 lamp socket in the plain back, 100 mm each way with 10 mm frames.
+  The groove's rail and lip slope in at 45° underneath so the box prints
+  upright without supports; the back wall stops at the groove's floor so
+  the lid slides in over it; the lid is a flat lithophane that prints
+  standing up like any plate (`--lid-fit`, 0.4 mm). Picking a shape now
+  starts from that shape's own design instead of keeping the last shape's
+  sizes, so a cube no longer comes out with no floor and no lid. On the
+  command line a
+  light box takes pictures for its front, right and left and a fourth for
+  the lid, and the lid takes the first picture unless it has its own.
+  `--light-under` stands it open over its light instead; `--no-lid`.
+- Every shape faces its relief toward you, with a smooth side to the
+  light, as Lithophane Maker's do, so the picture shows on it in the view
+  and even unlit. `--relief-inside` and `--relief-outside` choose.
+- Finer by default: samples every 0.15 mm (was 0.2), as Lithophane
+  Maker's flat plates, with room for half again as many on big lamps.
+- Lithophane settings saved by an older Amber come up to date once when
+  it opens: a cube saved without a floor or a lid opens as the light box,
+  at the finer detail, keeping how its pictures were tuned.
+- Frames are 5 mm wide to start, and their inner edge slopes down to the
+  picture at 45° on the relief's side, like Lithophane Maker's overhang
+  angle: no frame hangs over the picture as it prints. `--no-bevel`.
+- The preview is sharper and larger: about the print's own detail
+  (720 samples, was 360), each side of a cube or prism on its own instead
+  of a thin unrolled strip, the lid's picture after them, and a click
+  shows it large in a window of its own.
+- Vents no longer push the frame into the picture round them, and a light
+  box's vents sit low in its back.
+
+### Textures, crisp at a resin printer's pixel
+
+- Textured faces are split into even, nearly equilateral triangles (points
+  along every edge and on a lattice inside each face, joined by a Delaunay
+  triangulation from the spade crate), then split finer only where the
+  pattern bends: until no flat triangle misses it by more than about a
+  hundredth of a millimetre, down to 0.02 mm. Edges of tiles, grooves and
+  knurl ridges come out sharp and straight; the old way halved long thin
+  faces into slivers that drew streaks, saw teeth and broken rows. A 40 mm
+  can textures in one to two seconds.
+- Edges are split where the pattern bends across them as well as along
+  them, so each face matches its neighbours, and long thin faces are tiled
+  whole rather than cut into thinner wedges: under 1 % of the triangles
+  are thin.
+- Sheer steps in a pattern, such as the rims of scales or Voronoi
+  terraces, come out as a clean bevel a few hundredths of a millimetre
+  wide instead of spikes.
+- Where a step or crease crosses two triangles at an angle, their shared
+  edge is turned to run along it when that matches the pattern clearly
+  better and keeps both triangles well shaped, as OrcaSlicer's texture
+  bake does: tile edges come out as straight walls rather than ticks.
+- A picture of your own is followed down to its own pixels, sits at the
+  middle of what is painted, and by default shows once with the rest left
+  plain (**Show it once**), instead of tiling with seams. A picture can be
+  up to 150 mm wide.
+- Each pattern starts at the repeat it reads best at (1.6 mm knurl, 3 mm
+  honeycomb and scales, 5 mm bricks, 30 mm pictures) unless you set one.
+- The plate view presses textures in away from the window and shows each
+  as soon as it is done.
+- The sphere, cylinder, cone, torus, capsule, hemisphere and tube in **Add
+  primitive** have corners about a third of a millimetre apart, as the
+  Design tab's solids do, instead of 24 round: no flat bands under a
+  texture or on the print.
+- The texture library's swatches are drawn at twice the pixels their tile
+  covers on the screen, so they stay sharp on a scaled-up display.
+
+### Cutting big models apart
+
+- **Cut** can now cut a model into many pieces, as LuBan's Mesh Cut does:
+  on a **grid** of planes square to X, Y and Z (staggered like bricks if
+  you like, so no seam runs straight through), into **wedges** round an
+  axis turned and moved where you want, or **to fit the printer**: as few
+  even cuts as it takes for every piece to fit the build volume, turned
+  whichever way fits, with room to spare round each. Pegs or pins go
+  across every cut, each piece's number is sunk into one of its cut faces
+  clear of the connectors, and the panel lists the order to put the pieces
+  back together. Pieces that do not fit on the plate go onto new plates.
+
+### Plate view and fields
+
+- Scrolling zooms toward what is under the pointer, a model or else the
+  plate, as the layer view already did.
+- Ctrl-drag in Select or Combine draws a box: the models whose middle is
+  in it are picked, and with Shift they are added to those picked already.
+- Every number field and slider takes a decimal comma: 0,05 is 0.05.
+- Print file names are spelt in plain ASCII for the printer's screen:
+  Drachenkönig saves as Drachenkoenig and Чайка as Chayka, and spaces
+  become underscores instead of vanishing.
+
 ## 0.3.1
 
 Several plates in one project, a place beside the plate for models that

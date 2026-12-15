@@ -251,12 +251,12 @@ pub fn file_kinds() -> Vec<FileKind> {
 
 /// Where the person's printers are kept.
 pub fn printers_path() -> Option<PathBuf> {
-    eframe::storage_dir("Amber").map(|dir| dir.join("my-printers.json"))
+    crate::data_dir().map(|dir| dir.join("my-printers.json"))
 }
 
 /// Where saved settings are kept.
 pub fn settings_path() -> Option<PathBuf> {
-    eframe::storage_dir("Amber").map(|dir| dir.join("my-settings.json"))
+    crate::data_dir().map(|dir| dir.join("my-settings.json"))
 }
 
 fn read_list<T: for<'de> Deserialize<'de>>(path: Option<PathBuf>) -> Vec<T> {

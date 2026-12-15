@@ -32,6 +32,7 @@ those programs; their editions and features change often.
 | Surface textures (knurl, patterns, your own pictures) | Have |
 | Save the whole plate as a project | Have (`.amber`) |
 | Export the plate as a mesh with supports | Have (3MF, STL, OBJ) |
+| Carrying case for miniatures | Have (soft TPU block for a filament printer, pockets shaped to each mini) |
 | Lithophane from a photo | Have (plates in eight outlines, curved, cylinder, lampshade, prism, cube with lid, globe; light bases, socket rings, stands and hangers) |
 
 ## Supports

@@ -48,12 +48,19 @@ impl<'a> Archive<'a> {
             "{name} unpacks to {} bytes",
             entry.size()
         );
-        let mut out = Vec::with_capacity(entry.size() as usize);
+        // The size in the zip's directory is only a claim: room for a
+        // little of it to start, and a part that unpacks past the limit
+        // is refused rather than cut short.
+        let mut out = Vec::with_capacity(entry.size().min(16 << 20) as usize);
         entry
             .by_ref()
-            .take(ENTRY_LIMIT)
+            .take(ENTRY_LIMIT + 1)
             .read_to_end(&mut out)
             .with_context(|| format!("could not unpack {name}"))?;
+        ensure!(
+            out.len() as u64 <= ENTRY_LIMIT,
+            "{name} unpacks past {ENTRY_LIMIT} bytes"
+        );
         Ok(out)
     }
 }
