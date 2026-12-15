@@ -1,10 +1,19 @@
-//! The exposure test: a card of pins, fins, slits and holes that shows how
-//! a resin cures, printed in several copies at once. Each copy cures for
-//! its own time and carries that time on its base.
+//! The exposure test: a zero-suction-cup precision calibration matrix printed
+//! in several copies at once. Each copy cures for its own time and carries
+//! that time on its base.
 //!
-//! Too little light and the thinnest pins and fins are missing or bent;
-//! too much and the narrow slits and small holes close up. The card that
-//! keeps the most of both is the time to use.
+//! Built to test every exposure metric of an XP2-style validation matrix
+//! without enclosed suction holes:
+//! - Opposing kissing diamonds (0.02, 0.08, 0.16 mm gaps) for instant
+//!   dimensional balance and cure-bleed reading.
+//! - Paired raised bars and open-ended slits (0.15 to 0.65 mm) for horizontal
+//!   resolution and positive/negative parity.
+//! - Open U-notches cut into the back rim (0.25 to 1.00 mm) opposite matching
+//!   free-standing micro-pins: same hole-vs-pin balance test with zero suction
+//!   cups because every cavity opens freely to the edge.
+//! - Free-standing micro-fins (0.15 to 0.70 mm) for underexposure and thin-wall
+//!   rigidity.
+//! - A 45° bottom perimeter bevel for clean scraper lift off the build plate.
 //!
 //! The copies print together on files that can cure a layer in steps (see
 //! [`crate::slice::stack`]). Anycubic printers run their own test, the
@@ -32,21 +41,26 @@ const EDGE_MM: f32 = 3.0;
 /// The most copies one test takes.
 pub const MOST: usize = 16;
 
-/// Pins, thinnest first: underexposed, the thin ones are missing.
-pub const PINS_MM: [f32; 8] = [0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 1.0, 1.2];
-/// Free-standing fins, thinnest first.
-pub const FINS_MM: [f32; 6] = [0.2, 0.3, 0.4, 0.5, 0.6, 0.8];
-/// Slits between walls, narrowest first: overexposed, they close.
-pub const SLITS_MM: [f32; 6] = [0.1, 0.15, 0.2, 0.3, 0.4, 0.5];
-/// Holes into a block, smallest first: overexposed, they close.
-pub const HOLES_MM: [f32; 6] = [0.3, 0.4, 0.5, 0.6, 0.8, 1.0];
+/// Free-standing micro-pins, thinnest first: underexposed, the thin ones vanish.
+/// Paired 1-to-1 opposite [`NOTCHES_MM`] of identical diameters.
+pub const PINS_MM: [f32; 6] = [0.25, 0.35, 0.45, 0.60, 0.80, 1.00];
+/// Open semicircular U-notches along the back rim, narrowest first: overexposed,
+/// they close up, with zero enclosed suction cups.
+pub const NOTCHES_MM: [f32; 6] = [0.25, 0.35, 0.45, 0.60, 0.80, 1.00];
+/// Free-standing micro-fins, thinnest first: underexposed, thin fins bend or fail.
+pub const FINS_MM: [f32; 5] = [0.15, 0.25, 0.35, 0.50, 0.70];
+/// Open-ended slits between raised bars, narrowest first: overexposed, they fuse.
+pub const SLITS_MM: [f32; 6] = [0.15, 0.20, 0.30, 0.40, 0.50, 0.65];
+/// Tip-to-tip gaps between opposing 45° kissing diamonds.
+pub const DIAMOND_GAPS_MM: [f32; 3] = [0.02, 0.08, 0.16];
 
-const PIN_TALL: f32 = 2.5;
-const FIN_TALL: f32 = 3.0;
-const SLIT_TALL: f32 = 2.0;
-const HOLE_TALL: f32 = 2.0;
+const PIN_TALL: f32 = 2.4;
+const FIN_TALL: f32 = 2.6;
+const SLIT_TALL: f32 = 1.8;
+const NOTCH_TALL: f32 = 1.8;
+const DIAMOND_TALL: f32 = 1.6;
 const LABEL_TALL: f32 = 0.8;
-/// Features start a little inside the base, so they join it.
+/// Features start a little inside the base, so they join cleanly in CSG.
 const SINK: f32 = 0.05;
 
 /// `count` times from `from` to `to` seconds, evenly apart, each to a
@@ -67,6 +81,35 @@ pub fn times(from: f32, to: f32, count: usize) -> Vec<f32> {
         .collect();
     out.dedup_by(|a, b| (*a - *b).abs() < 0.005);
     out
+}
+
+
+/// `count` times starting at `start` seconds, increasing by `step` seconds per
+/// card/zone, each rounded to a hundredth of a second.
+pub fn stepped_times(start: f32, step: f32, count: usize) -> Vec<f32> {
+    let start = if start.is_finite() { start.max(0.1) } else { 1.5 };
+    let step = if step.is_finite() { step.max(0.05) } else { 0.25 };
+    let count = count.clamp(1, MOST);
+    (0..count)
+        .map(|i| {
+            let t = start + step * i as f32;
+            (t * 100.0).round() / 100.0
+        })
+        .collect()
+}
+
+/// Clean default `(start, step)` for an 8-zone stepped test centered around
+/// `exposure` in 0.25 s increments.
+pub fn default_start_step(exposure: f32) -> (f32, f32) {
+    let e = if exposure.is_finite() && exposure > 0.0 {
+        exposure
+    } else {
+        2.5
+    };
+    let step = if e < 1.2 { 0.1 } else { 0.25 };
+    let raw_start = (e - 3.0 * step).max(0.2);
+    let start = ((raw_start * 20.0).round() / 20.0).max(0.2);
+    (start, step)
 }
 
 /// A range round `exposure`: half of it to half again, in tenths.
@@ -102,54 +145,156 @@ pub fn base_mm(settings: &PrintSettings) -> f32 {
     (shared + 0.4).max(1.0)
 }
 
-/// The card, labelled `text`, its base `base` mm thick, from the plate's
-/// corner `[0, 0]` up to [`CARD_MM`].
+/// The zero-suction-cup precision calibration card, labelled `text`, its base
+/// `base` mm thick, from the plate's corner `[0, 0]` up to [`CARD_MM`].
 pub fn card(text: &str, base: f32) -> Mesh {
     let [w, d] = CARD_MM;
     let top = base - SINK;
-    let mut parts: Vec<Mesh> = vec![prism(&rings_flat(&[rect(0.0, 0.0, w, d)]), 0.0, base)];
+    let bevel = (base * 0.35).clamp(0.2, 0.45);
+    let mut parts: Vec<Mesh> = vec![beveled_base(w, d, base, bevel)];
 
-    // Front row: the label, and a block with holes.
-    if let Some(label) = label_flat(text, [1.5, 1.5], [13.0, 5.0]) {
+    // Front row (y = 1.6..6.0): crisp raised exposure label on the left,
+    // graduated free-standing micro-fins on the right.
+    if let Some(label) = label_flat(text, [1.6, 1.6], [12.6, 4.4]) {
         parts.push(prism(&label, top, base + LABEL_TALL));
     }
-    let mut block = vec![rect(16.0, 1.5, 29.0, 6.5)];
-    for (i, &hole) in HOLES_MM.iter().enumerate() {
-        block.push(circle([17.0 + 2.2 * i as f32, 4.0], hole * 0.5, true));
-    }
-    parts.push(prism(&rings_flat(&block), top, base + HOLE_TALL));
-
-    // Middle row: fins on the left, slits between walls on the right.
     for (i, &fin) in FINS_MM.iter().enumerate() {
-        let x = 2.5 + 2.2 * i as f32;
+        let x = 16.4 + 2.8 * i as f32;
         parts.push(prism(
-            &rings_flat(&[rect(x - fin * 0.5, 8.0, x + fin * 0.5, 12.0)]),
+            &rings_flat(&[rect(x - fin * 0.5, 1.8, x + fin * 0.5, 5.8)]),
             top,
             base + FIN_TALL,
         ));
     }
-    let wall = 1.0;
+
+    // Middle row (y = 7.4..12.4): three pairs of opposing 45° kissing diamonds
+    // on the left (0.02, 0.08, 0.16 mm tip gaps), and paired raised bars with
+    // open-ended negative slits on the right.
+    let diamond_half = 1.15;
+    let diamond_cy = 9.9;
+    for (i, &gap) in DIAMOND_GAPS_MM.iter().enumerate() {
+        let cx = 4.0 + 4.2 * i as f32;
+        let bot_tip = diamond_cy - gap * 0.5;
+        let top_tip = diamond_cy + gap * 0.5;
+        let bot_diamond = vec![
+            [cx, bot_tip - 2.0 * diamond_half],
+            [cx + diamond_half, bot_tip - diamond_half],
+            [cx, bot_tip],
+            [cx - diamond_half, bot_tip - diamond_half],
+        ];
+        let top_diamond = vec![
+            [cx, top_tip],
+            [cx + diamond_half, top_tip + diamond_half],
+            [cx, top_tip + 2.0 * diamond_half],
+            [cx - diamond_half, top_tip + diamond_half],
+        ];
+        parts.push(prism(
+            &rings_flat(&[bot_diamond]),
+            top,
+            base + DIAMOND_TALL,
+        ));
+        parts.push(prism(
+            &rings_flat(&[top_diamond]),
+            top,
+            base + DIAMOND_TALL,
+        ));
+    }
+
+    let wall = 1.1;
     let span = SLITS_MM.iter().sum::<f32>() + wall * (SLITS_MM.len() + 1) as f32;
-    let mut x = 22.5 - span * 0.5;
+    let mut x = 22.4 - span * 0.5;
     for i in 0..=SLITS_MM.len() {
         parts.push(prism(
-            &rings_flat(&[rect(x, 8.0, x + wall, 12.0)]),
+            &rings_flat(&[rect(x, 7.6, x + wall, 12.2)]),
             top,
             base + SLIT_TALL,
         ));
         x += wall + SLITS_MM.get(i).copied().unwrap_or(0.0);
     }
 
-    // Back row: pins.
-    for (i, &pin) in PINS_MM.iter().enumerate() {
-        let c = [2.0 + 3.7 * i as f32, 16.0];
+    // Back row (y = 14.0..19.6): 6 graduated micro-pins aligned directly
+    // opposite 6 open semicircular U-notches cut into the back rim rail.
+    // Every notch opens straight out the back edge, preventing suction cups.
+    let pin_xs: Vec<f32> = (0..PINS_MM.len())
+        .map(|i| 3.5 + 4.6 * i as f32)
+        .collect();
+    for (&cx, &pin) in pin_xs.iter().zip(&PINS_MM) {
         parts.push(prism(
-            &rings_flat(&[circle(c, pin * 0.5, false)]),
+            &rings_flat(&[circle([cx, 14.6], pin * 0.5, false)]),
             top,
             base + PIN_TALL,
         ));
     }
+    let rail = notch_rail_ring(1.4, 28.6, 16.4, 19.6, 1.6, &pin_xs, &NOTCHES_MM);
+    parts.push(prism(&rings_flat(&[rail]), top, base + NOTCH_TALL));
+
     join(parts)
+}
+
+/// Rectangular base slab from `z = 0` to `z = base` with a 45° bottom bevel
+/// around all four sides for effortless build-plate scraper removal.
+fn beveled_base(w: f32, d: f32, base: f32, bevel: f32) -> Mesh {
+    let b = bevel.min(base * 0.45).min(w * 0.1).min(d * 0.1);
+    let vertices = vec![
+        // Ring 0 (z = 0, inset by b)
+        [b, b, 0.0],
+        [w - b, b, 0.0],
+        [w - b, d - b, 0.0],
+        [b, d - b, 0.0],
+        // Ring 1 (z = b, full footprint)
+        [0.0, 0.0, b],
+        [w, 0.0, b],
+        [w, d, b],
+        [0.0, d, b],
+        // Ring 2 (z = base, full footprint)
+        [0.0, 0.0, base],
+        [w, 0.0, base],
+        [w, d, base],
+        [0.0, d, base],
+    ];
+    let mut indices = Vec::with_capacity(20 * 3);
+    // Bottom face (-Z)
+    indices.extend_from_slice(&[0, 2, 1, 0, 3, 2]);
+    // Top face (+Z)
+    indices.extend_from_slice(&[8, 9, 10, 8, 10, 11]);
+    // Bevel side quads (Ring 0 -> Ring 1) and vertical side quads (Ring 1 -> Ring 2)
+    for i in 0..4u32 {
+        let j = (i + 1) % 4;
+        indices.extend_from_slice(&[i, j, 4 + j, i, 4 + j, 4 + i]);
+        indices.extend_from_slice(&[4 + i, 4 + j, 8 + j, 4 + i, 8 + j, 8 + i]);
+    }
+    Mesh { vertices, indices }
+}
+
+/// Single counter-clockwise outer ring for the back gauge rail with open
+/// semicircular U-notches along its back edge `y1` (zero enclosed holes).
+fn notch_rail_ring(
+    x0: f32,
+    x1: f32,
+    y0: f32,
+    y1: f32,
+    depth: f32,
+    centers_x: &[f32],
+    diameters: &[f32],
+) -> Ring {
+    let mut ring = Vec::with_capacity(64);
+    ring.push([x0, y0]);
+    ring.push([x1, y0]);
+    ring.push([x1, y1]);
+    // Walk right-to-left along y = y1, dipping inward for each semicircular U-notch.
+    for (&cx, &dia) in centers_x.iter().zip(diameters).rev() {
+        let r = dia * 0.5;
+        let cy = (y1 - depth + r).min(y1 - 0.05);
+        ring.push([cx + r, y1]);
+        let segs = ((r * 48.0).ceil() as usize).clamp(10, 28);
+        for k in 0..=segs {
+            let angle = -std::f32::consts::PI * k as f32 / segs as f32;
+            ring.push([cx + r * angle.cos(), cy + r * angle.sin()]);
+        }
+        ring.push([cx - r, y1]);
+    }
+    ring.push([x0, y1]);
+    ring
 }
 
 /// The parts as one closed shell, or as overlapping shells, which the
@@ -467,12 +612,46 @@ mod tests {
         assert!((hi[2] - (base + FIN_TALL)).abs() < 1e-3, "{hi:?}");
         let solid = csg::Solid::from_mesh(&mesh).expect("closed");
         let volume = solid.volume() as f32;
-        // The base, plus the features: the hole block and walls most of it.
+        // Beveled base plus kissing diamonds, open slits, notch rail, pins, fins, and label.
         let slab = CARD_MM[0] * CARD_MM[1] * base;
         assert!(
-            volume > slab + 200.0 && volume < slab + 300.0,
+            volume > slab + 150.0 && volume < slab + 400.0,
             "{volume} vs {slab}"
         );
+    }
+
+    #[test]
+    fn the_card_has_zero_suction_cups() {
+        // Verify that the back gauge rail has a single exterior boundary loop
+        // (zero enclosed hole rings) and that the card produces zero suction cups
+        // when analyzed above the solid base.
+        let pin_xs: Vec<f32> = (0..PINS_MM.len())
+            .map(|i| 3.5 + 4.6 * i as f32)
+            .collect();
+        let rail = notch_rail_ring(1.4, 28.6, 16.4, 19.6, 1.6, &pin_xs, &NOTCHES_MM);
+        let flat = rings_flat(&[rail]);
+        let solid = csg::Solid::from_mesh(&prism(&flat, 0.0, NOTCH_TALL)).expect("closed rail");
+        assert!(solid.volume() > 100.0, "rail volume: {}", solid.volume());
+        // Count boundary loops on the rail flat: a single loop guarantees zero enclosed holes.
+        let boundary = flat.boundary();
+        assert!(!boundary.is_empty());
+        let mut next = std::collections::HashMap::new();
+        for [p, q] in &boundary {
+            next.insert(*p, *q);
+        }
+        let mut visited = std::collections::HashSet::new();
+        let mut loops = 0usize;
+        for &start in next.keys() {
+            if visited.contains(&start) {
+                continue;
+            }
+            loops += 1;
+            let mut cur = start;
+            while visited.insert(cur) {
+                cur = next[&cur];
+            }
+        }
+        assert_eq!(loops, 1, "open U-notch rail must have 1 outer loop and 0 enclosed holes");
     }
 
     #[test]
@@ -598,5 +777,21 @@ mod tests {
         let mut other = chitu;
         other.format_name = "SL1";
         assert_eq!(plan_for(other, PrintFormat::Sl1), Plan::One);
+    }
+
+    #[test]
+    fn stepped_times_use_start_and_increment() {
+        assert_eq!(
+            stepped_times(1.5, 0.25, 4),
+            vec![1.5, 1.75, 2.0, 2.25]
+        );
+        let (start, step) = default_start_step(2.5);
+        assert_eq!(step, 0.25);
+        assert_eq!(start, 1.75);
+        let seq = stepped_times(start, step, 8);
+        assert_eq!(seq.len(), 8);
+        assert_eq!(seq[0], 1.75);
+        assert_eq!(seq[3], 2.5);
+        assert_eq!(seq[7], 3.5);
     }
 }

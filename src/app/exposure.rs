@@ -1,5 +1,6 @@
-//! The Exposure test window: cards of pins, fins, slits and holes put on
-//! the plate in one go, each cured for its own time where the printer's
+//! The Exposure test window: zero-suction-cup precision calibration cards
+//! (kissing diamonds, open slits, open U-notches, matching pins, and micro-fins)
+//! put on the plate in one go, each cured for its own time where the printer's
 //! file can do it, or numbered for an Anycubic printer's own RERF.
 
 use super::*;
@@ -10,8 +11,9 @@ use egui_phosphor::regular as icon;
 pub(super) struct ExposureTest {
     pub(super) open: bool,
     plan: Plan,
-    from: f32,
-    to: f32,
+    pub(super) start: f32,
+    pub(super) step: f32,
+    pub(super) customized: bool,
     count: usize,
     /// Copy the selected model onto the 4 × 2 RERF grid with stepped times
     /// instead of generating Amber's built-in test cards.
@@ -27,8 +29,9 @@ impl Default for ExposureTest {
         ExposureTest {
             open: false,
             plan: Plan::Steps,
-            from: 1.5,
-            to: 3.5,
+            start: 1.75,
+            step: 0.25,
+            customized: false,
             count: 8,
             use_selected: false,
             clear: true,
@@ -41,12 +44,14 @@ impl AmberApp {
     /// Opens the Exposure test window with times round the plate's and the
     /// way this printer prints a test.
     pub(super) fn open_exposure_test(&mut self) {
-        let (from, to) = exposure_test::range_round(self.settings.exposure_s);
+        let (start, step) = exposure_test::default_start_step(self.settings.exposure_s);
         let plan = self.fitting_plan();
         let test = &mut self.exposure_test;
         test.open = true;
-        test.from = from;
-        test.to = to;
+        if !test.customized {
+            test.start = start;
+            test.step = step;
+        }
         test.plan = plan;
         test.trouble = None;
     }
@@ -83,7 +88,7 @@ impl AmberApp {
 
     fn exposure_test_ui(&mut self, ui: &mut egui::Ui) {
         ui.label(
-            "Too little light: thin pins and fins missing or bent\nToo much: narrow slits and small holes closed\nUse the time of the card that keeps the most",
+            "Zero-suction calibration matrix (beveled base for easy lift):\n• Kissing diamonds (0.02 / 0.08 / 0.16 mm): ideal when pair 1 barely kisses and pairs 2–3 stay crisp\n• Pins vs open U-notches (0.25–1.00 mm): ideal when surviving pins match open notches\n• Thin fins & open slits (0.15–0.65 mm): underexposed loses fins; overexposed closes slits",
         );
         ui.add_space(6.0);
         let plate = self.plate();
@@ -107,7 +112,7 @@ impl AmberApp {
         if selected_name.is_none() {
             test.use_selected = false;
         }
-        let before = (test.plan, test.from, test.to, test.count, test.use_selected);
+        let before = (test.plan, test.start, test.step, test.count, test.use_selected);
 
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(can_step, |ui| {
@@ -134,23 +139,33 @@ impl AmberApp {
                     .num_columns(2)
                     .spacing([8.0, 4.0])
                     .show(ui, |ui| {
-                        ui.label("From");
-                        ui.add(
-                            decimal_drag(&mut test.from)
-                                .speed(0.05)
-                                .range(crate::slice::stack::OWN_EXPOSURE_S)
-                                .max_decimals(2)
-                                .suffix(" s"),
-                        );
+                        ui.label("Start exposure");
+                        if ui
+                            .add(
+                                decimal_drag(&mut test.start)
+                                    .speed(0.05)
+                                    .range(crate::slice::stack::OWN_EXPOSURE_S)
+                                    .max_decimals(2)
+                                    .suffix(" s"),
+                            )
+                            .changed()
+                        {
+                            test.customized = true;
+                        }
                         ui.end_row();
-                        ui.label("To");
-                        ui.add(
-                            decimal_drag(&mut test.to)
-                                .speed(0.05)
-                                .range(crate::slice::stack::OWN_EXPOSURE_S)
-                                .max_decimals(2)
-                                .suffix(" s"),
-                        );
+                        ui.label("Step increment");
+                        if ui
+                            .add(
+                                decimal_drag(&mut test.step)
+                                    .speed(0.05)
+                                    .range(0.05..=5.0)
+                                    .max_decimals(2)
+                                    .suffix(" s"),
+                            )
+                            .changed()
+                        {
+                            test.customized = true;
+                        }
                         ui.end_row();
                         let max_count = if test.use_selected {
                             8
@@ -181,13 +196,14 @@ impl AmberApp {
                     );
                 }
                 if ui
-                    .small_button(format!("Around {plate_s:.2} s"))
-                    .on_hover_text("0.5× to 1.5× the plate's time")
+                    .small_button(format!("Center around {plate_s:.2} s"))
+                    .on_hover_text("Sets Start exposure and 0.25 s step centered around the plate's time")
                     .clicked()
                 {
-                    (test.from, test.to) = exposure_test::range_round(plate_s);
+                    (test.start, test.step) = exposure_test::default_start_step(plate_s);
+                    test.customized = false;
                 }
-                let times = exposure_test::times(test.from, test.to, test.count);
+                let times = exposure_test::stepped_times(test.start, test.step, test.count);
                 let shown: Vec<String> = times
                     .iter()
                     .map(|&t| exposure_test::label(t, &times))
@@ -213,7 +229,7 @@ impl AmberApp {
             }
             Plan::One => {
                 ui.label(format!(
-                    "One card at {plate_s:.2} s · change Exposure and repeat until a card keeps thin pins and narrow slits"
+                    "One card at {plate_s:.2} s · change Exposure and repeat until diamond pair 1 kisses cleanly and pins match open notches"
                 ));
             }
         }
@@ -222,7 +238,7 @@ impl AmberApp {
             ui.checkbox(&mut test.clear, "Clear the plate")
                 .on_hover_text("Removes the other models");
         }
-        if before != (test.plan, test.from, test.to, test.count, test.use_selected) {
+        if before != (test.plan, test.start, test.step, test.count, test.use_selected) {
             test.trouble = None;
         }
         if let Some(why) = &test.trouble {
@@ -235,14 +251,14 @@ impl AmberApp {
 
     fn place_exposure_test(&mut self) {
         let plate = self.plate();
-        let (plan, clear, use_selected, from, to, count) = {
+        let (plan, clear, use_selected, start, step, count) = {
             let test = &self.exposure_test;
             (
                 test.plan,
                 test.clear,
                 test.use_selected,
-                test.from,
-                test.to,
+                test.start,
+                test.step,
                 test.count,
             )
         };
@@ -251,7 +267,7 @@ impl AmberApp {
                 self.exposure_test.trouble = Some("Select a model on the plate first".into());
                 return;
             };
-            let times = exposure_test::times(from, to, count.clamp(2, 8));
+            let times = exposure_test::stepped_times(start, step, count.clamp(2, 8));
             match self
                 .doc
                 .spread_on_rerf_with_times(id, plate.x, plate.y, plate.z, &times)
@@ -278,7 +294,7 @@ impl AmberApp {
             }
             return;
         }
-        let times = exposure_test::times(from, to, count);
+        let times = exposure_test::stepped_times(start, step, count);
         let models = match exposure_test::models(plan, &times, &self.settings, [plate.x, plate.y]) {
             Ok(models) => models,
             Err(why) => {

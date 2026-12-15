@@ -2476,8 +2476,12 @@ impl AmberApp {
         let anycubic = crate::exposure_test::runs_rerf(self.machine);
         let stepped = !anycubic && self.machine.stacks_exposures(format);
         let times = if stepped {
-            let (lo, hi) = crate::exposure_test::range_round(self.settings.exposure_s);
-            crate::exposure_test::times(lo, hi, 8)
+            let (start, step) = if self.exposure_test.customized {
+                (self.exposure_test.start, self.exposure_test.step)
+            } else {
+                crate::exposure_test::default_start_step(self.settings.exposure_s)
+            };
+            crate::exposure_test::stepped_times(start, step, 8)
         } else {
             Vec::new()
         };

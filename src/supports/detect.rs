@@ -660,83 +660,6 @@ pub fn select(spots: &[Spot], existing: &[Vec3]) -> Vec<Spot> {
     out
 }
 
-/// Dense continuous support spots along sharp downward-facing convex edges
-/// (boxes, armor plates, bases, blades, brackets). Places tips at both
-/// endpoints of each sharp edge and continuously along it at `spacing_mm`.
-pub fn sharp_edge_candidates(
-    topo: &Topology,
-    style: &SupportStyle,
-    bed_z: f32,
-    spacing_mm: f32,
-    min_angle_deg: f32,
-) -> Vec<Spot> {
-    let style = style.sanitized();
-    let spacing = spacing_mm.clamp(0.35, 5.0);
-    let max_dot = min_angle_deg.clamp(15.0, 120.0).to_radians().cos();
-    let floor = bed_z + 0.05;
-    let mut out = Vec::new();
-    if topo.tris.is_empty() {
-        return out;
-    }
-
-    for (f, t) in topo.tris.iter().enumerate() {
-        for k in 0..3 {
-            let g = topo.adj[f][k];
-            if g == NONE || (g as usize) < f {
-                continue;
-            }
-            let nf = topo.normals[f];
-            let ng = topo.normals[g as usize];
-            if nf.length_squared() < 0.5 || ng.length_squared() < 0.5 {
-                continue;
-            }
-            // Must be a sharp crease (dihedral angle >= min_angle_deg).
-            if nf.dot(ng) > max_dot {
-                continue;
-            }
-            let u = topo.verts[t[k] as usize];
-            let v = topo.verts[t[(k + 1) % 3] as usize];
-            let len = (v - u).length();
-            if len < 1e-4 || u.z.min(v.z) <= floor {
-                continue;
-            }
-            // Convex outer edge check: opposite vertex of face f lies behind face g.
-            let opp = topo.verts[t[(k + 2) % 3] as usize];
-            if (opp - u).dot(ng) >= -1e-4 {
-                continue;
-            }
-            // Edge must belong to an underside / downward-facing rim.
-            let down_f = needs_support(nf.to_array(), style.overhang_deg);
-            let down_g = needs_support(ng.to_array(), style.overhang_deg);
-            let both_downish = nf.z <= 0.25 && ng.z <= 0.25 && (nf + ng).z < -0.15;
-            if !((down_f || down_g) && nf.z <= 0.35 && ng.z <= 0.35) && !both_downish {
-                continue;
-            }
-            let mut normal = (nf + ng).normalize_or_zero();
-            if normal.length_squared() < 0.25 || normal.z > -0.1 {
-                normal = Vec3::new(normal.x, normal.y, normal.z.min(-0.35)).normalize_or_zero();
-            }
-            let radius = (spacing * 0.85).max(0.3);
-            let steps = (len / spacing).ceil().max(1.0) as usize;
-            for i in 0..=steps {
-                let frac = i as f32 / steps as f32;
-                let pos = u.lerp(v, frac);
-                if pos.z <= floor {
-                    continue;
-                }
-                out.push(Spot {
-                    pos,
-                    normal,
-                    reason: Reason::Ridge,
-                    radius,
-                });
-            }
-        }
-    }
-    out
-}
-
-
 /// A sharp downward-facing convex edge segment on a model.
 #[derive(Clone, Copy, Debug)]
 pub struct EdgeSegment {
@@ -745,8 +668,185 @@ pub struct EdgeSegment {
     pub normal: Vec3,
 }
 
-/// Extract sharp downward-facing convex edge segments suitable for continuous
-/// thin-fin edge supports.
+/// Macro planar patch segmentation + multi-source Voronoi fillet labeling.
+/// Large planar facets (polyhedron faces, bases, armor plates) flood outward
+/// across narrow fillet/chamfer strips (up to `max_fillet_mm`) so filleted
+/// polyhedron edges form a clean Voronoi ridge down their center, while tiny
+/// engraved numbers/glyphs inside a single facet inherit the same facet owner
+/// on all sides and produce zero spurious edges.
+struct FacetMap {
+    /// Owning macro facet index for each triangle, or `NONE` if outside reach.
+    owner: Vec<u32>,
+    /// Area-weighted unit normal per patch.
+    normals: Vec<Vec3>,
+    /// Area-weighted centroid per patch.
+    centers: Vec<Vec3>,
+    /// Number of qualifying macro facets found.
+    macro_count: usize,
+}
+
+fn build_facet_map(topo: &Topology, max_fillet_mm: f32) -> FacetMap {
+    use std::cmp::Ordering;
+    use std::collections::BinaryHeap;
+
+    #[derive(Clone, Copy)]
+    struct State {
+        dist: f32,
+        tri: u32,
+        owner: u32,
+    }
+    impl PartialEq for State {
+        fn eq(&self, other: &Self) -> bool {
+            self.dist == other.dist && self.tri == other.tri
+        }
+    }
+    impl Eq for State {}
+    impl PartialOrd for State {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for State {
+        fn cmp(&self, other: &Self) -> Ordering {
+            other
+                .dist
+                .partial_cmp(&self.dist)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| self.tri.cmp(&other.tri))
+        }
+    }
+
+    let n_tris = topo.tris.len();
+    let mut tri_area = vec![0.0f32; n_tris];
+    let mut tri_center = vec![Vec3::ZERO; n_tris];
+    let mut total_area = 0.0f32;
+    for (f, t) in topo.tris.iter().enumerate() {
+        let a = topo.verts[t[0] as usize];
+        let b = topo.verts[t[1] as usize];
+        let c = topo.verts[t[2] as usize];
+        let area = 0.5 * (b - a).cross(c - a).length();
+        tri_area[f] = area;
+        tri_center[f] = (a + b + c) / 3.0;
+        total_area += area;
+    }
+
+    // Flood-fill nearly coplanar adjacent triangles into planar patches.
+    let cos_flat = 10.0f32.to_radians().cos();
+    let max_plane_err = 0.15f32;
+    let mut patch_of = vec![NONE; n_tris];
+    let mut patch_area = Vec::new();
+    let mut patch_normal = Vec::new();
+    let mut patch_center = Vec::new();
+    let mut stack = Vec::new();
+
+    for seed in 0..n_tris {
+        if patch_of[seed] != NONE || topo.normals[seed].length_squared() < 0.5 {
+            continue;
+        }
+        let pid = patch_area.len() as u32;
+        let n_seed = topo.normals[seed];
+        let p_seed = tri_center[seed];
+        patch_of[seed] = pid;
+        stack.push(seed);
+        let mut area_sum = 0.0f32;
+        let mut norm_sum = Vec3::ZERO;
+        let mut center_sum = Vec3::ZERO;
+
+        while let Some(f) = stack.pop() {
+            let a = tri_area[f];
+            area_sum += a;
+            norm_sum += topo.normals[f] * a;
+            center_sum += tri_center[f] * a;
+            for &g in &topo.adj[f] {
+                if g == NONE || patch_of[g as usize] != NONE {
+                    continue;
+                }
+                let ng = topo.normals[g as usize];
+                if ng.length_squared() < 0.5 || ng.dot(n_seed) < cos_flat {
+                    continue;
+                }
+                let tg = topo.tris[g as usize];
+                let coplanar = tg.iter().all(|&vi| {
+                    (topo.verts[vi as usize] - p_seed).dot(n_seed).abs() <= max_plane_err
+                });
+                if coplanar {
+                    patch_of[g as usize] = pid;
+                    stack.push(g as usize);
+                }
+            }
+        }
+        patch_area.push(area_sum);
+        patch_normal.push(norm_sum.normalize_or_zero());
+        patch_center.push(if area_sum > 1e-6 {
+            center_sum / area_sum
+        } else {
+            p_seed
+        });
+    }
+
+    // Macro facets are substantial planar regions (polyhedron faces, bases, walls),
+    // excluding tiny engraved glyph walls and narrow fillet triangles.
+    let min_facet_area = (total_area * 0.008).clamp(3.0, 18.0);
+    let mut is_macro = vec![false; patch_area.len()];
+    let mut macro_count = 0usize;
+    for (p, &a) in patch_area.iter().enumerate() {
+        if a >= min_facet_area && patch_normal[p].length_squared() > 0.5 {
+            is_macro[p] = true;
+            macro_count += 1;
+        }
+    }
+
+    let mut owner = vec![NONE; n_tris];
+    if macro_count >= 2 {
+        let mut dist = vec![f32::MAX; n_tris];
+        let mut heap = BinaryHeap::new();
+        for f in 0..n_tris {
+            let p = patch_of[f];
+            if p != NONE && is_macro[p as usize] {
+                owner[f] = p;
+                dist[f] = 0.0;
+                heap.push(State {
+                    dist: 0.0,
+                    tri: f as u32,
+                    owner: p,
+                });
+            }
+        }
+        while let Some(State { dist: d, tri: f, owner: o }) = heap.pop() {
+            if d > dist[f as usize] + 1e-6 {
+                continue;
+            }
+            for &g in &topo.adj[f as usize] {
+                if g == NONE {
+                    continue;
+                }
+                let gi = g as usize;
+                let step = tri_center[f as usize].distance(tri_center[gi]);
+                let nd = d + step;
+                if nd <= max_fillet_mm && nd + 1e-6 < dist[gi] {
+                    dist[gi] = nd;
+                    owner[gi] = o;
+                    heap.push(State {
+                        dist: nd,
+                        tri: g,
+                        owner: o,
+                    });
+                }
+            }
+        }
+    }
+
+    FacetMap {
+        owner,
+        normals: patch_normal,
+        centers: patch_center,
+        macro_count,
+    }
+}
+
+/// Extract sharp or filleted downward-facing convex macro-facet edge segments
+/// suitable for continuous thin-fin edge supports (like D&D dice fin walls).
+/// Ignores engraved numbers, text, and fine surface detail recessed into faces.
 pub fn sharp_edge_segments(
     topo: &Topology,
     style: &SupportStyle,
@@ -760,46 +860,107 @@ pub fn sharp_edge_segments(
     if topo.tris.is_empty() {
         return out;
     }
+
+    let facets = build_facet_map(topo, 3.5);
+    let use_macros = facets.macro_count >= 2;
+
     for (f, t) in topo.tris.iter().enumerate() {
         for k in 0..3 {
             let g = topo.adj[f][k];
             if g == NONE || (g as usize) < f {
                 continue;
             }
-            let nf = topo.normals[f];
-            let ng = topo.normals[g as usize];
-            if nf.length_squared() < 0.5 || ng.length_squared() < 0.5 {
-                continue;
-            }
-            if nf.dot(ng) > max_dot {
-                continue;
-            }
             let u = topo.verts[t[k] as usize];
             let v = topo.verts[t[(k + 1) % 3] as usize];
             let delta = v - u;
             let len = delta.length();
-            if len < 0.15 || u.z.min(v.z) <= floor {
+            if len < 0.06 || u.z.min(v.z) <= floor {
                 continue;
             }
-            // Skip nearly vertical edges that do not form downward overhangs.
             if (delta.z / len).abs() > 0.92 {
                 continue;
             }
-            let opp = topo.verts[t[(k + 2) % 3] as usize];
-            if (opp - u).dot(ng) >= -1e-4 {
+
+            let (na, nb) = if use_macros {
+                let oa = facets.owner[f];
+                let ob = facets.owner[g as usize];
+                if oa == NONE || ob == NONE || oa == ob {
+                    continue;
+                }
+                let na = facets.normals[oa as usize];
+                let nb = facets.normals[ob as usize];
+                if na.dot(nb) > max_dot {
+                    continue;
+                }
+                // Macro convexity check: both macro facet centroids lie behind the
+                // opposing facet plane (excludes concave grooves and slots).
+                let mid = (u + v) * 0.5;
+                let ca = facets.centers[oa as usize];
+                let cb = facets.centers[ob as usize];
+                if (ca - mid).dot(nb) >= -0.05 || (cb - mid).dot(na) >= -0.05 {
+                    continue;
+                }
+                (na, nb)
+            } else {
+                let nf = topo.normals[f];
+                let ng = topo.normals[g as usize];
+                if nf.length_squared() < 0.5 || ng.length_squared() < 0.5 {
+                    continue;
+                }
+                if nf.dot(ng) > max_dot {
+                    continue;
+                }
+                let opp = topo.verts[t[(k + 2) % 3] as usize];
+                if (opp - u).dot(ng) >= -1e-4 {
+                    continue;
+                }
+                (nf, ng)
+            };
+
+            let down_a = needs_support(na.to_array(), style.overhang_deg);
+            let down_b = needs_support(nb.to_array(), style.overhang_deg);
+            let both_downish = na.z <= 0.25 && nb.z <= 0.25 && (na + nb).z < -0.15;
+            if !((down_a || down_b) && na.z <= 0.35 && nb.z <= 0.35) && !both_downish {
                 continue;
             }
-            let down_f = needs_support(nf.to_array(), style.overhang_deg);
-            let down_g = needs_support(ng.to_array(), style.overhang_deg);
-            let both_downish = nf.z <= 0.25 && ng.z <= 0.25 && (nf + ng).z < -0.15;
-            if !((down_f || down_g) && nf.z <= 0.35 && ng.z <= 0.35) && !both_downish {
-                continue;
-            }
-            let mut normal = (nf + ng).normalize_or_zero();
+            let mut normal = (na + nb).normalize_or_zero();
             if normal.length_squared() < 0.25 || normal.z > -0.1 {
                 normal = Vec3::new(normal.x, normal.y, normal.z.min(-0.35)).normalize_or_zero();
             }
             out.push(EdgeSegment { a: u, b: v, normal });
+        }
+    }
+    out
+}
+
+/// Dense continuous support spots along sharp or filleted downward-facing
+/// macro convex edges (polyhedra, dice, armor plates, bases, blades).
+pub fn sharp_edge_candidates(
+    topo: &Topology,
+    style: &SupportStyle,
+    bed_z: f32,
+    spacing_mm: f32,
+    min_angle_deg: f32,
+) -> Vec<Spot> {
+    let spacing = spacing_mm.clamp(0.35, 5.0);
+    let floor = bed_z + 0.05;
+    let segs = sharp_edge_segments(topo, style, bed_z, min_angle_deg);
+    let radius = (spacing * 0.85).max(0.3);
+    let mut out = Vec::new();
+    for seg in segs {
+        let len = (seg.b - seg.a).length();
+        let steps = (len / spacing).ceil().max(1.0) as usize;
+        for i in 0..=steps {
+            let pos = seg.a.lerp(seg.b, i as f32 / steps as f32);
+            if pos.z <= floor {
+                continue;
+            }
+            out.push(Spot {
+                pos,
+                normal: seg.normal,
+                reason: Reason::Ridge,
+                radius,
+            });
         }
     }
     out
@@ -1527,5 +1688,103 @@ mod tests {
             vol += a.dot(b.cross(c));
         }
         assert!(vol > 0.0, "fin mesh must have positive outward volume");
+    }
+
+    #[test]
+    fn edge_fins_ignore_engraved_number_pockets_on_die_faces() {
+        // Build a 20 mm cube with a 3 x 3 x 0.6 mm engraved pocket on its bottom face,
+        // tilted 35° X and 25° Y and lifted 5 mm above the bed.
+        let body = crate::csg::Solid::from_mesh(&box_mesh([-10.0, -10.0, -10.0], [10.0, 10.0, 10.0])).unwrap();
+        let pocket = crate::csg::Solid::from_mesh(&box_mesh([-1.5, -1.5, -10.2], [1.5, 1.5, -9.4])).unwrap();
+        let carved = body.subtract(&pocket, None).expect("subtract").to_mesh();
+        let rot = glam::Quat::from_euler(glam::EulerRot::XYZ, 35f32.to_radians(), 25f32.to_radians(), 0.0);
+        let mut verts: Vec<[f32; 3]> = carved
+            .vertices
+            .iter()
+            .map(|&v| (rot * Vec3::from_array(v)).to_array())
+            .collect();
+        let min_z = verts.iter().map(|v| v[2]).fold(f32::MAX, f32::min);
+        let shift = 5.0 - min_z;
+        for v in &mut verts {
+            v[2] += shift;
+        }
+        let die = Mesh {
+            vertices: verts,
+            indices: carved.indices,
+        };
+        let topo = Topology::build(&die);
+        let segs = sharp_edge_segments(&topo, &PRESETS[1].style, 0.0, 30.0);
+        assert!(!segs.is_empty(), "outer die edges must still be detected");
+        // Verify no detected edge segment lies inside the small engraved pocket
+        // (pocket center in local space is (0, 0, -10)).
+        let pocket_center = rot * Vec3::new(0.0, 0.0, -10.0) + Vec3::new(0.0, 0.0, shift);
+        for seg in &segs {
+            let mid = (seg.a + seg.b) * 0.5;
+            assert!(
+                mid.distance(pocket_center) > 3.0,
+                "engraved pocket edge should be ignored, found segment at {mid:?} near pocket {pocket_center:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn edge_fins_detect_filleted_polyhedron_edges_and_ignore_pockets() {
+        // Build a 20 mm cube with 1.2 mm 45° beveled outer edges (approximating filleted dice)
+        // by intersecting an axis-aligned cube with three 45°-rotated bounding boxes, then carve
+        // a 3 x 3 x 0.6 mm engraved pocket in the bottom face.
+        let half = 10.0f32;
+        let bevel = 1.2f32;
+        // Max |x|+|y| <= 2*half - bevel => rotated box half-width = (2*half - bevel)/sqrt(2).
+        let diag_half = (2.0 * half - bevel) / std::f32::consts::SQRT_2;
+        let rot_box = |axis: Vec3| -> crate::csg::Solid {
+            let m = box_mesh([-diag_half, -diag_half, -20.0], [diag_half, diag_half, 20.0]);
+            let q = glam::Quat::from_axis_angle(axis, std::f32::consts::FRAC_PI_4);
+            let m = if axis == Vec3::Z {
+                m.transformed(|p| (q * Vec3::from_array(p)).to_array())
+            } else if axis == Vec3::X {
+                // Box originally long along Z; align long axis to X first, then rotate around X.
+                let q0 = glam::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+                m.transformed(|p| (q * (q0 * Vec3::from_array(p))).to_array())
+            } else {
+                let q0 = glam::Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+                m.transformed(|p| (q * (q0 * Vec3::from_array(p))).to_array())
+            };
+            crate::csg::Solid::from_mesh(&m).unwrap()
+        };
+        let mut solid = crate::csg::Solid::from_mesh(&box_mesh([-half, -half, -half], [half, half, half])).unwrap();
+        for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+            solid = solid.intersect(&rot_box(axis), None).expect("bevel intersect");
+        }
+        let pocket = crate::csg::Solid::from_mesh(&box_mesh([-1.5, -1.5, -10.2], [1.5, 1.5, -9.4])).unwrap();
+        let carved = solid.subtract(&pocket, None).expect("pocket subtract").to_mesh();
+        let rot = glam::Quat::from_euler(glam::EulerRot::XYZ, 35f32.to_radians(), 25f32.to_radians(), 0.0);
+        let mut verts: Vec<[f32; 3]> = carved
+            .vertices
+            .iter()
+            .map(|&v| (rot * Vec3::from_array(v)).to_array())
+            .collect();
+        let min_z = verts.iter().map(|v| v[2]).fold(f32::MAX, f32::min);
+        let shift = 5.0 - min_z;
+        for v in &mut verts {
+            v[2] += shift;
+        }
+        let die = Mesh {
+            vertices: verts,
+            indices: carved.indices,
+        };
+        let topo = Topology::build(&die);
+        let segs = sharp_edge_segments(&topo, &PRESETS[1].style, 0.0, 30.0);
+        assert!(
+            !segs.is_empty(),
+            "filleted/beveled outer die edges must be detected via macro-facet Voronoi ridges"
+        );
+        let pocket_center = rot * Vec3::new(0.0, 0.0, -10.0) + Vec3::new(0.0, 0.0, shift);
+        for seg in &segs {
+            let mid = (seg.a + seg.b) * 0.5;
+            assert!(
+                mid.distance(pocket_center) > 3.0,
+                "engraved pocket edge must be ignored on filleted die, found {mid:?} near {pocket_center:?}"
+            );
+        }
     }
 }
