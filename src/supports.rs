@@ -128,6 +128,13 @@ pub struct EdgeFin {
     pub perforated: bool,
     /// Spacing between breakaway teeth when `perforated` is enabled (mm).
     pub tooth_spacing_mm: f32,
+    /// Open 45° self-supporting suction-relief vent arches along the bottom of
+    /// bed-touching fins so closed rings never form a suction cup.
+    pub vent_enabled: bool,
+    /// Maximum height of bottom suction-relief vent arches (mm).
+    pub vent_height_mm: f32,
+    /// Target width of bottom suction-relief vent arches (mm).
+    pub vent_width_mm: f32,
 }
 
 impl Default for EdgeFin {
@@ -142,6 +149,9 @@ impl Default for EdgeFin {
             base_mm: 2.0,
             perforated: false,
             tooth_spacing_mm: 2.5,
+            vent_enabled: true,
+            vent_height_mm: 2.4,
+            vent_width_mm: 5.0,
         }
     }
 }
@@ -159,6 +169,8 @@ impl EdgeFin {
         self.penetration_mm = fix(self.penetration_mm, 0.0, 0.8, d.penetration_mm);
         self.base_mm = fix(self.base_mm, self.body_mm, 8.0, d.base_mm);
         self.tooth_spacing_mm = fix(self.tooth_spacing_mm, 0.8, 8.0, d.tooth_spacing_mm);
+        self.vent_height_mm = fix(self.vent_height_mm, 0.5, 10.0, d.vent_height_mm);
+        self.vent_width_mm = fix(self.vent_width_mm, 1.0, 16.0, d.vent_width_mm);
         self
     }
 
@@ -175,6 +187,9 @@ impl EdgeFin {
             h.f32(s.base_mm);
             h.u64(s.perforated as u64);
             h.f32(s.tooth_spacing_mm);
+            h.u64(s.vent_enabled as u64);
+            h.f32(s.vent_height_mm);
+            h.f32(s.vent_width_mm);
         }
         h.finish()
     }
@@ -333,7 +348,7 @@ pub const PRESETS: &[SupportPreset] = &[
             cluster_mm: 3.5,
             foot_mm: 0.4,
             foot_diam_mm: 1.05,
-            brace_mm: 0.18,
+            brace_mm: 0.30,
             clearance_mm: 0.35,
             max_tips_per_trunk: 6,
             mode: SupportMode::Tree,

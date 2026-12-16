@@ -10,7 +10,7 @@
 use super::design::mm_field;
 use super::*;
 use crate::litho::{
-    self, Fit, Fitting, FrameStyle, Hanger, Light, Litho, Outline, Picture, Shape, Socket, Stand,
+    self, CordSide, Fit, Fitting, FrameStyle, Hanger, Light, Litho, Outline, Picture, ReliefCurve, Shape, Socket, Stand,
     Top,
 };
 use std::hash::{Hash, Hasher};
@@ -1177,6 +1177,13 @@ fn litho_size(ui: &mut egui::Ui, s: &mut Litho, tall: Option<f32>) {
                     0.0..=3.0,
                     "Room above and below the lid in its groove · more if it is tight",
                 );
+                mm_field(
+                    ui,
+                    "lid groove",
+                    &mut s.lid_groove_mm,
+                    0.5..=8.0,
+                    "How deep the slide-in lid groove reaches inward from the wall",
+                );
             }
         }
         Shape::Globe => {
@@ -1245,17 +1252,51 @@ fn litho_thickness(ui: &mut egui::Ui, s: &mut Litho) {
     );
     slider(
         ui,
-        decimal_slider(&mut s.step_mm, 0.05..=1.0)
+        decimal_slider(&mut s.step_mm, 0.03..=1.0)
             .logarithmic(true)
             .suffix(" mm")
-            .text("detail")
-            .max_decimals(2),
-        "Sample spacing · smaller: finer detail, more triangles",
+            .text("resolution")
+            .max_decimals(3),
+        "Sample spacing (mm per pixel) · smaller gives sharper 12K/16K detail and more triangles",
+    );
+    ui.horizontal_wrapped(|ui| {
+        for (label, val) in [
+            ("Draft", 0.30_f32),
+            ("Std", 0.15),
+            ("Fine", 0.10),
+            ("Ultra", 0.06),
+            ("16K", 0.04),
+        ] {
+            let active = (s.step_mm - val).abs() < 0.005;
+            if ui.selectable_label(active, label).clicked() {
+                s.step_mm = val;
+            }
+        }
+    });
+    slider(
+        ui,
+        decimal_slider(&mut s.max_samples_m, 0.5..=12.0)
+            .suffix(" M")
+            .text("max detail budget")
+            .max_decimals(1),
+        "Maximum mesh sample budget in millions of vertices · raise for large high-res prints",
+    );
+    choice(
+        ui,
+        "relief curve",
+        &mut s.relief_curve,
+        ReliefCurve::ALL,
+        ReliefCurve::label,
+        "How brightness maps to thickness · Beer-Lambert models real resin light attenuation",
     );
     ui.checkbox(&mut s.negative, "Negative")
         .on_hover_text("Thick where the picture is light");
-    ui.checkbox(&mut s.relief_outside, "Relief on the outside")
-        .on_hover_text("Relief out, smooth side to the light · usually the reverse");
+    ui.checkbox(&mut s.double_sided, "Double-sided relief")
+        .on_hover_text("Splits the relief 50/50 across front and back faces, halving overhangs");
+    if !s.double_sided {
+        ui.checkbox(&mut s.relief_outside, "Relief on the outside")
+            .on_hover_text("Relief out, smooth side to the light · usually the reverse");
+    }
 }
 
 /// The picture's tone and how it sits.
@@ -1284,9 +1325,38 @@ fn litho_tone(ui: &mut egui::Ui, s: &mut Litho) {
             .max_decimals(2),
         "Above 1 lightens mid-grays, below 1 darkens them",
     );
+    slider(
+        ui,
+        decimal_slider(&mut t.black_point, 0.0..=0.6)
+            .text("black point")
+            .max_decimals(2),
+        "Clip dark shadows below this level to full thickness",
+    );
+    slider(
+        ui,
+        decimal_slider(&mut t.white_point, 0.4..=1.0)
+            .text("white point")
+            .max_decimals(2),
+        "Clip bright highlights above this level to minimum thickness",
+    );
+    slider(
+        ui,
+        decimal_slider(&mut t.blur_px, 0.0..=5.0)
+            .suffix(" px")
+            .text("smooth / denoise")
+            .max_decimals(1),
+        "Gaussian smoothing before height mapping · removes JPEG noise and fragile spikes",
+    );
+    slider(
+        ui,
+        decimal_slider(&mut t.sharpen, 0.0..=2.0)
+            .text("sharpen")
+            .max_decimals(2),
+        "Unsharp mask to make portraits, eyes and fine edges pop when backlit",
+    );
     ui.checkbox(&mut t.auto_levels, "Stretch to black and white")
         .on_hover_text("Darkest part to black, lightest to white · for dull photos");
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if ui
             .button(icon::ARROW_COUNTER_CLOCKWISE)
             .on_hover_text("Rotate left 90°")
@@ -1304,7 +1374,17 @@ fn litho_tone(ui: &mut egui::Ui, s: &mut Litho) {
         ui.label(format!("turned {}°", u32::from(t.turn % 4) * 90));
         ui.checkbox(&mut t.mirror, "Mirror")
             .on_hover_text("Flip horizontally");
+        ui.checkbox(&mut t.flip_v, "Flip V")
+            .on_hover_text("Flip vertically");
     });
+    slider(
+        ui,
+        decimal_slider(&mut s.zoom, 0.5..=3.0)
+            .suffix("×")
+            .text("zoom")
+            .max_decimals(2),
+        "Zoom in or out on the picture inside its window",
+    );
     let stretched = s.shape == Shape::Globe && s.whole_sphere;
     if !stretched {
         ui.horizontal_wrapped(|ui| {
@@ -1424,8 +1504,18 @@ fn litho_frame(ui: &mut egui::Ui, s: &mut Litho) {
         );
     }
     ui.checkbox(&mut s.bevel, "Bevel the inner edge").on_hover_text(
-        "Slopes the step from the frame down to the picture at 45°, so the frame never hangs over the picture as it prints, and its inner edge looks finished",
+        "Slopes the step from the frame down to the picture so the frame never hangs over the picture as it prints",
     );
+    if s.bevel && s.frame_mm > 0.0 {
+        slider(
+            ui,
+            decimal_slider(&mut s.bevel_angle_deg, 15.0..=80.0)
+                .suffix("°")
+                .text("bevel angle")
+                .max_decimals(0),
+            "Inner bevel angle from vertical · 45° is self-supporting in resin",
+        );
+    }
 }
 
 /// What a plate stands on or hangs from.
@@ -1446,10 +1536,24 @@ fn litho_stand(ui: &mut egui::Ui, s: &mut Litho) {
         );
         mm_field(
             ui,
-            "box wall",
+            "side wall",
             &mut s.box_wall_mm,
-            1.0..=10.0,
-            "The box's walls and back",
+            1.0..=15.0,
+            "Thickness of the box's side walls",
+        );
+        mm_field(
+            ui,
+            "back wall",
+            &mut s.box_back_mm,
+            0.0..=20.0,
+            "Independent back wall thickness · 0 matches side wall",
+        );
+        mm_field(
+            ui,
+            "bottom floor",
+            &mut s.box_floor_mm,
+            0.0..=20.0,
+            "Independent standing bottom wall thickness · 0 matches side wall",
         );
         mm_field(
             ui,
@@ -1460,19 +1564,75 @@ fn litho_stand(ui: &mut egui::Ui, s: &mut Litho) {
         );
         mm_field(
             ui,
+            "ledge depth",
+            &mut s.box_ledge_mm,
+            0.5..=10.0,
+            "Thickness of the internal shelf that the plate rests against",
+        );
+        mm_field(
+            ui,
+            "ledge width",
+            &mut s.box_ledge_width_mm,
+            0.0..=20.0,
+            "How far the internal shelf reaches inward · 0 follows frame width",
+        );
+        mm_field(
+            ui,
             "cord hole",
             &mut s.cord_mm,
             0.0..=30.0,
-            "A hole for the light's cord in the right side, by the back · 0 for none",
+            "Opening for the light's cord by the back · 0 for none",
         );
+        if s.cord_mm > 0.5 {
+            choice(
+                ui,
+                "cord side",
+                &mut s.cord_side,
+                CordSide::ALL,
+                CordSide::label,
+                "Which wall holds the cord opening",
+            );
+        }
         ui.checkbox(&mut s.keyhole, "Keyhole to hang it")
             .on_hover_text(
-                "A slot high in the back that hangs on a screw head · the back prints on the bed, so the slicer notes the keyhole as a small suction cup; at this size it pulls very little",
+                "A slot high in the back that hangs on a screw head · the back prints on the bed",
             );
+        if s.keyhole {
+            mm_field(
+                ui,
+                "keyhole head",
+                &mut s.keyhole_head_mm,
+                4.0..=20.0,
+                "Screw-head diameter (slot scales to half)",
+            );
+            mm_field(
+                ui,
+                "keyhole drop",
+                &mut s.keyhole_drop_mm,
+                6.0..=80.0,
+                "Distance from the top edge down to the keyhole",
+            );
+        }
         ui.checkbox(&mut s.box_foot, "Flat foot")
             .on_hover_text("For outlines without a flat bottom, so the box stands up");
         ui.checkbox(&mut s.vents, "Vents at the bed")
             .on_hover_text(VENTS_HINT);
+        if s.vents {
+            mm_field(
+                ui,
+                "vent width",
+                &mut s.vent_size_mm[0],
+                1.0..=20.0,
+                "Width of each resin drainage / anti-suction vent",
+            );
+            mm_field(
+                ui,
+                "vent height",
+                &mut s.vent_size_mm[1],
+                1.0..=15.0,
+                "Height of each resin drainage / anti-suction vent",
+            );
+        }
         ui.label(
             egui::RichText::new("LED strip, puck or tea light inside · the plate needs no stand")
                 .weak(),
@@ -1651,6 +1811,22 @@ fn litho_fitting(ui: &mut egui::Ui, s: &mut Litho) {
             .on_hover_text(
                 "The back is plain with a hole for the socket, a doorway for the light, or open · the floor is closed and the lid carries the top picture",
             );
+        if s.light_back {
+            mm_field(
+                ui,
+                "bottom floor",
+                &mut s.cube_floor_mm,
+                0.0..=20.0,
+                "Independent bottom floor slab thickness · 0 matches frame/relief",
+            );
+            mm_field(
+                ui,
+                "back wall",
+                &mut s.cube_back_mm,
+                0.0..=20.0,
+                "Independent plain back wall thickness · 0 matches frame",
+            );
+        }
         if s.light_back && s.fitting == Fitting::Socket {
             mm_field(
                 ui,
@@ -1670,6 +1846,22 @@ fn litho_fitting(ui: &mut egui::Ui, s: &mut Litho) {
     }
     ui.checkbox(&mut s.vents, "Vents at the bed")
         .on_hover_text(VENTS_HINT);
+    if s.vents {
+        mm_field(
+            ui,
+            "vent width",
+            &mut s.vent_size_mm[0],
+            1.0..=20.0,
+            "Width of each resin drainage / anti-suction vent",
+        );
+        mm_field(
+            ui,
+            "vent height",
+            &mut s.vent_size_mm[1],
+            1.0..=15.0,
+            "Height of each resin drainage / anti-suction vent",
+        );
+    }
     if s.lit_from_back() {
         return;
     }

@@ -677,8 +677,15 @@ pub fn cut(
     connectors: &Connectors,
     cancel: Option<&CancelToken>,
 ) -> Result<CutPieces, CsgError> {
-    let solid = Solid::from_mesh(mesh)?;
-    let (mut ahead, mut behind) = solid.split(frame, cancel)?;
+    let solid = match Solid::from_mesh(mesh) {
+        Ok(s) => s,
+        Err(_) => return plane_cut_raw(mesh, frame, connectors, cancel),
+    };
+    let (mut ahead, mut behind) = match solid.split(frame, cancel) {
+        Ok(pair) => pair,
+        Err(CsgError::Cancelled) => return Err(CsgError::Cancelled),
+        Err(_) => return plane_cut_raw(mesh, frame, connectors, cancel),
+    };
     if ahead.is_empty() || behind.is_empty() {
         // The plane misses the model: there is nothing on one side.
         return Err(CsgError::Empty);
@@ -737,6 +744,189 @@ pub fn cut(
         behind: behind.to_mesh(),
         pins,
         made,
+        wanted,
+    })
+}
+
+
+/// Direct triangle-plane clipper and cut-face capper for non-manifold, open, or
+/// multi-thousand-part meshes that the strict manifold boolean kernel rejects.
+/// Clips every triangle across `frame`, caps the cut cross-section on both halves,
+/// and returns exactly two clean halves without requiring a full mesh repair.
+fn plane_cut_raw(
+    mesh: &Mesh,
+    frame: &Frame,
+    connectors: &Connectors,
+    cancel: Option<&CancelToken>,
+) -> Result<CutPieces, CsgError> {
+    use lyon_tessellation::FillRule;
+    use lyon_tessellation::math::point as lyon_pt;
+    use lyon_tessellation::path::Path as LyonPath;
+    use std::collections::HashMap;
+
+    const EPS: f32 = 1e-5;
+    let mut ahead = Mesh::empty();
+    let mut behind = Mesh::empty();
+    let mut cut_segs: Vec<(Vec2, Vec2)> = Vec::new();
+
+    let push_tri = |dst: &mut Mesh, a: Vec3, b: Vec3, c: Vec3| {
+        if (b - a).cross(c - a).length_squared() < 1e-12 {
+            return;
+        }
+        let base = dst.vertices.len() as u32;
+        dst.vertices.push(a.to_array());
+        dst.vertices.push(b.to_array());
+        dst.vertices.push(c.to_array());
+        dst.indices.extend_from_slice(&[base, base + 1, base + 2]);
+    };
+
+    for (idx, tri) in mesh.indices.chunks_exact(3).enumerate() {
+        if idx & 4095 == 0
+            && cancel.is_some_and(|c| c.is_cancelled())
+        {
+            return Err(CsgError::Cancelled);
+        }
+        let v = [
+            Vec3::from_array(mesh.vertices[tri[0] as usize]),
+            Vec3::from_array(mesh.vertices[tri[1] as usize]),
+            Vec3::from_array(mesh.vertices[tri[2] as usize]),
+        ];
+        let d = [
+            frame.to_plane(v[0]).z,
+            frame.to_plane(v[1]).z,
+            frame.to_plane(v[2]).z,
+        ];
+        if d[0] >= -EPS && d[1] >= -EPS && d[2] >= -EPS {
+            push_tri(&mut ahead, v[0], v[1], v[2]);
+            continue;
+        }
+        if d[0] <= EPS && d[1] <= EPS && d[2] <= EPS {
+            push_tri(&mut behind, v[0], v[1], v[2]);
+            continue;
+        }
+
+        // Rotate cyclically so vertex 0 is the lone vertex on its side of the plane.
+        let pos = [d[0] > 0.0, d[1] > 0.0, d[2] > 0.0];
+        let lone = if pos[0] != pos[1] && pos[0] != pos[2] {
+            0
+        } else if pos[1] != pos[0] && pos[1] != pos[2] {
+            1
+        } else {
+            2
+        };
+        let i0 = lone;
+        let i1 = (lone + 1) % 3;
+        let i2 = (lone + 2) % 3;
+        let (v0, v1, v2) = (v[i0], v[i1], v[i2]);
+        let (d0, d1, d2) = (d[i0], d[i1], d[i2]);
+        let t01 = (d0 / (d0 - d1)).clamp(0.0, 1.0);
+        let t02 = (d0 / (d0 - d2)).clamp(0.0, 1.0);
+        let p01 = v0.lerp(v1, t01);
+        let p02 = v0.lerp(v2, t02);
+
+        if d0 > 0.0 {
+            push_tri(&mut ahead, v0, p01, p02);
+            push_tri(&mut behind, p01, v1, v2);
+            push_tri(&mut behind, p01, v2, p02);
+        } else {
+            push_tri(&mut behind, v0, p01, p02);
+            push_tri(&mut ahead, p01, v1, v2);
+            push_tri(&mut ahead, p01, v2, p02);
+        }
+
+        let q01 = frame.to_plane(p01).truncate();
+        let q02 = frame.to_plane(p02).truncate();
+        if q01.distance_squared(q02) > 1e-10 {
+            if d0 > 0.0 {
+                cut_segs.push((q01, q02));
+            } else {
+                cut_segs.push((q02, q01));
+            }
+        }
+    }
+
+    if ahead.indices.is_empty() || behind.indices.is_empty() {
+        return Err(CsgError::Empty);
+    }
+
+    // Chain cut-plane segments into 2D loops (welding endpoints within 0.02 mm)
+    // and cap the cut face specifically on both halves.
+    let quant2 = |p: Vec2| -> [i32; 2] { [(p.x * 50.0).round() as i32, (p.y * 50.0).round() as i32] };
+    let mut adj: HashMap<[i32; 2], Vec<usize>> = HashMap::new();
+    for (idx, &(a, b)) in cut_segs.iter().enumerate() {
+        adj.entry(quant2(a)).or_default().push(idx);
+        adj.entry(quant2(b)).or_default().push(idx);
+    }
+    let mut used = vec![false; cut_segs.len()];
+    let mut loops: Vec<Vec<Vec2>> = Vec::new();
+    for start in 0..cut_segs.len() {
+        if used[start] {
+            continue;
+        }
+        used[start] = true;
+        let mut pts = vec![cut_segs[start].0, cut_segs[start].1];
+        loop {
+            let tail = *pts.last().unwrap();
+            let key = quant2(tail);
+            let mut next_seg = None;
+            if let Some(cands) = adj.get(&key) {
+                for &ci in cands {
+                    if !used[ci] {
+                        let (a, b) = cut_segs[ci];
+                        let nxt = if quant2(a) == key { b } else { a };
+                        next_seg = Some((ci, nxt));
+                        break;
+                    }
+                }
+            }
+            if let Some((ci, nxt)) = next_seg {
+                used[ci] = true;
+                if quant2(nxt) == quant2(pts[0]) && pts.len() >= 3 {
+                    break;
+                }
+                pts.push(nxt);
+            } else {
+                break;
+            }
+        }
+        if pts.len() >= 3 {
+            loops.push(pts);
+        }
+    }
+
+    if !loops.is_empty() {
+        let mut builder = LyonPath::builder();
+        for lp in &loops {
+            builder.begin(lyon_pt(lp[0].x, lp[0].y));
+            for p in &lp[1..] {
+                builder.line_to(lyon_pt(p.x, p.y));
+            }
+            builder.end(true);
+        }
+        if let Some(flat) = crate::emboss::Flat::fill(&builder.build(), 0.01, FillRule::EvenOdd) {
+            let world_pts: Vec<Vec3> = flat
+                .points
+                .iter()
+                .map(|p| frame.to_world(Vec3::new(p[0], p[1], 0.0)))
+                .collect();
+            for &[i0, i1, i2] in &flat.tris {
+                let a = world_pts[i0 as usize];
+                let b = world_pts[i1 as usize];
+                let c = world_pts[i2 as usize];
+                // Behind cap faces +frame.normal; ahead cap faces -frame.normal.
+                push_tri(&mut behind, a, b, c);
+                push_tri(&mut ahead, a, c, b);
+            }
+        }
+    }
+
+    let c = connectors.sanitized();
+    let wanted = if c.kind == ConnectorKind::None { 0 } else { c.count };
+    Ok(CutPieces {
+        ahead,
+        behind,
+        pins: Vec::new(),
+        made: 0,
         wanted,
     })
 }
@@ -1187,5 +1377,31 @@ mod timing {
         let t = std::time::Instant::now();
         let h = hull(&ball).unwrap();
         eprintln!("hull {:?} -> {}", t.elapsed(), h.triangle_count());
+    }
+
+    #[test]
+    fn cut_handles_open_non_manifold_multipart_mesh_and_caps_cut_face() {
+        // Two boxes merged into one mesh, with one face removed from the first box
+        // so the mesh is open and non-manifold (Solid::from_mesh rejects it).
+        let mut a = crate::mesh::box_mesh([0.0, -5.0, 0.0], [20.0, 5.0, 10.0]);
+        // Drop one triangle so box A is open.
+        a.indices.truncate(a.indices.len() - 3);
+        let b = crate::mesh::box_mesh([0.0, -5.0, 0.0], [10.0, 5.0, 10.0])
+            .transformed(|p| [p[0] + 25.0, p[1], p[2]]);
+        a.append(&b);
+        assert!(Solid::from_mesh(&a).is_err(), "test fixture must be non-manifold");
+        let frame = Frame::new(Vec3::new(5.0, 0.0, 5.0), Vec3::X);
+        let pieces = cut(&a, &frame, &Connectors::default(), None)
+            .expect("raw plane cut must succeed on open multi-part meshes");
+        assert!(pieces.ahead.triangle_count() > 0);
+        assert!(pieces.behind.triangle_count() > 0);
+        // Verify cut-face cap triangles exist on x == 5.0 in both halves.
+        let has_cap = |m: &Mesh| {
+            m.indices.chunks_exact(3).any(|t| {
+                t.iter().all(|&i| (m.vertices[i as usize][0] - 5.0).abs() < 1e-3)
+            })
+        };
+        assert!(has_cap(&pieces.behind), "behind half must have capped cut face");
+        assert!(has_cap(&pieces.ahead), "ahead half must have capped cut face");
     }
 }

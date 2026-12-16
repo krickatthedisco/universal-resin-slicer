@@ -367,6 +367,7 @@ impl Document {
         if let Some(b) = behind_id {
             self.put_world_mesh(b, pieces.behind.clone());
             if let Some(o) = self.object_mut(b) {
+                o.assembly = 0;
                 o.name = format!("{base} {behind_name}");
             }
             out.push(b);
@@ -379,6 +380,7 @@ impl Document {
             if a == id {
                 self.put_world_mesh(a, pieces.ahead.clone());
                 if let Some(o) = self.object_mut(a) {
+                    o.assembly = 0;
                     o.name = format!("{base} {ahead_name}");
                 }
             } else {

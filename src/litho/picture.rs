@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 /// Pictures are shrunk to this many pixels along their longer side as they
 /// are read: more than a plate has samples, so each sample still averages
 /// a few pixels.
-const MAX_PICTURE: u32 = 2400;
+const MAX_PICTURE: u32 = 4096;
 
 /// A picture as gray levels, 0 black to 1 white, row by row from the top.
 #[derive(Clone, Debug)]
@@ -180,16 +180,22 @@ impl Picture {
         let (w, h) = (self.width as usize, self.height as usize);
         let quarter = t.turn % 4;
         let (nw, nh) = if quarter % 2 == 1 { (h, w) } else { (w, h) };
-        let (lo, hi) = if t.auto_levels {
+        let (auto_lo, auto_hi) = if t.auto_levels {
             self.levels()
         } else {
             (0.0, 1.0)
         };
-        let gray = (0..nw * nh)
+        let span = (auto_hi - auto_lo).max(1e-3);
+        let lo = auto_lo + t.black_point * span;
+        let hi = (auto_lo + t.white_point * span).max(lo + 0.02);
+        let mut gray: Vec<f32> = (0..nw * nh)
             .map(|n| {
-                let (mut x, y) = (n % nw, n / nw);
+                let (mut x, mut y) = (n % nw, n / nw);
                 if t.mirror {
                     x = nw - 1 - x;
+                }
+                if t.flip_v {
+                    y = nh - 1 - y;
                 }
                 let (sx, sy) = match quarter {
                     1 => (y, h - 1 - x),
@@ -200,6 +206,15 @@ impl Picture {
                 t.curve(self.gray[sy * w + sx], lo, hi)
             })
             .collect();
+        if t.blur_px > 0.05 {
+            gray = gaussian_blur(&gray, nw, nh, t.blur_px);
+        }
+        if t.sharpen > 0.01 {
+            let soft = gaussian_blur(&gray, nw, nh, 1.2);
+            for (g, s) in gray.iter_mut().zip(soft.iter()) {
+                *g = (*g + (*g - *s) * t.sharpen).clamp(0.0, 1.0);
+            }
+        }
         Picture {
             width: nw as u32,
             height: nh as u32,
@@ -222,8 +237,18 @@ pub struct Tone {
     pub auto_levels: bool,
     /// Flip left for right.
     pub mirror: bool,
+    /// Flip top for bottom.
+    pub flip_v: bool,
     /// Quarter turns clockwise.
     pub turn: u8,
+    /// Black clipping level (0..=0.6).
+    pub black_point: f32,
+    /// White clipping level (0.4..=1.0).
+    pub white_point: f32,
+    /// Gaussian smoothing radius in pixels (0 = off).
+    pub blur_px: f32,
+    /// Unsharp mask sharpening amount (0 = off).
+    pub sharpen: f32,
 }
 
 impl Default for Tone {
@@ -234,7 +259,12 @@ impl Default for Tone {
             gamma: 1.0,
             auto_levels: false,
             mirror: false,
+            flip_v: false,
             turn: 0,
+            black_point: 0.0,
+            white_point: 1.0,
+            blur_px: 0.0,
+            sharpen: 0.0,
         }
     }
 }
@@ -242,13 +272,20 @@ impl Default for Tone {
 impl Tone {
     pub fn sanitized(&self) -> Tone {
         let finite = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+        let black_point = finite(self.black_point, 0.0).clamp(0.0, 0.6);
+        let white_point = finite(self.white_point, 1.0).clamp((black_point + 0.05).min(0.95), 1.0);
         Tone {
             brightness: finite(self.brightness, 0.0).clamp(-1.0, 1.0),
             contrast: finite(self.contrast, 0.0).clamp(-0.95, 0.95),
             gamma: finite(self.gamma, 1.0).clamp(0.2, 5.0),
             auto_levels: self.auto_levels,
             mirror: self.mirror,
+            flip_v: self.flip_v,
             turn: self.turn % 4,
+            black_point,
+            white_point,
+            blur_px: finite(self.blur_px, 0.0).clamp(0.0, 5.0),
+            sharpen: finite(self.sharpen, 0.0).clamp(0.0, 2.0),
         }
     }
 
@@ -266,6 +303,47 @@ impl Tone {
         let g = ((g - 0.5) * k + 0.5).clamp(0.0, 1.0);
         g.powf(1.0 / self.gamma)
     }
+}
+
+/// Separable Gaussian blur over a grayscale buffer.
+fn gaussian_blur(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
+    let radius = (sigma * 2.5).ceil().clamp(1.0, 12.0) as isize;
+    let inv2s2 = 1.0 / (2.0 * sigma * sigma);
+    let mut kernel = Vec::with_capacity((2 * radius + 1) as usize);
+    let mut sum = 0.0f32;
+    for d in -radius..=radius {
+        let w = (-((d * d) as f32) * inv2s2).exp();
+        kernel.push(w);
+        sum += w;
+    }
+    for w in &mut kernel {
+        *w /= sum;
+    }
+    let mut tmp = vec![0.0f32; w * h];
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let mut acc = 0.0f32;
+            for (k, &kw) in kernel.iter().enumerate() {
+                let sx = (x as isize + k as isize - radius).clamp(0, w as isize - 1) as usize;
+                acc += src[row + sx] * kw;
+            }
+            tmp[row + x] = acc;
+        }
+    }
+    let mut out = vec![0.0f32; w * h];
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let mut acc = 0.0f32;
+            for (k, &kw) in kernel.iter().enumerate() {
+                let sy = (y as isize + k as isize - radius).clamp(0, h as isize - 1) as usize;
+                acc += tmp[sy * w + x] * kw;
+            }
+            out[row + x] = acc.clamp(0.0, 1.0);
+        }
+    }
+    out
 }
 
 #[cfg(test)]

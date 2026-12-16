@@ -159,6 +159,27 @@ choices! {
     }
 }
 
+choices! {
+    /// How picture luminance maps to resin thickness.
+    ReliefCurve {
+        #[default]
+        Linear = "linear", "Linear";
+        BeerLambert = "beer-lambert", "Beer-Lambert (resin light)";
+        Sigmoid = "sigmoid", "S-curve (high pop)";
+    }
+}
+
+choices! {
+    /// Which wall of a light box holds the cord hole.
+    CordSide {
+        #[default]
+        Right = "right", "Right side";
+        Left = "left", "Left side";
+        Bottom = "bottom", "Bottom";
+        Top = "top", "Top";
+    }
+}
+
 impl Shape {
     /// What the shape is, for a hover.
     pub fn about(self) -> &'static str {
@@ -344,6 +365,38 @@ pub struct Litho {
     pub keyhole: bool,
     /// A flat foot under a box whose outline has no flat bottom.
     pub box_foot: bool,
+    /// Maximum mesh sample budget in millions of corners (default 2.4M).
+    pub max_samples_m: f32,
+    /// Luminance-to-thickness mapping curve (linear, Beer-Lambert, S-curve).
+    pub relief_curve: ReliefCurve,
+    /// Split the relief symmetrically onto both front and back faces.
+    pub double_sided: bool,
+    /// Inner frame bevel angle in degrees (default 45°).
+    pub bevel_angle_deg: f32,
+    /// Picture zoom multiplier inside the window (1.0 = default).
+    pub zoom: f32,
+    /// Light box back wall thickness in mm (0 = match box_wall_mm).
+    pub box_back_mm: f32,
+    /// Light box standing bottom floor thickness in mm (0 = match box_wall_mm).
+    pub box_floor_mm: f32,
+    /// Light box internal plate-rest ledge thickness in mm.
+    pub box_ledge_mm: f32,
+    /// Light box internal plate-rest ledge inward width in mm (0 = auto from frame).
+    pub box_ledge_width_mm: f32,
+    /// Which wall of the light box gets the cord pass-through opening.
+    pub cord_side: CordSide,
+    /// Keyhole screw-head diameter in mm.
+    pub keyhole_head_mm: f32,
+    /// Keyhole distance down from the top edge in mm.
+    pub keyhole_drop_mm: f32,
+    /// Cube bottom floor slab thickness in mm (0 = auto from frame/relief).
+    pub cube_floor_mm: f32,
+    /// Cube plain back wall thickness in mm when lit from back (0 = auto from frame).
+    pub cube_back_mm: f32,
+    /// Cube lid slide-in groove depth in mm.
+    pub lid_groove_mm: f32,
+    /// Bed-level anti-suction vent slot size [width, height] in mm.
+    pub vent_size_mm: [f32; 2],
 }
 
 /// The round of designs this Amber makes: a cube is a light box, plates
@@ -422,6 +475,22 @@ impl Default for Litho {
             cord_mm: 6.0,
             keyhole: false,
             box_foot: true,
+            max_samples_m: 2.4,
+            relief_curve: ReliefCurve::Linear,
+            double_sided: false,
+            bevel_angle_deg: 45.0,
+            zoom: 1.0,
+            box_back_mm: 0.0,
+            box_floor_mm: 0.0,
+            box_ledge_mm: 1.5,
+            box_ledge_width_mm: 0.0,
+            cord_side: CordSide::Right,
+            keyhole_head_mm: 9.0,
+            keyhole_drop_mm: 16.0,
+            cube_floor_mm: 0.0,
+            cube_back_mm: 0.0,
+            lid_groove_mm: 2.5,
+            vent_size_mm: [4.0, 2.5],
         }
     }
 }
@@ -471,7 +540,7 @@ impl Litho {
             whole_sphere: self.whole_sphere,
             thinnest_mm: thinnest,
             thickest_mm: thickest,
-            step_mm: f(self.step_mm, d.step_mm, 0.05, 2.0),
+            step_mm: f(self.step_mm, d.step_mm, 0.03, 2.0),
             negative: self.negative,
             relief_outside: self.relief_outside,
             tone: self.tone.sanitized(),
@@ -547,11 +616,30 @@ impl Litho {
             ],
             light_box: self.light_box,
             box_depth_mm: f(self.box_depth_mm, d.box_depth_mm, 5.0, 300.0),
-            box_wall_mm: f(self.box_wall_mm, d.box_wall_mm, 1.0, 10.0),
+            box_wall_mm: f(self.box_wall_mm, d.box_wall_mm, 1.0, 15.0),
             box_fit_mm: f(self.box_fit_mm, d.box_fit_mm, 0.0, 3.0),
             cord_mm: f(self.cord_mm, d.cord_mm, 0.0, 30.0),
             keyhole: self.keyhole,
             box_foot: self.box_foot,
+            max_samples_m: f(self.max_samples_m, d.max_samples_m, 0.5, 12.0),
+            relief_curve: self.relief_curve,
+            double_sided: self.double_sided,
+            bevel_angle_deg: f(self.bevel_angle_deg, d.bevel_angle_deg, 15.0, 80.0),
+            zoom: f(self.zoom, d.zoom, 0.5, 3.0),
+            box_back_mm: f(self.box_back_mm, 0.0, 0.0, 20.0),
+            box_floor_mm: f(self.box_floor_mm, 0.0, 0.0, 20.0),
+            box_ledge_mm: f(self.box_ledge_mm, d.box_ledge_mm, 0.5, 10.0),
+            box_ledge_width_mm: f(self.box_ledge_width_mm, 0.0, 0.0, 20.0),
+            cord_side: self.cord_side,
+            keyhole_head_mm: f(self.keyhole_head_mm, d.keyhole_head_mm, 4.0, 20.0),
+            keyhole_drop_mm: f(self.keyhole_drop_mm, d.keyhole_drop_mm, 6.0, 80.0),
+            cube_floor_mm: f(self.cube_floor_mm, 0.0, 0.0, 20.0),
+            cube_back_mm: f(self.cube_back_mm, 0.0, 0.0, 20.0),
+            lid_groove_mm: f(self.lid_groove_mm, d.lid_groove_mm, 0.5, 8.0),
+            vent_size_mm: [
+                f(self.vent_size_mm[0], d.vent_size_mm[0], 1.0, 20.0),
+                f(self.vent_size_mm[1], d.vent_size_mm[1], 1.0, 15.0),
+            ],
         }
     }
 
@@ -793,7 +881,13 @@ impl Litho {
             tone: other.tone,
             fit: other.fit,
             vents: other.vents,
+            vent_size_mm: other.vent_size_mm,
             bevel: other.bevel,
+            bevel_angle_deg: other.bevel_angle_deg,
+            max_samples_m: other.max_samples_m,
+            relief_curve: other.relief_curve,
+            double_sided: other.double_sided,
+            zoom: other.zoom,
             ..self
         }
     }

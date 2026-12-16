@@ -731,8 +731,8 @@ fn build_facet_map(topo: &Topology, max_fillet_mm: f32) -> FacetMap {
     }
 
     // Flood-fill nearly coplanar adjacent triangles into planar patches.
-    let cos_flat = 10.0f32.to_radians().cos();
-    let max_plane_err = 0.15f32;
+    let cos_flat = 3.0f32.to_radians().cos();
+    let max_plane_err = 0.03f32;
     let mut patch_of = vec![NONE; n_tris];
     let mut patch_area = Vec::new();
     let mut patch_normal = Vec::new();
@@ -784,13 +784,145 @@ fn build_facet_map(topo: &Topology, max_fillet_mm: f32) -> FacetMap {
         });
     }
 
+    // Globally merge disconnected coplanar patches that belong to the same
+    // geometric face (e.g. a die face split into multiple islands by engraved
+    // numbers like 10, 4, or corner numerals on a D4).
+    let n_patches = patch_area.len();
+    let cos_merge = 4.0f32.to_radians().cos();
+    let max_coplanar_dist = 0.08f32;
+    let mut order: Vec<usize> = (0..n_patches).collect();
+    order.sort_by(|&a, &b| patch_area[b].total_cmp(&patch_area[a]));
+    let mut remap = vec![NONE; n_patches];
+    let mut merged_area: Vec<f32> = Vec::new();
+    let mut merged_normal: Vec<Vec3> = Vec::new();
+    let mut merged_center: Vec<Vec3> = Vec::new();
+    for p in order {
+        let a = patch_area[p];
+        let n = patch_normal[p];
+        let c = patch_center[p];
+        if a < 1e-4 || n.length_squared() < 0.5 {
+            continue;
+        }
+        let mut found = None;
+        for m in 0..merged_area.len() {
+            let mn = merged_normal[m];
+            if mn.dot(n) >= cos_merge && (c - merged_center[m]).dot(mn).abs() <= max_coplanar_dist {
+                found = Some(m);
+                break;
+            }
+        }
+        if let Some(m) = found {
+            let tot = merged_area[m] + a;
+            merged_center[m] = (merged_center[m] * merged_area[m] + c * a) / tot;
+            merged_normal[m] = (merged_normal[m] * merged_area[m] + n * a).normalize_or_zero();
+            merged_area[m] = tot;
+            remap[p] = m as u32;
+        } else {
+            let m = merged_area.len() as u32;
+            merged_area.push(a);
+            merged_normal.push(n);
+            merged_center.push(c);
+            remap[p] = m;
+        }
+    }
+    for po in &mut patch_of {
+        if *po != NONE {
+            *po = remap[*po as usize];
+        }
+    }
+    let patch_area = merged_area;
+    let patch_normal = merged_normal;
+    let patch_center = merged_center;
+
+    // Measure each merged patch's true 2D bounding extent (major axis vs.
+    // perpendicular minor width) in its own plane, so long skinny faceted
+    // bevel/fillet strips (e.g. 0.6 mm x 18 mm) are excluded while triangular
+    // faces with engraved number cutouts (like D20 faces) stay intact.
+    let n_merged = patch_area.len();
+    let mut far_dir = vec![Vec3::ZERO; n_merged];
+    let mut far_d2 = vec![0.0f32; n_merged];
+    for f in 0..n_tris {
+        let p = patch_of[f];
+        if p == NONE {
+            continue;
+        }
+        let pi = p as usize;
+        let c = patch_center[pi];
+        let n = patch_normal[pi];
+        let t = topo.tris[f];
+        for &vi in &t {
+            let d = topo.verts[vi as usize] - c;
+            let proj = d - n * d.dot(n);
+            let d2 = proj.length_squared();
+            if d2 > far_d2[pi] {
+                far_d2[pi] = d2;
+                far_dir[pi] = proj;
+            }
+        }
+    }
+    let mut u_min = vec![f32::MAX; n_merged];
+    let mut u_max = vec![f32::MIN; n_merged];
+    let mut v_min = vec![f32::MAX; n_merged];
+    let mut v_max = vec![f32::MIN; n_merged];
+    let u_axes: Vec<Vec3> = (0..n_merged)
+        .map(|pi| far_dir[pi].normalize_or_zero())
+        .collect();
+    let v_axes: Vec<Vec3> = (0..n_merged)
+        .map(|pi| patch_normal[pi].cross(u_axes[pi]).normalize_or_zero())
+        .collect();
+    for f in 0..n_tris {
+        let p = patch_of[f];
+        if p == NONE {
+            continue;
+        }
+        let pi = p as usize;
+        let c = patch_center[pi];
+        let ua = u_axes[pi];
+        let va = v_axes[pi];
+        if ua.length_squared() < 0.5 || va.length_squared() < 0.5 {
+            continue;
+        }
+        for &vi in &topo.tris[f] {
+            let d = topo.verts[vi as usize] - c;
+            let u = d.dot(ua);
+            let v = d.dot(va);
+            u_min[pi] = u_min[pi].min(u);
+            u_max[pi] = u_max[pi].max(u);
+            v_min[pi] = v_min[pi].min(v);
+            v_max[pi] = v_max[pi].max(v);
+        }
+    }
+
     // Macro facets are substantial planar regions (polyhedron faces, bases, walls),
-    // excluding tiny engraved glyph walls and narrow fillet triangles.
+    // excluding recessed engraved number floors (parallel to and behind a larger
+    // outer face) and narrow bevel/fillet strips.
     let min_facet_area = (total_area * 0.008).clamp(3.0, 18.0);
-    let mut is_macro = vec![false; patch_area.len()];
+    let cos_parallel = 12.0f32.to_radians().cos();
+    let mut is_macro = vec![false; n_merged];
     let mut macro_count = 0usize;
     for (p, &a) in patch_area.iter().enumerate() {
-        if a >= min_facet_area && patch_normal[p].length_squared() > 0.5 {
+        if a < min_facet_area || patch_normal[p].length_squared() < 0.5 {
+            continue;
+        }
+        let span_u = (u_max[p] - u_min[p]).max(1e-3);
+        let span_v = (v_max[p] - v_min[p]).max(1e-3);
+        let (major, minor) = if span_u >= span_v {
+            (span_u, span_v)
+        } else {
+            (span_v, span_u)
+        };
+        if minor < 1.8 && major / minor > 4.5 {
+            continue;
+        }
+        let n = patch_normal[p];
+        let c = patch_center[p];
+        let recessed_pocket = patch_area.iter().enumerate().any(|(q, &aq)| {
+            q != p
+                && aq > a * 1.15
+                && patch_normal[q].dot(n) >= cos_parallel
+                && (c - patch_center[q]).dot(patch_normal[q]) < -0.20
+        });
+        if !recessed_pocket {
             is_macro[p] = true;
             macro_count += 1;
         }
@@ -816,12 +948,23 @@ fn build_facet_map(topo: &Topology, max_fillet_mm: f32) -> FacetMap {
             if d > dist[f as usize] + 1e-6 {
                 continue;
             }
-            for &g in &topo.adj[f as usize] {
+            let tf = topo.tris[f as usize];
+            for k in 0..3 {
+                let g = topo.adj[f as usize][k];
                 if g == NONE {
                     continue;
                 }
                 let gi = g as usize;
-                let step = tri_center[f as usize].distance(tri_center[gi]);
+                // When stepping off a large planar macro face into a fillet, measure
+                // from the shared edge midpoint rather than the macro triangle's
+                // centroid (which can be 5-10 mm away on coarse flat die faces).
+                let step = if d == 0.0 {
+                    let u = topo.verts[tf[k] as usize];
+                    let v = topo.verts[tf[(k + 1) % 3] as usize];
+                    ((u + v) * 0.5).distance(tri_center[gi])
+                } else {
+                    tri_center[f as usize].distance(tri_center[gi])
+                };
                 let nd = d + step;
                 if nd <= max_fillet_mm && nd + 1e-6 < dist[gi] {
                     dist[gi] = nd;
@@ -861,8 +1004,19 @@ pub fn sharp_edge_segments(
         return out;
     }
 
-    let facets = build_facet_map(topo, 3.5);
+    let facets = build_facet_map(topo, 6.0);
     let use_macros = facets.macro_count >= 2;
+
+    struct PairAccum {
+        na: Vec3,
+        nb: Vec3,
+        normal: Vec3,
+        total_len: f32,
+        weighted_sum: Vec3,
+        pts: Vec<Vec3>,
+        raw_segs: Vec<EdgeSegment>,
+    }
+    let mut pair_edges: HashMap<(u32, u32), PairAccum> = HashMap::new();
 
     for (f, t) in topo.tris.iter().enumerate() {
         for k in 0..3 {
@@ -874,14 +1028,11 @@ pub fn sharp_edge_segments(
             let v = topo.verts[t[(k + 1) % 3] as usize];
             let delta = v - u;
             let len = delta.length();
-            if len < 0.06 || u.z.min(v.z) <= floor {
-                continue;
-            }
-            if (delta.z / len).abs() > 0.92 {
+            if len < 0.04 || u.z.min(v.z) <= floor {
                 continue;
             }
 
-            let (na, nb) = if use_macros {
+            let (na, nb, pair_key) = if use_macros {
                 let oa = facets.owner[f];
                 let ob = facets.owner[g as usize];
                 if oa == NONE || ob == NONE || oa == ob {
@@ -900,8 +1051,11 @@ pub fn sharp_edge_segments(
                 if (ca - mid).dot(nb) >= -0.05 || (cb - mid).dot(na) >= -0.05 {
                     continue;
                 }
-                (na, nb)
+                (na, nb, Some((oa.min(ob), oa.max(ob))))
             } else {
+                if (delta.z / len).abs() > 0.92 {
+                    continue;
+                }
                 let nf = topo.normals[f];
                 let ng = topo.normals[g as usize];
                 if nf.length_squared() < 0.5 || ng.length_squared() < 0.5 {
@@ -914,20 +1068,96 @@ pub fn sharp_edge_segments(
                 if (opp - u).dot(ng) >= -1e-4 {
                     continue;
                 }
-                (nf, ng)
+                (nf, ng, None)
             };
 
             let down_a = needs_support(na.to_array(), style.overhang_deg);
             let down_b = needs_support(nb.to_array(), style.overhang_deg);
-            let both_downish = na.z <= 0.25 && nb.z <= 0.25 && (na + nb).z < -0.15;
-            if !((down_a || down_b) && na.z <= 0.35 && nb.z <= 0.35) && !both_downish {
+            let both_downish = na.z <= 0.30 && nb.z <= 0.30 && (na + nb).z < -0.10;
+            if !((down_a || down_b) && na.z <= 0.80 && nb.z <= 0.80) && !both_downish {
                 continue;
             }
             let mut normal = (na + nb).normalize_or_zero();
             if normal.length_squared() < 0.25 || normal.z > -0.1 {
                 normal = Vec3::new(normal.x, normal.y, normal.z.min(-0.35)).normalize_or_zero();
             }
-            out.push(EdgeSegment { a: u, b: v, normal });
+
+            if let Some(key) = pair_key {
+                let mid = (u + v) * 0.5;
+                let entry = pair_edges.entry(key).or_insert_with(|| PairAccum {
+                    na,
+                    nb,
+                    normal,
+                    total_len: 0.0,
+                    weighted_sum: Vec3::ZERO,
+                    pts: Vec::new(),
+                    raw_segs: Vec::new(),
+                });
+                entry.total_len += len;
+                entry.weighted_sum += mid * len;
+                entry.pts.push(u);
+                entry.pts.push(v);
+                if (delta.z / len).abs() <= 0.94 {
+                    entry.raw_segs.push(EdgeSegment { a: u, b: v, normal });
+                }
+            } else {
+                out.push(EdgeSegment { a: u, b: v, normal });
+            }
+        }
+    }
+
+    if use_macros {
+        let mut keys: Vec<(u32, u32)> = pair_edges.keys().copied().collect();
+        keys.sort_unstable();
+        for key in keys {
+            let acc = &pair_edges[&key];
+            if acc.total_len < 0.5 || acc.pts.len() < 2 {
+                continue;
+            }
+            let cross = acc.na.cross(acc.nb);
+            if cross.length() > 0.15 {
+                // Two non-parallel planar macro facets meet along one straight
+                // polyhedron edge: fit a single clean, unbroken straight line
+                // along the Voronoi fillet crest to eliminate triangulation zig-zag.
+                let dir = cross.normalize();
+                if dir.z.abs() > 0.94 {
+                    continue;
+                }
+                let mut mean = acc.weighted_sum / acc.total_len.max(1e-6);
+                // Keep the reconstructed line on the outer crest of rounded fillets
+                // by aligning its outward component to the 80th percentile of ridge
+                // points along the outward bisector (preventing rounded corners from
+                // pulling the line inward into the die).
+                let out_n = (acc.na + acc.nb).normalize_or_zero();
+                if out_n.length_squared() > 0.25 {
+                    let mut proj: Vec<f32> = acc.pts.iter().map(|&p| (p - mean).dot(out_n)).collect();
+                    proj.sort_by(|a, b| a.total_cmp(b));
+                    let p80 = proj[(proj.len() * 4 / 5).min(proj.len() - 1)];
+                    if p80 > 0.0 {
+                        mean += out_n * p80;
+                    }
+                }
+                let mut t_min = f32::MAX;
+                let mut t_max = f32::MIN;
+                for &p in &acc.pts {
+                    let t = (p - mean).dot(dir);
+                    t_min = t_min.min(t);
+                    t_max = t_max.max(t);
+                }
+                if t_max - t_min >= 0.45 {
+                    let a = mean + dir * t_min;
+                    let b = mean + dir * t_max;
+                    if a.z.min(b.z) > floor {
+                        out.push(EdgeSegment {
+                            a,
+                            b,
+                            normal: acc.normal,
+                        });
+                    }
+                }
+            } else {
+                out.extend_from_slice(&acc.raw_segs);
+            }
         }
     }
     out
@@ -976,8 +1206,9 @@ fn quantize_v3(p: Vec3) -> [i32; 3] {
 }
 
 /// Chain individual sharp edge segments into continuous polylines (and closed loops)
-/// so curved rims and multi-segment corners extrude as one smooth mitered fin.
-fn chain_edge_segments(segs: &[EdgeSegment]) -> Vec<(Vec<Vec3>, bool)> {
+/// along with each vertex's outward edge normal, so curved rims and multi-segment
+/// corners extrude as one smooth mitered fin.
+fn chain_edge_segments(segs: &[EdgeSegment]) -> Vec<(Vec<(Vec3, Vec3)>, bool)> {
     if segs.is_empty() {
         return Vec::new();
     }
@@ -987,22 +1218,25 @@ fn chain_edge_segments(segs: &[EdgeSegment]) -> Vec<(Vec<Vec3>, bool)> {
         adj.entry(quantize_v3(s.b)).or_default().push(idx);
     }
     let mut used = vec![false; segs.len()];
-    let mut chains: Vec<(Vec<Vec3>, bool)> = Vec::new();
+    let mut chains: Vec<(Vec<(Vec3, Vec3)>, bool)> = Vec::new();
 
     for start in 0..segs.len() {
         if used[start] {
             continue;
         }
         used[start] = true;
-        let mut pts = vec![segs[start].a, segs[start].b];
+        let mut pts = vec![
+            (segs[start].a, segs[start].normal),
+            (segs[start].b, segs[start].normal),
+        ];
 
         // Extend forward from the tail.
         loop {
-            let tail = *pts.last().unwrap();
+            let tail = pts.last().unwrap().0;
             let key = quantize_v3(tail);
-            let prev = pts[pts.len() - 2];
+            let prev = pts[pts.len() - 2].0;
             let dir_prev = (tail - prev).normalize_or_zero();
-            let mut best: Option<(usize, Vec3, f32)> = None;
+            let mut best: Option<(usize, Vec3, Vec3, f32)> = None;
             if let Some(cands) = adj.get(&key) {
                 for &ci in cands {
                     if used[ci] {
@@ -1015,14 +1249,14 @@ fn chain_edge_segments(segs: &[EdgeSegment]) -> Vec<(Vec<Vec3>, bool)> {
                     };
                     let d = (next - tail).normalize_or_zero();
                     let align = dir_prev.dot(d);
-                    if best.is_none_or(|b| align > b.2) {
-                        best = Some((ci, next, align));
+                    if best.is_none_or(|b| align > b.3) {
+                        best = Some((ci, next, segs[ci].normal, align));
                     }
                 }
             }
-            if let Some((ci, next, _)) = best {
+            if let Some((ci, next, nrm, _)) = best {
                 used[ci] = true;
-                pts.push(next);
+                pts.push((next, nrm));
             } else {
                 break;
             }
@@ -1031,11 +1265,11 @@ fn chain_edge_segments(segs: &[EdgeSegment]) -> Vec<(Vec<Vec3>, bool)> {
         // Extend backward from the head.
         pts.reverse();
         loop {
-            let tail = *pts.last().unwrap();
+            let tail = pts.last().unwrap().0;
             let key = quantize_v3(tail);
-            let prev = pts[pts.len() - 2];
+            let prev = pts[pts.len() - 2].0;
             let dir_prev = (tail - prev).normalize_or_zero();
-            let mut best: Option<(usize, Vec3, f32)> = None;
+            let mut best: Option<(usize, Vec3, Vec3, f32)> = None;
             if let Some(cands) = adj.get(&key) {
                 for &ci in cands {
                     if used[ci] {
@@ -1048,21 +1282,22 @@ fn chain_edge_segments(segs: &[EdgeSegment]) -> Vec<(Vec<Vec3>, bool)> {
                     };
                     let d = (next - tail).normalize_or_zero();
                     let align = dir_prev.dot(d);
-                    if best.is_none_or(|b| align > b.2) {
-                        best = Some((ci, next, align));
+                    if best.is_none_or(|b| align > b.3) {
+                        best = Some((ci, next, segs[ci].normal, align));
                     }
                 }
             }
-            if let Some((ci, next, _)) = best {
+            if let Some((ci, next, nrm, _)) = best {
                 used[ci] = true;
-                pts.push(next);
+                pts.push((next, nrm));
             } else {
                 break;
             }
         }
         pts.reverse();
 
-        let closed = pts.len() >= 4 && quantize_v3(pts[0]) == quantize_v3(*pts.last().unwrap());
+        let closed =
+            pts.len() >= 4 && quantize_v3(pts[0].0) == quantize_v3(pts.last().unwrap().0);
         if closed {
             pts.pop();
         }
@@ -1144,26 +1379,71 @@ fn push_fin_prism(
     }
 }
 
-/// Raycast straight down from `p` to find where a fin can land without piercing
-/// model geometry. Returns `Some((z_bot, on_bed))` or `None` if blocked.
-fn fin_clearance(p: Vec3, bvh: &Bvh, platform_only: bool, bed_z: f32) -> Option<(f32, bool)> {
-    let max_drop = (p.z - bed_z).max(0.0);
-    if max_drop < 0.35 {
+/// Raycast straight down from `p` to find where a fin attaches cleanly to the
+/// lowest skin of a sharp or rounded fillet and where it lands below.
+/// Returns `Some((z_top, z_bot, on_bed))` or `None` if blocked by lower geometry.
+fn fin_clearance_at(p: Vec3, bvh: &Bvh, platform_only: bool, bed_z: f32) -> Option<(f32, f32, bool)> {
+    let mut z_top = p.z;
+    let mut probe_z = p.z - 0.08;
+    for _ in 0..8 {
+        let rem = probe_z - bed_z;
+        if rem <= 0.05 {
+            break;
+        }
+        let probe = Vec3::new(p.x, p.y, probe_z);
+        if let Some(hit) = bvh.raycast(probe, -Vec3::Z, rem) {
+            let hit_z = hit.point.z;
+            let drop = p.z - hit_z;
+            let is_fillet_exit =
+                (hit.normal.z <= 0.05 && drop <= 1.0) || (hit.normal.z <= 0.18 && drop <= 0.5);
+            if is_fillet_exit {
+                z_top = hit_z;
+                probe_z = hit_z - 0.08;
+                continue;
+            }
+            if platform_only {
+                return None;
+            }
+            if z_top - hit_z < 0.65 {
+                return None;
+            }
+            return Some((z_top, (hit_z - 0.12).max(bed_z), false));
+        } else {
+            break;
+        }
+    }
+    if z_top - bed_z < 0.35 {
         return None;
     }
-    let probe = p - Vec3::Z * 0.25;
-    if let Some(hit) = bvh.raycast(probe, -Vec3::Z, max_drop - 0.25) {
-        if platform_only {
-            return None;
-        }
-        let hit_z = probe.z - hit.t;
-        if p.z - hit_z < 0.65 {
-            return None;
-        }
-        Some(((hit_z - 0.12).max(bed_z), false))
-    } else {
-        Some((bed_z, true))
+    Some((z_top, bed_z, true))
+}
+
+fn fin_clearance(
+    p: Vec3,
+    out_n: Vec3,
+    bvh: &Bvh,
+    platform_only: bool,
+    bed_z: f32,
+) -> Option<(f32, f32, bool)> {
+    if let Some(res) = fin_clearance_at(p, bvh, platform_only, bed_z) {
+        return Some(res);
     }
+    // On rounded dice fillets (D4, D6, D10), the reconstructed crest can graze
+    // the fillet's side curve or an adjacent recessed glyph wall. Probe 0.5 mm
+    // outward along the convex edge bisector; if open air exists immediately
+    // outside the fillet down to the bed, allow the fin at p.z.
+    let out_xy = Vec3::new(out_n.x, out_n.y, 0.0).normalize_or_zero();
+    if out_xy.length_squared() > 0.25 {
+        for offset in [0.4_f32, 0.9, 1.5] {
+            let p_out = p + out_xy * offset;
+            if let Some((_, z_bot, on_bed)) = fin_clearance_at(p_out, bvh, platform_only, bed_z)
+                && p.z - z_bot >= 0.35
+            {
+                return Some((p.z, z_bot, on_bed));
+            }
+        }
+    }
+    None
 }
 
 /// Compute clamped 2D miter offset vector between two consecutive unit normals.
@@ -1176,6 +1456,81 @@ fn miter_2d(n0: Vec2, n1: Vec2) -> Vec2 {
     let dir = sum / len_sq.sqrt();
     let cos_half = dir.dot(n0).max(0.55); // clamp miter length to <= 1.82x
     dir / cos_half
+}
+
+/// Weld nearby edge endpoints (rounded polyhedron corners) to one shared 3D
+/// corner vertex snapped onto the mesh surface, and trim overshooting open tips
+/// back onto the mesh skin so fins meet crisply with zero gaps or sticking ears.
+fn weld_and_trim_edge_segments(segs: &mut Vec<EdgeSegment>, bvh: &Bvh) {
+    let n = segs.len();
+    if n == 0 {
+        return;
+    }
+    let m = n * 2;
+    let mut pts: Vec<Vec3> = Vec::with_capacity(m);
+    for s in segs.iter() {
+        pts.push(s.a);
+        pts.push(s.b);
+    }
+    // Union-find clustering of endpoints within 1.6 mm.
+    let weld_r2 = 1.6_f32 * 1.6_f32;
+    let mut parent: Vec<usize> = (0..m).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    for i in 0..m {
+        for j in (i + 1)..m {
+            if i / 2 == j / 2 {
+                continue;
+            }
+            if pts[i].distance_squared(pts[j]) <= weld_r2 {
+                let ri = find(&mut parent, i);
+                let rj = find(&mut parent, j);
+                if ri != rj {
+                    parent[rj] = ri;
+                }
+            }
+        }
+    }
+    let mut clusters: HashMap<usize, Vec<usize>> = HashMap::new();
+    for i in 0..m {
+        let r = find(&mut parent, i);
+        clusters.entry(r).or_default().push(i);
+    }
+    for members in clusters.values() {
+        let mut avg = Vec3::ZERO;
+        for &idx in members {
+            avg += pts[idx];
+        }
+        avg /= members.len() as f32;
+        // Snap corners and open tips onto the actual mesh surface so no fin
+        // sticks out past a rounded corner into empty air.
+        let snapped = if let Some((dist, cp, _, _)) = bvh.closest_point(avg, 3.0) {
+            if dist > 0.12 { cp } else { avg }
+        } else {
+            avg
+        };
+        for &idx in members {
+            pts[idx] = snapped;
+        }
+    }
+    let mut kept = Vec::with_capacity(n);
+    for (i, s) in segs.iter().enumerate() {
+        let a = pts[2 * i];
+        let b = pts[2 * i + 1];
+        if a.distance(b) >= 0.4 {
+            kept.push(EdgeSegment {
+                a,
+                b,
+                normal: s.normal,
+            });
+        }
+    }
+    *segs = kept;
 }
 
 /// Build continuous thin-fin edge supports along all sharp downward convex
@@ -1195,7 +1550,8 @@ pub fn build_edge_fins(
     if !fin.enabled {
         return (mesh, bed_points);
     }
-    let segs = sharp_edge_segments(topo, style, bed_z, fin.min_angle_deg);
+    let mut segs = sharp_edge_segments(topo, style, bed_z, fin.min_angle_deg);
+    weld_and_trim_edge_segments(&mut segs, bvh);
     let chains = chain_edge_segments(&segs);
     let hw_tip = fin.contact_mm * 0.5;
     let hw_body = fin.body_mm * 0.5;
@@ -1205,27 +1561,49 @@ pub fn build_edge_fins(
     let subdiv_step = if fin.perforated {
         fin.tooth_spacing_mm
     } else {
-        1.8
+        1.2
     };
 
     for (raw_pts, closed) in chains {
-        // Subdivide long segments while preserving exact vertices/corners.
+        // Subdivide long segments while preserving exact vertices/corners, outward
+        // normals, and per-edge bottom vent arch lift (45° self-supporting tunnels
+        // at the bed so closed rings of dice fins never form suction cups).
         let mut pts: Vec<Vec3> = Vec::new();
+        let mut nrms: Vec<Vec3> = Vec::new();
+        let mut vent_lift: Vec<f32> = Vec::new();
         let seg_count = if closed { raw_pts.len() } else { raw_pts.len().saturating_sub(1) };
         for i in 0..seg_count {
-            let a = raw_pts[i];
-            let b = raw_pts[(i + 1) % raw_pts.len()];
+            let (a, na) = raw_pts[i];
+            let (b, nb) = raw_pts[(i + 1) % raw_pts.len()];
             let len_xy = Vec2::new(b.x - a.x, b.y - a.y).length();
             if len_xy < 0.08 {
                 continue;
             }
+            let min_edge_h = a.z.min(b.z) - bed_z;
+            let edge_vent_h = if fin.vent_enabled && len_xy >= 4.0 && min_edge_h >= 2.8 {
+                fin.vent_height_mm.min(min_edge_h - 1.5).max(0.0)
+            } else {
+                0.0
+            };
+            let edge_vent_hw = (fin.vent_width_mm * 0.5).min(len_xy * 0.35).max(0.5);
             let n_sub = (len_xy / subdiv_step).ceil().max(1.0) as usize;
             for k in 0..n_sub {
-                pts.push(a.lerp(b, k as f32 / n_sub as f32));
+                let t = k as f32 / n_sub as f32;
+                let s = t * len_xy;
+                let lift = if edge_vent_h > 0.2 {
+                    (edge_vent_hw - (s - len_xy * 0.5).abs()).clamp(0.0, edge_vent_h)
+                } else {
+                    0.0
+                };
+                pts.push(a.lerp(b, t));
+                nrms.push(na.lerp(nb, t).normalize_or_zero());
+                vent_lift.push(lift);
             }
         }
-        if !closed && let Some(&last) = raw_pts.last() {
+        if !closed && let Some(&(last, ln)) = raw_pts.last() {
             pts.push(last);
+            nrms.push(ln);
+            vent_lift.push(0.0);
         }
         let n_pts = pts.len();
         if n_pts < 2 {
@@ -1263,6 +1641,45 @@ pub fn build_edge_fins(
             }
         }
 
+        // Evaluate clearance at each chain vertex first, then bridge isolated
+        // 1..=3 vertex grazing dropouts between clear neighbors on the same edge.
+        let mut v_clear: Vec<Option<(f32, f32, bool)>> = (0..n_pts)
+            .map(|i| fin_clearance(pts[i], nrms[i], bvh, platform_only, bed_z))
+            .collect();
+        let mut idx = 0usize;
+        while idx < n_pts {
+            if v_clear[idx].is_some() {
+                idx += 1;
+                continue;
+            }
+            let start = idx;
+            while idx < n_pts && v_clear[idx].is_none() {
+                idx += 1;
+            }
+            let end = idx;
+            let gap = end - start;
+            if gap <= 3 && start > 0 && end < n_pts {
+                if let (Some((za_t, za_b, ob_a)), Some((zb_t, zb_b, ob_b))) =
+                    (v_clear[start - 1], v_clear[end])
+                {
+                    let on_bed = ob_a && ob_b;
+                    let span = (end - (start - 1)) as f32;
+                    for k in start..end {
+                        let frac = (k - (start - 1)) as f32 / span;
+                        let z_top = (za_t + (zb_t - za_t) * frac).clamp(pts[k].z - 1.0, pts[k].z);
+                        let z_bot = if on_bed {
+                            bed_z
+                        } else {
+                            za_b + (zb_b - za_b) * frac
+                        };
+                        if z_top - z_bot >= 0.35 {
+                            v_clear[k] = Some((z_top, z_bot, on_bed));
+                        }
+                    }
+                }
+            }
+        }
+
         for i in 0..n_segs {
             let i_next = (i + 1) % n_pts;
             let p0 = pts[i];
@@ -1272,41 +1689,38 @@ pub fn build_edge_fins(
             if len_xy < 0.08 {
                 continue;
             }
-            // Strict 3-point clearance check so fins never pierce lower geometry.
-            let Some((z0_bot, on_bed0)) = fin_clearance(p0, bvh, platform_only, bed_z) else {
+            let Some((z0_top, z0_bot, on_bed0)) = v_clear[i] else {
                 continue;
             };
-            let Some((zm_bot, on_bedm)) = fin_clearance(mid, bvh, platform_only, bed_z) else {
+            let Some((z1_top, z1_bot, on_bed1)) = v_clear[i_next] else {
                 continue;
             };
-            let Some((z1_bot, on_bed1)) = fin_clearance(p1, bvh, platform_only, bed_z) else {
-                continue;
-            };
-            let on_bed = on_bed0 && on_bedm && on_bed1;
-            let za_bot = if on_bed { bed_z } else { z0_bot.max(zm_bot) };
-            let zb_bot = if on_bed { bed_z } else { z1_bot.max(zm_bot) };
+            let on_bed = on_bed0 && on_bed1;
+            let va_lift = if on_bed { vent_lift[i] } else { 0.0 };
+            let vb_lift = if on_bed { vent_lift[i_next] } else { 0.0 };
+            let za_bot = if on_bed { bed_z + va_lift } else { z0_bot };
+            let zb_bot = if on_bed { bed_z + vb_lift } else { z1_bot };
+            let touches_bed = on_bed && (va_lift < 0.05 && vb_lift < 0.05);
 
-            let dir_xy = Vec2::new(p1.x - p0.x, p1.y - p0.y) / len_xy;
-            // Slightly extend open chain endpoints so 3+ facet fins meeting at a
-            // die corner (such as a D6 or D20 bottom vertex) fuse cleanly.
-            let ext = (hw_body * 0.6).min(0.25);
-            let a_xy = Vec2::new(p0.x, p0.y) - if !closed && i == 0 { dir_xy * ext } else { Vec2::ZERO };
-            let b_xy = Vec2::new(p1.x, p1.y) + if !closed && i + 1 == n_segs { dir_xy * ext } else { Vec2::ZERO };
+            // Welded endpoints meet cleanly at exact shared corner vertices without
+            // protruding overlap tails.
+            let a_xy = Vec2::new(p0.x, p0.y);
+            let b_xy = Vec2::new(p1.x, p1.y);
             let wa = vert_w[i];
             let wb = vert_w[i_next];
 
-            let za_top = p0.z + fin.penetration_mm;
-            let zb_top = p1.z + fin.penetration_mm;
+            let za_top = z0_top + fin.penetration_mm;
+            let zb_top = z1_top + fin.penetration_mm;
             let h_min = (za_top - za_bot).min(zb_top - zb_bot).max(0.2);
-            let base_h = if on_bed {
+            let base_h = if touches_bed {
                 base_h_full.min(h_min * 0.35)
             } else {
                 0.0
             };
-            let foot_hw = if on_bed { hw_base } else { hw_body };
+            let foot_hw = if touches_bed { hw_base } else { hw_body };
             let taper = fin.taper_mm.min((h_min - base_h).max(0.15));
 
-            if on_bed {
+            if touches_bed {
                 bed_points.push(Vec2::new(mid.x, mid.y));
             }
 
@@ -1786,5 +2200,154 @@ mod tests {
                 "engraved pocket edge must be ignored on filleted die, found {mid:?} near {pocket_center:?}"
             );
         }
+        let bvh = Bvh::build(&die.vertices, &die.indices);
+        let fin = super::super::EdgeFin {
+            enabled: true,
+            ..Default::default()
+        };
+        let (fin_mesh, bed_pts) = build_edge_fins(&topo, &bvh, &PRESETS[1].style, &fin, true, 0.0);
+        assert!(
+            bed_pts.len() >= 15,
+            "filleted die must produce full continuous edge fins along sloping edges, not just corner posts: got {} bed points",
+            bed_pts.len()
+        );
+        assert!(!fin_mesh.indices.is_empty());
+    }
+
+
+    #[test]
+    fn flat_beveled_d6_with_large_flat_faces_gets_all_four_bottom_edge_fins() {
+        // 20 mm cube with 2.0 mm 45° bevels sitting flat 5 mm above the bed.
+        // Its flat faces have huge triangles whose centroids are ~6-8 mm from the bevel;
+        // all 4 horizontal bottom edges must still receive continuous fin walls.
+        let half = 10.0f32;
+        let bevel = 2.0f32;
+        let diag_half = (2.0 * half - bevel) / std::f32::consts::SQRT_2;
+        let rot_box = |axis: Vec3| -> crate::csg::Solid {
+            let m = box_mesh([-diag_half, -diag_half, -20.0], [diag_half, diag_half, 20.0]);
+            let q = glam::Quat::from_axis_angle(axis, std::f32::consts::FRAC_PI_4);
+            let m = if axis == Vec3::Z {
+                m.transformed(|p| (q * Vec3::from_array(p)).to_array())
+            } else if axis == Vec3::X {
+                let q0 = glam::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+                m.transformed(|p| (q * (q0 * Vec3::from_array(p))).to_array())
+            } else {
+                let q0 = glam::Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+                m.transformed(|p| (q * (q0 * Vec3::from_array(p))).to_array())
+            };
+            crate::csg::Solid::from_mesh(&m).unwrap()
+        };
+        let mut solid = crate::csg::Solid::from_mesh(&box_mesh([-half, -half, -half], [half, half, half])).unwrap();
+        for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+            solid = solid.intersect(&rot_box(axis), None).expect("bevel intersect");
+        }
+        let d6 = solid.to_mesh().transformed(|p| [p[0], p[1], p[2] + half + 5.0]);
+        let topo = Topology::build(&d6);
+        let bvh = Bvh::build(&d6.vertices, &d6.indices);
+        let segs = sharp_edge_segments(&topo, &PRESETS[1].style, 0.0, 30.0);
+        assert!(
+            segs.len() >= 4,
+            "flat beveled D6 must detect all 4 bottom edges, got {}",
+            segs.len()
+        );
+        let fin = super::super::EdgeFin {
+            enabled: true,
+            ..Default::default()
+        };
+        let (fin_mesh, bed_pts) = build_edge_fins(&topo, &bvh, &PRESETS[1].style, &fin, true, 0.0);
+        assert!(!fin_mesh.indices.is_empty());
+        assert!(
+            bed_pts.len() >= 20,
+            "flat beveled D6 must have continuous fins along all 4 bottom edges, got {} bed pts",
+            bed_pts.len()
+        );
+    }
+
+    #[test]
+    fn point_down_d4_gets_continuous_fins_along_all_three_sloping_edges() {
+        // Regular tetrahedron standing point-down (tip at z = 5 mm, flat top face horizontal).
+        let h = 18.0f32;
+        let r = 12.0f32;
+        let v0 = [0.0, 0.0, 5.0];
+        let v1 = [r, 0.0, 5.0 + h];
+        let v2 = [-0.5 * r, 0.866_025_4 * r, 5.0 + h];
+        let v3 = [-0.5 * r, -0.866_025_4 * r, 5.0 + h];
+        let d4 = Mesh {
+            vertices: vec![v0, v1, v2, v3],
+            // Outward CCW winding
+            indices: vec![
+                1, 2, 3, // top horizontal face (+Z)
+                0, 2, 1, // sloping side 1
+                0, 3, 2, // sloping side 2
+                0, 1, 3, // sloping side 3
+            ],
+        };
+        let topo = Topology::build(&d4);
+        let bvh = Bvh::build(&d4.vertices, &d4.indices);
+        let segs = sharp_edge_segments(&topo, &PRESETS[1].style, 0.0, 30.0);
+        assert!(
+            segs.len() >= 3,
+            "point-down D4 must detect all 3 sloping edges, got {}",
+            segs.len()
+        );
+        let fin = super::super::EdgeFin {
+            enabled: true,
+            ..Default::default()
+        };
+        let (fin_mesh, bed_pts) = build_edge_fins(&topo, &bvh, &PRESETS[1].style, &fin, true, 0.0);
+        assert!(!fin_mesh.indices.is_empty());
+        assert!(
+            bed_pts.len() >= 9,
+            "point-down D4 must have solid bed feet along all 3 sloping edges, got {} bed pts",
+            bed_pts.len()
+        );
+        // Bottom suction-relief vents should lift the middle of each sloping edge off the bed.
+        let has_vent_arch = fin_mesh
+            .vertices
+            .iter()
+            .any(|v| v[2] > 0.5 && v[2] < 3.5);
+        assert!(
+            has_vent_arch,
+            "point-down D4 edge fins must include bottom suction-relief vent arches"
+        );
+    }
+
+    #[test]
+    fn edge_fins_have_bottom_suction_vents_and_crisp_welded_corners() {
+        // 16 mm cube lifted 6 mm off the bed: forms a closed 4-edge ring.
+        let cube = box_mesh([-8.0, -8.0, 6.0], [8.0, 8.0, 22.0]);
+        let topo = Topology::build(&cube);
+        let bvh = Bvh::build(&cube.vertices, &cube.indices);
+        let fin = super::super::EdgeFin {
+            enabled: true,
+            ..Default::default()
+        };
+        let (fin_mesh, bed_pts) = build_edge_fins(&topo, &bvh, &PRESETS[1].style, &fin, true, 0.0);
+        assert!(!fin_mesh.indices.is_empty());
+        assert!(bed_pts.len() >= 8, "closed cube ring needs corner bed feet");
+
+        // Verify bottom suction-relief vents exist (vertices lifted off bed_z = 0 in the middle of edges).
+        let lifted_mid_verts = fin_mesh
+            .vertices
+            .iter()
+            .filter(|v| v[2] > 1.0 && v[2] < 3.5)
+            .count();
+        assert!(
+            lifted_mid_verts >= 8,
+            "expected open bottom suction-relief vents along cube edges, got {} lifted verts",
+            lifted_mid_verts
+        );
+
+        // Verify no overshooting corner ears beyond half-width (8.0) + fin thickness.
+        let max_xy = fin_mesh
+            .vertices
+            .iter()
+            .map(|v| v[0].abs().max(v[1].abs()))
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_xy <= 8.0 + fin.body_mm * 2.0 + 0.15,
+            "welded corners must not overshoot cube footprint, max_xy = {:.3}",
+            max_xy
+        );
     }
 }

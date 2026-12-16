@@ -1368,3 +1368,104 @@ fn cube_has_clean_mitered_corners_and_bevels_all_four_sides() {
         }
     }
 }
+
+#[test]
+fn lightbox_independent_back_wall_floor_and_cord_side() {
+    let pic = Picture::from_gray(16, 16, vec![0.5; 256]).unwrap();
+    let base = Litho {
+        shape: Shape::Flat,
+        width_mm: 80.0,
+        height_mm: 60.0,
+        light_box: true,
+        box_depth_mm: 20.0,
+        box_wall_mm: 2.0,
+        step_mm: 0.6,
+        ..Litho::default()
+    };
+    let custom = Litho {
+        box_back_mm: 5.0,
+        box_floor_mm: 6.0,
+        box_ledge_mm: 3.0,
+        box_ledge_width_mm: 4.0,
+        cord_side: CordSide::Bottom,
+        keyhole: true,
+        keyhole_head_mm: 10.0,
+        keyhole_drop_mm: 18.0,
+        vent_size_mm: [6.0, 3.5],
+        ..base.clone()
+    };
+    let m_base = make(&[pic.clone()], None, &base).unwrap();
+    let m_custom = make(&[pic], None, &custom).unwrap();
+    assert_eq!(m_base.pieces.len(), 2);
+    assert_eq!(m_custom.pieces.len(), 2);
+    let (b_lo, b_hi) = m_base.pieces[1].mesh.bounds().unwrap();
+    let (c_lo, c_hi) = m_custom.pieces[1].mesh.bounds().unwrap();
+    // Custom back wall is 3 mm thicker (5 mm vs 2 mm) -> box Z height grows by ~3 mm.
+    let base_z = b_hi[2] - b_lo[2];
+    let custom_z = c_hi[2] - c_lo[2];
+    assert!(
+        (custom_z - base_z - 3.0).abs() < 0.3,
+        "expected +3 mm Z from box_back_mm=5 vs 2, got base={base_z} custom={custom_z}"
+    );
+    // Custom bottom floor is 4 mm thicker (6 mm vs 2 mm) -> box Y extent grows by ~4 mm.
+    let base_y = b_hi[1] - b_lo[1];
+    let custom_y = c_hi[1] - c_lo[1];
+    assert!(
+        (custom_y - base_y - 4.0).abs() < 0.5,
+        "expected +4 mm Y from box_floor_mm=6 vs 2, got base={base_y} custom={custom_y}"
+    );
+}
+
+#[test]
+fn pro_relief_curves_double_sided_and_tone_filters() {
+    let mut gray = Vec::with_capacity(32 * 32);
+    for _y in 0..32 {
+        for x in 0..32 {
+            gray.push(x as f32 / 31.0);
+        }
+    }
+    let pic = Picture::from_gray(32, 32, gray).unwrap();
+    for curve in [ReliefCurve::Linear, ReliefCurve::BeerLambert, ReliefCurve::Sigmoid] {
+        let s = Litho {
+            shape: Shape::Flat,
+            width_mm: 50.0,
+            height_mm: 50.0,
+            step_mm: 0.5,
+            relief_curve: curve,
+            double_sided: curve == ReliefCurve::BeerLambert,
+            bevel_angle_deg: 35.0,
+            zoom: 1.25,
+            tone: Tone {
+                blur_px: 1.0,
+                sharpen: 0.4,
+                black_point: 0.05,
+                white_point: 0.95,
+                flip_v: true,
+                ..Tone::default()
+            },
+            ..Litho::default()
+        };
+        let made = make(&[pic.clone()], None, &s).unwrap();
+        assert!(made.pieces[0].mesh.triangle_count() > 100);
+    }
+}
+
+#[test]
+fn cube_independent_floor_and_back_wall_thickness() {
+    let pic = Picture::from_gray(16, 16, vec![0.5; 256]).unwrap();
+    let s = Litho {
+        shape: Shape::Cube,
+        cube_mm: [60.0, 60.0],
+        height_mm: 60.0,
+        light_back: true,
+        lid: true,
+        cube_floor_mm: 6.0,
+        cube_back_mm: 5.0,
+        lid_groove_mm: 3.5,
+        step_mm: 0.8,
+        ..Litho::default()
+    };
+    let made = make(&[pic], None, &s).unwrap();
+    assert_eq!(made.pieces.len(), 2);
+    assert!(made.pieces[0].mesh.triangle_count() > 100);
+}

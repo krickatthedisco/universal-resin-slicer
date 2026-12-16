@@ -1494,6 +1494,9 @@ impl Renderer {
                 1.0,
                 vp,
             );
+            if clip.is_some() {
+                gl.uniform_1_f32(self.locs.clip_on.as_ref(), 1.0);
+            }
             for piece in &self.supports {
                 self.draw_solid(
                     gl,
@@ -1507,9 +1510,6 @@ impl Renderer {
             }
             if show_overhangs {
                 gl.uniform_1_f32(self.locs.show_overhang.as_ref(), 1.0);
-            }
-            if clip.is_some() {
-                gl.uniform_1_f32(self.locs.clip_on.as_ref(), 1.0);
             }
             for obj in &self.objects {
                 if obj.negative {
@@ -1800,6 +1800,47 @@ impl Renderer {
                     gl.stencil_op(glow::KEEP, glow::KEEP, glow::KEEP);
                     let model = Mat4::from_translation(Vec3::new(0.0, 0.0, z));
                     self.draw_solid(gl, &self.cap_quad.batches, model, color, 1.0, 1.0, vp);
+                }
+            }
+            if !self.supports.is_empty() {
+                let support_cap_color = [0.22, 0.55, 0.52];
+                for (lo, hi, z) in planes {
+                    if z <= 0.03 || z >= 1.0e5 {
+                        continue;
+                    }
+                    gl.clear_stencil(0);
+                    gl.clear(glow::STENCIL_BUFFER_BIT);
+                    gl.color_mask(false, false, false, false);
+                    gl.depth_mask(false);
+                    gl.disable(glow::DEPTH_TEST);
+                    gl.enable(glow::CULL_FACE);
+                    gl.stencil_func(glow::ALWAYS, 0, 0xff);
+                    gl.uniform_1_f32(self.locs.clip_on.as_ref(), 1.0);
+                    gl.uniform_1_f32(self.locs.clip_lo.as_ref(), lo);
+                    gl.uniform_1_f32(self.locs.clip_z.as_ref(), hi);
+                    gl.uniform_1_f32(self.locs.show_overhang.as_ref(), 0.0);
+
+                    gl.cull_face(glow::FRONT);
+                    gl.stencil_op(glow::INCR_WRAP, glow::INCR_WRAP, glow::INCR_WRAP);
+                    for piece in &self.supports {
+                        self.draw_solid(gl, &piece.batches, piece.model, [1.0, 1.0, 1.0], 0.0, 1.0, vp);
+                    }
+                    gl.cull_face(glow::BACK);
+                    gl.stencil_op(glow::DECR_WRAP, glow::DECR_WRAP, glow::DECR_WRAP);
+                    for piece in &self.supports {
+                        self.draw_solid(gl, &piece.batches, piece.model, [1.0, 1.0, 1.0], 0.0, 1.0, vp);
+                    }
+
+                    gl.color_mask(true, true, true, true);
+                    gl.depth_mask(true);
+                    gl.enable(glow::DEPTH_TEST);
+                    gl.depth_func(glow::LEQUAL);
+                    gl.disable(glow::CULL_FACE);
+                    gl.uniform_1_f32(self.locs.clip_on.as_ref(), 0.0);
+                    gl.stencil_func(glow::NOTEQUAL, 0, 0xff);
+                    gl.stencil_op(glow::KEEP, glow::KEEP, glow::KEEP);
+                    let model = Mat4::from_translation(Vec3::new(0.0, 0.0, z));
+                    self.draw_solid(gl, &self.cap_quad.batches, model, support_cap_color, 1.0, 1.0, vp);
                 }
             }
             gl.disable(glow::STENCIL_TEST);

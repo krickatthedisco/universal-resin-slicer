@@ -6692,8 +6692,20 @@ impl AmberApp {
     }
 
     fn write_support(&mut self, id: u64, profile: crate::scene::ModelSupport) {
-        if let Some(obj) = self.doc.object_mut(id) {
-            obj.support = profile;
+        let picked = self.picked_ids();
+        let targets: Vec<u64> = if picked.len() > 1 && picked.contains(&id) {
+            picked
+        } else {
+            vec![id]
+        };
+        for &tid in &targets {
+            if let Some(obj) = self.doc.object_mut(tid) {
+                let keep_edge_fin = obj.support.edge_fin;
+                obj.support = profile;
+                if tid != id {
+                    obj.support.edge_fin = keep_edge_fin;
+                }
+            }
         }
         self.doc.sync_defaults_from(id);
         self.doc.touch();
@@ -7455,6 +7467,30 @@ impl AmberApp {
                             0.1,
                             0.8,
                             8.0,
+                            "mm",
+                        );
+                    }
+                    changed |= ui
+                        .checkbox(&mut fin.vent_enabled, "Bottom suction vents")
+                        .on_hover_text("Open 45° self-supporting vent arches at the bed so closed fin rings drain freely")
+                        .changed();
+                    if fin.vent_enabled {
+                        changed |= drag_f32(
+                            ui,
+                            "Vent height",
+                            &mut fin.vent_height_mm,
+                            0.1,
+                            0.5,
+                            10.0,
+                            "mm",
+                        );
+                        changed |= drag_f32(
+                            ui,
+                            "Vent width",
+                            &mut fin.vent_width_mm,
+                            0.1,
+                            1.0,
+                            16.0,
                             "mm",
                         );
                     }
