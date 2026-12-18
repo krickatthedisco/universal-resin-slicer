@@ -37,13 +37,17 @@
 
 ### Faster on big models
 
-- **Generate supports** on the whale takes 10 seconds instead of 14 the
-  first time: slicing the model alone for islands now runs beside the
+- **Generate supports** on the whale takes about 10 seconds instead of 13
+  the first time: slicing the model alone for islands now runs beside the
   search for the other tips. Pressed again with the same settings for
-  where tips go, it takes 0.6 seconds instead of starting over.
-- **Auto orient** takes 3.2 seconds instead of 4.0 on the whale and finds
+  where tips go, it takes half a second instead of two and a half, as
+  where the model wants tips is kept.
+- **Auto orient** takes 3.2 seconds instead of 3.8 on the whale and finds
   the same way up: a direction is scored in full only while its overhang
   and height alone could still beat the best so far.
+- Tested on the ten models and the whale, auto-oriented, every preset as
+  trees and as pillars, at the GK3 Ultra's pixels: all 88 runs leave no
+  island and place exactly the same tips as 0.5.6.
 - One-pixel cracks in each layer are found eight pixels at a time, in the
   island check and in the slice.
 - Heavy work away from the window runs on threads of its own, so the
