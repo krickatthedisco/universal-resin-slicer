@@ -33,18 +33,21 @@ pub const MODELS_PAGE: &str =
 /// than a photo: seen from straight above, light for high, dark for low.
 /// Short, since Stable Diffusion reads only the first 70 words or so.
 const PROMPT: &str = "top-down orthographic grayscale heightmap displacement texture of {}, \
-flat lighting, no shadows, white raised black recessed, seamless pattern";
-const NEGATIVE: &str = "perspective, shadows, shading, highlights, reflections, colour, photo, \
-3d render, blurry, noise, frame, border, vignette, watermark, signature";
+pure elevation depth map, bright white raised peaks, dark black recessed grooves, \
+smooth symmetric bevels, flat even ambient brightness, seamless repeating tileable pattern";
+const NEGATIVE: &str = "perspective, shadows, shading, directional lighting, highlights, specular, \
+reflections, colour, photo, 3d render, grain, noise, speckles, uneven lighting, vignette, \
+frame, border, watermark, signature";
 
-/// The same for models that read whole sentences, which do best when told
-/// plainly what every shade means.
-const LONG_PROMPT: &str = "A greyscale height map for embossing, seen from straight above and \
-filling the whole square edge to edge: {}. Brightness is height: the highest points are pure \
-white, and the deepest gaps and the ground behind everything are pure black, with smooth \
-gradients between them, so every form is rounded like relief sculpted in soft clay. Pure height \
-data, like a depth map: no directional light, no cast shadows, no reflections, no colour, no \
-writing, no border. An even, repeating pattern that covers the whole surface.";
+/// Affirmative 2D monochrome relief prompt for all-over surface textures on DiT models.
+const LONG_TEXTURE_PROMPT: &str = "Flat high-contrast black and white 2D relief texture of {}, \
+pure bright white raised pattern on a solid pure black background, crisp clean monochrome graphic, \
+uniform flat top-down orthographic view filling the entire square edge to edge";
+
+/// Affirmative centered 2D vector stencil prompt for logos, emblems, and single motifs on DiT models.
+const LONG_MOTIF_PROMPT: &str = "Single centered flat 2D black and white vector stencil of {} on \
+a solid pure black background, crisp solid pure white graphic with generous pure black margin \
+around all four edges, clean high-contrast monochrome silhouette, flat orthographic view";
 
 /// Amber's own folder for the program and models.
 pub fn folder() -> Option<PathBuf> {
@@ -407,10 +410,24 @@ fn find_tiny_decoder(model: &Path) -> Option<PathBuf> {
     found.into_iter().next()
 }
 
+fn looks_like_surface_texture(words: &str) -> bool {
+    const SURFACE_KEYWORDS: &[&str] = &[
+        "brick", "wood", "stone", "rock", "cobble", "scale", "bark", "leather", "honeycomb",
+        "knurl", "weave", "fabric", "cloth", "mesh", "grid", "crackle", "wave", "stripe",
+        "diamond", "hex", "tile", "sand", "gravel", "fur", "feather", "moss", "marble",
+        "granite", "concrete", "metal", "tread", "chainmail", "carbon", "pattern", "texture",
+        "camo", "circuit", "voronoi", "cellular", "floral", "damask", "paisley", "plaid",
+        "tartan", "chevron", "herringbone", "basket", "pebble", "rib", "groove", "hatch",
+    ];
+    let lower = words.to_ascii_lowercase();
+    SURFACE_KEYWORDS.iter().any(|k| lower.contains(k))
+}
+
 pub fn prompt_for(words: &str, layout: Layout) -> String {
     let wrap = match layout {
         Layout::OneFile => PROMPT,
-        _ => LONG_PROMPT,
+        _ if looks_like_surface_texture(words) => LONG_TEXTURE_PROMPT,
+        _ => LONG_MOTIF_PROMPT,
     };
     wrap.replace("{}", words.trim())
 }
@@ -445,6 +462,8 @@ pub fn arguments(
             parts.reader.clone().into(),
             "--vae".into(),
             parts.decoder.clone().into(),
+            "--offload-to-cpu".into(),
+            "--diffusion-fa".into(),
         ],
         None => vec!["-m".into(), model.into()],
     };
@@ -463,10 +482,12 @@ pub fn arguments(
         format!("{}", tune.cfg).into(),
         "-s".into(),
         seed.to_string().into(),
-        // Wraps the picture round both ways as it is drawn, so its edges
-        // meet without a seam.
-        "--circular".into(),
     ]);
+    // --circular patches Conv2d UNet layers (SD 1.5). On DiT models (FLUX.2 / Z-Image),
+    // transformer attention does not wrap and --circular causes VAE edge artifacts.
+    if tune.layout == Layout::OneFile {
+        args.push("--circular".into());
+    }
     // What to keep away from only counts with guidance on.
     if tune.cfg > 1.0 || tune.layout == Layout::OneFile {
         args.push("-n".into());
@@ -769,6 +790,44 @@ fn box_line(input: &[f32], out: &mut [f32], r: usize) {
     }
 }
 
+/// Makes a non-periodic image tile seamlessly using a half-offset feathered
+/// crossfade when opposite edges disagree, leaving already-seamless tiles untouched.
+fn make_seamless(values: &mut [f32], w: usize, h: usize) {
+    if w < 8 || h < 8 {
+        return;
+    }
+    let mut lr_diff = 0.0f32;
+    for y in 0..h {
+        lr_diff += (values[y * w] - values[y * w + w - 1]).abs();
+    }
+    lr_diff /= h as f32;
+    let mut tb_diff = 0.0f32;
+    for x in 0..w {
+        tb_diff += (values[x] - values[(h - 1) * w + x]).abs();
+    }
+    tb_diff /= w as f32;
+    if lr_diff < 0.04 && tb_diff < 0.04 {
+        return;
+    }
+    let orig = values.to_vec();
+    let hx = w / 2;
+    let hy = h / 2;
+    for y in 0..h {
+        let dy = ((y as f32 + 0.5) / h as f32 - 0.5).abs() * 2.0; // 0 at center, 1 at edge
+        let wy = (1.0 - dy).clamp(0.0, 1.0);
+        let sy = (y + hy) % h;
+        for x in 0..w {
+            let dx = ((x as f32 + 0.5) / w as f32 - 0.5).abs() * 2.0;
+            let wx = (1.0 - dx).clamp(0.0, 1.0);
+            // Smoothstep weights: 1 in center (original), 0 at outer edges (half-shifted copy).
+            let a = (wx * wy).clamp(0.0, 1.0);
+            let s = a * a * (3.0 - 2.0 * a);
+            let sx = (x + hx) % w;
+            values[y * w + x] = orig[y * w + x] * s + orig[sy * w + sx] * (1.0 - s);
+        }
+    }
+}
+
 /// Takes out the broadest waves of brightness, the ones that go once
 /// across or once up the whole picture: on a picture that wraps round,
 /// that is how light falling on it shows. Anything smaller is left alone.
@@ -812,12 +871,23 @@ pub fn heights_from_picture(
         return Err("Picture too small to use".into());
     }
     let mut flat: Vec<f32> = grey.into_raw();
-    without_broad_light(&mut flat, w, h, 0.9);
-    // Use the full range, ignoring the odd speck at either end.
+    without_broad_light(&mut flat, w, h, 0.95);
+    // Gentle broad leveling removes uneven illumination without hollowing out
+    // solid white graphic shapes or adding dark recessed halos around them.
+    if w.min(h) >= 64 {
+        let level_r = (w.min(h) / 6).clamp(16, 96);
+        let low = wrapped_blur(&flat, w, h, level_r);
+        let mean = low.iter().sum::<f32>() / (low.len().max(1) as f32);
+        for (v, l) in flat.iter_mut().zip(&low) {
+            *v -= 0.25 * (*l - mean);
+        }
+    }
+    // Use the full range, ignoring the odd speck at either end (2nd–98th pct).
     let mut sorted = flat.clone();
     sorted.sort_by(f32::total_cmp);
-    let lo = sorted[sorted.len() / 100];
-    let hi = sorted[sorted.len() - 1 - sorted.len() / 100];
+    let trim = (sorted.len() / 50).min(sorted.len().saturating_sub(2) / 2);
+    let lo = sorted[trim];
+    let hi = sorted[sorted.len() - 1 - trim];
     if hi - lo < 1e-3 {
         return Err("Picture came out as one flat shade · try other words".into());
     }
@@ -825,12 +895,17 @@ pub fn heights_from_picture(
         .iter()
         .map(|v| ((v - lo) / (hi - lo)).clamp(0.0, 1.0))
         .collect();
-    let smooth = wrapped_blur(&stretched, w, h, 1);
-    let soft: Vec<f32> = stretched
+    // Resolution-scaled wrapped Gaussian blur removes diffusion grit while keeping crisp bevels.
+    let denoise_r = (w.min(h) / 300).clamp(1, 3);
+    let smooth = wrapped_blur(&stretched, w, h, denoise_r);
+    let mut soft: Vec<f32> = stretched
         .iter()
         .zip(&smooth)
-        .map(|(a, b)| 0.4 * a + 0.6 * b)
+        .map(|(a, b)| 0.25 * a + 0.75 * b)
         .collect();
+    // Enforce seamless periodic boundaries so DiT models (whose attention does not
+    // wrap with --circular) tile cleanly without visible cliff seams.
+    make_seamless(&mut soft, w, h);
     Heightmap::from_heights(name, w as u32, h as u32, &soft)
 }
 
@@ -917,7 +992,7 @@ mod tests {
             .collect();
         assert_eq!(text[0], "--diffusion-model");
         assert!(text.contains(&"--llm".to_string()) && text.contains(&"1024".to_string()));
-        assert!(text.iter().any(|a| a.contains("edge to edge: tree bark.")));
+        assert!(text.iter().any(|a| a.contains("relief texture of tree bark")));
         assert!(!text.contains(&"-n".to_string()));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -954,6 +1029,26 @@ mod tests {
                 .contains("heightmap displacement texture of tree bark")
         );
         assert_eq!(at("-o").as_deref(), Some("/tmp/out.png"));
+    }
+
+    #[test]
+    fn make_seamless_levels_periodic_seams() {
+        let (w, h) = (64usize, 64usize);
+        let mut values = vec![0.0f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                values[y * w + x] = (x as f32 / w as f32) * 0.6 + (y as f32 / h as f32) * 0.4;
+            }
+        }
+        make_seamless(&mut values, w, h);
+        let max_lr = (0..h)
+            .map(|y| (values[y * w] - values[y * w + w - 1]).abs())
+            .fold(0.0f32, f32::max);
+        let max_tb = (0..w)
+            .map(|x| (values[x] - values[(h - 1) * w + x]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_lr < 0.02, "left-right seam too large: {max_lr}");
+        assert!(max_tb < 0.02, "top-bottom seam too large: {max_tb}");
     }
 
     #[test]

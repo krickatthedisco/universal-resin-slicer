@@ -269,6 +269,47 @@ impl Link for NanoDlp {
     fn delete(&mut self, file: &RemoteFile) -> Result<(), String> {
         self.get(&format!("/plate/delete/{}", file.id))
     }
+
+    fn jog_z(&mut self, delta_mm: f32) -> Result<(), String> {
+        let dir = if delta_mm >= 0.0 { "up" } else { "down" };
+        let dist = delta_mm.abs();
+        self.get(&format!("/z-axis/move/{dir}/mm/{dist:.2}"))
+    }
+
+    fn home_z(&mut self) -> Result<(), String> {
+        self.get("/z-axis/bottom")
+    }
+
+    fn exposure_test(&mut self, seconds: u32) -> Result<(), String> {
+        let secs = seconds.clamp(1, 60);
+        self.get("/projector/display/white")?;
+        std::thread::sleep(Duration::from_secs(secs as u64));
+        self.get("/projector/blank")
+    }
+
+    fn vat_clean(&mut self, seconds: u32) -> Result<(), String> {
+        let secs = seconds.clamp(3, 120);
+        self.get("/projector/display/white")?;
+        std::thread::sleep(Duration::from_secs(secs as u64));
+        self.get("/projector/blank")
+    }
+
+    fn raw_command(&mut self, command: &str) -> Result<String, String> {
+        let body = format!("gcode={}", super::http::escape(command.trim()));
+        let reply = self.http.request(
+            "POST",
+            "/term-io",
+            &[],
+            Body::Bytes(body.as_bytes(), "application/x-www-form-urlencoded"),
+        )?;
+        check(&reply)?;
+        let out = reply.text();
+        Ok(if out.trim().is_empty() {
+            "ok".into()
+        } else {
+            out.trim().to_string()
+        })
+    }
 }
 
 #[cfg(test)]

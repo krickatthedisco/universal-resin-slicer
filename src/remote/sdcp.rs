@@ -655,6 +655,38 @@ impl Link for V3 {
     fn camera_off(&mut self) -> Result<(), String> {
         self.ask(386, json!({"Enable": 0})).map(|_| ())
     }
+
+    fn raw_command(&mut self, command: &str) -> Result<String, String> {
+        let (cmd, data) = parse_sdcp_console(command)?;
+        let answer = self.ask(cmd, data)?;
+        Ok(serde_json::to_string_pretty(&answer).unwrap_or_else(|_| answer.to_string()))
+    }
+}
+
+/// Parses an SDCP console command: either `{"Cmd": 0, "Data": {}}` or `0 {}` / `258 {"Url":"/local/"}`.
+fn parse_sdcp_console(command: &str) -> Result<(u32, Value), String> {
+    let trimmed = command.trim();
+    if trimmed.starts_with('{') {
+        let v: Value = serde_json::from_str(trimmed)
+            .map_err(|e| format!("Invalid JSON command: {e}"))?;
+        let cmd = number(&v["Cmd"])
+            .ok_or_else(|| r#"JSON command must include numeric "Cmd""#.to_string())?
+            as u32;
+        let data = v.get("Data").cloned().unwrap_or_else(|| json!({}));
+        return Ok((cmd, data));
+    }
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let head = parts.next().unwrap_or("");
+    let cmd: u32 = head
+        .trim_start_matches("Cmd:")
+        .trim_start_matches("cmd:")
+        .parse()
+        .map_err(|_| r#"Enter an SDCP command number (e.g. `0`, `1`, `258 {"Url":"/local/"}`) or JSON"#.to_string())?;
+    let data = match parts.next().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(rest) => serde_json::from_str(rest).map_err(|e| format!("Invalid JSON payload: {e}"))?,
+        None => json!({}),
+    };
+    Ok((cmd, data))
 }
 
 /// The camera address a printer gave, with its scheme: resin printers
@@ -925,6 +957,12 @@ impl Link for V1 {
     fn stop(&mut self) -> Result<(), String> {
         self.ask_for(130, Value::Null, Duration::from_secs(10))
             .map(|_| ())
+    }
+
+    fn raw_command(&mut self, command: &str) -> Result<String, String> {
+        let (cmd, data) = parse_sdcp_console(command)?;
+        let answer = self.ask_for(cmd, data, Duration::from_secs(6))?;
+        Ok(serde_json::to_string_pretty(&answer).unwrap_or_else(|_| answer.to_string()))
     }
 }
 

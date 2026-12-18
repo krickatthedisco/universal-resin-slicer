@@ -71,80 +71,97 @@ const NONE: u32 = u32::MAX;
 
 impl Topology {
     pub fn build(mesh: &Mesh) -> Self {
-        // Weld on a 0.1 µm grid: STL files repeat every corner per triangle.
+        use rayon::prelude::*;
+
+        // Weld on a 0.1 µm grid using parallel sort instead of a SipHash map.
         let q = 1.0e4f32;
-        let mut map: HashMap<[i64; 3], u32> = HashMap::with_capacity(mesh.vertices.len());
-        let mut remap = Vec::with_capacity(mesh.vertices.len());
-        let mut verts = Vec::new();
-        for v in &mesh.vertices {
-            let key = [
-                (v[0] * q).round() as i64,
-                (v[1] * q).round() as i64,
-                (v[2] * q).round() as i64,
-            ];
-            let id = *map.entry(key).or_insert_with(|| {
-                verts.push(Vec3::from_array(*v));
-                (verts.len() - 1) as u32
-            });
-            remap.push(id);
-        }
-        let mut tris = Vec::with_capacity(mesh.indices.len() / 3);
-        for t in mesh.indices.chunks_exact(3) {
-            let (Some(&a), Some(&b), Some(&c)) = (
-                remap.get(t[0] as usize),
-                remap.get(t[1] as usize),
-                remap.get(t[2] as usize),
-            ) else {
-                continue;
-            };
-            if a == b || b == c || a == c {
-                continue;
+        let nv = mesh.vertices.len();
+        let mut cells: Vec<([i64; 3], u32)> = mesh
+            .vertices
+            .par_iter()
+            .enumerate()
+            .map(|(i, v)| {
+                (
+                    [
+                        (v[0] * q).round() as i64,
+                        (v[1] * q).round() as i64,
+                        (v[2] * q).round() as i64,
+                    ],
+                    i as u32,
+                )
+            })
+            .collect();
+        cells.par_sort_unstable();
+        let mut first = vec![0u32; nv];
+        for run in cells.chunk_by(|a, b| a.0 == b.0) {
+            let lead = run[0].1;
+            for &(_, idx) in run {
+                first[idx as usize] = lead;
             }
-            tris.push([a, b, c]);
         }
-        let mut normals = Vec::with_capacity(tris.len());
-        let mut areas = Vec::with_capacity(tris.len());
-        for t in &tris {
-            let a = verts[t[0] as usize];
-            let b = verts[t[1] as usize];
-            let c = verts[t[2] as usize];
-            let n = (b - a).cross(c - a);
-            let len = n.length();
-            areas.push(len * 0.5);
-            normals.push(if len > 1e-12 { n / len } else { Vec3::ZERO });
+        drop(cells);
+        let mut verts = Vec::new();
+        let mut remap = vec![0u32; nv];
+        for i in 0..nv {
+            let lead = first[i] as usize;
+            remap[i] = if lead == i {
+                verts.push(Vec3::from_array(mesh.vertices[i]));
+                verts.len() as u32 - 1
+            } else {
+                remap[lead]
+            };
         }
-        // Edge -> (first face, slot); a second face links both ways, a third
-        // makes the edge non-manifold and cuts it.
-        let mut edges: HashMap<(u32, u32), (u32, u8, u32)> = HashMap::with_capacity(tris.len() * 2);
-        let mut adj = vec![[NONE; 3]; tris.len()];
-        for (f, t) in tris.iter().enumerate() {
-            for k in 0..3 {
-                let u = t[k];
-                let v = t[(k + 1) % 3];
-                let key = (u.min(v), u.max(v));
-                match edges.get_mut(&key) {
-                    None => {
-                        edges.insert(key, (f as u32, k as u8, 1));
-                    }
-                    Some(entry) => {
-                        entry.2 += 1;
-                        if entry.2 == 2 {
-                            adj[f][k] = entry.0;
-                            adj[entry.0 as usize][entry.1 as usize] = f as u32;
-                        } else {
-                            let (g, gk) = (entry.0 as usize, entry.1 as usize);
-                            let other = adj[g][gk];
-                            adj[g][gk] = NONE;
-                            if other != NONE {
-                                for slot in adj[other as usize].iter_mut() {
-                                    if *slot == g as u32 {
-                                        *slot = NONE;
-                                    }
-                                }
-                            }
-                        }
-                    }
+        drop(first);
+
+        let tris: Vec<[u32; 3]> = mesh
+            .indices
+            .par_chunks_exact(3)
+            .filter_map(|t| {
+                let a = *remap.get(t[0] as usize)?;
+                let b = *remap.get(t[1] as usize)?;
+                let c = *remap.get(t[2] as usize)?;
+                (a != b && b != c && a != c).then_some([a, b, c])
+            })
+            .collect();
+        drop(remap);
+
+        let (normals, areas): (Vec<Vec3>, Vec<f32>) = tris
+            .par_iter()
+            .map(|t| {
+                let a = verts[t[0] as usize];
+                let b = verts[t[1] as usize];
+                let c = verts[t[2] as usize];
+                let n = (b - a).cross(c - a);
+                let len = n.length();
+                (if len > 1e-12 { n / len } else { Vec3::ZERO }, len * 0.5)
+            })
+            .unzip();
+
+        // Build and sort half-edges in parallel: runs of length 2 link both
+        // faces; runs of length >= 3 are non-manifold and stay unlinked.
+        let mut edges: Vec<(u64, u32)> = vec![(0, 0); tris.len() * 3];
+        edges
+            .par_chunks_exact_mut(3)
+            .zip(tris.par_iter().enumerate())
+            .for_each(|(out, (f, t))| {
+                let base = (f as u32) << 2;
+                for k in 0..3 {
+                    let u = t[k];
+                    let v = t[(k + 1) % 3];
+                    let (lo, hi) = if u < v { (u, v) } else { (v, u) };
+                    out[k] = (((lo as u64) << 32) | (hi as u64), base | (k as u32));
                 }
+            });
+        edges.par_sort_unstable_by_key(|e| e.0);
+        let mut adj = vec![[NONE; 3]; tris.len()];
+        for run in edges.chunk_by(|a, b| a.0 == b.0) {
+            if run.len() == 2 {
+                let f0 = (run[0].1 >> 2) as usize;
+                let k0 = (run[0].1 & 3) as usize;
+                let f1 = (run[1].1 >> 2) as usize;
+                let k1 = (run[1].1 & 3) as usize;
+                adj[f0][k0] = f1 as u32;
+                adj[f1][k1] = f0 as u32;
             }
         }
         Self {
@@ -220,6 +237,23 @@ pub fn candidates(topo: &Topology, style: &SupportStyle, bed_z: f32) -> Vec<Spot
     if topo.tris.is_empty() {
         return out;
     }
+    // Pre-thin ridge, rim, and surface candidates onto a fine spatial grid so
+    // high-poly models (100K-2M+ triangles) emit spots proportional to surface
+    // area rather than triangle count.
+    let pre_cell = (spacing * 0.25).clamp(0.18, 0.9);
+    let mut pre_seen: std::collections::HashSet<(u8, i32, i32, i32)> =
+        std::collections::HashSet::new();
+    let mut push_thinned = |dst: &mut Vec<Spot>, s: Spot| {
+        let k = (
+            s.reason as u8,
+            (s.pos.x / pre_cell).floor() as i32,
+            (s.pos.y / pre_cell).floor() as i32,
+            (s.pos.z / pre_cell).floor() as i32,
+        );
+        if pre_seen.insert(k) {
+            dst.push(s);
+        }
+    };
 
     // Islands: local minima of height whose surface faces down. Flat
     // bottoms are plateaus of equal height, so flood those first.
@@ -268,9 +302,46 @@ pub fn candidates(topo: &Topology, style: &SupportStyle, bed_z: f32) -> Vec<Spot
             centroid += topo.verts[v as usize];
         }
         let n = n.normalize_or_zero();
-        if n.z > -0.05 {
-            // The floor of a pit on an upper surface: a hole begins here, not resin.
+        if n.z > -0.35 {
+            // Nearly vertical wall wrinkle or floor of a pit on an upper surface: not a floating island.
             continue;
+        }
+        // Topological prominence check: if walking uphill by <= 1.2 mm along the
+        // surface immediately reaches a vertex lower than z0, this is a shallow
+        // sculpted skin bump/wrinkle on a wall, not a true hanging island.
+        {
+            const PROMINENCE_MM: f32 = 1.2;
+            const MAX_VISIT: usize = 256;
+            let mut visited: std::collections::HashSet<u32> =
+                std::collections::HashSet::with_capacity(64);
+            let mut bfs = std::collections::VecDeque::with_capacity(64);
+            for &pv in &plateau {
+                if visited.insert(pv) {
+                    bfs.push_back(pv);
+                }
+            }
+            let mut shallow_wrinkle = false;
+            while let Some(v) = bfs.pop_front() {
+                if visited.len() >= MAX_VISIT {
+                    break;
+                }
+                for &u in &list[start[v as usize] as usize..start[v as usize + 1] as usize] {
+                    let zu = topo.verts[u as usize].z;
+                    if zu < z0 - eps {
+                        shallow_wrinkle = true;
+                        break;
+                    }
+                    if zu <= z0 + PROMINENCE_MM && visited.insert(u) {
+                        bfs.push_back(u);
+                    }
+                }
+                if shallow_wrinkle {
+                    break;
+                }
+            }
+            if shallow_wrinkle {
+                continue;
+            }
         }
         centroid /= plateau.len() as f32;
         let pick = plateau
@@ -316,7 +387,7 @@ pub fn candidates(topo: &Topology, style: &SupportStyle, bed_z: f32) -> Vec<Spot
             // The solid hangs above the edge: neither face looks up and
             // together they look down. One face may be a vertical wall (a
             // lip or a blade); the edge is still the lowest line there.
-            if nf.z > 0.1 || ng.z > 0.1 || (nf + ng).z > -0.04 {
+            if nf.z > 0.05 || ng.z > 0.05 || (nf + ng).z > -0.50 {
                 continue;
             }
             let rises = |face: usize| -> bool {
@@ -339,7 +410,11 @@ pub fn candidates(topo: &Topology, style: &SupportStyle, bed_z: f32) -> Vec<Spot
             // Dense candidates, thinned to `gap` by the disk pass: the
             // spacing that results sits between `gap` and 1.35 `gap`.
             let gap = spacing * 0.8;
-            push_along(&mut out, u, v, gap * 0.35, gap, normal, Reason::Ridge);
+            let mut ridge_buf = Vec::new();
+            push_along(&mut ridge_buf, u, v, gap * 0.35, gap, normal, Reason::Ridge);
+            for s in ridge_buf {
+                push_thinned(&mut out, s);
+            }
         }
     }
 
@@ -363,6 +438,7 @@ pub fn candidates(topo: &Topology, style: &SupportStyle, bed_z: f32) -> Vec<Spot
     let mut queue = Vec::new();
     let mut held = HeldRims::new(held_reach(&style));
     let mut rims = Vec::new();
+    let mut skip_comp: Vec<bool> = Vec::new();
     for f0 in 0..topo.tris.len() {
         if !needs[f0] || comp[f0] != NONE {
             continue;
@@ -372,13 +448,20 @@ pub fn candidates(topo: &Topology, style: &SupportStyle, bed_z: f32) -> Vec<Spot
         queue.push(f0 as u32);
         rims.clear();
         let mut lowest: Option<(f32, Vec3, Vec3)> = None;
+        let mut comp_area = 0.0f32;
+        let mut xy_min = Vec2::splat(f32::MAX);
+        let mut xy_max = Vec2::splat(f32::MIN);
+        let mut has_held = false;
         let mut qi = 0;
         while qi < queue.len() {
             let f = queue[qi] as usize;
             qi += 1;
+            comp_area += topo.areas[f];
             let t = topo.tris[f];
             for &i in &t {
                 let p = topo.verts[i as usize];
+                xy_min = xy_min.min(Vec2::new(p.x, p.y));
+                xy_max = xy_max.max(Vec2::new(p.x, p.y));
                 if lowest.map(|(z, _, _)| p.z < z).unwrap_or(true) {
                     lowest = Some((p.z, p, topo.normals[f]));
                 }
@@ -394,6 +477,7 @@ pub fn candidates(topo: &Topology, style: &SupportStyle, bed_z: f32) -> Vec<Spot
                     let v = topo.verts[t[(k + 1) % 3] as usize];
                     if g != NONE && carries_on_below(topo, g as usize, u, v) {
                         held.insert(next_comp, u, v);
+                        has_held = true;
                         continue;
                     }
                     let gap = face_spacing(topo.normals[f], &style) * 0.8;
@@ -409,30 +493,57 @@ pub fn candidates(topo: &Topology, style: &SupportStyle, bed_z: f32) -> Vec<Spot
                 }
             }
         }
-        // Every overhang, however small, gets its lowest point offered.
-        if let Some((_, p, n)) = lowest {
-            rims.push(Spot {
-                pos: p,
-                normal: n,
-                reason: Reason::Rim,
-                radius: spacing * 0.5,
-            });
+        let xy_span = (xy_max - xy_min).length();
+        // Skip shallow sculpted skin wrinkles/pores that are attached to solid wall below:
+        // resin bridges small surface relief cleanly without cluttering the surface with tips.
+        let micro_texture = has_held && comp_area < 6.0 && xy_span < 4.0;
+        skip_comp.push(micro_texture);
+        if !micro_texture {
+            if let Some((_, p, n)) = lowest {
+                rims.push(Spot {
+                    pos: p,
+                    normal: n,
+                    reason: Reason::Rim,
+                    radius: spacing * 0.5,
+                });
+            }
+            for s in rims.drain(..).filter(|s| !held.holds(next_comp, s.pos)) {
+                push_thinned(&mut out, s);
+            }
         }
-        out.extend(rims.iter().filter(|s| !held.holds(next_comp, s.pos)));
         next_comp += 1;
     }
     // Area samples: stratified on each face, enough that the disk pass can
     // reach its spacing without holes.
     for (f, t) in topo.tris.iter().enumerate() {
-        if !needs[f] {
+        if !needs[f] || skip_comp[comp[f] as usize] {
             continue;
         }
         let s = face_spacing(topo.normals[f], &style);
         let want = topo.areas[f] / (s * s) * 6.0;
-        let n = (want.ceil() as usize).clamp(1, 20_000);
         let a = topo.verts[t[0] as usize];
         let b = topo.verts[t[1] as usize];
         let c = topo.verts[t[2] as usize];
+        if want <= 1.0 {
+            let pos = (a + b + c) * (1.0 / 3.0);
+            let k = (
+                Reason::Surface as u8,
+                (pos.x / pre_cell).floor() as i32,
+                (pos.y / pre_cell).floor() as i32,
+                (pos.z / pre_cell).floor() as i32,
+            );
+            if !pre_seen.contains(&k) && !held.holds(comp[f], pos) {
+                pre_seen.insert(k);
+                out.push(Spot {
+                    pos,
+                    normal: topo.normals[f],
+                    reason: Reason::Surface,
+                    radius: s,
+                });
+            }
+            continue;
+        }
+        let n = (want.ceil() as usize).clamp(1, 20_000);
         let mut seed = (f as u32).wrapping_mul(2_654_435_761).wrapping_add(12_345);
         for _ in 0..n {
             let mut u = rand01(&mut seed);
@@ -442,15 +553,21 @@ pub fn candidates(topo: &Topology, style: &SupportStyle, bed_z: f32) -> Vec<Spot
                 v = 1.0 - v;
             }
             let pos = a + (b - a) * u + (c - a) * v;
-            if held.holds(comp[f], pos) {
-                continue;
+            let k = (
+                Reason::Surface as u8,
+                (pos.x / pre_cell).floor() as i32,
+                (pos.y / pre_cell).floor() as i32,
+                (pos.z / pre_cell).floor() as i32,
+            );
+            if !pre_seen.contains(&k) && !held.holds(comp[f], pos) {
+                pre_seen.insert(k);
+                out.push(Spot {
+                    pos,
+                    normal: topo.normals[f],
+                    reason: Reason::Surface,
+                    radius: s,
+                });
             }
-            out.push(Spot {
-                pos,
-                normal: topo.normals[f],
-                reason: Reason::Surface,
-                radius: s,
-            });
         }
     }
     out
@@ -525,7 +642,19 @@ impl HeldRims {
                             && k.2 <= hi.2
                             && marked.insert(k)
                         {
-                            self.cells.entry(k).or_default().push((overhang, u, v));
+                            let list = self.cells.entry(k).or_default();
+                            // Avoid accumulating thousands of tiny co-located rim edges in one cell.
+                            let short = (v - u).length_squared() < (self.reach * 0.25).powi(2);
+                            let mid = (u + v) * 0.5;
+                            let dup = short
+                                && list.iter().rev().take(16).any(|&(o, a, b)| {
+                                    o == overhang
+                                        && ((a + b) * 0.5 - mid).length_squared()
+                                            < (self.reach * 0.12).powi(2)
+                                });
+                            if !dup && list.len() < 128 {
+                                list.push((overhang, u, v));
+                            }
                         }
                     }
                 }
@@ -589,29 +718,69 @@ fn rand01(seed: &mut u32) -> f32 {
 /// another body of the same file (the part of an arm inside the torso it
 /// passes through, a sword's grip inside a fist). Nothing can be printed
 /// there and nothing needs to be.
+/// True when a candidate spot is buried inside another body, sits inside a
+/// tiny sub-0.6 mm sculpted skin groove, or is a shallow wall wrinkle backed
+/// immediately below by solid resin.
+pub fn is_buried(s: &Spot, bvh: &Bvh, gap: f32) -> bool {
+    let n = s.normal.normalize_or_zero();
+    if n == Vec3::ZERO {
+        return false;
+    }
+    if s.reason != Reason::Painted {
+        // Fast single-ray reject for shallow sculpted skin creases/pores:
+        // sloped skin folds reject < 2.5 mm gaps; truly flat undersides (< 1.2 mm).
+        let min_gap = if n.z <= -0.85 { 1.2 } else { 2.5 };
+        if let Some(hit) = bvh.raycast(s.pos - Vec3::Z * 0.02, -Vec3::Z, min_gap)
+            && hit.normal.z > 0.05
+        {
+            return true;
+        }
+    }
+    // Start just inside, so a face lying exactly on this one is seen.
+    let back = 0.01;
+    let mut hits = Vec::with_capacity(8);
+    bvh.ray_all(s.pos - n * back, n, back + gap, &mut hits);
+    if hits.iter().any(|h| h.normal.dot(n) < -0.2) {
+        return true;
+    }
+    // Just outside this face, but inside the solid: buried.
+    if bvh.inside_wound(s.pos + n * gap.max(0.05)) {
+        return true;
+    }
+    if s.reason != Reason::Painted {
+        // Sculpted surface bump, pore lip, or skin fold on a sloping or vertical wall:
+        // solid model sits immediately inward and below it, so it is not a free-hanging overhang.
+        if n.z > -0.65 {
+            let horiz = Vec3::new(n.x, n.y, 0.0).normalize_or_zero();
+            if horiz != Vec3::ZERO
+                && bvh.inside_wound(s.pos - horiz * 1.5 - Vec3::Z * 0.5)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn drop_buried(spots: Vec<Spot>, bvh: &Bvh, gap: f32) -> Vec<Spot> {
     use rayon::prelude::*;
     spots
         .into_par_iter()
-        .filter(|s| {
-            let n = s.normal.normalize_or_zero();
-            if n == Vec3::ZERO {
-                return true;
-            }
-            // Start just inside, so a face lying exactly on this one is seen.
-            let back = 0.01;
-            let mut hits = Vec::new();
-            bvh.ray_all(s.pos - n * back, n, back + gap, &mut hits);
-            if hits.iter().any(|h| h.normal.dot(n) < -0.2) {
-                return false;
-            }
-            // Just outside this face, but inside the solid: buried.
-            !bvh.inside_wound(s.pos + n * gap.max(0.05))
-        })
+        .filter(|s| !is_buried(s, bvh, gap))
         .collect()
 }
 
 pub fn select(spots: &[Spot], existing: &[Vec3]) -> Vec<Spot> {
+    select_filtered(spots, existing, |_| true)
+}
+
+/// Like [`select`], but evaluates `accept(&spot)` lazily only after a spot
+/// passes the Poisson-disk clearance check. This avoids running expensive BVH
+/// queries on 99% of candidates that would be thinned away anyway.
+pub fn select_filtered<F>(spots: &[Spot], existing: &[Vec3], mut accept: F) -> Vec<Spot>
+where
+    F: FnMut(&Spot) -> bool,
+{
     let mut order: Vec<usize> = (0..spots.len()).collect();
     order.sort_by(|&a, &b| {
         spots[a]
@@ -652,7 +821,7 @@ pub fn select(spots: &[Spot], existing: &[Vec3]) -> Vec<Spot> {
                 }
             }
         }
-        if clear {
+        if clear && accept(&s) {
             grid.entry((cx, cy, cz)).or_default().push(s.pos);
             out.push(s);
         }

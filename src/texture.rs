@@ -2420,7 +2420,7 @@ pub fn apply(mesh: &Mesh, paint: &Paint, texture: &Texture, scale: Vec3) -> Opti
     // smooth between its pixels already, and fuzzy skin moves each corner
     // its own way.
     let spot = match texture.pattern {
-        Pattern::Custom(_) => 0.0,
+        Pattern::Custom(_) => 1.2 * finest,
         _ if !follows => 0.0,
         _ => 1.5 * finest,
     };
@@ -2432,11 +2432,43 @@ pub fn apply(mesh: &Mesh, paint: &Paint, texture: &Texture, scale: Vec3) -> Opti
         (-0.5, -0.866_025_4),
         (0.5, -0.866_025_4),
     ];
+    // Feather painted boundaries over 2 vertex rings so textured regions
+    // taper smoothly into unpainted surfaces instead of forming jagged cliffs.
+    let mut weight: Vec<f32> = (0..points.len())
+        .map(|i| if painted[i] && touched[i] { 1.0 } else { 0.0 })
+        .collect();
+    if weight.iter().any(|&w| w == 0.0) && weight.iter().any(|&w| w > 0.0) {
+        let mut sum = vec![0.0f32; points.len()];
+        let mut cnt = vec![0u32; points.len()];
+        for _ in 0..2 {
+            sum.fill(0.0);
+            cnt.fill(0);
+            for piece in &pieces {
+                let [a, b, c] = piece.v.map(|idx| idx as usize);
+                let (wa, wb, wc) = (weight[a], weight[b], weight[c]);
+                sum[a] += wb + wc;
+                cnt[a] += 2;
+                sum[b] += wa + wc;
+                cnt[b] += 2;
+                sum[c] += wa + wb;
+                cnt[c] += 2;
+            }
+            for i in 0..points.len() {
+                if painted[i] && touched[i] && cnt[i] > 0 {
+                    let avg = sum[i] / cnt[i] as f32;
+                    weight[i] = (weight[i] * 0.5 + avg * 0.5).clamp(0.0, 1.0);
+                } else {
+                    weight[i] = 0.0;
+                }
+            }
+        }
+    }
     let moved: Vec<Vec3> = points
         .par_iter()
         .enumerate()
         .map(|(i, q)| {
-            if !(painted[i] && touched[i]) {
+            let w = weight[i];
+            if w <= 1e-4 {
                 return *q / scale;
             }
             let Some(n) = normals[i].try_normalize() else {
@@ -2463,7 +2495,7 @@ pub fn apply(mesh: &Mesh, paint: &Paint, texture: &Texture, scale: Vec3) -> Opti
             };
             // Both ways, mid grey stays on the surface.
             let lift = if texture.both_ways { h - 0.5 } else { sign * h };
-            (*q + n * (texture.depth_mm * lift)) / scale
+            (*q + n * (texture.depth_mm * lift * w)) / scale
         })
         .collect();
     let mut out = Mesh {

@@ -57,43 +57,44 @@ struct Built {
 
 impl Bvh {
     pub fn build(vertices: &[[f32; 3]], indices: &[u32]) -> Self {
-        let mut prims: Vec<Prim> = Vec::with_capacity(indices.len() / 3);
-        for (i, tri) in indices.chunks_exact(3).enumerate() {
-            let (Some(a), Some(b), Some(c)) = (
-                vertices.get(tri[0] as usize),
-                vertices.get(tri[1] as usize),
-                vertices.get(tri[2] as usize),
-            ) else {
-                continue;
-            };
-            let a = Vec3::from_array(*a);
-            let b = Vec3::from_array(*b);
-            let c = Vec3::from_array(*c);
-            if !(a.is_finite() && b.is_finite() && c.is_finite()) {
-                continue;
-            }
-            let min = a.min(b).min(c);
-            let max = a.max(b).max(c);
-            prims.push(Prim {
-                min,
-                max,
-                center: (min + max) * 0.5,
-                id: i as u32,
-            });
-        }
+        use rayon::prelude::*;
+
+        let mut prims: Vec<Prim> = indices
+            .par_chunks_exact(3)
+            .enumerate()
+            .filter_map(|(i, tri)| {
+                let a = Vec3::from_array(*vertices.get(tri[0] as usize)?);
+                let b = Vec3::from_array(*vertices.get(tri[1] as usize)?);
+                let c = Vec3::from_array(*vertices.get(tri[2] as usize)?);
+                if !(a.is_finite() && b.is_finite() && c.is_finite()) {
+                    return None;
+                }
+                let min = a.min(b).min(c);
+                let max = a.max(b).max(c);
+                Some(Prim {
+                    min,
+                    max,
+                    center: (min + max) * 0.5,
+                    id: i as u32,
+                })
+            })
+            .collect();
         if prims.is_empty() {
             return Self::default();
         }
         let built = build_node(&mut prims);
-        let mut tris = Vec::with_capacity(built.order.len());
-        for &id in &built.order {
-            let i = id as usize * 3;
-            tris.push([
-                Vec3::from_array(vertices[indices[i] as usize]),
-                Vec3::from_array(vertices[indices[i + 1] as usize]),
-                Vec3::from_array(vertices[indices[i + 2] as usize]),
-            ]);
-        }
+        let tris: Vec<[Vec3; 3]> = built
+            .order
+            .par_iter()
+            .map(|&id| {
+                let i = id as usize * 3;
+                [
+                    Vec3::from_array(vertices[indices[i] as usize]),
+                    Vec3::from_array(vertices[indices[i + 1] as usize]),
+                    Vec3::from_array(vertices[indices[i + 2] as usize]),
+                ]
+            })
+            .collect();
         Self {
             nodes: built.nodes,
             tris,

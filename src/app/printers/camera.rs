@@ -12,6 +12,7 @@ const HOLD_LAYERS: u32 = 3;
 /// A printer's camera window.
 pub(super) struct CameraView {
     pub(super) printer: String,
+    pub(super) embedded: bool,
     stage: Stage,
     texture: Option<egui::TextureHandle>,
     /// The newest picture, to save.
@@ -38,12 +39,19 @@ impl CameraView {
     pub(super) fn new(printer: &str) -> Self {
         CameraView {
             printer: printer.to_string(),
+            embedded: false,
             stage: Stage::Starting,
             texture: None,
             picture: None,
             note: None,
             footer: 60.0,
         }
+    }
+
+    pub(super) fn new_embedded(printer: &str) -> Self {
+        let mut v = Self::new(printer);
+        v.embedded = true;
+        v
     }
 
     /// The window's id, to bring it to the front.
@@ -177,6 +185,176 @@ enum Ask {
 }
 
 impl AmberApp {
+
+    /// Renders a printer's live camera stream directly inside the Device dashboard.
+    pub(super) fn inline_camera_panel(&mut self, ui: &mut egui::Ui, name: &str) {
+        let ctx = ui.ctx().clone();
+        let weak = ui.visuals().weak_text_color();
+        let warn = ui.visuals().warn_fg_color;
+        let bad = ui.visuals().error_fg_color;
+
+        let idx = self.printers.cameras.iter().position(|v| v.printer == name);
+        let Some(idx) = idx else {
+            let w = ui.available_width().max(200.0);
+            let h = (w * 9.0 / 16.0).clamp(140.0, 260.0);
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
+            ui.painter().rect_filled(rect, 6.0, ui.visuals().extreme_bg_color);
+            ui.painter().text(
+                rect.center() - egui::vec2(0.0, 12.0),
+                egui::Align2::CENTER_CENTER,
+                icon::VIDEO_CAMERA,
+                egui::FontId::proportional(32.0),
+                weak,
+            );
+            ui.painter().text(
+                rect.center() + egui::vec2(0.0, 18.0),
+                egui::Align2::CENTER_CENTER,
+                "Camera disconnected",
+                egui::FontId::proportional(13.0),
+                weak,
+            );
+            ui.add_space(6.0);
+            if ui
+                .button(format!("{}  Connect camera", icon::VIDEO_CAMERA))
+                .clicked()
+            {
+                self.printers.cameras.push(CameraView::new_embedded(name));
+            }
+            return;
+        };
+
+        let mut views = std::mem::take(&mut self.printers.cameras);
+        let mut disconnect = false;
+        let mut pop_out = false;
+        let mut ask = None;
+
+        if let Some(view) = views.get_mut(idx) {
+            let w = ui.available_width().max(200.0);
+            let size = view
+                .texture
+                .as_ref()
+                .map_or(egui::vec2(16.0, 9.0), |t| t.resolution_vec2());
+            let aspect = (size.y / size.x.max(1.0)).clamp(0.4, 0.85);
+            let shown = egui::vec2(w, (w * aspect).clamp(140.0, 320.0));
+            match &view.texture {
+                Some(texture) => {
+                    ui.add(
+                        egui::Image::new((texture.id(), shown))
+                            .corner_radius(6.0)
+                            .sense(egui::Sense::hover()),
+                    );
+                }
+                None => {
+                    let (rect, _) = ui.allocate_exact_size(shown, egui::Sense::hover());
+                    ui.painter().rect_filled(rect, 6.0, ui.visuals().extreme_bg_color);
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        icon::VIDEO_CAMERA,
+                        egui::FontId::proportional(32.0),
+                        weak,
+                    );
+                }
+            }
+            ui.add_space(4.0);
+            match &view.stage {
+                Stage::Starting => {
+                    busy(ui, "Starting camera…");
+                }
+                Stage::Holding => {
+                    ui.colored_label(
+                        warn,
+                        format!("Camera waiting until layer {HOLD_LAYERS}"),
+                    );
+                    if ui.small_button("Start now").clicked() {
+                        ask = Some(Ask::Anyway);
+                    }
+                }
+                Stage::Asking => {
+                    busy(ui, "Requesting stream from printer…");
+                }
+                Stage::Refused(why) => {
+                    ui.colored_label(bad, why);
+                }
+                Stage::Showing(viewer) => {
+                    let winfo = viewer.watching();
+                    match &winfo.seeing {
+                        Seeing::Connecting => busy(ui, "Connecting…"),
+                        Seeing::Playing => {
+                            let mut words = Vec::new();
+                            if let Some(way) = winfo.way {
+                                words.push(way.to_string());
+                            }
+                            if let Some((wide, high)) = winfo.size {
+                                words.push(format!("{wide} × {high}"));
+                            }
+                            if winfo.fps > 0.0 {
+                                words.push(format!("{:.0} fps", winfo.fps));
+                            }
+                            ui.label(egui::RichText::new(words.join(" · ")).color(weak));
+                        }
+                        Seeing::Retrying(why) => busy(ui, egui::RichText::new(why).color(warn)),
+                        Seeing::Failed(why) => {
+                            ui.colored_label(bad, why);
+                        }
+                        Seeing::Stopped => {
+                            ui.weak("Camera stopped");
+                        }
+                    }
+                }
+            }
+            if let Some(note) = &view.note {
+                ui.weak(note);
+            }
+            ui.horizontal_wrapped(|ui| {
+                if view.picture.is_some()
+                    && ui
+                        .small_button(format!("{}  Snapshot", icon::CAMERA))
+                        .clicked()
+                {
+                    ask = Some(Ask::Save);
+                }
+                if view.idle()
+                    && ui
+                        .small_button(format!("{}  Reconnect", icon::ARROWS_CLOCKWISE))
+                        .clicked()
+                {
+                    ask = Some(Ask::Again);
+                }
+                if view.embedded
+                    && ui
+                        .small_button(format!("{}  Pop out", icon::ARROW_SQUARE_OUT))
+                        .clicked()
+                {
+                    pop_out = true;
+                }
+                if ui
+                    .small_button(format!("{}  Disconnect", icon::X))
+                    .clicked()
+                {
+                    disconnect = true;
+                }
+            });
+            match ask {
+                Some(Ask::Again) => begin(&self.printers, view, &ctx, false),
+                Some(Ask::Anyway) => begin(&self.printers, view, &ctx, true),
+                Some(Ask::Save) => save_picture(view),
+                None => {}
+            }
+            if pop_out {
+                view.embedded = false;
+                self.printers.raise = Some(view.id());
+            }
+            if disconnect {
+                view.close(&self.printers);
+            }
+        }
+        if disconnect && idx < views.len() {
+            views.remove(idx);
+        }
+        self.printers.cameras = views;
+    }
+
     /// Opens a printer's camera window, or brings it to the front.
     pub(super) fn open_camera(&mut self, name: &str) {
         if let Some(view) = self.printers.cameras.iter_mut().find(|v| v.printer == name) {
@@ -210,6 +388,9 @@ impl AmberApp {
             tend(&self.printers, view, ctx);
         }
         views.retain_mut(|view| {
+            if view.embedded {
+                return true;
+            }
             let (open, ask) = camera_window(&self.printers, view, ctx);
             match ask {
                 Some(Ask::Again) => begin(&self.printers, view, ctx, false),

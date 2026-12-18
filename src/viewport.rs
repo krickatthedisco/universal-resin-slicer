@@ -15,6 +15,7 @@ pub struct Camera {
     pub pitch: f32,
     pub distance: f32,
     pub target: Vec3,
+    pub ortho: bool,
 }
 
 impl Camera {
@@ -24,6 +25,7 @@ impl Camera {
             pitch: 28.0,
             distance: size.x.max(size.y) * 0.95,
             target: Vec3::new(size.x * 0.5, size.y * 0.5, size.z * 0.08),
+            ortho: false,
         }
     }
 
@@ -41,14 +43,22 @@ impl Camera {
 
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
         let view = glam::camera::rh::view::look_at_mat4(self.eye(), self.target, Vec3::Z);
-        let near = (self.distance * 0.008).clamp(0.15, 40.0);
-        let far = near + self.distance * 6.0 + 2000.0;
-        let proj = glam::camera::rh::proj::opengl::perspective(
-            40.0_f32.to_radians(),
-            aspect.max(0.2),
-            near,
-            far,
-        );
+        let aspect = aspect.max(0.2);
+        let proj = if self.ortho {
+            let half_h = self.distance * 20.0_f32.to_radians().tan();
+            let half_w = half_h * aspect;
+            let depth = self.distance * 6.0 + 2000.0;
+            glam::camera::rh::proj::opengl::orthographic(-half_w, half_w, -half_h, half_h, -depth, depth)
+        } else {
+            let near = (self.distance * 0.008).clamp(0.15, 40.0);
+            let far = near + self.distance * 6.0 + 2000.0;
+            glam::camera::rh::proj::opengl::perspective(
+                40.0_f32.to_radians(),
+                aspect,
+                near,
+                far,
+            )
+        };
         proj * view
     }
 
@@ -802,55 +812,138 @@ fn shell_stamp(obj: &crate::scene::Object) -> u64 {
 /// face into the walls, so those features drew as soft blobs.
 const CREASE_COS: f32 = 0.8192; // 35 degrees
 
+/// Above this face count, meshes are high-poly organic sculpts where
+/// area-weighted smooth vertex normals avoid per-vertex crease fans and
+/// millions of small allocations.
+const SMOOTH_FAST_FACES: usize = 200_000;
+
 fn local_tris(mesh: &Mesh) -> Vec<f32> {
+    use rayon::prelude::*;
+
     let faces = mesh.indices.len() / 3;
-    let mut face_n = Vec::with_capacity(faces);
-    let mut face_w = Vec::with_capacity(faces);
-    for tri in mesh.indices.chunks_exact(3) {
-        let a = Vec3::from_array(mesh.vertices[tri[0] as usize]);
-        let b = Vec3::from_array(mesh.vertices[tri[1] as usize]);
-        let c = Vec3::from_array(mesh.vertices[tri[2] as usize]);
-        let cross = (b - a).cross(c - a);
-        let len = cross.length();
-        if len < 1e-8 {
-            face_n.push(Vec3::Z);
-            face_w.push(0.0);
-        } else {
-            face_n.push(cross / len);
-            face_w.push(len);
-        }
+    if faces == 0 {
+        return Vec::new();
     }
-    let mut fans: Vec<Vec<u32>> = vec![Vec::new(); mesh.vertices.len()];
-    for (face, tri) in mesh.indices.chunks_exact(3).enumerate() {
-        for &index in tri {
-            let fan = &mut fans[index as usize];
-            let id = face as u32;
-            if fan.last().copied() != Some(id) {
-                fan.push(id);
-            }
+
+    if faces > SMOOTH_FAST_FACES {
+        let face_cross: Vec<Vec3> = mesh
+            .indices
+            .par_chunks_exact(3)
+            .map(|tri| {
+                let a = Vec3::from_array(mesh.vertices[tri[0] as usize]);
+                let b = Vec3::from_array(mesh.vertices[tri[1] as usize]);
+                let c = Vec3::from_array(mesh.vertices[tri[2] as usize]);
+                (b - a).cross(c - a)
+            })
+            .collect();
+        let mut vert_n = vec![Vec3::ZERO; mesh.vertices.len()];
+        for (tri, &cross) in mesh.indices.chunks_exact(3).zip(&face_cross) {
+            vert_n[tri[0] as usize] += cross;
+            vert_n[tri[1] as usize] += cross;
+            vert_n[tri[2] as usize] += cross;
         }
-    }
-    let mut tris = Vec::with_capacity(mesh.indices.len() * 9);
-    for (face, tri) in mesh.indices.chunks_exact(3).enumerate() {
-        let mine = face_n[face];
-        for &index in tri {
-            let mut acc = Vec3::ZERO;
-            for &other in &fans[index as usize] {
-                let n = face_n[other as usize];
-                if mine.dot(n) >= CREASE_COS {
-                    acc += n * face_w[other as usize];
+        vert_n.par_iter_mut().for_each(|n| {
+            let len = n.length();
+            *n = if len < 1e-8 { Vec3::Z } else { *n / len };
+        });
+        let mut tris = vec![0.0f32; faces * 27];
+        tris.par_chunks_exact_mut(27)
+            .zip(mesh.indices.par_chunks_exact(3))
+            .for_each(|(out, tri)| {
+                for (corner, &index) in tri.iter().enumerate() {
+                    let p = mesh.vertices[index as usize];
+                    let n = vert_n[index as usize].to_array();
+                    let o = corner * 9;
+                    out[o] = p[0];
+                    out[o + 1] = p[1];
+                    out[o + 2] = p[2];
+                    out[o + 3] = n[0];
+                    out[o + 4] = n[1];
+                    out[o + 5] = n[2];
+                    out[o + 6] = 1.0;
+                    out[o + 7] = 1.0;
+                    out[o + 8] = 1.0;
                 }
+            });
+        return tris;
+    }
+
+    let face_nw: Vec<(Vec3, f32)> = mesh
+        .indices
+        .par_chunks_exact(3)
+        .map(|tri| {
+            let a = Vec3::from_array(mesh.vertices[tri[0] as usize]);
+            let b = Vec3::from_array(mesh.vertices[tri[1] as usize]);
+            let c = Vec3::from_array(mesh.vertices[tri[2] as usize]);
+            let cross = (b - a).cross(c - a);
+            let len = cross.length();
+            if len < 1e-8 {
+                (Vec3::Z, 0.0)
+            } else {
+                (cross / len, len)
             }
-            let len = acc.length();
-            let normal = if len < 1e-8 { mine } else { acc / len };
-            push_vert(
-                &mut tris,
-                mesh.vertices[index as usize],
-                normal.to_array(),
-                [1.0, 1.0, 1.0],
-            );
+        })
+        .collect();
+
+    // Flat CSR vertex-to-face adjacency avoids one heap allocation per vertex.
+    let n_verts = mesh.vertices.len();
+    let mut offsets = vec![0u32; n_verts + 1];
+    for tri in mesh.indices.chunks_exact(3) {
+        offsets[tri[0] as usize + 1] += 1;
+        offsets[tri[1] as usize + 1] += 1;
+        offsets[tri[2] as usize + 1] += 1;
+    }
+    for i in 0..n_verts {
+        offsets[i + 1] += offsets[i];
+    }
+    let mut cursor = offsets[..n_verts].to_vec();
+    let mut adj = vec![0u32; offsets[n_verts] as usize];
+    for (face, tri) in mesh.indices.chunks_exact(3).enumerate() {
+        let id = face as u32;
+        for &index in tri {
+            let slot = &mut cursor[index as usize];
+            adj[*slot as usize] = id;
+            *slot += 1;
         }
     }
+
+    let mut tris = vec![0.0f32; faces * 27];
+    tris.par_chunks_exact_mut(27)
+        .enumerate()
+        .for_each(|(face, out)| {
+            let tri = &mesh.indices[face * 3..face * 3 + 3];
+            let mine = face_nw[face].0;
+            for (corner, &index) in tri.iter().enumerate() {
+                let start = offsets[index as usize] as usize;
+                let end = offsets[index as usize + 1] as usize;
+                let mut acc = Vec3::ZERO;
+                let mut prev = u32::MAX;
+                for &other in &adj[start..end] {
+                    if other == prev {
+                        continue;
+                    }
+                    prev = other;
+                    let (n, w) = face_nw[other as usize];
+                    if mine.dot(n) >= CREASE_COS {
+                        acc += n * w;
+                    }
+                }
+                let len = acc.length();
+                let normal = if len < 1e-8 { mine } else { acc / len };
+                let p = mesh.vertices[index as usize];
+                let n = normal.to_array();
+                let o = corner * 9;
+                out[o] = p[0];
+                out[o + 1] = p[1];
+                out[o + 2] = p[2];
+                out[o + 3] = n[0];
+                out[o + 4] = n[1];
+                out[o + 5] = n[2];
+                out[o + 6] = 1.0;
+                out[o + 7] = 1.0;
+                out[o + 8] = 1.0;
+            }
+        });
     tris
 }
 
@@ -1589,7 +1682,7 @@ impl Renderer {
             }
             gl.uniform_1_f32(self.locs.clip_on.as_ref(), 0.0);
             if let Some((lo, hi)) = clip {
-                self.draw_section_caps(gl, lo, hi, vp);
+                self.draw_section_caps(gl, lo, hi, eye.z, vp);
             }
             if !ghost.is_empty() {
                 upload_mesh(gl, &mut self.ghost.batches, ghost);
@@ -1707,15 +1800,26 @@ impl Renderer {
         }
     }
 
-    /// Fill each cut the way a model viewer does (three.js clipping stencil).
+    /// Fill each visible section cut using winding-invariant even-odd parity stenciling.
     ///
-    /// Back faces increment the stencil and front faces decrement it, with
-    /// color and depth writes off, clipped to that one plane. A closed mesh
-    /// leaves a non-zero stencil only on the cross-section, and a hole stays
-    /// zero. One quad is drawn there, so the face has no strip edges to band.
-    fn draw_section_caps(&self, gl: &glow::Context, clip_lo: f32, clip_hi: f32, vp: Mat4) {
+    /// Every triangle fragment on the kept side of the cut plane inverts the stencil
+    /// (with culling and depth test off). Uncut closed shells cross an even number of
+    /// times (stencil = 0) regardless of CW/CCW winding, while sliced cross-sections
+    /// cross an odd number of times (stencil != 0). Each cap only draws when the camera
+    /// is on the cut-facing side of that plane.
+    fn draw_section_caps(
+        &self,
+        gl: &glow::Context,
+        clip_lo: f32,
+        clip_hi: f32,
+        eye_z: f32,
+        vp: Mat4,
+    ) {
         unsafe {
-            let planes = [(-1.0e6, clip_hi, clip_hi), (clip_lo, 1.0e6, clip_lo)];
+            let planes = [
+                (-1.0e6, clip_hi, clip_hi, eye_z >= clip_hi),
+                (clip_lo, 1.0e6, clip_lo, eye_z <= clip_lo),
+            ];
             gl.enable(glow::STENCIL_TEST);
             gl.stencil_mask(0xff);
             let mut groups: Vec<(u64, Vec<usize>)> = Vec::new();
@@ -1746,8 +1850,8 @@ impl Renderer {
                     z_max = z_max.max(self.objects[*index].z_max);
                 }
                 let color = self.objects[positives[0]].color;
-                for (lo, hi, z) in planes {
-                    if z <= z_min + 0.03 || z >= z_max - 0.03 {
+                for (lo, hi, z, facing_camera) in planes {
+                    if !facing_camera || z <= z_min + 0.03 || z >= z_max - 0.03 {
                         continue;
                     }
                     gl.clear_stencil(0);
@@ -1755,36 +1859,18 @@ impl Renderer {
                     gl.color_mask(false, false, false, false);
                     gl.depth_mask(false);
                     gl.disable(glow::DEPTH_TEST);
-                    gl.enable(glow::CULL_FACE);
+                    gl.disable(glow::CULL_FACE);
                     gl.stencil_func(glow::ALWAYS, 0, 0xff);
+                    gl.stencil_op(glow::INVERT, glow::INVERT, glow::INVERT);
                     gl.uniform_1_f32(self.locs.clip_on.as_ref(), 1.0);
                     gl.uniform_1_f32(self.locs.clip_lo.as_ref(), lo);
                     gl.uniform_1_f32(self.locs.clip_z.as_ref(), hi);
                     gl.uniform_1_f32(self.locs.show_overhang.as_ref(), 0.0);
 
-                    gl.cull_face(glow::FRONT);
-                    gl.stencil_op(glow::INCR_WRAP, glow::INCR_WRAP, glow::INCR_WRAP);
                     for index in &positives {
                         let obj = &self.objects[*index];
                         self.draw_solid(gl, &obj.batches, obj.model, obj.color, 1.0, 1.0, vp);
                     }
-                    gl.cull_face(glow::BACK);
-                    gl.stencil_op(glow::DECR_WRAP, glow::DECR_WRAP, glow::DECR_WRAP);
-                    for index in &positives {
-                        let obj = &self.objects[*index];
-                        self.draw_solid(gl, &obj.batches, obj.model, obj.color, 1.0, 1.0, vp);
-                    }
-
-                    // A negative uses the swapped wrap so its cross-section
-                    // cancels the parent. The cap is not drawn on the cutter.
-                    gl.cull_face(glow::FRONT);
-                    gl.stencil_op(glow::DECR_WRAP, glow::DECR_WRAP, glow::DECR_WRAP);
-                    for index in &negatives {
-                        let obj = &self.objects[*index];
-                        self.draw_solid(gl, &obj.batches, obj.model, obj.color, 1.0, 1.0, vp);
-                    }
-                    gl.cull_face(glow::BACK);
-                    gl.stencil_op(glow::INCR_WRAP, glow::INCR_WRAP, glow::INCR_WRAP);
                     for index in &negatives {
                         let obj = &self.objects[*index];
                         self.draw_solid(gl, &obj.batches, obj.model, obj.color, 1.0, 1.0, vp);
@@ -1804,8 +1890,8 @@ impl Renderer {
             }
             if !self.supports.is_empty() {
                 let support_cap_color = [0.22, 0.55, 0.52];
-                for (lo, hi, z) in planes {
-                    if z <= 0.03 || z >= 1.0e5 {
+                for (lo, hi, z, facing_camera) in planes {
+                    if !facing_camera || z <= 0.03 || z >= 1.0e5 {
                         continue;
                     }
                     gl.clear_stencil(0);
@@ -1813,20 +1899,14 @@ impl Renderer {
                     gl.color_mask(false, false, false, false);
                     gl.depth_mask(false);
                     gl.disable(glow::DEPTH_TEST);
-                    gl.enable(glow::CULL_FACE);
+                    gl.disable(glow::CULL_FACE);
                     gl.stencil_func(glow::ALWAYS, 0, 0xff);
+                    gl.stencil_op(glow::INVERT, glow::INVERT, glow::INVERT);
                     gl.uniform_1_f32(self.locs.clip_on.as_ref(), 1.0);
                     gl.uniform_1_f32(self.locs.clip_lo.as_ref(), lo);
                     gl.uniform_1_f32(self.locs.clip_z.as_ref(), hi);
                     gl.uniform_1_f32(self.locs.show_overhang.as_ref(), 0.0);
 
-                    gl.cull_face(glow::FRONT);
-                    gl.stencil_op(glow::INCR_WRAP, glow::INCR_WRAP, glow::INCR_WRAP);
-                    for piece in &self.supports {
-                        self.draw_solid(gl, &piece.batches, piece.model, [1.0, 1.0, 1.0], 0.0, 1.0, vp);
-                    }
-                    gl.cull_face(glow::BACK);
-                    gl.stencil_op(glow::DECR_WRAP, glow::DECR_WRAP, glow::DECR_WRAP);
                     for piece in &self.supports {
                         self.draw_solid(gl, &piece.batches, piece.model, [1.0, 1.0, 1.0], 0.0, 1.0, vp);
                     }
@@ -2066,13 +2146,14 @@ fn upload_mesh(gl: &glow::Context, batches: &mut Vec<Batch>, data: &[f32]) {
         for (i, batch) in batches.iter_mut().enumerate() {
             let start = i * CHUNK_VERTS;
             let end = ((i + 1) * CHUNK_VERTS).min(vert_count);
-            upload_attrib(
+            upload_attrib_usage(
                 gl,
                 batch.vao,
                 batch.vbo,
                 &data[start * 9..end * 9],
                 9,
                 &[(0, 3, 0), (1, 3, 3), (2, 3, 6)],
+                glow::STATIC_DRAW,
             );
             batch.count = (end - start) as i32;
         }
@@ -2096,6 +2177,20 @@ unsafe fn upload_attrib(
     stride_floats: i32,
     attrs: &[(u32, i32, i32)],
 ) {
+    unsafe {
+        upload_attrib_usage(gl, vao, vbo, data, stride_floats, attrs, glow::DYNAMIC_DRAW);
+    }
+}
+
+unsafe fn upload_attrib_usage(
+    gl: &glow::Context,
+    vao: glow::VertexArray,
+    vbo: glow::Buffer,
+    data: &[f32],
+    stride_floats: i32,
+    attrs: &[(u32, i32, i32)],
+    usage: u32,
+) {
     // SAFETY: the caller holds a current GL context that owns `vao` and
     // `vbo`; the byte view covers exactly the f32 slice it is made from.
     unsafe {
@@ -2104,7 +2199,7 @@ unsafe fn upload_attrib(
         gl.buffer_data_u8_slice(
             glow::ARRAY_BUFFER,
             std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4),
-            glow::DYNAMIC_DRAW,
+            usage,
         );
         let stride = stride_floats * 4;
         for &(index, size, offset_floats) in attrs {

@@ -357,6 +357,7 @@ impl AmberApp {
                         texture.size_mm = 12.0;
                     }
                     texture.invert = false;
+                    texture.once = false;
                     self.texture_shelf = Category::Mine;
                     self.describe.drawn = Some(format!("Drawn in {took:.0} s from “{words}”"));
                     self.status = format!("Drew {name} · saved under Mine");

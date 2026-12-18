@@ -157,6 +157,14 @@ struct Neck {
 
 enum NeckResult {
     Ok(Neck),
+    /// Direct model-to-model mini-support when an overhang sits closely above
+    /// another upward-facing surface of the model.
+    ModelBridge {
+        contact: Contact,
+        landing: Vec3,
+        landing_normal: Vec3,
+        r_mid: f32,
+    },
     /// On or under the plate: nothing to print.
     Skip,
     Blocked,
@@ -212,7 +220,7 @@ fn neck_directions(n: Vec3, st: &SupportStyle) -> Vec<Vec3> {
     dirs
 }
 
-fn neck(tip: &TipIn, bvh: &Bvh, st: &SupportStyle, bed_z: f32) -> NeckResult {
+fn neck(tip: &TipIn, bvh: &Bvh, st: &SupportStyle, bed_z: f32, platform_only: bool) -> NeckResult {
     let dims = tip_dims(st, tip.size);
     let p = tip.pos;
     let avail = p.z - bed_z;
@@ -298,6 +306,35 @@ fn neck(tip: &TipIn, bvh: &Bvh, st: &SupportStyle, bed_z: f32) -> NeckResult {
             });
         }
     }
+    // When on-model supports are allowed, bridge short gaps directly to an
+    // upward-facing model surface below (e.g., upper jaw to lower jaw, fin to body).
+    if !platform_only {
+        let max_bridge = (dims.len + 6.0).min(avail);
+        let mut best: Option<(f32, Vec3, Vec3, Vec3)> = None;
+        for &d in dirs.iter().take(12) {
+            if -d.z < 0.7 {
+                continue;
+            }
+            let min_bridge = if n.z <= -0.80 { 1.8 } else { 3.0 };
+            if let Some(hit) = bvh.raycast(p + d * 0.04, d, max_bridge)
+                && hit.t >= min_bridge
+                && hit.normal.z > 0.25
+                && !bvh.inside_wound(p + d * (hit.t * 0.5))
+            {
+                if best.is_none_or(|(bt, _, _, _)| hit.t < bt) {
+                    best = Some((hit.t, d, hit.point, hit.normal));
+                }
+            }
+        }
+        if let Some((_, d, landing, landing_normal)) = best {
+            return NeckResult::ModelBridge {
+                contact: contact(d),
+                landing,
+                landing_normal,
+                r_mid: dims.r_top.max(dims.r_contact),
+            };
+        }
+    }
     NeckResult::Blocked
 }
 
@@ -333,6 +370,10 @@ struct Node {
     /// The branch this node grew toward its parent, as an index into the
     /// owned pieces, so it can be withdrawn if the parent fails.
     branch: Option<usize>,
+    /// Pillar index when `fate == Fate::Pillar`.
+    pillar: Option<u32>,
+    /// Child node indices that merged into this node.
+    children: Vec<u32>,
     /// Routed on its own after a merge it was part of failed.
     solo: bool,
 }
@@ -346,6 +387,8 @@ struct Pillar {
     on_model: bool,
     /// Where it lands on the model, when it does.
     landing: Vec3,
+    /// Outward surface normal where it lands (Vec3::Z on the build plate).
+    landing_normal: Vec3,
     /// Radius chosen when it was planted; grows as branches join.
     r: f32,
 }
@@ -418,7 +461,7 @@ fn junction(a: Vec3, b: Vec3, k: f32) -> Vec3 {
 
 /// Trunk radius for a node carrying `weight` tips.
 fn weight_radius(trunk_r: f32, weight: u32) -> f32 {
-    trunk_r * (0.75 + 0.25 * (weight.max(1) as f32).sqrt()).min(1.6)
+    trunk_r * (0.85 + 0.12 * (weight.max(1) as f32).sqrt()).min(1.25)
 }
 
 pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
@@ -436,7 +479,10 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
     let max_w = st.max_tips_per_trunk.max(1);
     let tree = st.mode == SupportMode::Tree;
 
-    let necks: Vec<NeckResult> = tips.par_iter().map(|t| neck(t, bvh, &st, floor)).collect();
+    let necks: Vec<NeckResult> = tips
+        .par_iter()
+        .map(|t| neck(t, bvh, &st, floor, p.platform_only))
+        .collect();
 
     let mut nodes: Vec<Node> = Vec::with_capacity(tips.len() * 2);
     // Pieces owned by a node: drawn only if that node reaches the ground.
@@ -447,6 +493,64 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
         match result {
             NeckResult::Skip => {}
             NeckResult::Blocked => forest.failed.push(tips[i].id),
+            NeckResult::ModelBridge {
+                contact,
+                landing,
+                landing_normal,
+                r_mid,
+            } => {
+                let d = contact.dir;
+                let span = (landing - contact.surface).length();
+                let up_dir = if span < 2.0 {
+                    -d
+                } else {
+                    let ud = -tip_direction(-*landing_normal, st.tip_tilt_deg);
+                    if ud.z > 0.2 { ud } else { -d }
+                };
+                let neck_h = (span * 0.35).clamp(0.25, st.tip_len_mm.min(1.6));
+                let bottom_knee = *landing + up_dir * neck_h;
+                let top_knee = contact.surface + d * neck_h;
+                forest.contacts.push(*contact);
+                forest.contacts.push(Contact {
+                    support: contact.support,
+                    surface: *landing,
+                    dir: up_dir,
+                    r_contact: contact.r_contact,
+                    r_neck: contact.r_neck,
+                    depth: contact.depth,
+                    ball: contact.ball,
+                });
+                if (top_knee - contact.surface).length() > 0.05 {
+                    forest.segs.push(Seg {
+                        a: contact.surface,
+                        ra: contact.r_neck,
+                        b: top_knee,
+                        rb: *r_mid,
+                        part: Part::Neck,
+                    });
+                }
+                if (bottom_knee - *landing).length() > 0.05 {
+                    forest.segs.push(Seg {
+                        a: *landing,
+                        ra: contact.r_neck,
+                        b: bottom_knee,
+                        rb: *r_mid,
+                        part: Part::Neck,
+                    });
+                }
+                if (top_knee - bottom_knee).length() > 0.05 {
+                    forest.segs.push(Seg {
+                        a: top_knee,
+                        ra: *r_mid,
+                        b: bottom_knee,
+                        rb: *r_mid,
+                        part: Part::Branch,
+                    });
+                    forest.joints.push((top_knee, *r_mid));
+                    forest.joints.push((bottom_knee, *r_mid));
+                }
+                forest.on_model.push(tips[i].id);
+            }
             NeckResult::Ok(n) if n.stub => {
                 forest.contacts.push(n.contact);
                 forest.segs.push(Seg {
@@ -467,6 +571,8 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
                     fate: Fate::Pending,
                     tip: Some(i as u32),
                     branch: None,
+                    pillar: None,
+                    children: Vec::new(),
                     solo: false,
                 });
                 owned_contacts.push((id, n.contact));
@@ -581,6 +687,7 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
                     owned_joints.push((id, j, (ra * 1.1).min(pq.r)));
                     // A joined pillar always stands, so this node is grounded.
                     nodes[ia].fate = Fate::Pillar;
+                    nodes[ia].pillar = Some(target);
                     done = true;
                     break;
                 }
@@ -610,6 +717,7 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
                         },
                     ));
                     nodes[ia].fate = Fate::Into(target);
+                    nodes[ib].children.push(id);
                     nodes[ib].weight = w;
                     nodes[ib].r = rj;
                     owned_joints.push((target, b, rj));
@@ -622,6 +730,8 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
                         fate: Fate::Pending,
                         tip: None,
                         branch: None,
+                        pillar: None,
+                        children: vec![id, target],
                         solo: false,
                     });
                     nodes[ia].branch = Some(owned.len());
@@ -674,90 +784,171 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
             }
         };
         let mut landed = false;
-        for gap in [clearance, clearance * 0.4] {
-            let ground = Vec3::new(a.x, a.y, floor);
-            if path_clear(bvh, a, ground, rt, gap) {
+        let ground = Vec3::new(a.x, a.y, floor);
+        if !bvh.ray_any(a, -Vec3::Z, a.z - floor + 0.01) {
+            for gap in [clearance, clearance * 0.4] {
+                if path_clear(bvh, a, ground, rt, gap) {
+                    let q = pillars.len() as u32;
+                    pillars.push(Pillar {
+                        x: a.x,
+                        y: a.y,
+                        top: a.z,
+                        bottom: floor,
+                        weight: wa,
+                        on_model: false,
+                        landing: ground,
+                        landing_normal: Vec3::Z,
+                        r: rt,
+                    });
+                    pillar_grid.insert(q, a.x, a.y);
+                    owned_joints.push((id, a, rt));
+                    nodes[ia].fate = Fate::Pillar;
+                    nodes[ia].pillar = Some(q);
+                    landed = true;
+                    break;
+                }
+            }
+        }
+        if !landed
+            && let Some(s) = side_step(
+                bvh,
+                a,
+                ra,
+                rt,
+                clearance,
+                clearance * 0.4,
+                outward,
+                k,
+                floor,
+                foot_h,
+                reach,
+            )
+        {
+            nodes[ia].branch = Some(owned.len());
+            owned.push((
+                id,
+                Seg {
+                    a,
+                    ra,
+                    b: s,
+                    rb: rt,
+                    part: Part::Branch,
+                },
+            ));
+            owned_joints.push((id, s, rt));
+            let q = pillars.len() as u32;
+            pillars.push(Pillar {
+                x: s.x,
+                y: s.y,
+                top: s.z,
+                bottom: floor,
+                weight: wa,
+                on_model: false,
+                landing: Vec3::new(s.x, s.y, floor),
+                landing_normal: Vec3::Z,
+                r: rt,
+            });
+            pillar_grid.insert(q, s.x, s.y);
+            nodes[ia].fate = Fate::Pillar;
+            nodes[ia].pillar = Some(q);
+            landed = true;
+        }
+        if landed {
+            continue;
+        }
+
+        // Rest on the model below (straight down first, then angled within branch_deg).
+        if !p.platform_only {
+            let r_model = weight_radius(trunk_r, wa).max(ra).min(trunk_r * 1.2);
+            let cone_h = (st.tip_len_mm * 0.5).clamp(0.6, 2.0);
+            if let Some(hit) = bvh.raycast(a, -Vec3::Z, a.z - floor)
+                && hit.t >= 0.8
+                && hit.normal.z > 0.25
+            {
+                let top = hit.point.z + cone_h;
                 let q = pillars.len() as u32;
                 pillars.push(Pillar {
                     x: a.x,
                     y: a.y,
                     top: a.z,
-                    bottom: floor,
+                    bottom: top.min(a.z),
                     weight: wa,
-                    on_model: false,
-                    landing: ground,
-                    r: rt,
+                    on_model: true,
+                    landing: hit.point,
+                    landing_normal: hit.normal,
+                    r: r_model,
                 });
                 pillar_grid.insert(q, a.x, a.y);
-                owned_joints.push((id, a, rt));
+                owned_joints.push((id, a, r_model.max(ra)));
                 nodes[ia].fate = Fate::Pillar;
-                landed = true;
-                break;
+                nodes[ia].pillar = Some(q);
+                continue;
             }
-            if let Some(s) = side_step(bvh, a, ra, rt, gap, outward, k, floor, foot_h, reach) {
+            // Try angled downward rays within branch_deg to land on a sloped model surface.
+            let max_lean = st.branch_deg.clamp(15.0, 45.0);
+            let mut best_angled: Option<(f32, Vec3, Vec3, Vec3)> = None;
+            for lean in [18.0f32.min(max_lean), max_lean] {
+                let (s, c) = lean.to_radians().sin_cos();
+                for az_i in 0..8 {
+                    let az = az_i as f32 / 8.0 * std::f32::consts::TAU;
+                    let dir = Vec3::new(s * az.cos(), s * az.sin(), -c);
+                    let max_t = ((a.z - floor) / c).min(45.0);
+                    if let Some(hit) = bvh.raycast(a, dir, max_t)
+                        && hit.t >= 1.2
+                        && hit.normal.z > 0.25
+                        && best_angled.is_none_or(|(bt, _, _, _)| hit.t < bt)
+                    {
+                        let end = hit.point - dir * cone_h.min(hit.t * 0.45);
+                        if path_clear(bvh, a, end, r_model * 0.85, clearance * 0.3) {
+                            best_angled = Some((hit.t, dir, hit.point, hit.normal));
+                        }
+                    }
+                }
+                if best_angled.is_some() {
+                    break;
+                }
+            }
+            if let Some((t, dir, landing, landing_normal)) = best_angled {
+                let ch = cone_h.min(t * 0.45);
+                let cone_top = landing - dir * ch;
                 nodes[ia].branch = Some(owned.len());
                 owned.push((
                     id,
                     Seg {
                         a,
                         ra,
-                        b: s,
-                        rb: rt,
+                        b: cone_top,
+                        rb: r_model,
                         part: Part::Branch,
                     },
                 ));
-                owned_joints.push((id, s, rt));
+                owned_joints.push((id, a, r_model.max(ra)));
                 let q = pillars.len() as u32;
                 pillars.push(Pillar {
-                    x: s.x,
-                    y: s.y,
-                    top: s.z,
-                    bottom: floor,
+                    x: cone_top.x,
+                    y: cone_top.y,
+                    top: cone_top.z,
+                    bottom: cone_top.z,
                     weight: wa,
-                    on_model: false,
-                    landing: Vec3::new(s.x, s.y, floor),
-                    r: rt,
+                    on_model: true,
+                    landing,
+                    landing_normal,
+                    r: r_model,
                 });
-                pillar_grid.insert(q, s.x, s.y);
+                pillar_grid.insert(q, cone_top.x, cone_top.y);
                 nodes[ia].fate = Fate::Pillar;
-                landed = true;
-                break;
+                nodes[ia].pillar = Some(q);
+                continue;
             }
-        }
-        if landed {
-            continue;
-        }
-
-        // Rest on the model below.
-        if !p.platform_only
-            && let Some(hit) = bvh.raycast(a, -Vec3::Z, a.z - floor)
-            && hit.normal.z > 0.05
-        {
-            let cone_h = (st.tip_len_mm * 0.5).clamp(0.6, 2.0);
-            let top = hit.point.z + cone_h;
-            let r_model = weight_radius(trunk_r, wa).max(ra).min(trunk_r * 1.2);
-            let q = pillars.len() as u32;
-            pillars.push(Pillar {
-                x: a.x,
-                y: a.y,
-                top: a.z,
-                bottom: top.min(a.z),
-                weight: wa,
-                on_model: true,
-                landing: hit.point,
-                r: r_model,
-            });
-            pillar_grid.insert(q, a.x, a.y);
-            owned_joints.push((id, a, r_model.max(ra)));
-            nodes[ia].fate = Fate::Pillar;
-            continue;
         }
         nodes[ia].fate = Fate::Failed;
         // Branches that merged into this node get another try on their own.
-        let kids: Vec<usize> = (0..nodes.len())
-            .filter(|&c| nodes[c].fate == Fate::Into(id))
-            .collect();
-        for c in kids {
+        let kids = std::mem::take(&mut nodes[ia].children);
+        for c_u32 in kids {
+            let c = c_u32 as usize;
+            if nodes[c].fate != Fate::Into(id) {
+                continue;
+            }
             if let Some(b) = nodes[c].branch.take() {
                 if dropped.len() <= b {
                     dropped.resize(b + 1, false);
@@ -766,7 +957,7 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
             }
             nodes[c].fate = Fate::Pending;
             nodes[c].solo = true;
-            heap.push(Key(nodes[c].pos.z, c as u32));
+            heap.push(Key(nodes[c].pos.z, c_u32));
         }
     }
 
@@ -828,12 +1019,11 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
     } else {
         trunk_r * 2.1
     };
-    let mut on_model_tips = Vec::new();
+    let mut on_model_tips = std::mem::take(&mut forest.on_model);
     for pq in &pillars {
         let h = pq.top - pq.bottom;
-        let r = pq.r * (1.0 + ((h - 30.0) / 150.0).clamp(0.0, 0.5));
+        let r = pq.r * (1.0 + ((h - 40.0) / 200.0).clamp(0.0, 0.20));
         if pq.on_model {
-            let base = pq.landing - Vec3::Z * st.contact_depth.min(0.5);
             let cone_top = Vec3::new(pq.x, pq.y, pq.bottom);
             if h > 0.05 {
                 forest.segs.push(Seg {
@@ -844,13 +1034,46 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
                     part: Part::Trunk,
                 });
             }
-            forest.feet.push(Foot {
-                base,
-                r_base: (st.contact_mm * 0.5).max(0.08),
-                top: cone_top,
-                r_top: r,
-                on_model: true,
+            let up_dir = {
+                let ud = -tip_direction(-pq.landing_normal, st.tip_tilt_deg);
+                if ud.z > 0.2 { ud } else { Vec3::Z }
+            };
+            let bdims = tip_dims(&st, TipSize::default());
+            let r_contact = bdims.r_contact;
+            let r_neck = bdims.r_top;
+            let span = (cone_top - pq.landing).length();
+            let neck_len = (bdims.len * 0.7).clamp(0.6, 2.2).min(span.max(0.4));
+            let bottom_knee = pq.landing + up_dir * neck_len;
+            let r_knee = bdims.r_knee.min(r);
+            forest.contacts.push(Contact {
+                support: 0,
+                surface: pq.landing,
+                dir: up_dir,
+                r_contact,
+                r_neck,
+                depth: st.contact_depth,
+                ball: st.ball,
             });
+            if (bottom_knee - pq.landing).length() > 0.05 {
+                forest.segs.push(Seg {
+                    a: pq.landing,
+                    ra: r_neck,
+                    b: bottom_knee,
+                    rb: r_knee,
+                    part: Part::Neck,
+                });
+                forest.joints.push((bottom_knee, r_knee));
+            }
+            if (cone_top - bottom_knee).length() > 0.05 {
+                forest.segs.push(Seg {
+                    a: bottom_knee,
+                    ra: r_knee,
+                    b: cone_top,
+                    rb: r,
+                    part: Part::Branch,
+                });
+                forest.joints.push((cone_top, r));
+            }
             continue;
         }
         let fh = foot_h.min(h * 0.45).max(0.0);
@@ -878,11 +1101,6 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
     // Which tips ended on the model: any tip whose chain reaches a model pillar.
     // Cheap enough to recompute: walk each knee down its merges.
     if pillars.iter().any(|q| q.on_model) {
-        let model_xy: Vec<(f32, f32)> = pillars
-            .iter()
-            .filter(|q| q.on_model)
-            .map(|q| (q.x, q.y))
-            .collect();
         for n in nodes.iter() {
             let Some(t) = n.tip else { continue };
             let mut cur = n;
@@ -895,9 +1113,9 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
                 }
             }
             if cur.fate == Fate::Pillar
-                && model_xy
-                    .iter()
-                    .any(|&(x, y)| (x - cur.pos.x).abs() < 1e-4 && (y - cur.pos.y).abs() < 1e-4)
+                && cur
+                    .pillar
+                    .is_some_and(|pid| pillars[pid as usize].on_model)
             {
                 on_model_tips.push(tips[t as usize].id);
             }
@@ -920,48 +1138,55 @@ fn side_step(
     a: Vec3,
     ra: f32,
     rt: f32,
-    gap: f32,
+    gap_full: f32,
+    gap_tight: f32,
     outward: Vec2,
     k: f32,
     floor: f32,
     foot_h: f32,
     reach: f32,
 ) -> Option<Vec3> {
-    let mut dirs: Vec<Vec2> = (0..16)
-        .map(|i| {
-            let t = i as f32 / 16.0 * std::f32::consts::TAU;
-            Vec2::new(t.cos(), t.sin())
-        })
-        .collect();
+    let mut dirs = [Vec2::ZERO; 8];
+    for (i, slot) in dirs.iter_mut().enumerate() {
+        let t = i as f32 / 8.0 * std::f32::consts::TAU;
+        *slot = Vec2::new(t.cos(), t.sin());
+    }
     dirs.sort_by(|x, y| y.dot(outward).total_cmp(&x.dot(outward)));
     let max_step = reach.max(8.0) * 1.5;
-    let mut dist = 0.8f32;
-    while dist <= max_step {
+    let mut tight_fallback: Option<Vec3> = None;
+    for &dist in &[1.2f32, 2.4, 4.0, 6.0, 8.5, 11.5] {
+        if dist > max_step {
+            break;
+        }
         let zs = a.z - dist / k;
         if zs < floor + foot_h + 0.5 {
-            return None;
+            break;
         }
         for dir in &dirs {
             let s = Vec3::new(a.x + dir.x * dist, a.y + dir.y * dist, zs);
             if bvh.ray_any(s, -Vec3::Z, s.z - floor + 0.01) {
                 continue;
             }
-            if !bvh.segment_clear(s, Vec3::new(s.x, s.y, floor), rt + gap) {
-                continue;
+            let ground = Vec3::new(s.x, s.y, floor);
+            if bvh.segment_clear(s, ground, rt + gap_full)
+                && path_clear(bvh, a, s, ra.max(rt * 0.8), gap_full)
+            {
+                return Some(s);
             }
-            if !path_clear(bvh, a, s, ra.max(rt * 0.8), gap) {
-                continue;
+            if tight_fallback.is_none()
+                && bvh.segment_clear(s, ground, rt + gap_tight)
+                && path_clear(bvh, a, s, ra.max(rt * 0.8), gap_tight)
+            {
+                tight_fallback = Some(s);
             }
-            return Some(s);
         }
-        dist += 0.8;
     }
-    None
+    tight_fallback
 }
 
 fn brace(pillars: &[Pillar], bvh: &Bvh, st: &SupportStyle, p: &RouteParams, forest: &mut Forest) {
     let tall: Vec<usize> = (0..pillars.len())
-        .filter(|&i| !pillars[i].on_model && pillars[i].top - pillars[i].bottom > 6.0)
+        .filter(|&i| pillars[i].top - pillars[i].bottom > 4.0)
         .collect();
     if tall.len() < 2 {
         return;
@@ -993,34 +1218,48 @@ fn brace(pillars: &[Pillar], bvh: &Bvh, st: &SupportStyle, p: &RouteParams, fore
     }
     let r = st.brace_mm * 0.5;
     let lean = p.brace_angle.clamp(20.0, 70.0).to_radians().tan();
-    for (i, j) in pairs {
-        let (a, b) = (&pillars[i], &pillars[j]);
-        let d = Vec2::new(b.x - a.x, b.y - a.y).length();
-        let rise = d / lean;
-        let mut z = a.bottom.max(b.bottom) + st.foot_mm + 1.0;
-        let top = a.top.min(b.top) - 1.5;
-        let mut from_a = true;
-        let mut rungs = 0;
-        while z + rise <= top && rungs < 12 {
-            let (p0, p1) = if from_a {
-                (Vec3::new(a.x, a.y, z), Vec3::new(b.x, b.y, z + rise))
-            } else {
-                (Vec3::new(b.x, b.y, z), Vec3::new(a.x, a.y, z + rise))
+    let pairs_vec: Vec<(usize, usize)> = pairs.into_iter().collect();
+    let brace_segs: Vec<Seg> = pairs_vec
+        .par_iter()
+        .flat_map_iter(|&(i, j)| {
+            let (a, b) = (&pillars[i], &pillars[j]);
+            let d = Vec2::new(b.x - a.x, b.y - a.y).length();
+            let rise = d / lean;
+            let start_z = |q: &Pillar| {
+                if q.on_model {
+                    q.bottom + 0.8
+                } else {
+                    q.bottom + st.foot_mm + 1.0
+                }
             };
-            if bvh.segment_clear(p0, p1, r + 0.3) {
-                forest.segs.push(Seg {
-                    a: p0,
-                    ra: r,
-                    b: p1,
-                    rb: r,
-                    part: Part::Brace,
-                });
+            let mut z = start_z(a).max(start_z(b));
+            let top = a.top.min(b.top) - 1.2;
+            let mut from_a = true;
+            let mut rungs = 0;
+            let mut local = Vec::new();
+            while z + rise <= top && rungs < 12 {
+                let (p0, p1) = if from_a {
+                    (Vec3::new(a.x, a.y, z), Vec3::new(b.x, b.y, z + rise))
+                } else {
+                    (Vec3::new(b.x, b.y, z), Vec3::new(a.x, a.y, z + rise))
+                };
+                if bvh.segment_clear(p0, p1, r + 0.3) {
+                    local.push(Seg {
+                        a: p0,
+                        ra: r,
+                        b: p1,
+                        rb: r,
+                        part: Part::Brace,
+                    });
+                }
+                z += rise;
+                from_a = !from_a;
+                rungs += 1;
             }
-            z += rise;
-            from_a = !from_a;
-            rungs += 1;
-        }
-    }
+            local
+        })
+        .collect();
+    forest.segs.extend(brace_segs);
 }
 
 #[cfg(test)]
@@ -1113,6 +1352,42 @@ mod tests {
         assert_eq!(forest.bed_points.len(), tips.len());
     }
 
+
+    #[test]
+    fn on_model_supports_use_bottom_contacts_and_cross_braces() {
+        let mut wide = box_mesh([-25.0, -25.0, 0.0], [25.0, 25.0, 8.0]);
+        wide.append(&box_mesh([-12.0, -12.0, 24.0], [12.0, 12.0, 28.0]));
+        let bvh = Bvh::build(&wide.vertices, &wide.indices);
+        let tips = vec![
+            TipIn { id: 1, pos: Vec3::new(-4.0, 0.0, 24.0), normal: -Vec3::Z, size: TipSize::default() },
+            TipIn { id: 2, pos: Vec3::new(0.0, 0.0, 24.0), normal: -Vec3::Z, size: TipSize::default() },
+            TipIn { id: 3, pos: Vec3::new(4.0, 0.0, 24.0), normal: -Vec3::Z, size: TipSize::default() },
+        ];
+        let mut st = PRESETS[1].style;
+        st.mode = SupportMode::Pillars;
+        let forest = route(
+            &tips,
+            &bvh,
+            &RouteParams {
+                style: st,
+                bed_z: 0.0,
+                platform_only: false,
+                braces: true,
+                brace_dist: 12.0,
+                brace_angle: 45.0,
+            },
+        );
+        assert_eq!(forest.on_model.len(), 3, "all 3 tips should land on the model");
+        let bottom_contacts = forest
+            .contacts
+            .iter()
+            .filter(|c| c.dir.z > 0.2 && (c.surface.z - 8.0).abs() < 0.5)
+            .count();
+        assert!(bottom_contacts >= 3, "expected mirrored bottom contacts, got {bottom_contacts}");
+        let braces = forest.segs.iter().filter(|s| s.part == Part::Brace).count();
+        assert!(braces > 0, "expected cross-braces between on-model pillars, got 0");
+    }
+
     #[test]
     fn an_overhang_above_a_ledge_steps_around_it_or_lands_on_it() {
         // An upper shelf directly above a lower block: straight down is blocked.
@@ -1149,10 +1424,11 @@ mod tests {
         assert_eq!(forest.on_model, vec![7]);
         assert!(
             forest
-                .feet
+                .contacts
                 .iter()
-                .any(|f| f.on_model && (f.base.z - 8.0).abs() < 1.0)
+                .any(|c| c.dir.z > 0.2 && (c.surface.z - 8.0).abs() < 1.0)
         );
+        assert!(forest.feet.iter().all(|f| !f.on_model));
     }
 
     #[test]

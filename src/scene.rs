@@ -2806,7 +2806,6 @@ impl Document {
             min_angle_deg,
         );
         let spots = Self::painted_spots(obj, &bvh, &profile.style, spots);
-        let spots = supports::detect::drop_buried(spots, &bvh, BURIED_GAP_MM);
         let mouths: Vec<(Vec3, f32)> = self
             .drains
             .iter()
@@ -2819,7 +2818,9 @@ impl Document {
             .into_iter()
             .filter(|spot| mouths.iter().all(|(m, r)| spot.pos.distance(*m) >= *r))
             .collect();
-        let picked = supports::detect::select(&spots, &kept);
+        let picked = supports::detect::select_filtered(&spots, &kept, |s| {
+            !supports::detect::is_buried(s, &bvh, BURIED_GAP_MM)
+        });
         let mat = Self::matrix(obj);
         let mut fresh = Vec::with_capacity(picked.len());
         for spot in &picked {
@@ -3114,7 +3115,6 @@ impl Document {
         let (_, bvh) = self.shape(obj);
         let spots = supports::detect::candidates(&topo, &profile.style, 0.0);
         let spots = Self::painted_spots(obj, &bvh, &profile.style, spots);
-        let spots = supports::detect::drop_buried(spots, &bvh, BURIED_GAP_MM);
         // A tip on a hole's mouth would be cut away with the hole.
         let mouths: Vec<(Vec3, f32)> = self
             .drains
@@ -3128,7 +3128,9 @@ impl Document {
             .into_iter()
             .filter(|spot| mouths.iter().all(|(m, r)| spot.pos.distance(*m) >= *r))
             .collect();
-        let picked = supports::detect::select(&spots, &kept);
+        let picked = supports::detect::select_filtered(&spots, &kept, |s| {
+            !supports::detect::is_buried(s, &bvh, BURIED_GAP_MM)
+        });
         let mat = Self::matrix(obj);
         let mut fresh = Vec::with_capacity(picked.len());
         for spot in &picked {
@@ -3156,6 +3158,16 @@ impl Document {
         let fresh_ids: HashSet<u64> = fresh.iter().map(|s| s.id).collect();
         self.supports.extend(fresh);
         self.move_stuck_tips(id, &spots, &fresh_ids);
+        if !profile.platform_only {
+            let still_failed: HashSet<u64> = self
+                .failed_tips_of(id)
+                .into_iter()
+                .filter(|sid| fresh_ids.contains(sid))
+                .collect();
+            if !still_failed.is_empty() {
+                self.supports.retain(|s| !still_failed.contains(&s.id));
+            }
+        }
         self.push_undo(Undo::Supports { list, lifted, fins: Vec::new() });
         self.touch();
         added.max(1)
@@ -3169,63 +3181,149 @@ impl Document {
         let Some(obj) = self.object(id) else {
             return;
         };
-        let stuck: Vec<u64> = self
-            .routed(obj)
-            .forest
+        let (_, bvh) = self.shape(obj);
+        let params = route_params(&obj.support);
+        let mat = Self::matrix(obj);
+        // Route only (skip full support meshing & raft build until tips settle).
+        let tips: Vec<supports::TipIn> = self
+            .supports
+            .iter()
+            .filter(|s| s.object_id == id)
+            .map(|s| {
+                let (pos, normal) = self.support_world(s);
+                supports::TipIn {
+                    id: s.id,
+                    pos,
+                    normal,
+                    size: s.tip,
+                }
+            })
+            .collect();
+        let initial = supports::route::route(&tips, &bvh, &params);
+        let stuck_set: HashSet<u64> = initial
             .failed
             .iter()
             .copied()
             .filter(|sid| fresh.contains(sid))
             .collect();
-        if stuck.is_empty() {
+        if stuck_set.is_empty() {
             return;
         }
-        let (_, bvh) = self.shape(obj);
-        let params = route_params(&obj.support);
-        let mat = Self::matrix(obj);
         // Up to two spacings away: a tip that moves that far still holds
         // more than one that prints nothing.
         let reach = (params.style.spacing_mm * 2.0).clamp(1.0, 6.0);
-        let mut others: Vec<Vec3> = self
+        let cell = reach.max(1.0);
+        let key = |p: Vec3| -> (i32, i32, i32) {
+            (
+                (p.x / cell).floor() as i32,
+                (p.y / cell).floor() as i32,
+                (p.z / cell).floor() as i32,
+            )
+        };
+        let mut spot_grid: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::new();
+        for (idx, spot) in spots.iter().enumerate() {
+            spot_grid.entry(key(spot.pos)).or_default().push(idx);
+        }
+        let mut other_grid: HashMap<(i32, i32, i32), Vec<Vec3>> = HashMap::new();
+        for s in self.supports.iter().filter(|s| s.object_id == id && !stuck_set.contains(&s.id)) {
+            let p = self.support_world(s).0;
+            other_grid.entry(key(p)).or_default().push(p);
+        }
+        let tip_map: HashMap<u64, Support> = self
             .supports
             .iter()
-            .filter(|s| s.object_id == id && !stuck.contains(&s.id))
-            .map(|s| self.support_world(s).0)
+            .filter(|s| stuck_set.contains(&s.id))
+            .map(|&s| (s.id, s))
+            .collect();
+        use rayon::prelude::*;
+        let mut probe_params = params;
+        probe_params.braces = false;
+        let stuck_tips: Vec<(u64, Support, Vec3)> = initial
+            .failed
+            .iter()
+            .copied()
+            .filter(|sid| fresh.contains(sid))
+            .take(64)
+            .filter_map(|sid| {
+                let tip = *tip_map.get(&sid)?;
+                let at = self.support_world(&tip).0;
+                Some((sid, tip, at))
+            })
+            .collect();
+        let candidates_per_tip: Vec<(u64, Option<supports::detect::Spot>)> = stuck_tips
+            .par_iter()
+            .map(|&(sid, tip, at)| {
+                let (cx, cy, cz) = key(at);
+                let mut near: Vec<(f32, &supports::detect::Spot)> = Vec::new();
+                for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        for dz in -1..=1 {
+                            if let Some(bucket) = spot_grid.get(&(cx + dx, cy + dy, cz + dz)) {
+                                for &idx in bucket {
+                                    let spot = &spots[idx];
+                                    let d = spot.pos.distance(at);
+                                    if d > 1e-3 && d <= reach {
+                                        near.push((d, spot));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                near.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let found = near.into_iter().take(6).map(|(_, s)| *s).find(|spot| {
+                    let (sx, sy, sz) = key(spot.pos);
+                    let min_r2 = (spot.radius * 0.5).powi(2);
+                    for dx in -1..=1 {
+                        for dy in -1..=1 {
+                            for dz in -1..=1 {
+                                if let Some(bucket) = other_grid.get(&(sx + dx, sy + dy, sz + dz))
+                                    && bucket.iter().any(|o| (*o - spot.pos).length_squared() < min_r2)
+                                {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    !supports::detect::is_buried(spot, &bvh, BURIED_GAP_MM)
+                        && supports::route::route(
+                            &[supports::TipIn {
+                                id: sid,
+                                pos: spot.pos,
+                                normal: spot.normal,
+                                size: tip.tip,
+                            }],
+                            &bvh,
+                            &probe_params,
+                        )
+                        .failed
+                        .is_empty()
+                });
+                (sid, found)
+            })
             .collect();
         let mut moves = Vec::new();
-        for sid in stuck {
-            let Some(tip) = self.supports.iter().find(|s| s.id == sid).copied() else {
-                continue;
-            };
-            let at = self.support_world(&tip).0;
-            let mut near: Vec<&supports::detect::Spot> = spots
-                .iter()
-                .filter(|spot| {
-                    let d = spot.pos.distance(at);
-                    d > 1e-3 && d <= reach
-                })
-                .collect();
-            near.sort_by(|a, b| a.pos.distance(at).total_cmp(&b.pos.distance(at)));
-            let found = near.into_iter().take(64).find(|spot| {
-                others
-                    .iter()
-                    .all(|o| o.distance(spot.pos) >= spot.radius * 0.5)
-                    && supports::route::route(
-                        &[supports::TipIn {
-                            id: sid,
-                            pos: spot.pos,
-                            normal: spot.normal,
-                            size: tip.tip,
-                        }],
-                        &bvh,
-                        &params,
-                    )
-                    .failed
-                    .is_empty()
-            });
+        for (sid, found) in candidates_per_tip {
             if let Some(spot) = found {
-                others.push(spot.pos);
-                moves.push((sid, to_local(mat, spot.pos, spot.normal)));
+                let (sx, sy, sz) = key(spot.pos);
+                let min_r2 = (spot.radius * 0.5).powi(2);
+                let mut clear = true;
+                'check: for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        for dz in -1..=1 {
+                            if let Some(bucket) = other_grid.get(&(sx + dx, sy + dy, sz + dz))
+                                && bucket.iter().any(|o| (*o - spot.pos).length_squared() < min_r2)
+                            {
+                                clear = false;
+                                break 'check;
+                            }
+                        }
+                    }
+                }
+                if clear {
+                    other_grid.entry(key(spot.pos)).or_default().push(spot.pos);
+                    moves.push((sid, to_local(mat, spot.pos, spot.normal)));
+                }
             }
         }
         for (sid, (p, n)) in moves {
@@ -3999,8 +4097,21 @@ impl Document {
         let (_, bvh) = self.shape(obj);
         let spots = supports::detect::candidates(&topo, &obj.support.style, 0.0);
         let spots = Self::painted_spots(obj, &bvh, &obj.support.style, spots);
-        let spots = supports::detect::drop_buried(spots, &bvh, BURIED_GAP_MM);
-        supports::detect::select(&spots, &have)
+        let mouths: Vec<(Vec3, f32)> = self
+            .drains
+            .iter()
+            .map(|drain| {
+                let reach = drain.radius_mm.max(drain.inner_radius()) + holes::TIP_CLEARANCE_MM;
+                (self.drain_world(drain).0, reach)
+            })
+            .collect();
+        let spots: Vec<_> = spots
+            .into_iter()
+            .filter(|spot| mouths.iter().all(|(m, r)| spot.pos.distance(*m) >= *r))
+            .collect();
+        supports::detect::select_filtered(&spots, &have, |s| {
+            !supports::detect::is_buried(s, &bvh, BURIED_GAP_MM)
+        })
     }
 
     /// Plate-space tips for every model, with their routed forests.

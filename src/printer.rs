@@ -436,6 +436,10 @@ impl Machine {
     }
 }
 
+fn default_aa_exclude_supports() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PrintSettings {
     pub resin: String,
@@ -463,6 +467,9 @@ pub struct PrintSettings {
     /// Extra box blur in pixels. Zero leaves the anti-aliased edge alone.
     #[serde(default)]
     pub image_blur: u8,
+    /// Keep supports sharp (no anti-aliasing, blur, or XY inset) for stronger tips and fins.
+    #[serde(default = "default_aa_exclude_supports")]
+    pub aa_exclude_supports: bool,
     pub density_g_ml: f32,
     /// Positive grows the solid (and shrinks holes). Millimetres.
     #[serde(default)]
@@ -821,6 +828,7 @@ impl PrintSettings {
             bottom_retract_speed: preset.retract_speed,
             anti_alias: 4,
             image_blur: 0,
+            aa_exclude_supports: true,
             density_g_ml: 1.10,
             xy_offset_mm: 0.0,
             elephant_foot_mm: 0.0,

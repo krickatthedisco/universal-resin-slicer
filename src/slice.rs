@@ -595,28 +595,32 @@ fn raster_range(
         let slab = slabs[index as usize];
         let z = slab.sample;
         let mut parts = Vec::new();
+        let mut support_parts = Vec::new();
         let mut cursor = 0;
         while cursor < solids.len() {
             if solids[cursor].negative {
                 cursor += 1;
                 continue;
             }
+            let is_support = solids[cursor].support;
+            let sharp_support = is_support && settings.aa_exclude_supports;
+            let aa = if sharp_support { 1 } else { settings.anti_alias };
             let hollow = solids[cursor].hollow;
             let field = fields[cursor].as_ref();
             let active = sweeps[cursor].activate(z).to_vec();
-            let mut part = raster_solid(&solids[cursor], z, machine, settings.anti_alias, &active);
+            let mut part = raster_solid(&solids[cursor], z, machine, aa, &active);
             // Close a one-pixel crack in a noisy mesh. A wider close, or
             // filling every enclosed loop, packs the validation matrix: the
             // line fan becomes a bar and the infinity mark becomes a square.
             // A hollow is cut after this, so that cavity stays empty too.
-            if settings.fill_voids {
+            if settings.fill_voids && !sharp_support {
                 heal_speckles(&mut part, 2);
                 fill_pinholes(&mut part, 4);
             }
             cursor += 1;
             while cursor < solids.len() && solids[cursor].negative {
                 let active = sweeps[cursor].activate(z).to_vec();
-                let cut = raster_solid(&solids[cursor], z, machine, settings.anti_alias, &active);
+                let cut = raster_solid(&solids[cursor], z, machine, aa, &active);
                 blit_sub(&mut part, &cut);
                 cursor += 1;
             }
@@ -627,7 +631,11 @@ fn raster_range(
                     field.carve(&mut part, &hollow, machine, z);
                 }
             }
-            parts.push(part);
+            if sharp_support {
+                support_parts.push(part);
+            } else {
+                parts.push(part);
+            }
         }
         let mut image = merge_max(parts, &mut spare);
         // Grow or shrink the cured shape, then punch drains so the hole
@@ -639,6 +647,12 @@ fn raster_range(
         apply_drains(&mut image, drains, z, machine);
         if settings.image_blur > 0 {
             box_blur(&mut image, settings.image_blur as i32);
+        }
+        if !support_parts.is_empty() {
+            if image.width > 0 {
+                support_parts.push(image);
+            }
+            image = merge_max(support_parts, &mut spare);
         }
         let exposure = settings.exposure_at(index, slab.thickness);
         let boundary = index == start && start > 0 && image.width > 0;

@@ -823,9 +823,14 @@ impl Mesh {
         self.indices = tris;
     }
 
-    pub fn transformed(&self, xf: impl Fn([f32; 3]) -> [f32; 3]) -> Mesh {
+    pub fn transformed(&self, xf: impl Fn([f32; 3]) -> [f32; 3] + Sync + Send) -> Mesh {
+        let vertices = if self.vertices.len() > 20_000 {
+            self.vertices.par_iter().copied().map(xf).collect()
+        } else {
+            self.vertices.iter().copied().map(xf).collect()
+        };
         Mesh {
-            vertices: self.vertices.iter().copied().map(xf).collect(),
+            vertices,
             indices: self.indices.clone(),
         }
     }
@@ -1358,23 +1363,27 @@ fn stl_binary_count(bytes: &[u8]) -> Option<u32> {
 }
 
 fn parse_stl_binary(bytes: &[u8], count: u32) -> Result<Mesh> {
-    let mut vertices = Vec::with_capacity(count as usize * 3);
-    let mut indices = Vec::with_capacity(count as usize * 3);
-    for i in 0..count as usize {
-        let face = &bytes[84 + i * 50..84 + (i + 1) * 50];
-        for v in 0..3 {
-            let o = 12 + v * 12;
-            let x = f32::from_le_bytes(face[o..o + 4].try_into().unwrap());
-            let y = f32::from_le_bytes(face[o + 4..o + 8].try_into().unwrap());
-            let z = f32::from_le_bytes(face[o + 8..o + 12].try_into().unwrap());
-            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-                bail!("STL contains a non-finite vertex");
+    let n = count as usize;
+    let body = &bytes[84..84 + n * 50];
+    let mut vertices = vec![[0.0f32; 3]; n * 3];
+    let valid = vertices
+        .par_chunks_exact_mut(3)
+        .zip(body.par_chunks_exact(50))
+        .try_for_each(|(out, face)| -> Result<()> {
+            for v in 0..3 {
+                let o = 12 + v * 12;
+                let x = f32::from_le_bytes(face[o..o + 4].try_into().unwrap());
+                let y = f32::from_le_bytes(face[o + 4..o + 8].try_into().unwrap());
+                let z = f32::from_le_bytes(face[o + 8..o + 12].try_into().unwrap());
+                if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                    bail!("STL contains a non-finite vertex");
+                }
+                out[v] = [x, y, z];
             }
-            let id = vertices.len() as u32;
-            vertices.push([x, y, z]);
-            indices.push(id);
-        }
-    }
+            Ok(())
+        });
+    valid?;
+    let indices: Vec<u32> = (0..(n * 3) as u32).collect();
     Ok(Mesh { vertices, indices })
 }
 

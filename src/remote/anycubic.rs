@@ -257,6 +257,11 @@ impl Link for Anycubic {
             "The printer cannot delete that now",
         )
     }
+
+    fn raw_command(&mut self, command: &str) -> Result<String, String> {
+        let fields = self.ask(command.trim())?;
+        Ok(fields.join(","))
+    }
 }
 
 #[cfg(test)]

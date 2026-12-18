@@ -372,6 +372,37 @@ impl Link for ChituUdp {
     fn delete(&mut self, file: &RemoteFile) -> Result<(), String> {
         self.order(&format!("M30 {}", file.id))
     }
+
+    fn jog_z(&mut self, delta_mm: f32) -> Result<(), String> {
+        self.order("G91")?;
+        let res = self.order(&format!("G0 Z{delta_mm:.2} F200"));
+        let _ = self.order("G90");
+        res
+    }
+
+    fn home_z(&mut self) -> Result<(), String> {
+        self.order("G28 Z0")
+    }
+
+    fn exposure_test(&mut self, seconds: u32) -> Result<(), String> {
+        let secs = seconds.clamp(1, 60);
+        self.order("M106 S255")?;
+        std::thread::sleep(Duration::from_secs(secs as u64));
+        self.order("M106 S0")
+    }
+
+    fn vat_clean(&mut self, seconds: u32) -> Result<(), String> {
+        let secs = seconds.clamp(3, 120);
+        self.order("M106 S255")?;
+        std::thread::sleep(Duration::from_secs(secs as u64));
+        self.order("M106 S0")
+    }
+
+    fn raw_command(&mut self, command: &str) -> Result<String, String> {
+        let lines = self.ask(command.trim(), Duration::from_secs(3), ends_with_ok)?;
+        Ok(lines.join("
+"))
+    }
 }
 
 #[cfg(test)]

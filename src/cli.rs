@@ -298,6 +298,9 @@ struct Options {
     light_off: Option<f32>,
     anti_alias: Option<u8>,
     supports: Option<usize>,
+    edge_fins: bool,
+    verify: bool,
+    aa_on_supports: bool,
     raft: Option<supports::RaftKind>,
     no_raft: bool,
     raft_mm: Option<f32>,
@@ -390,7 +393,7 @@ fn apply_raft(opts: &Options, doc: &mut Document) -> Result<()> {
         }
     }
     doc.touch();
-    if !opts.no_raft && doc.supports.is_empty() {
+    if !opts.no_raft && doc.supports.is_empty() && !doc.objects.iter().any(|o| o.support.edge_fin.enabled) {
         eprintln!("A raft goes under supports, and this plate has none: add --supports for one.");
     }
     Ok(())
@@ -495,6 +498,9 @@ impl Options {
                     o.anti_alias = Some(aa);
                 }
                 "--supports" => o.supports = support_preset(value()?)?,
+                "--edge-fins" => o.edge_fins = true,
+                "--verify" => o.verify = true,
+                "--aa-on-supports" => o.aa_on_supports = true,
                 "--raft" => {
                     let word = value()?;
                     if ["none", "off", "no"].contains(&word.trim().to_ascii_lowercase().as_str()) {
@@ -866,6 +872,16 @@ fn slice_with(opts: Options) -> Result<()> {
             doc.add_auto_supports();
         }
     }
+    if opts.edge_fins {
+        for &id in &added {
+            let mut fin = doc
+                .object(id)
+                .map(|o| o.support.edge_fin)
+                .unwrap_or_default();
+            fin.enabled = true;
+            doc.set_edge_fin(id, fin);
+        }
+    }
     apply_raft(&opts, &mut doc)?;
     // Drilled after the supports, so a hole goes up through a floor they
     // lift off the plate and steps aside from their tips.
@@ -1053,6 +1069,16 @@ fn slice_with(opts: Options) -> Result<()> {
         plural(doc.objects.len(), "model", "models"),
         plural(doc.supports.len(), "support", "supports")
     );
+    if opts.verify && crate::open::can_open(&output) {
+        let report = crate::verify::verify_file(&output, Some(machine));
+        println!("{}", report.summary_line());
+        for w in &report.warnings {
+            eprintln!("verify warning: {w}");
+        }
+        if !report.ok {
+            bail!("hardware safety verification failed: {}", report.errors.join("; "));
+        }
+    }
     let islands: Vec<(usize, &crate::slice::Island)> = sliced
         .layers
         .iter()
@@ -1313,6 +1339,9 @@ fn apply_options(o: &Options, s: &mut PrintSettings) {
     }
     if let Some(aa) = o.anti_alias {
         s.anti_alias = aa;
+    }
+    if o.aa_on_supports {
+        s.aa_exclude_supports = false;
     }
     if let Some(n) = o.transition {
         s.transition_layers = n;
@@ -3073,6 +3102,57 @@ pub fn lithophane(args: &[String]) -> Result<()> {
         "It stands the way it prints best and needs no supports: `amber slice {}` makes the print file.",
         output.display()
     );
+    Ok(())
+}
+
+/// `amber verify <file> [--printer ID] [--json]`: hardware-safety and format-integrity verifier.
+pub fn verify_cmd(args: &[String]) -> Result<()> {
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("amber verify <print-file> [--printer ID] [--json]");
+        return Ok(());
+    }
+    let mut path: Option<PathBuf> = None;
+    let mut printer_id: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--printer" => {
+                i += 1;
+                printer_id = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--printer needs a printer id"))?
+                        .clone(),
+                );
+            }
+            "--json" => as_json = true,
+            other if other.starts_with('-') => bail!("unknown flag for verify: {other}"),
+            other => path = Some(PathBuf::from(other)),
+        }
+        i += 1;
+    }
+    let path = path.ok_or_else(|| anyhow!("name a print file to verify"))?;
+    let expected = match printer_id.as_deref() {
+        Some(id) => Some(Machine::from_profile(
+            catalog::find(id).ok_or_else(|| anyhow!("unknown printer id: {id}"))?,
+        )),
+        None => None,
+    };
+    let report = crate::verify::verify_file(&path, expected);
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("{}", report.summary_line());
+        for w in &report.warnings {
+            println!("  warning: {w}");
+        }
+        for e in &report.errors {
+            eprintln!("  error: {e}");
+        }
+    }
+    if !report.ok {
+        bail!("verification failed with {} error(s)", report.errors.len());
+    }
     Ok(())
 }
 

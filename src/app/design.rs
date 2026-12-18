@@ -235,11 +235,13 @@ impl AmberApp {
                     if (texture.size_mm - texture.pattern.size_mm()).abs() < 1e-3 {
                         texture.size_mm = pattern.size_mm();
                     }
-                    // A picture starts out shown once, not as wallpaper.
-                    if matches!(pattern, Pattern::Custom(_))
+                    // Non-square imported pictures start shown once; square seamless tiles repeat.
+                    if let Pattern::Custom(id) = pattern
                         && !matches!(texture.pattern, Pattern::Custom(_))
                     {
-                        texture.once = true;
+                        let square = texture::picture(id)
+                            .is_some_and(|m| m.width == m.height);
+                        texture.once = !square;
                     }
                     texture.pattern = pattern;
                 }

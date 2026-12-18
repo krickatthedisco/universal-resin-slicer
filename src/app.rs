@@ -114,6 +114,8 @@ enum View {
     /// Tools that change the models themselves.
     Design,
     Preview,
+    /// Full-screen Mainsail/Fluidd-style networked printer control dashboard.
+    Device,
 }
 
 /// What a new shape does to the selected model.
@@ -2318,19 +2320,18 @@ impl AmberApp {
         };
     }
 
-    /// Keeps the point the view turns round within reach of the plate, so
-    /// zooming toward the pointer cannot lose the plate.
+    /// Keeps the point the view turns round on the build plate, so
+    /// zooming or panning cannot push the orbit pivot off into empty space.
     fn keep_target_near_plate(&mut self) {
         let (x, y, z) = (
             self.machine.size_x,
             self.machine.size_y,
             self.machine.size_z,
         );
-        let margin = x.max(y) * 0.5;
         let t = &mut self.camera.target;
-        t.x = t.x.clamp(-margin, x + margin);
-        t.y = t.y.clamp(-margin, y + margin);
-        t.z = t.z.clamp(-margin.min(100.0), z + margin);
+        t.x = t.x.clamp(0.0, x);
+        t.y = t.y.clamp(0.0, y);
+        t.z = t.z.clamp(0.0, z);
     }
 
     fn picked_ids(&self) -> Vec<u64> {
@@ -3151,18 +3152,22 @@ impl eframe::App for AmberApp {
             egui::Panel::top("recovery").show(ui, |ui| self.recovery_banner(ui));
         }
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
-        egui::Panel::left("tools")
-            .resizable(false)
-            .exact_size(104.0)
-            .show(ui, |ui| self.tool_rail(ui));
-        egui::Panel::right("props")
-            .resizable(true)
-            .default_size(332.0)
-            .show(ui, |ui| self.props_panel(ui));
-        // A panel of its own: the view below clears all of its panel when it
-        // draws.
-        egui::Panel::top("plates").show(ui, |ui| self.plate_tabs(ui));
-        egui::CentralPanel::default().show(ui, |ui| self.center(ui));
+        if self.view == View::Device {
+            egui::CentralPanel::default().show(ui, |ui| self.device_page(ui));
+        } else {
+            egui::Panel::left("tools")
+                .resizable(false)
+                .exact_size(104.0)
+                .show(ui, |ui| self.tool_rail(ui));
+            egui::Panel::right("props")
+                .resizable(true)
+                .default_size(332.0)
+                .show(ui, |ui| self.props_panel(ui));
+            // A panel of its own: the view below clears all of its panel when it
+            // draws.
+            egui::Panel::top("plates").show(ui, |ui| self.plate_tabs(ui));
+            egui::CentralPanel::default().show(ui, |ui| self.center(ui));
+        }
         self.show_part_menu(&ctx);
         self.show_help(&ctx);
         self.show_licenses(&ctx);
@@ -3404,7 +3409,9 @@ impl AmberApp {
             });
             ui.menu_button("View", |ui| {
                 if ui.button("Home").clicked() {
+                    let ortho = self.camera.ortho;
                     self.camera = Camera::looking_at_plate(self.plate());
+                    self.camera.ortho = ortho;
                     ui.close();
                 }
                 if ui.button("Top").clicked() {
@@ -3430,6 +3437,7 @@ impl AmberApp {
                     self.fit_view();
                     ui.close();
                 }
+                ui.checkbox(&mut self.camera.ortho, "Orthographic");
                 ui.checkbox(&mut self.show_overhangs, "Show overhangs");
                 ui.separator();
                 self.section_controls(ui);
@@ -3535,6 +3543,11 @@ impl AmberApp {
                     "Arrange and support models on the plate",
                 ),
                 (View::Preview, "Preview", "Sliced layers"),
+                (
+                    View::Device,
+                    "Device",
+                    "Full printer control dashboard: live telemetry, camera, motion, UV tools, files, console",
+                ),
             ] {
                 if ui
                     .selectable_label(self.view == view, label)
@@ -3719,7 +3732,9 @@ impl AmberApp {
     /// Opens a view, keeping the tool if that view has it.
     fn set_view(&mut self, view: View) {
         self.view = view;
-        if view != View::Preview && !Self::rail(view).iter().any(|t| t.0 == self.tool) {
+        if !matches!(view, View::Preview | View::Device)
+            && !Self::rail(view).iter().any(|t| t.0 == self.tool)
+        {
             self.tool = Tool::Select;
         }
     }
@@ -6691,6 +6706,42 @@ impl AmberApp {
         }
     }
 
+    fn auto_prepare_selected(&mut self, fallback_id: u64) {
+        let picked = self.picked_ids();
+        let targets: Vec<u64> = if picked.len() > 1 { picked } else { vec![fallback_id] };
+        let mut repaired = 0usize;
+        let mut oriented = 0usize;
+        for &tid in &targets {
+            let needs_repair = self.doc.object(tid).is_some_and(|o| {
+                let h = o.mesh.health();
+                h.open_edges > 0 || h.nonmanifold_edges > 0
+            });
+            if needs_repair {
+                self.doc.repair(tid);
+                repaired += 1;
+            }
+            if self.doc.auto_orient(tid).is_some_and(|f| f.turned) {
+                oriented += 1;
+            }
+            if let Some(obj) = self.doc.object_mut(tid) {
+                let mut sup = obj.support;
+                sup.raft = true;
+                if let Some(o) = self.doc.object_mut(tid) {
+                    o.support = sup;
+                }
+            }
+            self.doc.selection = Selection::Object(tid);
+            self.doc.add_auto_supports();
+        }
+        self.doc.selection = Selection::Object(fallback_id);
+        self.doc.touch();
+        self.invalidate_slice();
+        self.status = format!(
+            "Auto-Prepared {} model(s) ({repaired} repaired, {oriented} oriented, supported with raft)",
+            targets.len()
+        );
+    }
+
     fn write_support(&mut self, id: u64, profile: crate::scene::ModelSupport) {
         let picked = self.picked_ids();
         let targets: Vec<u64> = if picked.len() > 1 && picked.contains(&id) {
@@ -7298,7 +7349,14 @@ impl AmberApp {
                 self.generate_supports();
             }
             if ui
-                .button("Fill gaps")
+                .button("Auto-Prepare")
+                .on_hover_text("One-click prepare: repair non-manifold mesh, auto-orient, add auto-supports, and enable skate raft")
+                .clicked()
+            {
+                self.auto_prepare_selected(id);
+            }
+            if ui
+                .button("Add missing tips")
                 .on_hover_text("Add tips only where still needed")
                 .clicked()
             {
@@ -7378,7 +7436,7 @@ impl AmberApp {
         let mut placement = false;
         placement |= drag_f32(ui, "Lift above the bed", &mut lift, 0.05, 0.0, 40.0, "mm");
         placement |= ui
-            .checkbox(&mut platform_only, "Bed only, never on the model")
+            .checkbox(&mut platform_only, "Build plate only (no supports on model)")
             .on_hover_text("Trunks that can't reach the bed are left off, not stood on the model · their tips show red")
             .changed();
         if placement {
@@ -7555,30 +7613,58 @@ impl AmberApp {
                         }
                     ),
                 );
-                if ui.small_button("Show next").on_hover_text("N").clicked() {
+                if ui
+                    .small_button("Focus next failed")
+                    .on_hover_text("Zoom camera to the next unreachable red tip (N)")
+                    .clicked()
+                {
                     self.focus_next_failed(id);
                 }
-                if ui.small_button("Remove them").clicked() {
+                if ui
+                    .small_button("Delete failed tips")
+                    .on_hover_text("Remove only the red tips that could not reach the build plate or model")
+                    .clicked()
+                {
                     let n = self.doc.remove_failed_supports(id);
                     if n > 0 {
                         self.invalidate_slice();
                         self.status =
-                            format!("Removed {} with no way down", plural(n, "tip", "tips"));
+                            format!("Removed {} unreachable", plural(n, "tip", "tips"));
                     }
                 }
+                if profile.platform_only
+                    && ui
+                        .small_button("Allow on-model supports")
+                        .on_hover_text("Let trapped overhangs land supports on the model below")
+                        .clicked()
+                {
+                    profile.platform_only = false;
+                    self.write_support(id, profile);
+                    self.invalidate_slice();
+                    self.status = "Enabled on-model supports".into();
+                }
             });
-            ui.label(egui::RichText::new("Red tips print nothing · move or remove them").weak());
+            ui.label(
+                egui::RichText::new(
+                    "Red tips could not find a clear path to the build plate or model.",
+                )
+                .weak(),
+            );
         }
         if gaps > 0 {
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(
                     warn,
                     format!(
-                        "{gaps} {} still need a tip",
+                        "{gaps} unsupported {}",
                         if gaps == 1 { "spot" } else { "spots" }
                     ),
                 );
-                if ui.small_button("Fill gaps").clicked() {
+                if ui
+                    .small_button("Add missing tips")
+                    .on_hover_text("Keep existing supports and add tips where overhangs are still unsupported")
+                    .clicked()
+                {
                     self.fill_gaps();
                 }
             });
@@ -8453,6 +8539,10 @@ impl AmberApp {
         changed |= drag_int(ui, "Image blur", &mut s.image_blur, 0.05, 0, 4, "px");
         ui.weak("Blur softens edges and slows slicing");
         changed |= ui
+            .checkbox(&mut s.aa_exclude_supports, "Keep supports sharp (exclude AA & blur)")
+            .on_hover_text("Renders support tips, trunks, rafts, and edge fins at full crisp 1-bit strength while keeping anti-aliasing on models")
+            .changed();
+        changed |= ui
             .checkbox(&mut s.fill_voids, "Heal hairline gaps")
             .changed();
         ui.weak("Closes one-pixel cracks and specks · real holes stay open");
@@ -8744,18 +8834,37 @@ impl AmberApp {
             if scroll != 0.0 {
                 let before = self.camera.distance;
                 let after = (before * (-scroll * 0.0015).exp()).clamp(30.0, 2500.0);
-                // Toward what is under the pointer, a model or else the
-                // plate, which stays where it is on screen.
-                if let Some(pos) = response.hover_pos() {
-                    let (origin, dir) = self.ray_at(&response, pos);
-                    let under = self
-                        .visible_hit(origin, dir)
-                        .map(|(_, p, _)| p)
-                        .or_else(|| hit_z(origin, dir, 0.0));
-                    if let Some(p) = under {
-                        self.camera.target = p + (self.camera.target - p) * (after / before);
-                        self.keep_target_near_plate();
+                // Zooming in pulls the pivot gently toward what is under the pointer
+                // (only when inside the plate). Zooming out pulls the pivot back toward
+                // the plate center so orbiting stays centered on the build plate.
+                if after < before {
+                    if let Some(pos) = response.hover_pos() {
+                        let (origin, dir) = self.ray_at(&response, pos);
+                        let under = self
+                            .visible_hit(origin, dir)
+                            .map(|(_, p, _)| p)
+                            .or_else(|| hit_z(origin, dir, 0.0));
+                        if let Some(p) = under
+                            && p.x >= 0.0
+                            && p.x <= self.machine.size_x
+                            && p.y >= 0.0
+                            && p.y <= self.machine.size_y
+                            && p.z >= -10.0
+                            && p.z <= self.machine.size_z + 20.0
+                        {
+                            self.camera.target = p + (self.camera.target - p) * (after / before);
+                            self.keep_target_near_plate();
+                        }
                     }
+                } else if after > before {
+                    let plate_center = Vec3::new(
+                        self.machine.size_x * 0.5,
+                        self.machine.size_y * 0.5,
+                        self.camera.target.z.clamp(0.0, self.machine.size_z * 0.5),
+                    );
+                    let pull = ((after / before) - 1.0).clamp(0.0, 0.35);
+                    self.camera.target = self.camera.target.lerp(plate_center, pull);
+                    self.keep_target_near_plate();
                 }
                 self.camera.distance = after;
             }
@@ -8799,6 +8908,7 @@ impl AmberApp {
         {
             let d = response.drag_delta();
             self.camera.pan(d.x, d.y);
+            self.keep_target_near_plate();
         }
         // While a model change is worked out the plate only turns and zooms.
         let busy = self.shaping();

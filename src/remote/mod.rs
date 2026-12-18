@@ -65,6 +65,12 @@ pub struct Can {
     pub files: bool,
     pub delete: bool,
     pub camera: bool,
+    pub jog_z: bool,
+    pub home_z: bool,
+    pub exposure_test: bool,
+    pub vat_clean: bool,
+    pub console: bool,
+    pub web_ui: bool,
 }
 
 impl Kind {
@@ -130,19 +136,51 @@ impl Kind {
             files: true,
             delete: true,
             camera: false,
+            jog_z: false,
+            home_z: false,
+            exposure_test: false,
+            vat_clean: false,
+            console: false,
+            web_ui: false,
         };
         match self {
             Kind::Sdcp3 => Can {
                 camera: true,
+                console: true,
                 ..all
             },
             Kind::Sdcp1 => Can {
                 files: false,
                 delete: false,
+                console: true,
                 ..all
             },
-            Kind::ChituUdp | Kind::PrusaLink | Kind::NanoDlp => all,
-            Kind::Anycubic => Can { send: false, ..all },
+            Kind::ChituUdp => Can {
+                jog_z: true,
+                home_z: true,
+                exposure_test: true,
+                vat_clean: true,
+                console: true,
+                ..all
+            },
+            Kind::NanoDlp => Can {
+                jog_z: true,
+                home_z: true,
+                exposure_test: true,
+                vat_clean: true,
+                console: true,
+                web_ui: true,
+                ..all
+            },
+            Kind::PrusaLink => Can {
+                web_ui: true,
+                ..all
+            },
+            Kind::Anycubic => Can {
+                send: false,
+                console: true,
+                ..all
+            },
             Kind::Halot => Can {
                 pause: true,
                 resume: true,
@@ -249,6 +287,27 @@ impl Printer {
     pub fn socket(&self, port: u16) -> Result<SocketAddr, String> {
         let (host, _) = self.address();
         resolve(&host, port)
+    }
+
+    /// URL of the printer's native web interface, when the protocol serves one.
+    pub fn web_url(&self) -> Option<String> {
+        if !self.kind.can().web_ui {
+            return None;
+        }
+        let (host, port) = self.address();
+        if host.is_empty() {
+            return None;
+        }
+        let host_fmt = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host
+        };
+        if port == 80 {
+            Some(format!("http://{host_fmt}/"))
+        } else {
+            Some(format!("http://{host_fmt}:{port}/"))
+        }
     }
 }
 
@@ -409,6 +468,30 @@ pub trait Link: Send {
     /// The name a sent file is started by, when the printer renames it.
     fn sent_as(&self, name: &str) -> String {
         name.to_string()
+    }
+    /// Moves the build plate along Z by `delta_mm` (positive = up, negative = down).
+    fn jog_z(&mut self, delta_mm: f32) -> Result<(), String> {
+        let _ = delta_mm;
+        Err("Z-axis jog is not supported on this printer protocol".into())
+    }
+    /// Homes the Z axis to its endstop.
+    fn home_z(&mut self) -> Result<(), String> {
+        Err("Z-axis homing is not supported on this printer protocol".into())
+    }
+    /// Runs an LCD/UV exposure test for `seconds`.
+    fn exposure_test(&mut self, seconds: u32) -> Result<(), String> {
+        let _ = seconds;
+        Err("Exposure test is not supported on this printer protocol".into())
+    }
+    /// Runs a full-screen vat clean exposure for `seconds`.
+    fn vat_clean(&mut self, seconds: u32) -> Result<(), String> {
+        let _ = seconds;
+        Err("Vat clean is not supported on this printer protocol".into())
+    }
+    /// Sends a raw protocol command (G-code, SDCP JSON, or text command) and returns the reply.
+    fn raw_command(&mut self, command: &str) -> Result<String, String> {
+        let _ = command;
+        Err("Direct console commands are not supported on this printer protocol".into())
     }
 }
 
@@ -676,6 +759,16 @@ pub enum Order {
     Camera,
     /// The camera is no longer watched.
     CameraOff,
+    /// Move the Z axis by `delta_mm` (positive raises, negative lowers).
+    JogZ(f32),
+    /// Home the Z axis.
+    HomeZ,
+    /// Run an LCD/UV screen exposure test for the given number of seconds.
+    ExposureTest(u32),
+    /// Run a full-screen vat clean for the given number of seconds.
+    VatClean(u32),
+    /// Send a raw command from the printer console.
+    Command(String),
 }
 
 /// Something that happened, to tell the person.
@@ -716,6 +809,8 @@ pub struct Seen {
     pub working: Option<String>,
     pub events: Vec<Event>,
     pub checked: Option<Instant>,
+    /// Console transcript: `(is_outgoing, line)`.
+    pub console: Vec<(bool, String)>,
 }
 
 /// A printer watched on its own thread.
@@ -1003,6 +1098,67 @@ impl Worker {
                     self.link = None;
                 }
                 return;
+            }
+            Order::JogZ(delta) => {
+                self.working(Some(format!("Moving Z {delta:+.1} mm…")));
+                self.link()
+                    .and_then(|l| l.jog_z(delta))
+                    .map(|()| format!("{name}: moved Z {delta:+.1} mm"))
+            }
+            Order::HomeZ => {
+                self.working(Some("Homing Z axis…".into()));
+                self.link()
+                    .and_then(|l| l.home_z())
+                    .map(|()| format!("{name}: Z axis homed"))
+            }
+            Order::ExposureTest(secs) => {
+                let secs = secs.clamp(1, 60);
+                self.working(Some(format!("Exposure test ({secs} s)…")));
+                self.link()
+                    .and_then(|l| l.exposure_test(secs))
+                    .map(|()| format!("{name}: exposure test finished ({secs} s)"))
+            }
+            Order::VatClean(secs) => {
+                let secs = secs.clamp(3, 120);
+                self.working(Some(format!("Vat clean ({secs} s)…")));
+                self.link()
+                    .and_then(|l| l.vat_clean(secs))
+                    .map(|()| format!("{name}: vat clean finished ({secs} s)"))
+            }
+            Order::Command(cmd) => {
+                let cmd = cmd.trim().to_string();
+                if cmd.is_empty() {
+                    return;
+                }
+                if let Ok(mut seen) = self.seen.lock() {
+                    seen.console.push((true, cmd.clone()));
+                    if seen.console.len() > 160 {
+                        let drop_n = seen.console.len() - 160;
+                        seen.console.drain(..drop_n);
+                    }
+                }
+                self.working(Some(format!("Sending `{cmd}`…")));
+                match self.link().and_then(|l| l.raw_command(&cmd)) {
+                    Ok(reply) => {
+                        if let Ok(mut seen) = self.seen.lock() {
+                            for line in reply.lines() {
+                                seen.console.push((false, line.to_string()));
+                            }
+                            if seen.console.len() > 160 {
+                                let drop_n = seen.console.len() - 160;
+                                seen.console.drain(..drop_n);
+                            }
+                        }
+                        self.working(None);
+                        return;
+                    }
+                    Err(err) => {
+                        if let Ok(mut seen) = self.seen.lock() {
+                            seen.console.push((false, format!("Error: {err}")));
+                        }
+                        Err(err)
+                    }
+                }
             }
         };
         self.working(None);

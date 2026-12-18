@@ -45,6 +45,7 @@ pub mod label;
 pub mod layer_edit;
 pub mod lgs;
 pub mod litho;
+pub mod mcp;
 pub mod mesh;
 pub mod nanodlp;
 pub mod open;
@@ -72,6 +73,7 @@ pub mod text;
 pub mod texture;
 pub mod thumbs;
 pub mod unwrap;
+pub mod verify;
 pub mod viewport;
 pub mod zcode;
 pub mod zcodex;
@@ -90,6 +92,8 @@ const COMMANDS: &[&str] = &[
     "lithophane",
     "case",
     "remote",
+    "verify",
+    "mcp",
     "--version",
     "-V",
     "--licenses",
@@ -137,6 +141,8 @@ pub fn start() -> anyhow::Result<()> {
         Some("lithophane") => return cli::lithophane(&args[1..]),
         Some("case") => return cli::case(&args[1..]),
         Some("remote") => return cli::network::run(&args[1..]),
+        Some("verify") => return cli::verify_cmd(&args[1..]),
+        Some("mcp") => return mcp::serve_stdio(),
         Some("--version" | "-V") => {
             println!("Amber {VERSION}");
             return Ok(());

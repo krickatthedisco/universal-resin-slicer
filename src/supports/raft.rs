@@ -158,15 +158,86 @@ pub fn raft(
     (mesh.triangle_count() > 0).then_some(mesh)
 }
 
-/// A pad under each pillar and a band to each pillar near it.
+/// A pad under each pillar and a band to each nearby pillar.
+/// Deduplicates nearly-coincident pillars and links each pillar to its closest
+/// neighbour in up to 6 angular sectors within `link`, keeping shape count O(N)
+/// instead of O(N^2) on large, densely supported models.
 fn skate(pillars: &[(f32, f32)], half: f32) -> Vec<Shape> {
-    let mut shapes: Vec<Shape> = pillars.iter().map(|&p| Shape::swept(p, p, half)).collect();
+    if pillars.is_empty() {
+        return Vec::new();
+    }
+    // Deduplicate pillars closer than 30% of pad half-width; their pads overlap almost identically.
+    let dedup_r = (half * 0.3).max(0.25);
+    let dedup_r2 = dedup_r * dedup_r;
+    let mut dedup_grid: HashMap<(i32, i32), Vec<(f32, f32)>> = HashMap::new();
+    let mut unique: Vec<(f32, f32)> = Vec::with_capacity(pillars.len());
+    for &p in pillars {
+        let cx = (p.0 / dedup_r).floor() as i32;
+        let cy = (p.1 / dedup_r).floor() as i32;
+        let mut near = false;
+        'chk: for dx in -1..=1 {
+            for dy in -1..=1 {
+                if let Some(bucket) = dedup_grid.get(&(cx + dx, cy + dy)) {
+                    for &q in bucket {
+                        let ex = q.0 - p.0;
+                        let ey = q.1 - p.1;
+                        if ex * ex + ey * ey < dedup_r2 {
+                            near = true;
+                            break 'chk;
+                        }
+                    }
+                }
+            }
+        }
+        if !near {
+            dedup_grid.entry((cx, cy)).or_default().push(p);
+            unique.push(p);
+        }
+    }
+
+    let mut shapes: Vec<Shape> = unique.iter().map(|&p| Shape::swept(p, p, half)).collect();
     let link = half * 3.2;
-    for (i, &a) in pillars.iter().enumerate() {
-        for &b in &pillars[i + 1..] {
-            let dist = (b.0 - a.0).hypot(b.1 - a.1);
-            if (0.2..=link).contains(&dist) {
-                shapes.push(Shape::swept(a, b, half));
+    let link2 = link * link;
+    let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::with_capacity(unique.len());
+    for (i, &p) in unique.iter().enumerate() {
+        let k = ((p.0 / link).floor() as i32, (p.1 / link).floor() as i32);
+        grid.entry(k).or_default().push(i);
+    }
+
+    let mut linked: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+    for (i, &a) in unique.iter().enumerate() {
+        let cx = (a.0 / link).floor() as i32;
+        let cy = (a.1 / link).floor() as i32;
+        // Closest neighbour in each of 6 sixty-degree sectors around `a`.
+        let mut best: [Option<(f32, usize)>; 6] = [None; 6];
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                let Some(bucket) = grid.get(&(cx + dx, cy + dy)) else {
+                    continue;
+                };
+                for &j in bucket {
+                    if j == i {
+                        continue;
+                    }
+                    let b = unique[j];
+                    let vx = b.0 - a.0;
+                    let vy = b.1 - a.1;
+                    let d2 = vx * vx + vy * vy;
+                    if d2 < 0.04 || d2 > link2 {
+                        continue;
+                    }
+                    let ang = vy.atan2(vx) + std::f32::consts::PI; // [0, 2pi]
+                    let sec = ((ang / (std::f32::consts::TAU / 6.0)) as usize).min(5);
+                    if best[sec].is_none_or(|(bd2, _)| d2 < bd2) {
+                        best[sec] = Some((d2, j));
+                    }
+                }
+            }
+        }
+        for (_, j) in best.into_iter().flatten() {
+            let edge = (i.min(j), i.max(j));
+            if linked.insert(edge) {
+                shapes.push(Shape::swept(unique[edge.0], unique[edge.1], half));
             }
         }
     }
