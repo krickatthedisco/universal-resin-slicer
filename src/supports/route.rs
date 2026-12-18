@@ -351,7 +351,8 @@ fn neck_with(
         } else {
             (dims.len + 6.0).min(avail)
         };
-        let mut best: Option<(f32, Vec3, Vec3, Vec3)> = None;
+        let r_mid = dims.r_top.max(dims.r_contact);
+        let mut best: Option<(f32, Vec3, Vec3)> = None;
         for &d in dirs.iter().take(if island { dirs.len() } else { 12 }) {
             if -d.z < if island { 0.5 } else { 0.7 } {
                 continue;
@@ -363,28 +364,117 @@ fn neck_with(
             } else {
                 3.0
             };
-            let landing = if island { 0.05 } else { 0.25 };
-            if let Some(hit) = bvh.raycast(p + d * 0.04, d, max_bridge)
-                && hit.t >= min_bridge
-                && hit.normal.z > landing
-                && !bvh.inside_wound(p + d * (hit.t * 0.5 + 0.02))
+            let floor = if island { 0.05 } else { 0.25 };
+            let strut = Strut {
+                top: p,
+                lean: d,
+                r_foot: r_mid.max(dims.r_top),
+                neck_max: st.tip_len_mm.min(1.6),
+            };
+            if let Some((t, landing)) = strut.landing(bvh, max_bridge, floor)
+                && t >= min_bridge
+                && !bvh.inside_wound(p + d * (t * 0.5 + 0.02))
             {
                 // Shorter is better, and upright better than leaning.
-                let score = hit.t * (2.0 + d.z);
-                if best.is_none_or(|(bs, _, _, _)| score < bs) {
-                    best = Some((score, d, hit.point, hit.normal));
+                let score = t * (2.0 + d.z);
+                if best.is_none_or(|(bs, _, _)| score < bs) {
+                    best = Some((score, d, landing));
                 }
             }
         }
-        if let Some((_, d, landing, _)) = best {
+        if let Some((_, d, landing)) = best {
             return NeckResult::ModelBridge {
                 contact: contact(d),
                 landing,
-                r_mid: dims.r_top.max(dims.r_contact),
+                r_mid,
             };
         }
     }
     NeckResult::Blocked
+}
+
+/// A strut from a tip at `top` down to the model, leaving it along `lean`:
+/// it comes down to a knee just above its landing and stands on the
+/// landing with an upright foot as wide as itself.
+struct Strut {
+    top: Vec3,
+    lean: Vec3,
+    r_foot: f32,
+    /// The longest the neck at its top may be.
+    neck_max: f32,
+}
+
+impl Strut {
+    /// A gap shorter than this takes one short post instead of a neck and
+    /// a branch.
+    const SHORT: f32 = 0.8;
+
+    /// How tall the foot stands on `landing`: tall enough that the low
+    /// edge of the leaning piece above it stays over the foot, and at most
+    /// half the drop.
+    fn foot(&self, landing: Vec3) -> f32 {
+        let lean_sin = (1.0 - self.lean.z * self.lean.z).max(0.0).sqrt();
+        let drop = self.top.z - landing.z;
+        (self.r_foot * lean_sin + 0.05).min(drop * 0.5).max(0.0)
+    }
+
+    /// Where the neck at the top ends and the branch down to the knee
+    /// begins, on a strut that is not short.
+    fn top_knee(&self, landing: Vec3) -> Vec3 {
+        let span = (landing - self.top).length();
+        self.top + self.lean * (span * 0.35).clamp(0.25, self.neck_max.max(0.25))
+    }
+
+    /// The lowest point of the leaning piece's end over `landing`, and how
+    /// far below the landing it lies: none when the foot is tall enough,
+    /// some on a short drop, where the foot is at most half the drop.
+    fn lowest(&self, landing: Vec3) -> (Vec3, f32) {
+        let knee = landing + Vec3::Z * self.foot(landing);
+        let from = if (landing - self.top).length() < Self::SHORT {
+            self.top
+        } else {
+            self.top_knee(landing)
+        };
+        let axis = (knee - from).normalize_or_zero();
+        // The end's rim drops lowest on the side the piece comes from.
+        let rim = (axis * axis.z - Vec3::Z).normalize_or_zero();
+        let low = knee + rim * self.r_foot;
+        (low, landing.z - low.z)
+    }
+
+    /// Where the strut lands, as a distance from just off the tip and a
+    /// point: the first face it meets within `max_t` that looks up more
+    /// than `floor`, with the model under it at least as thick as the low
+    /// edge of the strut's end reaches below it. A thinner sheet, a crease
+    /// or a sculpt's loose skin, is gone through to what lies under it: on
+    /// the sheet that edge would hang under it, a piece of its own in
+    /// mid-air. None when the strut meets a face that does not look up.
+    fn landing(&self, bvh: &Bvh, max_t: f32, floor: f32) -> Option<(f32, Vec3)> {
+        let from = self.top + self.lean * 0.04;
+        let mut t0 = 0.0;
+        for _ in 0..4 {
+            let hit = bvh.raycast(from + self.lean * t0, self.lean, max_t - t0)?;
+            let t = t0 + hit.t;
+            if hit.normal.z <= floor {
+                return None;
+            }
+            let (_, below) = self.lowest(hit.point);
+            let thin = below > 0.0
+                && bvh
+                    .raycast(hit.point - Vec3::Z * 0.01, -Vec3::Z, below + 0.04)
+                    .is_some();
+            if !thin {
+                return Some((t, hit.point));
+            }
+            // Through the sheet along the strut, out of its underside.
+            let out = bvh.raycast(hit.point + self.lean * 0.01, self.lean, 0.6)?;
+            t0 = t + 0.01 + out.t + 0.02;
+            if t0 >= max_t {
+                return None;
+            }
+        }
+        None
+    }
 }
 
 /// How deep a contact may sink into the model at `surface`, along `-dir`:
@@ -422,11 +512,15 @@ fn place_simple(
             // low edge of its end in the air beside the landing; over the
             // foot, that edge always has the foot under it.
             let d = contact.dir;
-            let span = (landing - contact.surface).length();
-            let drop = contact.surface.z - landing.z;
-            let lean_sin = (1.0 - d.z * d.z).max(0.0).sqrt();
             let r_foot = r_mid.max(contact.r_neck);
-            let foot = (r_foot * lean_sin + 0.05).min(drop * 0.5).max(0.0);
+            let strut = Strut {
+                top: contact.surface,
+                lean: d,
+                r_foot,
+                neck_max: st.tip_len_mm.min(1.6),
+            };
+            let span = (landing - contact.surface).length();
+            let foot = strut.foot(*landing);
             let knee = *landing + Vec3::Z * foot;
             forest.contacts.push(*contact);
             forest.contacts.push(Contact {
@@ -447,7 +541,7 @@ fn place_simple(
                     part: Part::Neck,
                 });
             }
-            if span < 0.8 {
+            if span < Strut::SHORT {
                 // A gap thinner than two necks: one short post fills it.
                 forest.segs.push(Seg {
                     a: contact.surface,
@@ -457,8 +551,7 @@ fn place_simple(
                     part: Part::Neck,
                 });
             } else {
-                let neck_h = (span * 0.35).clamp(0.25, st.tip_len_mm.min(1.6));
-                let top_knee = contact.surface + d * neck_h;
+                let top_knee = strut.top_knee(*landing);
                 if (top_knee - contact.surface).length() > 0.05 {
                     forest.segs.push(Seg {
                         a: contact.surface,
@@ -1893,6 +1986,41 @@ mod tests {
         assert!(held.failed.is_empty(), "the island is held");
         assert_eq!(held.on_model, vec![1]);
         all_clear(&held, &bvh);
+    }
+
+    #[test]
+    fn a_short_strut_goes_through_a_sheet_its_end_would_hang_under() {
+        // A sheet 0.03 mm thick, 0.2 mm under an island, over a floor.
+        let mut m = box_mesh([-20.0, -20.0, 0.0], [20.0, 20.0, 8.0]);
+        m.append(&box_mesh([-20.0, -20.0, 10.17], [20.0, 20.0, 10.2]));
+        let bvh = Bvh::build(&m.vertices, &m.indices);
+        let lean = Vec3::new(0.5, 0.0, -0.75f32.sqrt());
+        let strut = Strut {
+            top: Vec3::new(0.0, 0.0, 10.4),
+            lean,
+            r_foot: 0.25,
+            neck_max: 1.6,
+        };
+        // Standing on the sheet, the low edge of its end would hang under it.
+        let on_sheet = Vec3::new(0.2 * (30f32).to_radians().tan(), 0.0, 10.2);
+        let (low, below) = strut.lowest(on_sheet);
+        assert!(below > 0.05, "{below}");
+        assert!(!bvh.inside_wound(low - Vec3::Z * 0.03));
+        let (_, landing) = strut.landing(&bvh, 30.0, 0.05).expect("a landing");
+        assert!(
+            (landing.z - 8.0).abs() < 1e-3,
+            "it stands on the floor: {landing}"
+        );
+        let (_, below) = strut.lowest(landing);
+        assert!(
+            below <= 0.0,
+            "nothing of it reaches below the floor: {below}"
+        );
+        // Over solid ground the first face takes it, as before.
+        let solid = box_mesh([-20.0, -20.0, 0.0], [20.0, 20.0, 10.2]);
+        let bvh = Bvh::build(&solid.vertices, &solid.indices);
+        let (_, landing) = strut.landing(&bvh, 30.0, 0.05).expect("a landing");
+        assert!((landing.z - 10.2).abs() < 1e-3, "{landing}");
     }
 
     #[test]

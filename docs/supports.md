@@ -60,8 +60,12 @@ finds no room, between lattice strands or under a fringe of points, a finer
 one goes in, and failing that a strut to the model below, however short.
 Where a trunk or strut comes down on the model at a slant, it ends just
 above the landing and stands on an upright foot, so no rim of it hangs in
-the air beside the landing. A contact sinks into the model only as deep as
-the model is thick there.
+the air beside the landing. A short strut has room for only a low foot, so
+the low edge of its end can reach below the landing: it lands only where
+the model under the landing is at least that thick, and goes through a
+thinner sheet, such as a crease or a sculpt's loose skin, to the floor
+under it. A contact sinks
+into the model only as deep as the model is thick there.
 
 ## Tall pillars
 
@@ -92,11 +96,14 @@ model the way auto orient does, places supports once with every preset as
 trees and as pillars, slices it at the UniFormation GK3 Ultra's 20 × 26 µm
 pixels and 0.05 mm layers, and prints the tips, the tips with no way down,
 the short supports standing on the model, and every island the slice still
-finds. Options choose the printer, layer, presets, modes and more.
+finds. Options choose the printer, layer, presets, modes and more;
+`--save FILE` writes the model as it stands on the plate, turned and
+repaired, so a case can be looked at again without `--orient`.
 
 The unit tests check that a point hanging under a slab is an island while a
 bump shallower than a layer and the floor of a pit are not, that an island
-tip in a gap too narrow for a tree gets a strut, that a tall lone pillar
+tip in a gap too narrow for a tree gets a strut, that a short strut goes
+through a sheet its end would hang under, that a tall lone pillar
 gets two posts braced to it on every side, and that a ball, a ring, a lying
 cylinder and a bridge sliced with every preset in both modes leave no
 island.

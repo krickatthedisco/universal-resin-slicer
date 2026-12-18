@@ -16,6 +16,8 @@
 //! * `--px MM`: coarser pixels, to go faster while tuning
 //! * `--list N`: print the N biggest islands of each run (10)
 //! * `--csv FILE`: every island of every run, for a closer look
+//! * `--save FILE`: write the model as it stands on the plate, turned and
+//!   repaired, to an STL file, to look at again without `--orient`
 
 use amber::catalog;
 use amber::mesh::load_mesh;
@@ -41,6 +43,7 @@ struct Options {
     px: Option<f32>,
     list: usize,
     csv: Option<String>,
+    save: Option<String>,
 }
 
 fn options() -> Options {
@@ -59,6 +62,7 @@ fn options() -> Options {
         px: None,
         list: 10,
         csv: None,
+        save: None,
     };
     let mut i = 0;
     while i < args.len() {
@@ -94,13 +98,14 @@ fn options() -> Options {
             "--px" => o.px = Some(value().parse().expect("px")),
             "--list" => o.list = value().parse().expect("list"),
             "--csv" => o.csv = Some(value()),
+            "--save" => o.save = Some(value()),
             _ => o.model = a.to_string(),
         }
         i += 1;
     }
     if o.model.is_empty() {
         eprintln!(
-            "islands model.stl [--printer ID] [--layer MM] [--presets 0,1] [--modes tree,pillars] [--plate] [--raft] [--orient] [--px MM] [--list N] [--csv FILE]"
+            "islands model.stl [--printer ID] [--layer MM] [--presets 0,1] [--modes tree,pillars] [--plate] [--raft] [--orient] [--px MM] [--list N] [--csv FILE] [--save FILE]"
         );
         std::process::exit(2);
     }
@@ -164,6 +169,10 @@ fn main() {
             }
             doc.center_on_plate(id, machine.size_x, machine.size_y);
             doc.drop_object(id);
+            if let Some(path) = &o.save {
+                let world = Document::world_mesh(doc.object(id).unwrap());
+                amber::mesh::save_mesh(&world, Path::new(path)).expect("save");
+            }
             doc.set_preset(preset);
             if !o.no_check {
                 doc.print = Some((
