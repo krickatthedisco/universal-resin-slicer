@@ -26,7 +26,7 @@ those programs; their editions and features change often.
 | Simplify, smooth | Have |
 | Boolean union, subtract, intersect | Have (exact) |
 | Split into parts, negative volumes | Have |
-| Cut on a plane with pegs or pins | Have |
+| Cut on a plane, a grid, into wedges or to fit the printer, with pegs, pins or magnets (straight, tapered, stepped or snap; seven shapes; fit and place set by hand) | Have |
 | Drill holes for magnets, screws, nut traps | Have |
 | Text and logo emboss or engrave | Have |
 | Surface textures (knurl, patterns, your own pictures) | Have |

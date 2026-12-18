@@ -1,5 +1,72 @@
 # Changelog
 
+## 0.5.6
+
+### The window keeps answering
+
+- **Supports are worked out in the background.** Generate supports, Add
+  missing tips, Auto-Prepare and picking another preset now work on a copy
+  of the models while the window carries on, as cutting, combining and the
+  other Design tools already did. On a sculpt of millions of triangles you
+  can turn the view, switch tabs and change settings meanwhile, and the
+  panel shows a spinner with **Stop**. What comes back is one step to
+  undo, as before. If the plate changes while the supports are worked out,
+  they are not applied, and the status line says so.
+
+### Connectors for cut models
+
+- **Three kinds:** pegs on one piece with sockets in the other; pins, with
+  a socket in each piece and loose pins that print alongside, or metal rod
+  of 1.5, 2 or 3 mm, for which the status line says how many pins to cut
+  and how long; and magnets, in pockets sized as magnets are sold, from
+  2 × 1 to 10 × 3 mm, or your own size.
+- **Four designs** for pegs and pins: straight; tapered, with its tip's
+  width; stepped; and snap, split into fingers with a lip that clicks into
+  a groove, with the lip's height. **Seven shapes:** round, triangle,
+  square, pentagon, hex, octagon and D.
+- **Every fit in millimetres:** the room round the sides, the room at the
+  end, a chamfer that eases them in, and the wall left round each socket.
+  **Usual settings** puts them back.
+- **Put them where you want:** spread evenly, as many as you ask for, or
+  put by hand on a drawing of the cut in the panel: click to add, drag to
+  move, right-click to take one away.
+- Every connector is checked to stay inside the model: it is made shorter
+  where it would come out through a thin piece and left out where it does
+  not fit, and the status line says how many fit.
+- Grid, Wedges and To fit the printer put connectors on every cut. A snap
+  pin in a triangle no longer ends with two faces meeting in a single
+  line. A model the exact cut cannot take is still cut, face by face,
+  without connectors. See [docs/cutting.md](docs/cutting.md).
+
+### Faster on big models
+
+- **Auto orient** finds the same way up as before in less than half the
+  time: 3.7 seconds instead of 8.8 on the 5.3 million triangles of the
+  Apocalypse Whale. Only faces close to the support angle have their slope
+  worked out exactly; the others count as nothing or in full, as they did.
+- **Mending** a model before supports, and opening a model of many shells,
+  tell which shell sits inside which on every core: 3.6 seconds instead
+  of 8.6 on the whale.
+- The cut's outline is worked out on every core, once per place of the
+  plane.
+
+### Supports
+
+- A strut that holds an island no longer stands on a sheet of the model too
+  thin for it. A short strut has room for only a low foot, so the low edge
+  of its end reached below its landing and hung under a thin sheet, a
+  crease or a sculpt's loose skin, as a speck in mid-air. It now goes
+  through such a sheet to the floor under it.
+- Tested again on the ten models and the whale, turned by auto orient, with
+  every preset as trees and as pillars at the GK3 Ultra's pixels and
+  0.05 mm layers: all 88 runs leave no island. So do Captain Ahathid's eight
+  runs turned another way up, which found the strut above.
+
+### For developers
+
+- `islands --save FILE` writes the model as it stands on the plate, turned
+  and repaired, to look at a case again without `--orient`.
+
 ## 0.5.5
 
 ### Automatic supports that leave no islands

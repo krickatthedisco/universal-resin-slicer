@@ -187,7 +187,12 @@ Amber shows this warning wherever they can be turned on.
   open straight up so nothing catches, the fit goes from a tight shrink-wrap
   to a plain rounded pocket, and soft bumps and finger scoops hold each mini
   and let it out. See [docs/carrying-cases.md](docs/carrying-cases.md).
-- **Cut** on a plane at any angle with pegs or pins, **Combine**, **Drill**
+- **Cut** in two at any angle, on a grid, into wedges or into pieces that
+  fit the printer, joined again by pegs, pins or magnets: straight,
+  tapered, stepped or snap-fit, in seven shapes, with their fit set in
+  millimetres and placed evenly or where you click. See
+  [docs/cutting.md](docs/cutting.md).
+- **Combine**, **Drill**
   holes for magnets, screws and nut traps, and **Mesh**: check and repair
   (holes, flipped faces, loose parts, inside walls and more, and fill
   sealed hollows), simplify,
