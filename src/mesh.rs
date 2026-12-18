@@ -726,16 +726,19 @@ impl Mesh {
     /// the ray does not run along an edge of a box-like part.
     fn inside_faces(&self, p: [f32; 3], faces: &[u32]) -> bool {
         let d = [0.000_123_f32, 0.000_371, 1.0];
-        let mut crossings = 0u32;
-        for &f in faces {
-            let t = &self.indices[f as usize * 3..f as usize * 3 + 3];
-            let a = self.vertices[t[0] as usize];
-            let b = self.vertices[t[1] as usize];
-            let c = self.vertices[t[2] as usize];
-            if ray_hits_triangle(p, d, a, b, c) {
-                crossings += 1;
-            }
-        }
+        // A sculpt's main shell has millions of faces: they are counted on
+        // every core.
+        let crossings = faces
+            .par_iter()
+            .with_min_len(16_384)
+            .filter(|&&f| {
+                let t = &self.indices[f as usize * 3..f as usize * 3 + 3];
+                let a = self.vertices[t[0] as usize];
+                let b = self.vertices[t[1] as usize];
+                let c = self.vertices[t[2] as usize];
+                ray_hits_triangle(p, d, a, b, c)
+            })
+            .count();
         crossings % 2 == 1
     }
 

@@ -962,7 +962,7 @@ fn fill_components(segs: &[([f32; 2], [f32; 2])], machine: Machine, aa: u8) -> I
         }
         let depth = placed
             .iter()
-            .filter(|&&other| covered_by(&parts[other], &parts[index]))
+            .filter(|&&other| covered_by(&parts[other], &parts[index], counts[index]))
             .count();
         if depth % 2 == 0 {
             blit_max(&mut image, &parts[index]);
@@ -980,8 +980,24 @@ fn nonzero_count(img: &Image) -> u32 {
 
 /// True when almost every painted pixel of `inner` is already painted in `outer`.
 /// A hole passes. Two supports that only cross do not.
-fn covered_by(outer: &Image, inner: &Image) -> bool {
-    if outer.width == 0 || inner.width == 0 {
+/// Whether `inner`, with `lit` pixels on, lies inside `outer`: nine tenths
+/// of its pixels on `outer`'s.
+fn covered_by(outer: &Image, inner: &Image, lit: u32) -> bool {
+    if outer.width == 0 || inner.width == 0 || lit == 0 {
+        return false;
+    }
+    // Most outlines of a layer lie well apart. Only the part of `inner` in
+    // `outer`'s box can be on it, so when that part is smaller than nine
+    // tenths of its pixels, no pixel needs a look.
+    let x0 = outer.x0.max(inner.x0);
+    let y0 = outer.y0.max(inner.y0);
+    let x1 = (outer.x0 + outer.width).min(inner.x0 + inner.width);
+    let y1 = (outer.y0 + outer.height).min(inner.y0 + inner.height);
+    if x1 <= x0 || y1 <= y0 {
+        return false;
+    }
+    let shared = i64::from(x1 - x0) * i64::from(y1 - y0);
+    if shared * 10 < i64::from(lit) * 9 {
         return false;
     }
     let mut on = 0u32;

@@ -58,19 +58,25 @@ struct Shape {
 
 impl Shape {
     fn new(mesh: &Mesh) -> Self {
-        let mut ids: HashMap<[i32; 3], u32> = HashMap::new();
-        let mut points = Vec::new();
-        let welded: Vec<u32> = mesh
+        // Corners in one place are one point: sorted by where they sit, on
+        // every core, instead of looked up one by one.
+        let mut keyed: Vec<([i32; 3], u32)> = mesh
             .vertices
-            .iter()
-            .map(|p| {
-                let key = p.map(|c| (c * 1e4).round() as i32);
-                *ids.entry(key).or_insert_with(|| {
-                    points.push(Vec3::from_array(*p));
-                    points.len() as u32 - 1
-                })
-            })
+            .par_iter()
+            .enumerate()
+            .map(|(i, p)| (p.map(|c| (c * 1e4).round() as i32), i as u32))
             .collect();
+        keyed.par_sort_unstable();
+        let mut welded = vec![0u32; mesh.vertices.len()];
+        let mut points = Vec::new();
+        for run in keyed.chunk_by(|a, b| a.0 == b.0) {
+            let id = points.len() as u32;
+            points.push(Vec3::from_array(mesh.vertices[run[0].1 as usize]));
+            for &(_, i) in run {
+                welded[i as usize] = id;
+            }
+        }
+        drop(keyed);
         let mut faces = Vec::with_capacity(mesh.indices.len() / 3);
         let mut normals = vec![Vec3::ZERO; points.len()];
         let mut edges = Vec::with_capacity(mesh.indices.len() * 2);
@@ -94,7 +100,7 @@ impl Shape {
                 edges.push((v, u));
             }
         }
-        edges.sort_unstable();
+        edges.par_sort_unstable();
         edges.dedup();
         let mut offsets = vec![0u32; points.len() + 1];
         for &(u, _) in &edges {
@@ -196,44 +202,13 @@ pub fn best_down(mesh: &Mesh, overhang_deg: f32, spacing_mm: f32) -> Option<Orie
         spacing_mm: spacing_mm.max(0.5),
     };
     let before = shape.cost(Vec3::Z, &rule);
-    let mut tried = vec![
-        Vec3::Z,
-        Vec3::NEG_Z,
-        Vec3::X,
-        Vec3::NEG_X,
-        Vec3::Y,
-        Vec3::NEG_Y,
-    ];
-    for n in shape.flats(12) {
-        tried.push(n);
-        tried.push(-n);
-    }
-    tried.extend(spread(SPREAD));
-    let costs: Vec<Cost> = tried.par_iter().map(|&up| shape.cost(up, &rule)).collect();
-    let (mut up, mut best) = tried
-        .iter()
-        .zip(costs)
-        .min_by(|a, b| a.1.total.total_cmp(&b.1.total))
-        .map(|(&up, cost)| (up, cost))?;
-    // Smaller and smaller turns around the best so far.
-    for step in [6.0f32, 3.0, 1.5, 0.75] {
-        for _ in 0..8 {
-            let around = ring(up, step.to_radians());
-            let costs: Vec<Cost> = around.par_iter().map(|&u| shape.cost(u, &rule)).collect();
-            let Some((next, cost)) = around
-                .into_iter()
-                .zip(costs)
-                .min_by(|a, b| a.1.total.total_cmp(&b.1.total))
-            else {
-                break;
-            };
-            if cost.total >= best.total - 1e-3 {
-                break;
-            }
-            up = next;
-            best = cost;
-        }
-    }
+    // A sculpt of millions of faces is searched on a lighter copy of
+    // itself, its corners joined on a fine grid; the way up found there is
+    // then judged on the whole model, so it turns only when that pays.
+    let search =
+        (shape.faces.len() > SEARCH_FACES).then(|| Shape::new(&lighter(mesh, SEARCH_FACES)));
+    let up = best_up(search.as_ref().unwrap_or(&shape), &rule);
+    let best = shape.cost(up, &rule);
     let turned = best.total < before.total * (1.0 - WORTH);
     Some(if turned {
         Orientation {
@@ -252,7 +227,111 @@ pub fn best_down(mesh: &Mesh, overhang_deg: f32, spacing_mm: f32) -> Option<Orie
     })
 }
 
+/// Faces past which the search for a way up runs on a lighter copy.
+const SEARCH_FACES: usize = 400_000;
+
+/// The way up with the least cost for `shape`: the current way, the largest
+/// flats and some four hundred directions, then smaller and smaller turns
+/// round the best.
+fn best_up(shape: &Shape, rule: &Rule) -> Vec3 {
+    let mut tried = vec![
+        Vec3::Z,
+        Vec3::NEG_Z,
+        Vec3::X,
+        Vec3::NEG_X,
+        Vec3::Y,
+        Vec3::NEG_Y,
+    ];
+    for n in shape.flats(12) {
+        tried.push(n);
+        tried.push(-n);
+    }
+    tried.extend(spread(SPREAD));
+    let costs: Vec<Cost> = tried.par_iter().map(|&up| shape.cost(up, rule)).collect();
+    let Some((mut up, mut best)) = tried
+        .iter()
+        .zip(costs)
+        .min_by(|a, b| a.1.total.total_cmp(&b.1.total))
+        .map(|(&up, cost)| (up, cost))
+    else {
+        return Vec3::Z;
+    };
+    // Smaller and smaller turns around the best so far.
+    for step in [6.0f32, 3.0, 1.5, 0.75] {
+        for _ in 0..8 {
+            let around = ring(up, step.to_radians());
+            let costs: Vec<Cost> = around.par_iter().map(|&u| shape.cost(u, rule)).collect();
+            let Some((next, cost)) = around
+                .into_iter()
+                .zip(costs)
+                .min_by(|a, b| a.1.total.total_cmp(&b.1.total))
+            else {
+                break;
+            };
+            if cost.total >= best.total - 1e-3 {
+                break;
+            }
+            up = next;
+            best = cost;
+        }
+    }
+    up
+}
+
 /// `count` directions spread evenly over the sphere.
+/// A lighter copy of `mesh` with about `faces` faces: its corners joined
+/// on a grid fine enough for that many, each where its corners sat on
+/// average. Its overhangs and low points are those of the model, without
+/// the finest detail.
+fn lighter(mesh: &Mesh, faces: usize) -> Mesh {
+    let area: f64 = mesh
+        .indices
+        .par_chunks_exact(3)
+        .map(|t| {
+            let [a, b, c] = [0, 1, 2].map(|k| Vec3::from_array(mesh.vertices[t[k] as usize]));
+            f64::from((b - a).cross(c - a).length() * 0.5)
+        })
+        .sum();
+    let cell = ((area / (faces as f64 * 0.5)).sqrt() as f32).max(1e-4);
+    let Some((lo, _)) = mesh.bounds() else {
+        return mesh.clone();
+    };
+    let lo = Vec3::from_array(lo);
+    let key = |p: [f32; 3]| -> u64 {
+        let q = ((Vec3::from_array(p) - lo) / cell).floor().as_uvec3();
+        (u64::from(q.x) & 0x1f_ffff)
+            | (u64::from(q.y) & 0x1f_ffff) << 21
+            | (u64::from(q.z) & 0x1f_ffff) << 42
+    };
+    let mut keyed: Vec<(u64, u32)> = mesh
+        .vertices
+        .par_iter()
+        .enumerate()
+        .map(|(i, p)| (key(*p), i as u32))
+        .collect();
+    keyed.par_sort_unstable();
+    let mut joined = vec![0u32; mesh.vertices.len()];
+    let mut vertices = Vec::new();
+    for run in keyed.chunk_by(|a, b| a.0 == b.0) {
+        let mut sum = Vec3::ZERO;
+        for &(_, i) in run {
+            sum += Vec3::from_array(mesh.vertices[i as usize]);
+            joined[i as usize] = vertices.len() as u32;
+        }
+        vertices.push((sum / run.len() as f32).to_array());
+    }
+    let indices: Vec<u32> = mesh
+        .indices
+        .par_chunks_exact(3)
+        .filter_map(|t| {
+            let [a, b, c] = [0, 1, 2].map(|k| joined[t[k] as usize]);
+            (a != b && b != c && c != a).then_some([a, b, c])
+        })
+        .flatten()
+        .collect();
+    Mesh { vertices, indices }
+}
+
 fn spread(count: usize) -> Vec<Vec3> {
     let golden = std::f32::consts::PI * (3.0 - 5f32.sqrt());
     (0..count)
