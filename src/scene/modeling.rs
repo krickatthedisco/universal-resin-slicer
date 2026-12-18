@@ -337,7 +337,7 @@ impl Document {
         // and pieces laid flat line up around the middle of where it was.
         let floor = Self::world_bounds(&obj).map(|(lo, _)| lo.z);
         let middle = Self::world_bounds(&obj).map_or(obj.position, |(lo, hi)| (lo + hi) * 0.5);
-        let pegged_behind = pieces.made > 0 && pieces.pins.is_empty();
+        let [pegged_ahead, pegged_behind] = pieces.pegged;
         let upright = frame.normal.z.abs() >= 0.5;
         let (ahead_name, behind_name) = match (upright, frame.normal.z >= 0.0) {
             (true, true) => ("upper", "lower"),
@@ -394,7 +394,7 @@ impl Document {
                 self.objects.push(piece);
             }
             out.push(a);
-            if lay_flat {
+            if lay_flat && !pegged_ahead {
                 flat.push((a, -frame.normal));
             }
         }

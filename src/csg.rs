@@ -355,24 +355,27 @@ impl Frame {
 /// Where the plane crosses the mesh, as segments in the plane's 2D frame.
 /// Corners exactly on the plane count as behind it, so the loops close.
 pub fn section(mesh: &Mesh, frame: &Frame) -> Vec<[Vec2; 2]> {
-    let mut out = Vec::new();
-    for tri in mesh.indices.chunks_exact(3) {
-        let p = [0, 1, 2].map(|k| frame.to_plane(Vec3::from(mesh.vertices[tri[k] as usize])));
-        let mut ends = [Vec2::ZERO; 2];
-        let mut n = 0;
-        for (a, b) in [(0, 1), (1, 2), (2, 0)] {
-            if (p[a].z > 0.0) != (p[b].z > 0.0) && n < 2 {
-                let t = p[a].z / (p[a].z - p[b].z);
-                let q = p[a] + (p[b] - p[a]) * t;
-                ends[n] = Vec2::new(q.x, q.y);
-                n += 1;
+    use rayon::prelude::*;
+    // Each face on its own, many at a time: a sculpt of millions of faces
+    // follows a dragged plane without lag.
+    mesh.indices
+        .par_chunks_exact(3)
+        .with_min_len(4096)
+        .filter_map(|tri| {
+            let p = [0, 1, 2].map(|k| frame.to_plane(Vec3::from(mesh.vertices[tri[k] as usize])));
+            let mut ends = [Vec2::ZERO; 2];
+            let mut n = 0;
+            for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+                if (p[a].z > 0.0) != (p[b].z > 0.0) && n < 2 {
+                    let t = p[a].z / (p[a].z - p[b].z);
+                    let q = p[a] + (p[b] - p[a]) * t;
+                    ends[n] = Vec2::new(q.x, q.y);
+                    n += 1;
+                }
             }
-        }
-        if n == 2 {
-            out.push(ends);
-        }
-    }
-    out
+            (n == 2).then_some(ends)
+        })
+        .collect()
 }
 
 pub(crate) fn inside(p: Vec2, segments: &[[Vec2; 2]]) -> bool {
@@ -512,241 +515,11 @@ pub fn connector_spots(
 // ---------------------------------------------------------------------------
 // Cuts.
 
-/// How the two pieces of a cut find each other again.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ConnectorKind {
-    #[default]
-    None,
-    /// A peg on one piece, a socket in the other.
-    Plug,
-    /// Sockets in both pieces and loose pins to print alongside.
-    Dowel,
-}
+mod connect;
 
-impl ConnectorKind {
-    pub const ALL: [ConnectorKind; 3] = [
-        ConnectorKind::None,
-        ConnectorKind::Plug,
-        ConnectorKind::Dowel,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            ConnectorKind::None => "None",
-            ConnectorKind::Plug => "Pegs",
-            ConnectorKind::Dowel => "Pins",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ConnectorShape {
-    #[default]
-    Round,
-    Square,
-    Hex,
-}
-
-impl ConnectorShape {
-    pub const ALL: [ConnectorShape; 3] = [
-        ConnectorShape::Round,
-        ConnectorShape::Square,
-        ConnectorShape::Hex,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            ConnectorShape::Round => "Round",
-            ConnectorShape::Square => "Square",
-            ConnectorShape::Hex => "Hex",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Connectors {
-    pub kind: ConnectorKind,
-    pub shape: ConnectorShape,
-    pub count: usize,
-    /// Across the peg or pin; across the flats for square and hex.
-    pub size_mm: f32,
-    pub depth_mm: f32,
-    /// Added all round the socket so the peg slides in.
-    pub clearance_mm: f32,
-}
-
-impl Default for Connectors {
-    fn default() -> Self {
-        Connectors {
-            kind: ConnectorKind::None,
-            shape: ConnectorShape::Round,
-            count: 2,
-            size_mm: 5.0,
-            depth_mm: 6.0,
-            clearance_mm: 0.15,
-        }
-    }
-}
-
-impl Connectors {
-    /// Smallest wall left round a socket.
-    const WALL_MM: f32 = 0.8;
-
-    fn sanitized(self) -> Connectors {
-        let finite =
-            |v: f32, lo: f32, hi: f32, or: f32| if v.is_finite() { v.clamp(lo, hi) } else { or };
-        Connectors {
-            count: self.count.clamp(1, 12),
-            size_mm: finite(self.size_mm, 0.5, 50.0, 5.0),
-            depth_mm: finite(self.depth_mm, 0.5, 100.0, 6.0),
-            clearance_mm: finite(self.clearance_mm, 0.0, 2.0, 0.15),
-            ..self
-        }
-    }
-
-    /// How far a connector's centre must stay from the edge of the cut.
-    pub fn margin_mm(&self) -> f32 {
-        let c = self.sanitized();
-        c.outer_radius(c.size_mm * 0.5 + c.clearance_mm) + Self::WALL_MM
-    }
-
-    fn outer_radius(&self, across_half: f32) -> f32 {
-        match self.shape {
-            ConnectorShape::Round => across_half,
-            ConnectorShape::Square => across_half * std::f32::consts::SQRT_2,
-            ConnectorShape::Hex => across_half / (std::f32::consts::PI / 6.0).cos(),
-        }
-    }
-
-    /// A peg, pin or socket standing on the plane, from `z0` to `z1` in
-    /// the plane's frame, `across_half` from its middle to a flat.
-    fn body(&self, at: Vec2, across_half: f32, z0: f32, z1: f32) -> Solid {
-        let (sides, turn) = match self.shape {
-            ConnectorShape::Round => (
-                ((across_half * 2.0 * std::f32::consts::PI / 0.3) as i32).clamp(24, 96),
-                0.0,
-            ),
-            ConnectorShape::Square => (4, 45.0),
-            ConnectorShape::Hex => (6, 0.0),
-        };
-        let r = self.outer_radius(across_half);
-        let body = Manifold::cylinder(f64::from(z1 - z0), f64::from(r), f64::from(r), sides)
-            .rotate(0.0, 0.0, turn)
-            .translate(KVec3::new(f64::from(at.x), f64::from(at.y), f64::from(z0)));
-        Solid(body)
-    }
-
-    /// Where the connectors of a cut along `frame` would go, as the pegs or
-    /// pins themselves standing across the plane: to show before cutting.
-    pub fn preview(&self, segments: &[[Vec2; 2]], frame: &Frame) -> Mesh {
-        let c = self.sanitized();
-        if c.kind == ConnectorKind::None {
-            return Mesh::default();
-        }
-        init();
-        let margin = c.margin_mm();
-        let half = c.size_mm * 0.5;
-        let mut out = Mesh::default();
-        for spot in connector_spots(segments, margin, margin * 2.0, c.count) {
-            let (z0, z1) = match c.kind {
-                ConnectorKind::Dowel => (-c.depth_mm * 0.5, c.depth_mm * 0.5),
-                _ => (-0.5, c.depth_mm),
-            };
-            out.append(&c.body(spot, half, z0, z1).transformed(frame).to_mesh());
-        }
-        out
-    }
-}
-
-/// The two pieces of a cut and anything to print with them.
-pub struct CutPieces {
-    /// The piece on the side the plane's normal points to.
-    pub ahead: Mesh,
-    pub behind: Mesh,
-    /// Loose pins, standing on z = 0 round the origin.
-    pub pins: Vec<Mesh>,
-    /// Connectors made, and how many were asked for.
-    pub made: usize,
-    pub wanted: usize,
-}
-
-/// Cuts a mesh on a plane and fits connectors across the cut.
-pub fn cut(
-    mesh: &Mesh,
-    frame: &Frame,
-    connectors: &Connectors,
-    cancel: Option<&CancelToken>,
-) -> Result<CutPieces, CsgError> {
-    let solid = match Solid::from_mesh(mesh) {
-        Ok(s) => s,
-        Err(_) => return plane_cut_raw(mesh, frame, connectors, cancel),
-    };
-    let (mut ahead, mut behind) = match solid.split(frame, cancel) {
-        Ok(pair) => pair,
-        Err(CsgError::Cancelled) => return Err(CsgError::Cancelled),
-        Err(_) => return plane_cut_raw(mesh, frame, connectors, cancel),
-    };
-    if ahead.is_empty() || behind.is_empty() {
-        // The plane misses the model: there is nothing on one side.
-        return Err(CsgError::Empty);
-    }
-    let c = connectors.sanitized();
-    let mut pins = Vec::new();
-    let mut made = 0;
-    let wanted = if c.kind == ConnectorKind::None {
-        0
-    } else {
-        c.count
-    };
-    if wanted > 0 {
-        let segments = section(mesh, frame);
-        let margin = c.margin_mm();
-        let spots = connector_spots(&segments, margin, margin * 2.0, c.count);
-        let half = c.size_mm * 0.5;
-        let socket = half + c.clearance_mm;
-        let mut pegs = Vec::new();
-        let mut sockets_ahead = Vec::new();
-        let mut sockets_behind = Vec::new();
-        for spot in &spots {
-            match c.kind {
-                ConnectorKind::Plug => {
-                    // The peg grows out of the piece behind, rooted half a
-                    // millimetre in; the socket in the piece ahead is a
-                    // little wider and deeper.
-                    pegs.push(c.body(*spot, half, -0.5, c.depth_mm).transformed(frame));
-                    sockets_ahead.push(
-                        c.body(*spot, socket, -0.5, c.depth_mm + c.clearance_mm)
-                            .transformed(frame),
-                    );
-                }
-                ConnectorKind::Dowel => {
-                    let reach = c.depth_mm * 0.5 + c.clearance_mm;
-                    sockets_ahead.push(c.body(*spot, socket, -0.5, reach).transformed(frame));
-                    sockets_behind.push(c.body(*spot, socket, -reach, 0.5).transformed(frame));
-                    pins.push(c.body(Vec2::ZERO, half, 0.0, c.depth_mm).to_mesh());
-                }
-                ConnectorKind::None => {}
-            }
-        }
-        if let Some(pegs) = Solid::union_all(pegs, cancel)? {
-            behind = behind.union(&pegs, cancel)?;
-        }
-        if let Some(sockets) = Solid::union_all(sockets_ahead, cancel)? {
-            ahead = ahead.subtract(&sockets, cancel)?;
-        }
-        if let Some(sockets) = Solid::union_all(sockets_behind, cancel)? {
-            behind = behind.subtract(&sockets, cancel)?;
-        }
-        made = spots.len();
-    }
-    Ok(CutPieces {
-        ahead: ahead.to_mesh(),
-        behind: behind.to_mesh(),
-        pins,
-        made,
-        wanted,
-    })
-}
+pub use connect::{
+    ConnectorDesign, ConnectorKind, ConnectorShape, Connectors, CutPieces, cut, cut_with,
+};
 
 /// Direct triangle-plane clipper and cut-face capper for non-manifold, open, or
 /// multi-thousand-part meshes that the strict manifold boolean kernel rejects.
@@ -928,8 +701,10 @@ fn plane_cut_raw(
         ahead,
         behind,
         pins: Vec::new(),
+        pegged: [false; 2],
         made: 0,
         wanted,
+        shorter: 0,
     })
 }
 
@@ -964,19 +739,13 @@ impl Hole {
     /// right through.
     fn body(&self, at: Vec3, into: Vec3, reach_mm: f32) -> Solid {
         let frame = Frame::new(at, -into);
-        let shape = Connectors {
-            shape: self.shape,
-            ..Connectors::default()
-        };
         let depth = if self.through {
             reach_mm
         } else {
             self.depth_mm.clamp(0.05, 1000.0)
         };
         let half = (self.size_mm * 0.5).clamp(0.05, 500.0);
-        shape
-            .body(Vec2::ZERO, half, -depth, 0.5)
-            .transformed(&frame)
+        self.shape.prism(half, -depth, 0.5).transformed(&frame)
     }
 
     /// The hole as a mesh, to show where a click would drill.

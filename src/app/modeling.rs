@@ -4,7 +4,9 @@
 //! as one undo step.
 
 use super::*;
-use crate::csg::{self, CancelToken, ConnectorKind, ConnectorShape, Connectors, Frame, Hole};
+use crate::csg::{
+    self, CancelToken, ConnectorDesign, ConnectorKind, ConnectorShape, Connectors, Frame, Hole,
+};
 use crate::cutting::{self, Axis, FitCut, GridCut, RadialCut};
 use crate::scene::CutKeep;
 use glam::{Quat, Vec2};
@@ -90,6 +92,18 @@ pub(super) struct Cad {
     pub ghost: Vec<f32>,
     /// The model Combine keeps: the one clicked first, unless picked here.
     pub base: Option<u64>,
+    /// Connectors go where they are put on the cut, instead of spread
+    /// evenly over it.
+    pub by_hand: bool,
+    /// Where they are put, in the plane of the cut, and the model they
+    /// were put on.
+    pub spots: Vec<Vec2>,
+    pub spots_for: u64,
+    /// The connector being dragged on the cut.
+    pub dragging: Option<usize>,
+    /// The cut's outline in its plane, kept while the model, the plane and
+    /// its place stay as they are.
+    pub section: Option<(u64, Arc<Vec<[Vec2; 2]>>)>,
 }
 
 impl Default for Cad {
@@ -115,6 +129,11 @@ impl Default for Cad {
             drawn: 0,
             ghost: Vec::new(),
             base: None,
+            by_hand: false,
+            spots: Vec::new(),
+            spots_for: 0,
+            dragging: None,
+            section: None,
         }
     }
 }
@@ -132,6 +151,20 @@ const HOLE_PRESETS: [(&str, ConnectorShape, f32, f32, bool); 10] = [
     ("M4 screw, clear", ConnectorShape::Round, 4.5, 10.0, true),
     ("M3 nut trap", ConnectorShape::Hex, 5.7, 2.6, false),
     ("M4 nut trap", ConnectorShape::Hex, 7.2, 3.4, false),
+];
+
+/// Disc magnets as they are sold, across and tall.
+const MAGNETS: [(f32, f32); 10] = [
+    (2.0, 1.0),
+    (3.0, 1.0),
+    (3.0, 2.0),
+    (4.0, 2.0),
+    (5.0, 1.0),
+    (5.0, 2.0),
+    (6.0, 2.0),
+    (6.0, 3.0),
+    (8.0, 3.0),
+    (10.0, 3.0),
 ];
 
 impl AmberApp {
@@ -311,7 +344,18 @@ impl AmberApp {
             self.split_ui(ui, id);
             return;
         }
-        let before = (self.cad.tilt, self.cad.through, self.cad.connectors);
+        if self.cad.spots_for != id {
+            // Connectors put by hand belong to the model they were put on.
+            self.cad.spots.clear();
+            self.cad.spots_for = id;
+        }
+        let before = (
+            self.cad.tilt,
+            self.cad.through,
+            self.cad.connectors,
+            self.cad.by_hand,
+            self.cad.spots.clone(),
+        );
         let Some((frame, lo, hi)) = self.cut_frame(id) else {
             ui.weak("Nothing to cut");
             return;
@@ -380,76 +424,465 @@ impl AmberApp {
             .on_hover_text("Cut faces down, side by side · pieces with pegs stay as they are");
         ui.separator();
         self.connector_ui(ui);
+        if self.cad.connectors.kind != ConnectorKind::None {
+            let section = self.cut_section(id, &frame);
+            self.placement_ui(ui, &section);
+        }
         ui.separator();
         let label = format!("{}  Cut the model", icon::KNIFE);
-        if ui
-            .add(egui::Button::new(label).fill(egui::Color32::from_rgb(176, 92, 32)))
-            .clicked()
-        {
+        let none_placed = self.cad.by_hand
+            && self.cad.spots.is_empty()
+            && self.cad.connectors.kind != ConnectorKind::None;
+        let cut = ui
+            .add_enabled(
+                !none_placed,
+                egui::Button::new(label).fill(egui::Color32::from_rgb(176, 92, 32)),
+            )
+            .on_disabled_hover_text("Put at least one connector on the cut, or spread them evenly");
+        if cut.clicked() {
             self.run_cut(id, frame);
         }
-        if (self.cad.tilt, self.cad.through, self.cad.connectors) != before {
+        let after = (
+            self.cad.tilt,
+            self.cad.through,
+            self.cad.connectors,
+            self.cad.by_hand,
+            self.cad.spots.clone(),
+        );
+        if after != before {
             self.view_rev = self.view_rev.wrapping_add(1);
         }
     }
 
-    fn connector_ui(&mut self, ui: &mut egui::Ui) {
-        let c = &mut self.cad.connectors;
-        ui.horizontal(|ui| {
-            ui.label("Connectors");
-            for kind in ConnectorKind::ALL {
-                ui.radio_value(&mut c.kind, kind, kind.label());
+    /// The cut's outline in its plane, worked out once for each place of
+    /// the model and the plane.
+    fn cut_section(&mut self, id: u64, frame: &Frame) -> Arc<Vec<[Vec2; 2]>> {
+        let Some(obj) = self.doc.object(id) else {
+            return Arc::new(Vec::new());
+        };
+        let mut h = crate::supports::Fnv::new();
+        h.u64(id);
+        h.u64(obj.mesh_rev);
+        h.vec3(obj.position);
+        h.vec3(obj.rotation_deg);
+        h.vec3(obj.scale);
+        h.vec3(frame.origin);
+        h.vec3(frame.normal);
+        let key = h.finish();
+        if let Some((k, section)) = &self.cad.section
+            && *k == key
+        {
+            return Arc::clone(section);
+        }
+        let (world, _) = self.doc.shape(obj);
+        let section = Arc::new(csg::section(&world, frame));
+        self.cad.section = Some((key, Arc::clone(&section)));
+        section
+    }
+
+    /// Where the connectors go: spread evenly, or put by hand on a drawing
+    /// of the cut, which also shows where they will be.
+    fn placement_ui(&mut self, ui: &mut egui::Ui, section: &[[Vec2; 2]]) {
+        ui.strong("Where they go");
+        ui.horizontal_wrapped(|ui| {
+            let was = self.cad.by_hand;
+            ui.radio_value(&mut self.cad.by_hand, false, "Spread evenly");
+            ui.radio_value(&mut self.cad.by_hand, true, "Where I put them");
+            if self.cad.by_hand && !was && self.cad.spots.is_empty() {
+                // Start from the even spread, to move from there.
+                self.cad.spots = self.cad.connectors.spread(section);
             }
         });
-        match c.kind {
-            ConnectorKind::None => {
-                ui.label(egui::RichText::new("Pegs or pins align the pieces for gluing").weak());
-                return;
+        if !self.cad.by_hand {
+            let c = &mut self.cad.connectors;
+            let mut count = c.count as u32;
+            ui.add(
+                decimal_slider(&mut count, 1..=12)
+                    .update_while_editing(false)
+                    .text("how many"),
+            )
+            .on_hover_text("Spread over the cut, as many as fit");
+            c.count = count as usize;
+        }
+        self.section_editor(ui, section);
+        if self.cad.by_hand {
+            ui.label(
+                egui::RichText::new(
+                    "Click the cut to add one · drag to move · right-click to take one away",
+                )
+                .weak(),
+            );
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button("Spread evenly again")
+                    .on_hover_text("Put them back where they would go by themselves")
+                    .clicked()
+                {
+                    self.cad.spots = self.cad.connectors.spread(section);
+                }
+                if ui.button("Clear").clicked() {
+                    self.cad.spots.clear();
+                }
+            });
+        }
+    }
+
+    /// The cut seen from the side the plane faces, with its connectors: put
+    /// by hand, they are added, moved and taken away here.
+    fn section_editor(&mut self, ui: &mut egui::Ui, section: &[[Vec2; 2]]) {
+        let width = ui.available_width().clamp(160.0, 420.0);
+        let (rect, response) = ui.allocate_exact_size(
+            egui::vec2(width, width * 0.7),
+            egui::Sense::click_and_drag(),
+        );
+        let painter = ui.painter_at(rect);
+        let visuals = ui.visuals();
+        painter.rect_filled(rect, 4.0, visuals.extreme_bg_color);
+        let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
+        for [a, b] in section {
+            lo = lo.min(a.min(*b));
+            hi = hi.max(a.max(*b));
+        }
+        if section.is_empty() || hi.x <= lo.x || hi.y <= lo.y {
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "The plane misses the model",
+                egui::FontId::proportional(13.0),
+                visuals.weak_text_color(),
+            );
+            return;
+        }
+        let c = self.cad.connectors;
+        let half = c.size_mm * 0.5;
+        let reach = half + c.clearance_mm + c.chamfer_mm;
+        let size = (hi - lo) + Vec2::splat(reach * 2.0);
+        let scale = ((rect.width() - 16.0) / size.x).min((rect.height() - 16.0) / size.y);
+        let middle = (lo + hi) * 0.5;
+        let to_screen = |p: Vec2| {
+            rect.center() + egui::vec2((p.x - middle.x) * scale, -(p.y - middle.y) * scale)
+        };
+        let to_plane = |q: egui::Pos2| {
+            Vec2::new(
+                middle.x + (q.x - rect.center().x) / scale,
+                middle.y - (q.y - rect.center().y) / scale,
+            )
+        };
+        let edge = egui::Stroke::new(1.4, egui::Color32::from_rgb(255, 219, 82));
+        for [a, b] in section {
+            painter.line_segment([to_screen(*a), to_screen(*b)], edge);
+        }
+        let spots = if self.cad.by_hand {
+            self.cad.spots.clone()
+        } else {
+            c.spread(section)
+        };
+        // Pick: the connector under the pointer, if any.
+        let grab = (reach * scale).max(8.0);
+        let under = |at: egui::Pos2| {
+            spots
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (i, to_screen(*p).distance(at)))
+                .filter(|&(_, d)| d <= grab)
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(i, _)| i)
+        };
+        if self.cad.by_hand {
+            if response.drag_started()
+                && let Some(at) = response.interact_pointer_pos()
+            {
+                self.cad.dragging = under(at);
             }
-            ConnectorKind::Plug => {
-                ui.label(egui::RichText::new("Pegs on one piece, sockets in the other").weak());
+            if let (Some(i), Some(at)) = (self.cad.dragging, response.interact_pointer_pos())
+                && response.dragged()
+                && i < self.cad.spots.len()
+            {
+                self.cad.spots[i] = to_plane(at);
             }
-            ConnectorKind::Dowel => {
-                ui.label(
-                    egui::RichText::new("Sockets in both pieces · pins print as separate models")
-                        .weak(),
-                );
+            if response.drag_stopped() {
+                self.cad.dragging = None;
+            }
+            if response.clicked()
+                && let Some(at) = response.interact_pointer_pos()
+                && under(at).is_none()
+                && self.cad.spots.len() < 64
+            {
+                self.cad.spots.push(to_plane(at));
+            }
+            if response.secondary_clicked()
+                && let Some(at) = response.interact_pointer_pos()
+                && let Some(i) = under(at)
+            {
+                self.cad.spots.remove(i);
+            }
+            if response.hover_pos().and_then(under).is_some() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
             }
         }
-        ui.horizontal(|ui| {
-            for shape in ConnectorShape::ALL {
-                ui.radio_value(&mut c.shape, shape, shape.label());
+        let shown = if self.cad.by_hand {
+            self.cad.spots.clone()
+        } else {
+            spots
+        };
+        let fill = egui::Color32::from_rgba_unmultiplied(90, 200, 255, 90);
+        let line = egui::Stroke::new(1.5, egui::Color32::from_rgb(90, 200, 255));
+        let shape = if c.kind == ConnectorKind::Magnet {
+            ConnectorShape::Round
+        } else {
+            c.shape
+        };
+        for (i, spot) in shown.iter().enumerate() {
+            let outline: Vec<egui::Pos2> = shape
+                .points(half)
+                .into_iter()
+                .map(|p| to_screen(*spot + p))
+                .collect();
+            painter.add(egui::Shape::convex_polygon(outline, fill, line));
+            painter.text(
+                to_screen(*spot),
+                egui::Align2::CENTER_CENTER,
+                format!("{}", i + 1),
+                egui::FontId::proportional(11.0),
+                visuals.strong_text_color(),
+            );
+        }
+        painter.text(
+            rect.left_bottom() + egui::vec2(6.0, -4.0),
+            egui::Align2::LEFT_BOTTOM,
+            format!("{:.0} × {:.0} mm", hi.x - lo.x, hi.y - lo.y),
+            egui::FontId::proportional(11.0),
+            visuals.weak_text_color(),
+        );
+    }
+
+    fn connector_ui(&mut self, ui: &mut egui::Ui) {
+        let sides = self.cut_sides();
+        let one_cut = self.cad.method == CutMethod::Plane;
+        let c = &mut self.cad.connectors;
+        let was = c.kind;
+        ui.strong("Connectors");
+        ui.horizontal_wrapped(|ui| {
+            for kind in ConnectorKind::ALL {
+                ui.selectable_value(&mut c.kind, kind, kind.label())
+                    .on_hover_text(kind_about(kind));
             }
         });
-        let mut count = c.count as u32;
-        ui.add(
-            decimal_slider(&mut count, 1..=6)
-                .update_while_editing(false)
-                .text("how many"),
+        if c.kind != was {
+            // Pegs are longer than magnets are tall.
+            match (was, c.kind) {
+                (_, ConnectorKind::Magnet) => (c.size_mm, c.depth_mm) = (5.0, 2.0),
+                (ConnectorKind::Magnet, _) => {
+                    let usual = Connectors::default();
+                    (c.size_mm, c.depth_mm) = (usual.size_mm, usual.depth_mm);
+                }
+                _ => {}
+            }
+        }
+        ui.label(egui::RichText::new(kind_about(c.kind)).weak());
+        if c.kind == ConnectorKind::None {
+            return;
+        }
+        let row = |ui: &mut egui::Ui, value: &mut f32, range, text: &str, unit: &str, tip: &str| {
+            ui.add(
+                decimal_slider(value, range)
+                    .update_while_editing(false)
+                    .text(text)
+                    .suffix(unit)
+                    .max_decimals(2),
+            )
+            .on_hover_text(tip)
+        };
+        if c.kind == ConnectorKind::Magnet {
+            ui.horizontal(|ui| {
+                ui.label("Magnet");
+                egui::ComboBox::from_id_salt("cut-magnet")
+                    .selected_text(format!("{:.1} × {:.1} mm", c.size_mm, c.depth_mm))
+                    .show_ui(ui, |ui| {
+                        for (across, tall) in MAGNETS {
+                            let now = (c.size_mm, c.depth_mm) == (across, tall);
+                            if ui
+                                .selectable_label(now, format!("{across} × {tall} mm"))
+                                .clicked()
+                            {
+                                (c.size_mm, c.depth_mm) = (across, tall);
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("Across × tall, as they are sold · or set your own below");
+            });
+            row(
+                ui,
+                &mut c.size_mm,
+                1.0..=25.0,
+                "across",
+                " mm",
+                "The magnet's width",
+            );
+            row(
+                ui,
+                &mut c.depth_mm,
+                0.5..=10.0,
+                "tall",
+                " mm",
+                "The magnet's height",
+            );
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Design");
+                for design in ConnectorDesign::ALL {
+                    ui.selectable_value(&mut c.design, design, design.label())
+                        .on_hover_text(design.about());
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Shape");
+                egui::ComboBox::from_id_salt("cut-shape")
+                    .selected_text(c.shape.label())
+                    .show_ui(ui, |ui| {
+                        for shape in ConnectorShape::ALL {
+                            ui.selectable_value(&mut c.shape, shape, shape.label());
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "One round connector lets the pieces turn · any other shape, or two of them, does not",
+                    );
+            });
+            if c.kind == ConnectorKind::Dowel {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("Metal rod").weak());
+                    for (label, across) in [("1.5 mm", 1.5), ("2 mm", 2.0), ("3 mm", 3.0)] {
+                        if ui
+                            .small_button(label)
+                            .on_hover_text(
+                                "Round, straight pins cut from rod: brass, steel or a paper clip",
+                            )
+                            .clicked()
+                        {
+                            c.size_mm = across;
+                            c.shape = ConnectorShape::Round;
+                            c.design = ConnectorDesign::Straight;
+                        }
+                    }
+                });
+            }
+            let long_tip = if c.kind == ConnectorKind::Dowel {
+                "The whole pin, half in each piece · made shorter by itself where it would come out through the model"
+            } else {
+                "How far the peg stands out · made shorter by itself where it would come out through the model"
+            };
+            row(
+                ui,
+                &mut c.size_mm,
+                1.0..=20.0,
+                "across",
+                " mm",
+                "Across the flats for a shape with sides",
+            );
+            row(ui, &mut c.depth_mm, 1.0..=40.0, "long", " mm", long_tip);
+            match c.design {
+                ConnectorDesign::Tapered => {
+                    let mut tip = c.tip_ratio * 100.0;
+                    if row(
+                        ui,
+                        &mut tip,
+                        20.0..=100.0,
+                        "tip",
+                        " %",
+                        "The tip's width, as a share of the root's",
+                    )
+                    .changed()
+                    {
+                        c.tip_ratio = tip / 100.0;
+                    }
+                }
+                ConnectorDesign::Snap => {
+                    row(
+                        ui,
+                        &mut c.lip_mm,
+                        0.05..=1.0,
+                        "click lip",
+                        " mm",
+                        "How far the lip stands out past the room to fit · more clicks harder and holds tighter",
+                    );
+                }
+                _ => {}
+            }
+        }
+        ui.label(egui::RichText::new("Fit").strong());
+        row(
+            ui,
+            &mut c.clearance_mm,
+            0.0..=0.6,
+            "room round the sides",
+            " mm",
+            "Clearance round each socket · 0.1 to 0.2 mm suits most resins",
         );
-        c.count = count as usize;
-        ui.add(
-            decimal_slider(&mut c.size_mm, 1.0..=20.0)
-                .update_while_editing(false)
-                .text("across")
-                .suffix(" mm")
-                .max_decimals(1),
+        row(
+            ui,
+            &mut c.end_room_mm,
+            0.0..=2.0,
+            "room at the end",
+            " mm",
+            "How much deeper each socket goes, so the faces of the pieces meet before the peg touches the bottom",
         );
-        ui.add(
-            decimal_slider(&mut c.depth_mm, 1.0..=30.0)
-                .update_while_editing(false)
-                .text("long")
-                .suffix(" mm")
-                .max_decimals(1),
+        row(
+            ui,
+            &mut c.chamfer_mm,
+            0.0..=1.5,
+            "chamfer",
+            " mm",
+            "Bevels the mouth of each socket and the tip of each peg, so they find each other",
         );
-        ui.add(
-            decimal_slider(&mut c.clearance_mm, 0.0..=0.6)
-                .update_while_editing(false)
-                .text("room to fit")
-                .suffix(" mm")
-                .max_decimals(2),
-        )
-        .on_hover_text("Clearance round each socket · 0.1 to 0.2 mm suits most resins");
+        row(
+            ui,
+            &mut c.wall_mm,
+            0.3..=5.0,
+            "wall round sockets",
+            " mm",
+            "The least model left round a socket · connectors keep this far in from the edge of the cut",
+        );
+        if !one_cut {
+            let mut count = c.count as u32;
+            ui.add(
+                decimal_slider(&mut count, 1..=12)
+                    .update_while_editing(false)
+                    .text("on each cut"),
+            )
+            .on_hover_text("Spread evenly, as many as fit");
+            c.count = count as usize;
+        }
+        if c.kind == ConnectorKind::Plug {
+            if one_cut {
+                let (ahead, behind) = sides;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Pegs on");
+                    ui.radio_value(&mut c.flip, false, format!("the {behind} piece"));
+                    ui.radio_value(&mut c.flip, true, format!("the {ahead} piece"));
+                });
+            } else {
+                ui.checkbox(&mut c.flip, "Pegs on the other pieces");
+            }
+        }
+        let kind = c.kind;
+        if ui
+            .small_button("Usual settings")
+            .on_hover_text("Puts this kind of connector's sizes and fit back as they come")
+            .clicked()
+        {
+            let usual = Connectors::default();
+            *c = Connectors {
+                kind,
+                count: c.count,
+                flip: c.flip,
+                ..usual
+            };
+            if kind == ConnectorKind::Magnet {
+                (c.size_mm, c.depth_mm) = (5.0, 2.0);
+            }
+        }
     }
 
     /// The Cut tool's grid, wedge and fit-the-printer cuts.
@@ -735,16 +1168,22 @@ impl AmberApp {
             }
         };
         let connectors = self.cad.connectors;
+        let spots = if self.cad.by_hand {
+            self.cad.spots.clone()
+        } else {
+            Vec::new()
+        };
         let keep = self.cad.keep;
         let lay_flat = self.cad.lay_flat;
         self.start_shape_job("Cutting", move |cancel| {
-            let pieces =
-                csg::cut(&world, &frame, &connectors, Some(cancel)).map_err(|err| match err {
+            let pieces = csg::cut_with(&world, &frame, &connectors, &spots, Some(cancel)).map_err(
+                |err| match err {
                     csg::CsgError::Empty => "The plane misses the model".to_string(),
                     other => other.to_string(),
-                })?;
+                },
+            )?;
             Ok(Box::new(move |app: &mut AmberApp| {
-                let (made, wanted) = (pieces.made, pieces.wanted);
+                let (made, wanted, shorter) = (pieces.made, pieces.wanted, pieces.shorter);
                 let plate = app.plate();
                 let out = app
                     .doc
@@ -754,12 +1193,21 @@ impl AmberApp {
                 app.tool = Tool::Select;
                 app.status = match (out.len(), wanted) {
                     (2, 0) => "Cut in two".into(),
-                    (2, _) if made == wanted => format!("Cut in two with {made} connectors"),
+                    (2, _) if made == wanted => {
+                        format!(
+                            "Cut in two with {}",
+                            plural(made, "connector", "connectors")
+                        )
+                    }
                     (2, _) => format!(
                         "Cut in two · {made} of {wanted} connectors fit · smaller ones fit more"
                     ),
                     _ => "Cut · one piece kept".into(),
                 };
+                if shorter > 0 && out.len() == 2 {
+                    app.status
+                        .push_str(" · some made shorter to stay inside the model");
+                }
             }) as Finish)
         });
     }
@@ -783,14 +1231,13 @@ impl AmberApp {
         let Some(obj) = self.doc.object(id) else {
             return;
         };
-        let world = self.doc.printed_mesh(obj);
-        let segments = csg::section(&world, &plane);
-        let lift = |p: Vec2| plane.to_world(Vec3::new(p.x, p.y, 0.0));
-        // The plane: a square a little larger than the model.
         let reach = Document::display_bounds(obj)
             .map(|(lo, hi)| (hi - lo).length() * 0.6)
             .unwrap_or(20.0)
             .max(5.0);
+        let segments = self.cut_section(id, &plane);
+        let lift = |p: Vec2| plane.to_world(Vec3::new(p.x, p.y, 0.0));
+        // The plane: a square a little larger than the model.
         let edge = [0.95, 0.55, 0.18];
         let corners = [
             Vec2::new(-reach, -reach),
@@ -802,7 +1249,7 @@ impl AmberApp {
             frame.add_line(lift(corners[k]), lift(corners[(k + 1) % 4]), edge);
         }
         let cut = [1.0, 0.86, 0.32];
-        for [a, b] in &segments {
+        for [a, b] in segments.iter() {
             frame.add_line(lift(*a), lift(*b), cut);
         }
         // The plane itself and the pegs or pins, see-through, so the part
@@ -813,7 +1260,15 @@ impl AmberApp {
         };
         let mut ghost = viewport::colored_tris(&sheet, [0.95, 0.55, 0.18]);
         ghost.extend(viewport::colored_tris(
-            &self.cad.connectors.preview(&segments, &plane),
+            &self.cad.connectors.preview(
+                &segments,
+                &plane,
+                if self.cad.by_hand {
+                    &self.cad.spots
+                } else {
+                    &[]
+                },
+            ),
             [0.35, 0.78, 1.0],
         ));
         self.cad.ghost = ghost;
@@ -1356,4 +1811,18 @@ pub(super) enum MeshEdit {
     Simplify(f32),
     Smooth(u32, f32),
     Hull,
+}
+
+/// What each kind of connector is for, for the person.
+fn kind_about(kind: ConnectorKind) -> &'static str {
+    match kind {
+        ConnectorKind::None => "Pegs, pins or magnets line the pieces up again",
+        ConnectorKind::Plug => "Pegs on one piece, sockets in the other",
+        ConnectorKind::Dowel => {
+            "Sockets in both pieces · pins print as separate models, or use metal rod"
+        }
+        ConnectorKind::Magnet => {
+            "A pocket in each piece · mark which way up the magnets pull before gluing them in"
+        }
+    }
 }
