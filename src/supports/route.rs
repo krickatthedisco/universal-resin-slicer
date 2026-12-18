@@ -1113,9 +1113,7 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
                 }
             }
             if cur.fate == Fate::Pillar
-                && cur
-                    .pillar
-                    .is_some_and(|pid| pillars[pid as usize].on_model)
+                && cur.pillar.is_some_and(|pid| pillars[pid as usize].on_model)
             {
                 on_model_tips.push(tips[t as usize].id);
             }
@@ -1352,16 +1350,30 @@ mod tests {
         assert_eq!(forest.bed_points.len(), tips.len());
     }
 
-
     #[test]
     fn on_model_supports_use_bottom_contacts_and_cross_braces() {
         let mut wide = box_mesh([-25.0, -25.0, 0.0], [25.0, 25.0, 8.0]);
         wide.append(&box_mesh([-12.0, -12.0, 24.0], [12.0, 12.0, 28.0]));
         let bvh = Bvh::build(&wide.vertices, &wide.indices);
         let tips = vec![
-            TipIn { id: 1, pos: Vec3::new(-4.0, 0.0, 24.0), normal: -Vec3::Z, size: TipSize::default() },
-            TipIn { id: 2, pos: Vec3::new(0.0, 0.0, 24.0), normal: -Vec3::Z, size: TipSize::default() },
-            TipIn { id: 3, pos: Vec3::new(4.0, 0.0, 24.0), normal: -Vec3::Z, size: TipSize::default() },
+            TipIn {
+                id: 1,
+                pos: Vec3::new(-4.0, 0.0, 24.0),
+                normal: -Vec3::Z,
+                size: TipSize::default(),
+            },
+            TipIn {
+                id: 2,
+                pos: Vec3::new(0.0, 0.0, 24.0),
+                normal: -Vec3::Z,
+                size: TipSize::default(),
+            },
+            TipIn {
+                id: 3,
+                pos: Vec3::new(4.0, 0.0, 24.0),
+                normal: -Vec3::Z,
+                size: TipSize::default(),
+            },
         ];
         let mut st = PRESETS[1].style;
         st.mode = SupportMode::Pillars;
@@ -1377,15 +1389,25 @@ mod tests {
                 brace_angle: 45.0,
             },
         );
-        assert_eq!(forest.on_model.len(), 3, "all 3 tips should land on the model");
+        assert_eq!(
+            forest.on_model.len(),
+            3,
+            "all 3 tips should land on the model"
+        );
         let bottom_contacts = forest
             .contacts
             .iter()
             .filter(|c| c.dir.z > 0.2 && (c.surface.z - 8.0).abs() < 0.5)
             .count();
-        assert!(bottom_contacts >= 3, "expected mirrored bottom contacts, got {bottom_contacts}");
+        assert!(
+            bottom_contacts >= 3,
+            "expected mirrored bottom contacts, got {bottom_contacts}"
+        );
         let braces = forest.segs.iter().filter(|s| s.part == Part::Brace).count();
-        assert!(braces > 0, "expected cross-braces between on-model pillars, got 0");
+        assert!(
+            braces > 0,
+            "expected cross-braces between on-model pillars, got 0"
+        );
     }
 
     #[test]

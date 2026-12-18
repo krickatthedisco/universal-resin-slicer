@@ -48,16 +48,13 @@ impl Camera {
             let half_h = self.distance * 20.0_f32.to_radians().tan();
             let half_w = half_h * aspect;
             let depth = self.distance * 6.0 + 2000.0;
-            glam::camera::rh::proj::opengl::orthographic(-half_w, half_w, -half_h, half_h, -depth, depth)
+            glam::camera::rh::proj::opengl::orthographic(
+                -half_w, half_w, -half_h, half_h, -depth, depth,
+            )
         } else {
             let near = (self.distance * 0.008).clamp(0.15, 40.0);
             let far = near + self.distance * 6.0 + 2000.0;
-            glam::camera::rh::proj::opengl::perspective(
-                40.0_f32.to_radians(),
-                aspect,
-                near,
-                far,
-            )
+            glam::camera::rh::proj::opengl::perspective(40.0_f32.to_radians(), aspect, near, far)
         };
         proj * view
     }
@@ -1908,7 +1905,15 @@ impl Renderer {
                     gl.uniform_1_f32(self.locs.show_overhang.as_ref(), 0.0);
 
                     for piece in &self.supports {
-                        self.draw_solid(gl, &piece.batches, piece.model, [1.0, 1.0, 1.0], 0.0, 1.0, vp);
+                        self.draw_solid(
+                            gl,
+                            &piece.batches,
+                            piece.model,
+                            [1.0, 1.0, 1.0],
+                            0.0,
+                            1.0,
+                            vp,
+                        );
                     }
 
                     gl.color_mask(true, true, true, true);
@@ -1920,7 +1925,15 @@ impl Renderer {
                     gl.stencil_func(glow::NOTEQUAL, 0, 0xff);
                     gl.stencil_op(glow::KEEP, glow::KEEP, glow::KEEP);
                     let model = Mat4::from_translation(Vec3::new(0.0, 0.0, z));
-                    self.draw_solid(gl, &self.cap_quad.batches, model, support_cap_color, 1.0, 1.0, vp);
+                    self.draw_solid(
+                        gl,
+                        &self.cap_quad.batches,
+                        model,
+                        support_cap_color,
+                        1.0,
+                        1.0,
+                        vp,
+                    );
                 }
             }
             gl.disable(glow::STENCIL_TEST);
@@ -2258,9 +2271,18 @@ mod tests {
         use std::collections::HashSet;
         let mut doc = Document::new();
         let plate = Vec3::new(200.0, 120.0, 200.0);
-        let a = doc.add_mesh("A".into(), crate::mesh::box_mesh([0.0; 3], [10.0, 10.0, 10.0]));
-        let b = doc.add_mesh("B".into(), crate::mesh::box_mesh([0.0; 3], [12.0, 12.0, 12.0]));
-        let c = doc.add_mesh("C".into(), crate::mesh::box_mesh([0.0; 3], [14.0, 14.0, 14.0]));
+        let a = doc.add_mesh(
+            "A".into(),
+            crate::mesh::box_mesh([0.0; 3], [10.0, 10.0, 10.0]),
+        );
+        let b = doc.add_mesh(
+            "B".into(),
+            crate::mesh::box_mesh([0.0; 3], [12.0, 12.0, 12.0]),
+        );
+        let c = doc.add_mesh(
+            "C".into(),
+            crate::mesh::box_mesh([0.0; 3], [14.0, 14.0, 14.0]),
+        );
         doc.object_mut(a).unwrap().position = Vec3::new(40.0, 60.0, 0.0);
         doc.object_mut(b).unwrap().position = Vec3::new(100.0, 60.0, 0.0);
         doc.object_mut(c).unwrap().position = Vec3::new(160.0, 60.0, 0.0);
@@ -2268,18 +2290,38 @@ mod tests {
         let view = PlateView::default();
         let hidden = HashSet::new();
 
-        let single = cache.frame(&doc, plate, Selection::Object(a), &HashSet::new(), &view, &hidden, false);
+        let single = cache.frame(
+            &doc,
+            plate,
+            Selection::Object(a),
+            &HashSet::new(),
+            &view,
+            &hidden,
+            false,
+        );
         let mut picked = HashSet::new();
         picked.insert(a);
         picked.insert(b);
         picked.insert(c);
-        let all = cache.frame(&doc, plate, Selection::Object(a), &picked, &view, &hidden, false);
+        let all = cache.frame(
+            &doc,
+            plate,
+            Selection::Object(a),
+            &picked,
+            &view,
+            &hidden,
+            false,
+        );
 
         // Each bounding box pushes 12 edges * 2 vertices * 6 floats = 144 floats.
         assert_eq!(all.lines.len(), single.lines.len() + 2 * 144);
         assert_ne!(all.line_gen, single.line_gen);
         for obj in &all.objects {
-            assert_eq!(obj.color, [0.93, 0.78, 0.52], "all selected models should highlight");
+            assert_eq!(
+                obj.color,
+                [0.93, 0.78, 0.52],
+                "all selected models should highlight"
+            );
         }
     }
 

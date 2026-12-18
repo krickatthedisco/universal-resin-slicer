@@ -228,7 +228,10 @@ fn curved_plates_keep_their_arc() {
             (outer - radius).abs() < 2e-3 * radius,
             "{curve}°: {outer} vs {radius}"
         );
-        assert!((radius - inner - bare.frame_thick_mm).abs() < 0.02, "{curve}°: {inner}");
+        assert!(
+            (radius - inner - bare.frame_thick_mm).abs() < 0.02,
+            "{curve}°: {inner}"
+        );
     }
     // Too tight a curve for its thickness is eased, with a note.
     let tight = Litho {
@@ -1425,7 +1428,11 @@ fn pro_relief_curves_double_sided_and_tone_filters() {
         }
     }
     let pic = Picture::from_gray(32, 32, gray).unwrap();
-    for curve in [ReliefCurve::Linear, ReliefCurve::BeerLambert, ReliefCurve::Sigmoid] {
+    for curve in [
+        ReliefCurve::Linear,
+        ReliefCurve::BeerLambert,
+        ReliefCurve::Sigmoid,
+    ] {
         let s = Litho {
             shape: Shape::Flat,
             width_mm: 50.0,

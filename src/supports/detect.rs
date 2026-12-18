@@ -752,9 +752,7 @@ pub fn is_buried(s: &Spot, bvh: &Bvh, gap: f32) -> bool {
         // solid model sits immediately inward and below it, so it is not a free-hanging overhang.
         if n.z > -0.65 {
             let horiz = Vec3::new(n.x, n.y, 0.0).normalize_or_zero();
-            if horiz != Vec3::ZERO
-                && bvh.inside_wound(s.pos - horiz * 1.5 - Vec3::Z * 0.5)
-            {
+            if horiz != Vec3::ZERO && bvh.inside_wound(s.pos - horiz * 1.5 - Vec3::Z * 0.5) {
                 return true;
             }
         }
@@ -1113,7 +1111,12 @@ fn build_facet_map(topo: &Topology, max_fillet_mm: f32) -> FacetMap {
                 });
             }
         }
-        while let Some(State { dist: d, tri: f, owner: o }) = heap.pop() {
+        while let Some(State {
+            dist: d,
+            tri: f,
+            owner: o,
+        }) = heap.pop()
+        {
             if d > dist[f as usize] + 1e-6 {
                 continue;
             }
@@ -1299,7 +1302,8 @@ pub fn sharp_edge_segments(
                 // pulling the line inward into the die).
                 let out_n = (acc.na + acc.nb).normalize_or_zero();
                 if out_n.length_squared() > 0.25 {
-                    let mut proj: Vec<f32> = acc.pts.iter().map(|&p| (p - mean).dot(out_n)).collect();
+                    let mut proj: Vec<f32> =
+                        acc.pts.iter().map(|&p| (p - mean).dot(out_n)).collect();
                     proj.sort_by(|a, b| a.total_cmp(b));
                     let p80 = proj[(proj.len() * 4 / 5).min(proj.len() - 1)];
                     if p80 > 0.0 {
@@ -1465,8 +1469,7 @@ fn chain_edge_segments(segs: &[EdgeSegment]) -> Vec<(Vec<(Vec3, Vec3)>, bool)> {
         }
         pts.reverse();
 
-        let closed =
-            pts.len() >= 4 && quantize_v3(pts[0].0) == quantize_v3(pts.last().unwrap().0);
+        let closed = pts.len() >= 4 && quantize_v3(pts[0].0) == quantize_v3(pts.last().unwrap().0);
         if closed {
             pts.pop();
         }
@@ -1551,7 +1554,12 @@ fn push_fin_prism(
 /// Raycast straight down from `p` to find where a fin attaches cleanly to the
 /// lowest skin of a sharp or rounded fillet and where it lands below.
 /// Returns `Some((z_top, z_bot, on_bed))` or `None` if blocked by lower geometry.
-fn fin_clearance_at(p: Vec3, bvh: &Bvh, platform_only: bool, bed_z: f32) -> Option<(f32, f32, bool)> {
+fn fin_clearance_at(
+    p: Vec3,
+    bvh: &Bvh,
+    platform_only: bool,
+    bed_z: f32,
+) -> Option<(f32, f32, bool)> {
     let mut z_top = p.z;
     let mut probe_z = p.z - 0.08;
     for _ in 0..8 {
@@ -1740,7 +1748,11 @@ pub fn build_edge_fins(
         let mut pts: Vec<Vec3> = Vec::new();
         let mut nrms: Vec<Vec3> = Vec::new();
         let mut vent_lift: Vec<f32> = Vec::new();
-        let seg_count = if closed { raw_pts.len() } else { raw_pts.len().saturating_sub(1) };
+        let seg_count = if closed {
+            raw_pts.len()
+        } else {
+            raw_pts.len().saturating_sub(1)
+        };
         for i in 0..seg_count {
             let (a, na) = raw_pts[i];
             let (b, nb) = raw_pts[(i + 1) % raw_pts.len()];
@@ -1910,8 +1922,8 @@ pub fn build_edge_fins(
                 // Continuous unbroken thin fin below + 80% sleek breakaway contact blade on top.
                 let za_cut = (za_top - notch_drop).max(za_bot + base_h + 0.1);
                 let zb_cut = (zb_top - notch_drop).max(zb_bot + base_h + 0.1);
-                let cut_hw = hw_tip
-                    + (hw_body - hw_tip) * (notch_drop / taper.max(0.1)).clamp(0.0, 1.0);
+                let cut_hw =
+                    hw_tip + (hw_body - hw_tip) * (notch_drop / taper.max(0.1)).clamp(0.0, 1.0);
                 let mut body_tiers = Vec::with_capacity(4);
                 body_tiers.push((za_bot, zb_bot, foot_hw));
                 if base_h > 0.05 {
@@ -2214,7 +2226,10 @@ mod tests {
             assert!(mesh.triangle_count() > 0, "fin should have triangles");
             assert!(!bed.is_empty(), "fin should record bed points for raft");
             let health = mesh.health();
-            assert!(health.closed() && health.flipped == 0, "perforated={perforated}: {health:?}");
+            assert!(
+                health.closed() && health.flipped == 0,
+                "perforated={perforated}: {health:?}"
+            );
             assert!(mesh.signed_volume_mm3() > 0.0, "fin must be outward wound");
             let (lo, _) = mesh.bounds().unwrap();
             assert!(lo[2].abs() < 0.05, "fin should reach bed, lo_z={}", lo[2]);
@@ -2226,15 +2241,40 @@ mod tests {
         // Build a 22 mm regular icosahedron (D20) resting on a vertex, lifted 5 mm above the bed.
         let phi = (1.0 + 5.0_f32.sqrt()) * 0.5;
         let raw_v = [
-            [-1.0, phi, 0.0], [1.0, phi, 0.0], [-1.0, -phi, 0.0], [1.0, -phi, 0.0],
-            [0.0, -1.0, phi], [0.0, 1.0, phi], [0.0, -1.0, -phi], [0.0, 1.0, -phi],
-            [phi, 0.0, -1.0], [phi, 0.0, 1.0], [-phi, 0.0, -1.0], [-phi, 0.0, 1.0],
+            [-1.0, phi, 0.0],
+            [1.0, phi, 0.0],
+            [-1.0, -phi, 0.0],
+            [1.0, -phi, 0.0],
+            [0.0, -1.0, phi],
+            [0.0, 1.0, phi],
+            [0.0, -1.0, -phi],
+            [0.0, 1.0, -phi],
+            [phi, 0.0, -1.0],
+            [phi, 0.0, 1.0],
+            [-phi, 0.0, -1.0],
+            [-phi, 0.0, 1.0],
         ];
         let faces: [[u32; 3]; 20] = [
-            [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11],
-            [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
-            [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9],
-            [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
+            [0, 11, 5],
+            [0, 5, 1],
+            [0, 1, 7],
+            [0, 7, 10],
+            [0, 10, 11],
+            [1, 5, 9],
+            [5, 11, 4],
+            [11, 10, 2],
+            [10, 7, 6],
+            [7, 1, 8],
+            [3, 9, 4],
+            [3, 4, 2],
+            [3, 2, 6],
+            [3, 6, 8],
+            [3, 8, 9],
+            [4, 9, 5],
+            [2, 4, 11],
+            [6, 2, 10],
+            [8, 6, 7],
+            [9, 8, 1],
         ];
         let r = 11.0_f32;
         // Rotate vertex 0 to point straight down (-Z) so 5 facet edges radiate from the bottom tip.
@@ -2249,7 +2289,10 @@ mod tests {
             v[2] += 5.0 - min_z;
         }
         let indices: Vec<u32> = faces.iter().flat_map(|f| *f).collect();
-        let d20 = Mesh { vertices: verts, indices };
+        let d20 = Mesh {
+            vertices: verts,
+            indices,
+        };
         let topo = Topology::build(&d20);
         let bvh = Bvh::build(&d20.vertices, &d20.indices);
         let fin = super::super::EdgeFin {
@@ -2257,11 +2300,17 @@ mod tests {
             ..Default::default()
         };
         let (mesh, bed_pts) = build_edge_fins(&topo, &bvh, &PRESETS[1].style, &fin, true, 0.0);
-        assert!(!mesh.indices.is_empty(), "D20 must generate facet edge fins");
+        assert!(
+            !mesh.indices.is_empty(),
+            "D20 must generate facet edge fins"
+        );
         assert!(!bed_pts.is_empty(), "D20 fins must reach the build plate");
         let (lo, hi) = mesh.bounds().unwrap();
         assert!(lo[2] <= 0.01, "fins must sit on bed: {lo:?}");
-        assert!(hi[2] > 5.0, "fins must reach up to the lower D20 facet edges: {hi:?}");
+        assert!(
+            hi[2] > 5.0,
+            "fins must reach up to the lower D20 facet edges: {hi:?}"
+        );
         // Verify positive signed volume (outward winding).
         let mut vol = 0.0f32;
         for tri in mesh.indices.chunks_exact(3) {
@@ -2277,10 +2326,18 @@ mod tests {
     fn edge_fins_ignore_engraved_number_pockets_on_die_faces() {
         // Build a 20 mm cube with a 3 x 3 x 0.6 mm engraved pocket on its bottom face,
         // tilted 35° X and 25° Y and lifted 5 mm above the bed.
-        let body = crate::csg::Solid::from_mesh(&box_mesh([-10.0, -10.0, -10.0], [10.0, 10.0, 10.0])).unwrap();
-        let pocket = crate::csg::Solid::from_mesh(&box_mesh([-1.5, -1.5, -10.2], [1.5, 1.5, -9.4])).unwrap();
+        let body =
+            crate::csg::Solid::from_mesh(&box_mesh([-10.0, -10.0, -10.0], [10.0, 10.0, 10.0]))
+                .unwrap();
+        let pocket =
+            crate::csg::Solid::from_mesh(&box_mesh([-1.5, -1.5, -10.2], [1.5, 1.5, -9.4])).unwrap();
         let carved = body.subtract(&pocket, None).expect("subtract").to_mesh();
-        let rot = glam::Quat::from_euler(glam::EulerRot::XYZ, 35f32.to_radians(), 25f32.to_radians(), 0.0);
+        let rot = glam::Quat::from_euler(
+            glam::EulerRot::XYZ,
+            35f32.to_radians(),
+            25f32.to_radians(),
+            0.0,
+        );
         let mut verts: Vec<[f32; 3]> = carved
             .vertices
             .iter()
@@ -2320,7 +2377,10 @@ mod tests {
         // Max |x|+|y| <= 2*half - bevel => rotated box half-width = (2*half - bevel)/sqrt(2).
         let diag_half = (2.0 * half - bevel) / std::f32::consts::SQRT_2;
         let rot_box = |axis: Vec3| -> crate::csg::Solid {
-            let m = box_mesh([-diag_half, -diag_half, -20.0], [diag_half, diag_half, 20.0]);
+            let m = box_mesh(
+                [-diag_half, -diag_half, -20.0],
+                [diag_half, diag_half, 20.0],
+            );
             let q = glam::Quat::from_axis_angle(axis, std::f32::consts::FRAC_PI_4);
             let m = if axis == Vec3::Z {
                 m.transformed(|p| (q * Vec3::from_array(p)).to_array())
@@ -2334,13 +2394,26 @@ mod tests {
             };
             crate::csg::Solid::from_mesh(&m).unwrap()
         };
-        let mut solid = crate::csg::Solid::from_mesh(&box_mesh([-half, -half, -half], [half, half, half])).unwrap();
+        let mut solid =
+            crate::csg::Solid::from_mesh(&box_mesh([-half, -half, -half], [half, half, half]))
+                .unwrap();
         for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
-            solid = solid.intersect(&rot_box(axis), None).expect("bevel intersect");
+            solid = solid
+                .intersect(&rot_box(axis), None)
+                .expect("bevel intersect");
         }
-        let pocket = crate::csg::Solid::from_mesh(&box_mesh([-1.5, -1.5, -10.2], [1.5, 1.5, -9.4])).unwrap();
-        let carved = solid.subtract(&pocket, None).expect("pocket subtract").to_mesh();
-        let rot = glam::Quat::from_euler(glam::EulerRot::XYZ, 35f32.to_radians(), 25f32.to_radians(), 0.0);
+        let pocket =
+            crate::csg::Solid::from_mesh(&box_mesh([-1.5, -1.5, -10.2], [1.5, 1.5, -9.4])).unwrap();
+        let carved = solid
+            .subtract(&pocket, None)
+            .expect("pocket subtract")
+            .to_mesh();
+        let rot = glam::Quat::from_euler(
+            glam::EulerRot::XYZ,
+            35f32.to_radians(),
+            25f32.to_radians(),
+            0.0,
+        );
         let mut verts: Vec<[f32; 3]> = carved
             .vertices
             .iter()
@@ -2383,7 +2456,6 @@ mod tests {
         assert!(!fin_mesh.indices.is_empty());
     }
 
-
     #[test]
     fn flat_beveled_d6_with_large_flat_faces_gets_all_four_bottom_edge_fins() {
         // 20 mm cube with 2.0 mm 45° bevels sitting flat 5 mm above the bed.
@@ -2393,7 +2465,10 @@ mod tests {
         let bevel = 2.0f32;
         let diag_half = (2.0 * half - bevel) / std::f32::consts::SQRT_2;
         let rot_box = |axis: Vec3| -> crate::csg::Solid {
-            let m = box_mesh([-diag_half, -diag_half, -20.0], [diag_half, diag_half, 20.0]);
+            let m = box_mesh(
+                [-diag_half, -diag_half, -20.0],
+                [diag_half, diag_half, 20.0],
+            );
             let q = glam::Quat::from_axis_angle(axis, std::f32::consts::FRAC_PI_4);
             let m = if axis == Vec3::Z {
                 m.transformed(|p| (q * Vec3::from_array(p)).to_array())
@@ -2406,11 +2481,17 @@ mod tests {
             };
             crate::csg::Solid::from_mesh(&m).unwrap()
         };
-        let mut solid = crate::csg::Solid::from_mesh(&box_mesh([-half, -half, -half], [half, half, half])).unwrap();
+        let mut solid =
+            crate::csg::Solid::from_mesh(&box_mesh([-half, -half, -half], [half, half, half]))
+                .unwrap();
         for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
-            solid = solid.intersect(&rot_box(axis), None).expect("bevel intersect");
+            solid = solid
+                .intersect(&rot_box(axis), None)
+                .expect("bevel intersect");
         }
-        let d6 = solid.to_mesh().transformed(|p| [p[0], p[1], p[2] + half + 5.0]);
+        let d6 = solid
+            .to_mesh()
+            .transformed(|p| [p[0], p[1], p[2] + half + 5.0]);
         let topo = Topology::build(&d6);
         let bvh = Bvh::build(&d6.vertices, &d6.indices);
         let segs = sharp_edge_segments(&topo, &PRESETS[1].style, 0.0, 30.0);
@@ -2471,10 +2552,7 @@ mod tests {
             bed_pts.len()
         );
         // Bottom suction-relief vents should lift the middle of each sloping edge off the bed.
-        let has_vent_arch = fin_mesh
-            .vertices
-            .iter()
-            .any(|v| v[2] > 0.5 && v[2] < 3.5);
+        let has_vent_arch = fin_mesh.vertices.iter().any(|v| v[2] > 0.5 && v[2] < 3.5);
         assert!(
             has_vent_arch,
             "point-down D4 edge fins must include bottom suction-relief vent arches"

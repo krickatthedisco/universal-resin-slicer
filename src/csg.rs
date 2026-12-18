@@ -748,7 +748,6 @@ pub fn cut(
     })
 }
 
-
 /// Direct triangle-plane clipper and cut-face capper for non-manifold, open, or
 /// multi-thousand-part meshes that the strict manifold boolean kernel rejects.
 /// Clips every triangle across `frame`, caps the cut cross-section on both halves,
@@ -781,9 +780,7 @@ fn plane_cut_raw(
     };
 
     for (idx, tri) in mesh.indices.chunks_exact(3).enumerate() {
-        if idx & 4095 == 0
-            && cancel.is_some_and(|c| c.is_cancelled())
-        {
+        if idx & 4095 == 0 && cancel.is_some_and(|c| c.is_cancelled()) {
             return Err(CsgError::Cancelled);
         }
         let v = [
@@ -851,7 +848,8 @@ fn plane_cut_raw(
 
     // Chain cut-plane segments into 2D loops (welding endpoints within 0.02 mm)
     // and cap the cut face specifically on both halves.
-    let quant2 = |p: Vec2| -> [i32; 2] { [(p.x * 50.0).round() as i32, (p.y * 50.0).round() as i32] };
+    let quant2 =
+        |p: Vec2| -> [i32; 2] { [(p.x * 50.0).round() as i32, (p.y * 50.0).round() as i32] };
     let mut adj: HashMap<[i32; 2], Vec<usize>> = HashMap::new();
     for (idx, &(a, b)) in cut_segs.iter().enumerate() {
         adj.entry(quant2(a)).or_default().push(idx);
@@ -921,7 +919,11 @@ fn plane_cut_raw(
     }
 
     let c = connectors.sanitized();
-    let wanted = if c.kind == ConnectorKind::None { 0 } else { c.count };
+    let wanted = if c.kind == ConnectorKind::None {
+        0
+    } else {
+        c.count
+    };
     Ok(CutPieces {
         ahead,
         behind,
@@ -1389,7 +1391,10 @@ mod timing {
         let b = crate::mesh::box_mesh([0.0, -5.0, 0.0], [10.0, 5.0, 10.0])
             .transformed(|p| [p[0] + 25.0, p[1], p[2]]);
         a.append(&b);
-        assert!(Solid::from_mesh(&a).is_err(), "test fixture must be non-manifold");
+        assert!(
+            Solid::from_mesh(&a).is_err(),
+            "test fixture must be non-manifold"
+        );
         let frame = Frame::new(Vec3::new(5.0, 0.0, 5.0), Vec3::X);
         let pieces = cut(&a, &frame, &Connectors::default(), None)
             .expect("raw plane cut must succeed on open multi-part meshes");
@@ -1398,10 +1403,17 @@ mod timing {
         // Verify cut-face cap triangles exist on x == 5.0 in both halves.
         let has_cap = |m: &Mesh| {
             m.indices.chunks_exact(3).any(|t| {
-                t.iter().all(|&i| (m.vertices[i as usize][0] - 5.0).abs() < 1e-3)
+                t.iter()
+                    .all(|&i| (m.vertices[i as usize][0] - 5.0).abs() < 1e-3)
             })
         };
-        assert!(has_cap(&pieces.behind), "behind half must have capped cut face");
-        assert!(has_cap(&pieces.ahead), "ahead half must have capped cut face");
+        assert!(
+            has_cap(&pieces.behind),
+            "behind half must have capped cut face"
+        );
+        assert!(
+            has_cap(&pieces.ahead),
+            "ahead half must have capped cut face"
+        );
     }
 }

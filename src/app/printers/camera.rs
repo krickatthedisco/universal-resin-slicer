@@ -185,7 +185,6 @@ enum Ask {
 }
 
 impl AmberApp {
-
     /// Renders a printer's live camera stream directly inside the Device dashboard.
     pub(super) fn inline_camera_panel(&mut self, ui: &mut egui::Ui, name: &str) {
         let ctx = ui.ctx().clone();
@@ -198,7 +197,8 @@ impl AmberApp {
             let w = ui.available_width().max(200.0);
             let h = (w * 9.0 / 16.0).clamp(140.0, 260.0);
             let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
-            ui.painter().rect_filled(rect, 6.0, ui.visuals().extreme_bg_color);
+            ui.painter()
+                .rect_filled(rect, 6.0, ui.visuals().extreme_bg_color);
             ui.painter().text(
                 rect.center() - egui::vec2(0.0, 12.0),
                 egui::Align2::CENTER_CENTER,
@@ -246,7 +246,8 @@ impl AmberApp {
                 }
                 None => {
                     let (rect, _) = ui.allocate_exact_size(shown, egui::Sense::hover());
-                    ui.painter().rect_filled(rect, 6.0, ui.visuals().extreme_bg_color);
+                    ui.painter()
+                        .rect_filled(rect, 6.0, ui.visuals().extreme_bg_color);
                     ui.painter().text(
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
@@ -262,10 +263,7 @@ impl AmberApp {
                     busy(ui, "Starting camera…");
                 }
                 Stage::Holding => {
-                    ui.colored_label(
-                        warn,
-                        format!("Camera waiting until layer {HOLD_LAYERS}"),
-                    );
+                    ui.colored_label(warn, format!("Camera waiting until layer {HOLD_LAYERS}"));
                     if ui.small_button("Start now").clicked() {
                         ask = Some(Ask::Anyway);
                     }

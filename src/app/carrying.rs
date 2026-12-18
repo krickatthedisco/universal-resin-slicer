@@ -681,9 +681,10 @@ impl AmberApp {
         let on_case_plate = matches!(self.case_model(), Some((None, _)));
         let source_plate = on_case_plate
             .then(|| {
-                self.carrying.source.as_ref().and_then(|name| {
-                    self.plates.iter().position(|p| &p.name == name)
-                })
+                self.carrying
+                    .source
+                    .as_ref()
+                    .and_then(|name| self.plates.iter().position(|p| &p.name == name))
             })
             .flatten();
         let (mut save, mut view, mut back, mut space) = (false, false, false, false);
@@ -706,7 +707,9 @@ impl AmberApp {
             } else {
                 view = ui
                     .button(format!("{}  View in 3D", icon::CUBE))
-                    .on_hover_text("Puts it on a plate of its own, where the settings keep changing it")
+                    .on_hover_text(
+                        "Puts it on a plate of its own, where the settings keep changing it",
+                    )
                     .clicked();
                 if made.names.len() > 1 {
                     space = ui
@@ -741,9 +744,7 @@ impl AmberApp {
                         .arrange_with_gap(&ids, self.machine.size_x, self.machine.size_y, gap);
                 self.invalidate_slice();
                 self.status = if aside > 0 {
-                    format!(
-                        "Spaced {placed} minis with {gap:.1} mm gaps · {aside} set aside"
-                    )
+                    format!("Spaced {placed} minis with {gap:.1} mm gaps · {aside} set aside")
                 } else {
                     format!("Spaced {placed} minis with {gap:.1} mm gaps for the case")
                 };

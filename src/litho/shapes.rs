@@ -5,7 +5,10 @@ use super::outline;
 use super::parts;
 use super::picture::Picture;
 use super::sheet::{self, Grid};
-use super::{CordSide, Detail, Fit, Fitting, FrameStyle, Hanger, Litho, Outline, ReliefCurve, Shape, Stand, Top};
+use super::{
+    CordSide, Detail, Fit, Fitting, FrameStyle, Hanger, Litho, Outline, ReliefCurve, Shape, Stand,
+    Top,
+};
 use crate::mesh::Mesh;
 use anyhow::Result;
 use rayon::prelude::*;
@@ -257,8 +260,6 @@ impl Look {
             _ => self.frame_at(outer_inset.max(0.0)),
         }
     }
-
-
 }
 
 /// Where a picture shows on a sheet: a rectangle of u and v.
@@ -776,8 +777,16 @@ fn light_box(
     notes: &mut Vec<String>,
 ) -> Option<Mesh> {
     let (wall, fit, depth) = (s.box_wall_mm, s.box_fit_mm, s.box_depth_mm);
-    let back_t = if s.box_back_mm > 0.0 { s.box_back_mm } else { wall };
-    let floor_t = if s.box_floor_mm > 0.0 { s.box_floor_mm } else { wall };
+    let back_t = if s.box_back_mm > 0.0 {
+        s.box_back_mm
+    } else {
+        wall
+    };
+    let floor_t = if s.box_floor_mm > 0.0 {
+        s.box_floor_mm
+    } else {
+        wall
+    };
     let extra_floor = (floor_t - wall).max(0.0);
     if depth < behind + 3.0 {
         notes.push(format!(
@@ -810,7 +819,11 @@ fn light_box(
     });
     // Independent thicker bottom floor wall when box_floor_mm > box_wall_mm.
     let floor_bar = (extra_floor > 0.05).then(|| {
-        let bar_w = if flat { w * 0.5 + fit + wall } else { foot_w * 0.5 };
+        let bar_w = if flat {
+            w * 0.5 + fit + wall
+        } else {
+            foot_w * 0.5
+        };
         let half_y = (extra_floor + wall * 0.5) * 0.5;
         let cy = bottom - fit - floor_t + half_y;
         ([0.0, cy], [bar_w, half_y])
@@ -837,7 +850,12 @@ fn light_box(
         let mut d = outer(p);
         if let Some(c) = key {
             let head = outline::circle(p, c, head_r);
-            let slot = outline::boxed(p, [c[0], c[1] + head_r * 0.9], [slot_r, head_r * 0.9], slot_r);
+            let slot = outline::boxed(
+                p,
+                [c[0], c[1] + head_r * 0.9],
+                [slot_r, head_r * 0.9],
+                slot_r,
+            );
             d = d.max(-head.min(slot));
         }
         d
@@ -1061,10 +1079,7 @@ impl Wall {
                 [r * a.cos(), r * a.sin(), v * height / slant]
             }
             Wall::Panels {
-                pts,
-                at,
-                miters,
-                ..
+                pts, at, miters, ..
             } => {
                 let n = pts.len();
                 let u = u.rem_euclid(at[n]);
@@ -1407,7 +1422,11 @@ fn tube(s: &Litho, pics: &[Picture], lid_pic: Option<&Picture>, detail: Detail) 
     let [notch_w, notch_h] = s.notch_mm;
     let body_notch = notch_h - sunk;
     let u_scale = wall.u_scale();
-    let floor = if s.cube_floor_mm > 0.0 { s.cube_floor_mm } else { look.back_plane() };
+    let floor = if s.cube_floor_mm > 0.0 {
+        s.cube_floor_mm
+    } else {
+        look.back_plane()
+    };
     let way_in = match &wall {
         Wall::Panels { at, .. } if from_back && at.len() == 5 => {
             let (u0, u1) = (at[2], at[3]);
@@ -1496,7 +1515,14 @@ fn tube(s: &Litho, pics: &[Picture], lid_pic: Option<&Picture>, detail: Detail) 
     let vents = |u: f32, v: f32| {
         wall_vents.iter().fold(f32::MIN, |d, &uc| {
             d.max(-notch(
-                u, v, uc, period, u_scale, s.vent_size_mm[0], s.vent_size_mm[1], vent_v,
+                u,
+                v,
+                uc,
+                period,
+                u_scale,
+                s.vent_size_mm[0],
+                s.vent_size_mm[1],
+                vent_v,
             ))
         })
     };
@@ -1900,7 +1926,14 @@ fn globe(s: &Litho, pics: &[Picture], detail: Detail) -> Result<Built> {
     let vents = |u: f32, v: f32| {
         shell_vents.iter().fold(f32::MIN, |d, &uc| {
             d.max(-notch(
-                u, v, uc, period, rim_scale, s.vent_size_mm[0], s.vent_size_mm[1], v_open,
+                u,
+                v,
+                uc,
+                period,
+                rim_scale,
+                s.vent_size_mm[0],
+                s.vent_size_mm[1],
+                v_open,
             ))
         })
     };

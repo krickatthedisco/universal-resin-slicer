@@ -398,7 +398,10 @@ impl AmberApp {
                     });
                     ui.separator();
                 }
-                if ui.button(format!("{}  Device Dashboard…", icon::PRINTER)).clicked() {
+                if ui
+                    .button(format!("{}  Device Dashboard…", icon::PRINTER))
+                    .clicked()
+                {
                     self.set_view(View::Device);
                     ui.close();
                 }
@@ -1136,7 +1139,6 @@ impl AmberApp {
             }
         });
     }
-
 
     /// Full-screen Mainsail/Fluidd-style networked printer control dashboard.
     pub(super) fn device_page(&mut self, ui: &mut egui::Ui) {

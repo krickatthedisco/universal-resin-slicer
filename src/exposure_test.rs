@@ -83,12 +83,19 @@ pub fn times(from: f32, to: f32, count: usize) -> Vec<f32> {
     out
 }
 
-
 /// `count` times starting at `start` seconds, increasing by `step` seconds per
 /// card/zone, each rounded to a hundredth of a second.
 pub fn stepped_times(start: f32, step: f32, count: usize) -> Vec<f32> {
-    let start = if start.is_finite() { start.max(0.1) } else { 1.5 };
-    let step = if step.is_finite() { step.max(0.05) } else { 0.25 };
+    let start = if start.is_finite() {
+        start.max(0.1)
+    } else {
+        1.5
+    };
+    let step = if step.is_finite() {
+        step.max(0.05)
+    } else {
+        0.25
+    };
     let count = count.clamp(1, MOST);
     (0..count)
         .map(|i| {
@@ -188,16 +195,8 @@ pub fn card(text: &str, base: f32) -> Mesh {
             [cx, top_tip + 2.0 * diamond_half],
             [cx - diamond_half, top_tip + diamond_half],
         ];
-        parts.push(prism(
-            &rings_flat(&[bot_diamond]),
-            top,
-            base + DIAMOND_TALL,
-        ));
-        parts.push(prism(
-            &rings_flat(&[top_diamond]),
-            top,
-            base + DIAMOND_TALL,
-        ));
+        parts.push(prism(&rings_flat(&[bot_diamond]), top, base + DIAMOND_TALL));
+        parts.push(prism(&rings_flat(&[top_diamond]), top, base + DIAMOND_TALL));
     }
 
     let wall = 1.1;
@@ -215,9 +214,7 @@ pub fn card(text: &str, base: f32) -> Mesh {
     // Back row (y = 14.0..19.6): 6 graduated micro-pins aligned directly
     // opposite 6 open semicircular U-notches cut into the back rim rail.
     // Every notch opens straight out the back edge, preventing suction cups.
-    let pin_xs: Vec<f32> = (0..PINS_MM.len())
-        .map(|i| 3.5 + 4.6 * i as f32)
-        .collect();
+    let pin_xs: Vec<f32> = (0..PINS_MM.len()).map(|i| 3.5 + 4.6 * i as f32).collect();
     for (&cx, &pin) in pin_xs.iter().zip(&PINS_MM) {
         parts.push(prism(
             &rings_flat(&[circle([cx, 14.6], pin * 0.5, false)]),
@@ -625,9 +622,7 @@ mod tests {
         // Verify that the back gauge rail has a single exterior boundary loop
         // (zero enclosed hole rings) and that the card produces zero suction cups
         // when analyzed above the solid base.
-        let pin_xs: Vec<f32> = (0..PINS_MM.len())
-            .map(|i| 3.5 + 4.6 * i as f32)
-            .collect();
+        let pin_xs: Vec<f32> = (0..PINS_MM.len()).map(|i| 3.5 + 4.6 * i as f32).collect();
         let rail = notch_rail_ring(1.4, 28.6, 16.4, 19.6, 1.6, &pin_xs, &NOTCHES_MM);
         let flat = rings_flat(&[rail]);
         let solid = csg::Solid::from_mesh(&prism(&flat, 0.0, NOTCH_TALL)).expect("closed rail");
@@ -651,7 +646,10 @@ mod tests {
                 cur = next[&cur];
             }
         }
-        assert_eq!(loops, 1, "open U-notch rail must have 1 outer loop and 0 enclosed holes");
+        assert_eq!(
+            loops, 1,
+            "open U-notch rail must have 1 outer loop and 0 enclosed holes"
+        );
     }
 
     #[test]
@@ -781,10 +779,7 @@ mod tests {
 
     #[test]
     fn stepped_times_use_start_and_increment() {
-        assert_eq!(
-            stepped_times(1.5, 0.25, 4),
-            vec![1.5, 1.75, 2.0, 2.25]
-        );
+        assert_eq!(stepped_times(1.5, 0.25, 4), vec![1.5, 1.75, 2.0, 2.25]);
         let (start, step) = default_start_step(2.5);
         assert_eq!(step, 0.25);
         assert_eq!(start, 1.75);

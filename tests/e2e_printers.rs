@@ -123,77 +123,176 @@ fn e2e_all_major_printers_full_workflow_and_verify() {
             "uniformation-gk3-ultra",
             "gk3_ultra_mini.ctb",
             &mini,
-            &["--orient", "--supports", "hairpin", "--raft", "skate", "--layer", "0.20", "--verify"],
+            &[
+                "--orient",
+                "--supports",
+                "hairpin",
+                "--raft",
+                "skate",
+                "--layer",
+                "0.20",
+                "--verify",
+            ],
         ),
         // 2. UniFormation GK3 Ultra 16K -> Encrypted CTB v5 (hollowed bust + lattice infill + auto-drains + vent-cups)
         (
             "uniformation-gk3-ultra",
             "gk3_ultra_bust.ctb",
             &bust,
-            &["--hollow", "2.0", "--infill", "lattice", "--vent-cups", "--supports", "medium", "--raft", "skate", "--layer", "0.20", "--verify"],
+            &[
+                "--hollow",
+                "2.0",
+                "--infill",
+                "lattice",
+                "--vent-cups",
+                "--supports",
+                "medium",
+                "--raft",
+                "skate",
+                "--layer",
+                "0.20",
+                "--verify",
+            ],
         ),
         // 2b. UniFormation GKone -> Native JXS (miniature + supports + raft)
         (
             "uniformation-gkone",
             "gkone_mini.jxs",
             &mini,
-            &["--supports", "light", "--raft", "skate", "--layer", "0.20", "--verify"],
+            &[
+                "--supports",
+                "light",
+                "--raft",
+                "skate",
+                "--layer",
+                "0.20",
+                "--verify",
+            ],
         ),
         // 3. UniFormation GK3 16K -> Encrypted CTB v5 (tilted die + continuous edge fins with bottom vents)
         (
             "uniformation-gk3",
             "gk3_die.ctb",
             &die,
-            &["--edge-fins", "--raft", "skate", "--layer", "0.20", "--verify"],
+            &[
+                "--edge-fins",
+                "--raft",
+                "skate",
+                "--layer",
+                "0.20",
+                "--verify",
+            ],
         ),
         // 4. UniFormation GKtwo -> GKtwo CTB v4
         (
             "uniformation-gktwo",
             "gktwo_mini.ctb",
             &mini,
-            &["--supports", "light", "--raft", "skate", "--layer", "0.20", "--verify"],
+            &[
+                "--supports",
+                "light",
+                "--raft",
+                "skate",
+                "--layer",
+                "0.20",
+                "--verify",
+            ],
         ),
         // 5. Elegoo Saturn 4 Ultra 16K -> GOO (hollowed bust + auto-drains + vent-cups)
         (
             "elegoo-saturn-4-ultra-16k",
             "saturn4u_bust.goo",
             &bust,
-            &["--hollow", "2.0", "--infill", "pillars", "--vent-cups", "--supports", "medium", "--raft", "solid", "--layer", "0.20", "--verify"],
+            &[
+                "--hollow",
+                "2.0",
+                "--infill",
+                "pillars",
+                "--vent-cups",
+                "--supports",
+                "medium",
+                "--raft",
+                "solid",
+                "--layer",
+                "0.20",
+                "--verify",
+            ],
         ),
         // 6. Elegoo Mars 5 Ultra -> GOO (miniature + edge fins)
         (
             "elegoo-mars-5-ultra",
             "mars5u_die.goo",
             &die,
-            &["--edge-fins", "--raft", "skate", "--layer", "0.20", "--verify"],
+            &[
+                "--edge-fins",
+                "--raft",
+                "skate",
+                "--layer",
+                "0.20",
+                "--verify",
+            ],
         ),
         // 7. Anycubic Photon Mono M7 Pro -> native Anycubic format
         (
             "anycubic-photon-mono-m7-pro",
             "m7pro_mini.pwsz",
             &mini,
-            &["--supports", "medium", "--raft", "skate", "--layer", "0.20", "--verify"],
+            &[
+                "--supports",
+                "medium",
+                "--raft",
+                "skate",
+                "--layer",
+                "0.20",
+                "--verify",
+            ],
         ),
         // 8. Prusa SL1S Speed -> SL1
         (
             "prusa-sl1s-speed",
             "sl1s_bust.sl1",
             &bust,
-            &["--hollow", "2.0", "--vent-cups", "--supports", "light", "--raft", "grid", "--layer", "0.20", "--verify"],
+            &[
+                "--hollow",
+                "2.0",
+                "--vent-cups",
+                "--supports",
+                "light",
+                "--raft",
+                "grid",
+                "--layer",
+                "0.20",
+                "--verify",
+            ],
         ),
         // 9. Creality Halot Mage Pro -> CXDLP
         (
             "creality-halot-mage-pro-cl-103",
             "halot_mini.cxdlpv4",
             &mini,
-            &["--supports", "medium", "--raft", "skate", "--layer", "0.20", "--verify"],
+            &[
+                "--supports",
+                "medium",
+                "--raft",
+                "skate",
+                "--layer",
+                "0.20",
+                "--verify",
+            ],
         ),
         // 10. Phrozen Sonic Mighty 8K -> PRZ (GOO container)
         (
             "phrozen-sonic-mighty-8k",
             "mighty8k_die.prz",
             &die,
-            &["--edge-fins", "--raft", "skate", "--layer", "0.20", "--verify"],
+            &[
+                "--edge-fins",
+                "--raft",
+                "skate",
+                "--layer",
+                "0.20",
+                "--verify",
+            ],
         ),
     ];
 
@@ -226,7 +325,11 @@ fn e2e_all_major_printers_full_workflow_and_verify() {
         );
         assert_eq!(report.res_x, machine.res_x, "{printer_id} res_x mismatch");
         assert_eq!(report.res_y, machine.res_y, "{printer_id} res_y mismatch");
-        assert!(report.layer_count > 10, "{printer_id} too few layers: {}", report.layer_count);
+        assert!(
+            report.layer_count > 10,
+            "{printer_id} too few layers: {}",
+            report.layer_count
+        );
         assert!(report.total_nonzero_px > 0, "{printer_id} blank output");
         assert!(
             report.max_z_mm <= machine.size_z + 0.15,
@@ -285,7 +388,10 @@ fn aa_exclude_supports_keeps_supports_full_strength() {
     // and not be blurred away.
     let mid = &sliced.layers[sliced.layers.len() / 2];
     let has_full_strength = rle_runs(&mid.rle).any(|(v, _)| v == 255);
-    assert!(has_full_strength, "sharp supports must retain full-strength pixels");
+    assert!(
+        has_full_strength,
+        "sharp supports must retain full-strength pixels"
+    );
     assert!(mid.nonzero > 0);
 }
 
@@ -366,8 +472,7 @@ fn mcp_server_end_to_end_workflow() {
     }))
     .expect("slice workflow response");
     assert_eq!(
-        sliced["result"]["isError"],
-        false,
+        sliced["result"]["isError"], false,
         "MCP slice workflow failed: {sliced}"
     );
     let body: serde_json::Value =
@@ -466,7 +571,10 @@ fn large_high_poly_sculpted_model_supports_fast_clean_and_model_to_model() {
     let t0 = std::time::Instant::now();
     let ok = doc.add_auto_supports();
     let t_auto = t0.elapsed();
-    assert!(ok, "auto supports should place tips on large sculpted model");
+    assert!(
+        ok,
+        "auto supports should place tips on large sculpted model"
+    );
 
     let t1 = std::time::Instant::now();
     let forests = doc.routed_forests();

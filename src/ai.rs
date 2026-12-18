@@ -412,12 +412,57 @@ fn find_tiny_decoder(model: &Path) -> Option<PathBuf> {
 
 fn looks_like_surface_texture(words: &str) -> bool {
     const SURFACE_KEYWORDS: &[&str] = &[
-        "brick", "wood", "stone", "rock", "cobble", "scale", "bark", "leather", "honeycomb",
-        "knurl", "weave", "fabric", "cloth", "mesh", "grid", "crackle", "wave", "stripe",
-        "diamond", "hex", "tile", "sand", "gravel", "fur", "feather", "moss", "marble",
-        "granite", "concrete", "metal", "tread", "chainmail", "carbon", "pattern", "texture",
-        "camo", "circuit", "voronoi", "cellular", "floral", "damask", "paisley", "plaid",
-        "tartan", "chevron", "herringbone", "basket", "pebble", "rib", "groove", "hatch",
+        "brick",
+        "wood",
+        "stone",
+        "rock",
+        "cobble",
+        "scale",
+        "bark",
+        "leather",
+        "honeycomb",
+        "knurl",
+        "weave",
+        "fabric",
+        "cloth",
+        "mesh",
+        "grid",
+        "crackle",
+        "wave",
+        "stripe",
+        "diamond",
+        "hex",
+        "tile",
+        "sand",
+        "gravel",
+        "fur",
+        "feather",
+        "moss",
+        "marble",
+        "granite",
+        "concrete",
+        "metal",
+        "tread",
+        "chainmail",
+        "carbon",
+        "pattern",
+        "texture",
+        "camo",
+        "circuit",
+        "voronoi",
+        "cellular",
+        "floral",
+        "damask",
+        "paisley",
+        "plaid",
+        "tartan",
+        "chevron",
+        "herringbone",
+        "basket",
+        "pebble",
+        "rib",
+        "groove",
+        "hatch",
     ];
     let lower = words.to_ascii_lowercase();
     SURFACE_KEYWORDS.iter().any(|k| lower.contains(k))
@@ -992,7 +1037,10 @@ mod tests {
             .collect();
         assert_eq!(text[0], "--diffusion-model");
         assert!(text.contains(&"--llm".to_string()) && text.contains(&"1024".to_string()));
-        assert!(text.iter().any(|a| a.contains("relief texture of tree bark")));
+        assert!(
+            text.iter()
+                .any(|a| a.contains("relief texture of tree bark"))
+        );
         assert!(!text.contains(&"-n".to_string()));
         let _ = std::fs::remove_dir_all(&dir);
     }

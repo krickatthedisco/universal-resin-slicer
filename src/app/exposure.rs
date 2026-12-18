@@ -112,7 +112,13 @@ impl AmberApp {
         if selected_name.is_none() {
             test.use_selected = false;
         }
-        let before = (test.plan, test.start, test.step, test.count, test.use_selected);
+        let before = (
+            test.plan,
+            test.start,
+            test.step,
+            test.count,
+            test.use_selected,
+        );
 
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(can_step, |ui| {
@@ -197,7 +203,9 @@ impl AmberApp {
                 }
                 if ui
                     .small_button(format!("Center around {plate_s:.2} s"))
-                    .on_hover_text("Sets Start exposure and 0.25 s step centered around the plate's time")
+                    .on_hover_text(
+                        "Sets Start exposure and 0.25 s step centered around the plate's time",
+                    )
                     .clicked()
                 {
                     (test.start, test.step) = exposure_test::default_start_step(plate_s);
@@ -238,7 +246,15 @@ impl AmberApp {
             ui.checkbox(&mut test.clear, "Clear the plate")
                 .on_hover_text("Removes the other models");
         }
-        if before != (test.plan, test.start, test.step, test.count, test.use_selected) {
+        if before
+            != (
+                test.plan,
+                test.start,
+                test.step,
+                test.count,
+                test.use_selected,
+            )
+        {
             test.trouble = None;
         }
         if let Some(why) = &test.trouble {

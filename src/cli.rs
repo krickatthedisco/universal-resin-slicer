@@ -393,7 +393,10 @@ fn apply_raft(opts: &Options, doc: &mut Document) -> Result<()> {
         }
     }
     doc.touch();
-    if !opts.no_raft && doc.supports.is_empty() && !doc.objects.iter().any(|o| o.support.edge_fin.enabled) {
+    if !opts.no_raft
+        && doc.supports.is_empty()
+        && !doc.objects.iter().any(|o| o.support.edge_fin.enabled)
+    {
         eprintln!("A raft goes under supports, and this plate has none: add --supports for one.");
     }
     Ok(())
@@ -1076,7 +1079,10 @@ fn slice_with(opts: Options) -> Result<()> {
             eprintln!("verify warning: {w}");
         }
         if !report.ok {
-            bail!("hardware safety verification failed: {}", report.errors.join("; "));
+            bail!(
+                "hardware safety verification failed: {}",
+                report.errors.join("; ")
+            );
         }
     }
     let islands: Vec<(usize, &crate::slice::Island)> = sliced

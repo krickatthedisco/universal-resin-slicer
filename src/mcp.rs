@@ -349,7 +349,11 @@ fn call_tool(name: &str, args: &Value) -> std::result::Result<Value, String> {
                 cli_args.push("--layer".into());
                 cli_args.push(format!("{l}"));
             }
-            if args.get("orient").and_then(|v| v.as_bool()).unwrap_or(false) {
+            if args
+                .get("orient")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
                 cli_args.push("--orient".into());
             }
             if let Some(h) = args.get("hollow_mm").and_then(|v| v.as_f64()) {
@@ -360,14 +364,22 @@ fn call_tool(name: &str, args: &Value) -> std::result::Result<Value, String> {
                 cli_args.push("--infill".into());
                 cli_args.push(inf.to_string());
             }
-            if args.get("vent_cups").and_then(|v| v.as_bool()).unwrap_or(false) {
+            if args
+                .get("vent_cups")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
                 cli_args.push("--vent-cups".into());
             }
             if let Some(sup) = args.get("supports").and_then(|v| v.as_str()) {
                 cli_args.push("--supports".into());
                 cli_args.push(sup.to_string());
             }
-            if args.get("edge_fins").and_then(|v| v.as_bool()).unwrap_or(false) {
+            if args
+                .get("edge_fins")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
                 cli_args.push("--edge-fins".into());
             }
             if let Some(raft) = args.get("raft").and_then(|v| v.as_str()) {
@@ -379,7 +391,9 @@ fn call_tool(name: &str, args: &Value) -> std::result::Result<Value, String> {
 
             let do_verify = args.get("verify").and_then(|v| v.as_bool()).unwrap_or(true);
             if do_verify && open::can_open(Path::new(output)) {
-                let expected = printer_id.and_then(catalog::find).map(Machine::from_profile);
+                let expected = printer_id
+                    .and_then(catalog::find)
+                    .map(Machine::from_profile);
                 let report = verify::verify_file(Path::new(output), expected);
                 Ok(json!({
                     "sliced": true,

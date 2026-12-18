@@ -10,8 +10,8 @@
 use super::design::mm_field;
 use super::*;
 use crate::litho::{
-    self, CordSide, Fit, Fitting, FrameStyle, Hanger, Light, Litho, Outline, Picture, ReliefCurve, Shape, Socket, Stand,
-    Top,
+    self, CordSide, Fit, Fitting, FrameStyle, Hanger, Light, Litho, Outline, Picture, ReliefCurve,
+    Shape, Socket, Stand, Top,
 };
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};

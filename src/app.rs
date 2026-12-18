@@ -2414,10 +2414,7 @@ impl AmberApp {
                 }
                 self.doc.touch_xform();
                 self.invalidate_slice();
-                self.status = format!(
-                    "Duplicated {}",
-                    plural(carried.models(), "model", "models")
-                );
+                self.status = format!("Duplicated {}", plural(carried.models(), "model", "models"));
             }
         } else if let Selection::Object(id) = self.doc.selection {
             if let Some(copy_id) = self.doc.duplicate(id) {
@@ -2564,9 +2561,7 @@ impl AmberApp {
         if fit {
             self.fit_view();
         }
-        if self.view != View::Preview
-            && ctx.input(|i| i.modifiers.alt && !i.modifiers.command)
-        {
+        if self.view != View::Preview && ctx.input(|i| i.modifiers.alt && !i.modifiers.command) {
             for (key, yaw, pitch) in [
                 (Key::Num1, 32.0, 28.0),
                 (Key::Num2, 0.0, 89.0),
@@ -2674,10 +2669,7 @@ impl AmberApp {
                     }
                 }
             }
-            if plain
-                && self.tool != Tool::Support
-                && ctx.input(|i| i.key_pressed(Key::R))
-            {
+            if plain && self.tool != Tool::Support && ctx.input(|i| i.key_pressed(Key::R)) {
                 let picked = self.picked_ids();
                 if !picked.is_empty() {
                     let delta = if shift { -90.0 } else { 90.0 };
@@ -5893,7 +5885,8 @@ impl AmberApp {
                         }
                         self.doc.touch_xform();
                         self.invalidate_slice();
-                        self.status = format!("Aligned {} on X", plural(targets.len(), "model", "models"));
+                        self.status =
+                            format!("Aligned {} on X", plural(targets.len(), "model", "models"));
                     }
                 }
                 if ui
@@ -5915,7 +5908,8 @@ impl AmberApp {
                         }
                         self.doc.touch_xform();
                         self.invalidate_slice();
-                        self.status = format!("Aligned {} on Y", plural(targets.len(), "model", "models"));
+                        self.status =
+                            format!("Aligned {} on Y", plural(targets.len(), "model", "models"));
                     }
                 }
             });
@@ -6040,7 +6034,8 @@ impl AmberApp {
                     self.doc.push_xform_undo(id);
                 }
                 for &tid in &targets {
-                    self.doc.keep_floor(tid, |obj| obj.rotation_deg = Vec3::ZERO);
+                    self.doc
+                        .keep_floor(tid, |obj| obj.rotation_deg = Vec3::ZERO);
                 }
                 self.doc.touch_xform();
                 self.invalidate_slice();
@@ -6049,12 +6044,7 @@ impl AmberApp {
         ui.separator();
         ui.label("Step size");
         ui.horizontal_wrapped(|ui| {
-            for (deg, label) in [
-                (5.0f32, "5°"),
-                (15.0, "15°"),
-                (45.0, "45°"),
-                (90.0, "90°"),
-            ] {
+            for (deg, label) in [(5.0f32, "5°"), (15.0, "15°"), (45.0, "45°"), (90.0, "90°")] {
                 let on = (self.rotate_step_deg - deg).abs() < 0.01;
                 if ui.selectable_label(on, label).clicked() {
                     self.rotate_step_deg = deg;
@@ -6156,7 +6146,9 @@ impl AmberApp {
             }
             if ui
                 .button("Fit to bed")
-                .on_hover_text("Scales proportionally to fit inside the build volume with 2 mm margin")
+                .on_hover_text(
+                    "Scales proportionally to fit inside the build volume with 2 mm margin",
+                )
                 .clicked()
             {
                 let max_x = (self.machine.size_x - 4.0).max(5.0);
@@ -6172,7 +6164,8 @@ impl AmberApp {
                         let span = (hi - lo).max(Vec3::splat(1e-3));
                         let k = (max_x / span.x).min(max_y / span.y).min(max_z / span.z);
                         self.doc.keep_floor(tid, |obj| obj.scale *= k);
-                        self.doc.center_on_plate(tid, self.machine.size_x, self.machine.size_y);
+                        self.doc
+                            .center_on_plate(tid, self.machine.size_x, self.machine.size_y);
                     }
                 }
                 self.doc.touch_xform();
@@ -6708,7 +6701,11 @@ impl AmberApp {
 
     fn auto_prepare_selected(&mut self, fallback_id: u64) {
         let picked = self.picked_ids();
-        let targets: Vec<u64> = if picked.len() > 1 { picked } else { vec![fallback_id] };
+        let targets: Vec<u64> = if picked.len() > 1 {
+            picked
+        } else {
+            vec![fallback_id]
+        };
         let mut repaired = 0usize;
         let mut oriented = 0usize;
         for &tid in &targets {
@@ -7622,14 +7619,15 @@ impl AmberApp {
                 }
                 if ui
                     .small_button("Delete failed tips")
-                    .on_hover_text("Remove only the red tips that could not reach the build plate or model")
+                    .on_hover_text(
+                        "Remove only the red tips that could not reach the build plate or model",
+                    )
                     .clicked()
                 {
                     let n = self.doc.remove_failed_supports(id);
                     if n > 0 {
                         self.invalidate_slice();
-                        self.status =
-                            format!("Removed {} unreachable", plural(n, "tip", "tips"));
+                        self.status = format!("Removed {} unreachable", plural(n, "tip", "tips"));
                     }
                 }
                 if profile.platform_only
@@ -7662,7 +7660,9 @@ impl AmberApp {
                 );
                 if ui
                     .small_button("Add missing tips")
-                    .on_hover_text("Keep existing supports and add tips where overhangs are still unsupported")
+                    .on_hover_text(
+                        "Keep existing supports and add tips where overhangs are still unsupported",
+                    )
                     .clicked()
                 {
                     self.fill_gaps();
@@ -10162,7 +10162,8 @@ impl AmberApp {
                     }
                 }
                 self.invalidate_slice();
-                self.status = format!("Toggled continuous thin-fin edge support on {count} model(s)");
+                self.status =
+                    format!("Toggled continuous thin-fin edge support on {count} model(s)");
             } else {
                 let mut added = 0usize;
                 for &pid in &picked {
@@ -10176,11 +10177,7 @@ impl AmberApp {
                 self.doc.selection = Selection::Object(id);
                 if added > 0 {
                     self.invalidate_slice();
-                    self.status = format!(
-                        "Added {} edge {}",
-                        added,
-                        plural(added, "tip", "tips")
-                    );
+                    self.status = format!("Added {} edge {}", added, plural(added, "tip", "tips"));
                 } else {
                     self.status = "No new sharp downward edges found to support".into();
                 }
@@ -10523,7 +10520,9 @@ impl AmberApp {
             Tool::Drill => self.drill_click(origin, dir),
             Tool::LayFlat => self.lay_flat_click(origin, dir),
             _ => {
-                let multi = response.ctx.input(|i| i.modifiers.shift || i.modifiers.command);
+                let multi = response
+                    .ctx
+                    .input(|i| i.modifiers.shift || i.modifiers.command);
                 if let Some((id, _, _)) = self.visible_hit(origin, dir) {
                     self.pick_model(self.doc.owner(id), multi);
                 } else if !multi {

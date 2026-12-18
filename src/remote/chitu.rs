@@ -400,8 +400,10 @@ impl Link for ChituUdp {
 
     fn raw_command(&mut self, command: &str) -> Result<String, String> {
         let lines = self.ask(command.trim(), Duration::from_secs(3), ends_with_ok)?;
-        Ok(lines.join("
-"))
+        Ok(lines.join(
+            "
+",
+        ))
     }
 }
 

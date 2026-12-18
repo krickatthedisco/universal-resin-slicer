@@ -667,8 +667,8 @@ impl Link for V3 {
 fn parse_sdcp_console(command: &str) -> Result<(u32, Value), String> {
     let trimmed = command.trim();
     if trimmed.starts_with('{') {
-        let v: Value = serde_json::from_str(trimmed)
-            .map_err(|e| format!("Invalid JSON command: {e}"))?;
+        let v: Value =
+            serde_json::from_str(trimmed).map_err(|e| format!("Invalid JSON command: {e}"))?;
         let cmd = number(&v["Cmd"])
             .ok_or_else(|| r#"JSON command must include numeric "Cmd""#.to_string())?
             as u32;
@@ -681,9 +681,14 @@ fn parse_sdcp_console(command: &str) -> Result<(u32, Value), String> {
         .trim_start_matches("Cmd:")
         .trim_start_matches("cmd:")
         .parse()
-        .map_err(|_| r#"Enter an SDCP command number (e.g. `0`, `1`, `258 {"Url":"/local/"}`) or JSON"#.to_string())?;
+        .map_err(|_| {
+            r#"Enter an SDCP command number (e.g. `0`, `1`, `258 {"Url":"/local/"}`) or JSON"#
+                .to_string()
+        })?;
     let data = match parts.next().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(rest) => serde_json::from_str(rest).map_err(|e| format!("Invalid JSON payload: {e}"))?,
+        Some(rest) => {
+            serde_json::from_str(rest).map_err(|e| format!("Invalid JSON payload: {e}"))?
+        }
         None => json!({}),
     };
     Ok((cmd, data))

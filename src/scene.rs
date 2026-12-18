@@ -2842,7 +2842,11 @@ impl Document {
         }
         let added = fresh.len();
         self.supports.extend(fresh);
-        self.push_undo(Undo::Supports { list, lifted, fins: Vec::new() });
+        self.push_undo(Undo::Supports {
+            list,
+            lifted,
+            fins: Vec::new(),
+        });
         self.touch();
         added
     }
@@ -3168,7 +3172,11 @@ impl Document {
                 self.supports.retain(|s| !still_failed.contains(&s.id));
             }
         }
-        self.push_undo(Undo::Supports { list, lifted, fins: Vec::new() });
+        self.push_undo(Undo::Supports {
+            list,
+            lifted,
+            fins: Vec::new(),
+        });
         self.touch();
         added.max(1)
     }
@@ -3225,7 +3233,11 @@ impl Document {
             spot_grid.entry(key(spot.pos)).or_default().push(idx);
         }
         let mut other_grid: HashMap<(i32, i32, i32), Vec<Vec3>> = HashMap::new();
-        for s in self.supports.iter().filter(|s| s.object_id == id && !stuck_set.contains(&s.id)) {
+        for s in self
+            .supports
+            .iter()
+            .filter(|s| s.object_id == id && !stuck_set.contains(&s.id))
+        {
             let p = self.support_world(s).0;
             other_grid.entry(key(p)).or_default().push(p);
         }
@@ -3278,7 +3290,9 @@ impl Document {
                         for dy in -1..=1 {
                             for dz in -1..=1 {
                                 if let Some(bucket) = other_grid.get(&(sx + dx, sy + dy, sz + dz))
-                                    && bucket.iter().any(|o| (*o - spot.pos).length_squared() < min_r2)
+                                    && bucket
+                                        .iter()
+                                        .any(|o| (*o - spot.pos).length_squared() < min_r2)
                                 {
                                     return false;
                                 }
@@ -3312,7 +3326,9 @@ impl Document {
                     for dy in -1..=1 {
                         for dz in -1..=1 {
                             if let Some(bucket) = other_grid.get(&(sx + dx, sy + dy, sz + dz))
-                                && bucket.iter().any(|o| (*o - spot.pos).length_squared() < min_r2)
+                                && bucket
+                                    .iter()
+                                    .any(|o| (*o - spot.pos).length_squared() < min_r2)
                             {
                                 clear = false;
                                 break 'check;
@@ -3941,7 +3957,9 @@ impl Document {
             );
             if !fin_mesh.indices.is_empty() {
                 parts.trunks.append(&fin_mesh);
-                forest.bed_points.extend(fin_bed.into_iter().map(|p| (p.x, p.y)));
+                forest
+                    .bed_points
+                    .extend(fin_bed.into_iter().map(|p| (p.x, p.y)));
             }
         }
         let raft = if profile.raft && !forest.bed_points.is_empty() {
@@ -4119,8 +4137,7 @@ impl Document {
         self.objects
             .iter()
             .filter(|obj| {
-                self.supports.iter().any(|s| s.object_id == obj.id)
-                    || obj.support.edge_fin.enabled
+                self.supports.iter().any(|s| s.object_id == obj.id) || obj.support.edge_fin.enabled
             })
             .map(|obj| (obj.id, self.routed(obj)))
             .collect()
@@ -6832,8 +6849,14 @@ mod tests {
     #[test]
     fn clear_supports_for_multiple_models_and_entire_plate_undoes_cleanly() {
         let mut doc = Document::new();
-        let a = doc.add_mesh("A".into(), crate::mesh::box_mesh([0.0; 3], [12.0, 12.0, 12.0]));
-        let b = doc.add_mesh("B".into(), crate::mesh::box_mesh([0.0; 3], [12.0, 12.0, 12.0]));
+        let a = doc.add_mesh(
+            "A".into(),
+            crate::mesh::box_mesh([0.0; 3], [12.0, 12.0, 12.0]),
+        );
+        let b = doc.add_mesh(
+            "B".into(),
+            crate::mesh::box_mesh([0.0; 3], [12.0, 12.0, 12.0]),
+        );
         doc.object_mut(a).unwrap().rotation_deg = Vec3::new(35.0, 20.0, 0.0);
         doc.object_mut(b).unwrap().rotation_deg = Vec3::new(35.0, 20.0, 0.0);
         doc.selection = Selection::Object(a);

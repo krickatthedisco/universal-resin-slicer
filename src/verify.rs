@@ -216,7 +216,10 @@ pub fn verify_print_file(
         ));
     }
     if !sl.cups.is_empty() {
-        warnings.push(format!("{} unvented suction cup(s) detected", sl.cups.len()));
+        warnings.push(format!(
+            "{} unvented suction cup(s) detected",
+            sl.cups.len()
+        ));
     }
     if total_islands > 0 {
         warnings.push(format!("{total_islands} unsupported island(s) detected"));

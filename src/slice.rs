@@ -604,7 +604,11 @@ fn raster_range(
             }
             let is_support = solids[cursor].support;
             let sharp_support = is_support && settings.aa_exclude_supports;
-            let aa = if sharp_support { 1 } else { settings.anti_alias };
+            let aa = if sharp_support {
+                1
+            } else {
+                settings.anti_alias
+            };
             let hollow = solids[cursor].hollow;
             let field = fields[cursor].as_ref();
             let active = sweeps[cursor].activate(z).to_vec();
