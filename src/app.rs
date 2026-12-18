@@ -5478,29 +5478,28 @@ impl AmberApp {
             self.status = "No model selected".into();
             return;
         }
-        let orig = self.doc.selection;
-        let mut added_any = false;
         for &tid in &targets {
             if let Some(obj) = self.doc.object_mut(tid) {
                 obj.support.platform_only = platform_only;
             }
             self.doc.sync_defaults_from(tid);
-            self.doc.selection = Selection::Object(tid);
-            if self.doc.add_auto_supports() {
-                added_any = true;
-            }
         }
-        self.doc.selection = orig;
-        if added_any {
-            self.invalidate_slice();
-            self.status = if targets.len() > 1 {
-                format!("Supports added on {} models", targets.len())
-            } else {
-                "Supports added".into()
-            };
-        } else {
-            self.status = "No overhangs need supports".into();
-        }
+        let many = targets.len();
+        self.start_support_job(
+            "Adding supports",
+            targets,
+            false,
+            crate::scene::Prepare::default(),
+            move |app, added, _, _| {
+                app.status = if added == 0 {
+                    "No overhangs need supports".into()
+                } else if many > 1 {
+                    format!("Supports added on {many} models")
+                } else {
+                    "Supports added".into()
+                };
+            },
+        );
     }
 
     fn props_panel(&mut self, ui: &mut egui::Ui) {
@@ -5621,7 +5620,7 @@ impl AmberApp {
                 .iter()
                 .any(|s| s.object_id == id && !s.manual)
             {
-                self.doc.add_auto_supports();
+                self.respace_supports(id, PRESETS[i].name);
             }
             self.invalidate_slice();
         }
@@ -6710,37 +6709,18 @@ impl AmberApp {
         } else {
             vec![fallback_id]
         };
-        let mut repaired = 0usize;
-        let mut oriented = 0usize;
-        for &tid in &targets {
-            let needs_repair = self.doc.object(tid).is_some_and(|o| {
-                let h = o.mesh.health();
-                h.open_edges > 0 || h.nonmanifold_edges > 0
-            });
-            if needs_repair {
-                self.doc.repair(tid);
-                repaired += 1;
-            }
-            if self.doc.auto_orient(tid).is_some_and(|f| f.turned) {
-                oriented += 1;
-            }
-            if let Some(obj) = self.doc.object_mut(tid) {
-                let mut sup = obj.support;
-                sup.raft = true;
-                if let Some(o) = self.doc.object_mut(tid) {
-                    o.support = sup;
-                }
-            }
-            self.doc.selection = Selection::Object(tid);
-            self.doc.add_auto_supports();
-        }
+        let count = targets.len();
         self.doc.selection = Selection::Object(fallback_id);
-        self.doc.touch();
-        self.invalidate_slice();
-        self.status = format!(
-            "Auto-Prepared {} model(s) ({repaired} repaired, {oriented} oriented, supported with raft)",
-            targets.len()
-        );
+        let prepare = crate::scene::Prepare {
+            repair: true,
+            orient: true,
+            raft: true,
+        };
+        self.start_support_job("Preparing", targets, false, prepare, move |app, _, mended, turned| {
+            app.status = format!(
+                "Auto-Prepared {count} model(s) ({mended} repaired, {turned} oriented, supported with raft)"
+            );
+        });
     }
 
     fn write_support(&mut self, id: u64, profile: crate::scene::ModelSupport) {
@@ -7176,69 +7156,101 @@ impl AmberApp {
     }
 
     /// Generate supports for the selected model with its own settings.
+    /// Automatic supports for `targets`, worked out away from the window so
+    /// it keeps answering on a huge model. `then` says what was made: tips,
+    /// models mended and models turned.
+    fn start_support_job(
+        &mut self,
+        what: &str,
+        targets: Vec<u64>,
+        keep_auto: bool,
+        prepare: crate::scene::Prepare,
+        then: impl FnOnce(&mut AmberApp, usize, usize, usize) + Send + 'static,
+    ) {
+        let job = self.doc.support_job(&targets, keep_auto, prepare);
+        self.start_shape_job(what, move |_| {
+            let made = job.run();
+            Ok(Box::new(move |app: &mut AmberApp| {
+                let (added, mended, turned) = (made.added, made.mended, made.turned);
+                if app.doc.take_supports(made) {
+                    app.invalidate_slice();
+                    then(app, added, mended, turned);
+                } else {
+                    app.status = "Plate changed meanwhile · not applied".into();
+                }
+            }) as modeling::Finish)
+        });
+    }
+
+    /// Places a model's automatic tips again for its new support preset.
+    /// Tips placed or moved by hand stay.
+    fn respace_supports(&mut self, id: u64, preset: &'static str) {
+        self.start_support_job(
+            "Placing supports",
+            vec![id],
+            false,
+            crate::scene::Prepare::default(),
+            move |app, _, _, _| app.status = format!("{preset} supports"),
+        );
+    }
+
+    /// Generate supports for the selected model with its own settings.
     fn generate_supports(&mut self) {
         let targets = self.selected_targets();
         if targets.is_empty() {
             self.status = "No model selected".into();
             return;
         }
-        if targets.len() > 1 {
-            let orig = self.doc.selection;
-            let mut supported_models = 0usize;
-            for &tid in &targets {
-                self.doc.sync_defaults_from(tid);
-                self.doc.selection = Selection::Object(tid);
-                if self.doc.add_auto_supports() {
-                    supported_models += 1;
-                }
-            }
-            self.doc.selection = orig;
-            if supported_models > 0 {
-                self.invalidate_slice();
-                self.status = format!(
-                    "Generated supports on {}",
-                    plural(supported_models, "model", "models")
-                );
-            } else {
-                self.status = "No supports needed".into();
-            }
-            return;
+        for &tid in &targets {
+            self.doc.sync_defaults_from(tid);
         }
+        let many = targets.len();
         let id = targets[0];
-        self.doc.sync_defaults_from(id);
-        if self.doc.add_auto_supports() {
-            self.invalidate_slice();
-            let (stats, gaps) = self.support_numbers(id);
-            self.status = if stats.failed > 0 {
-                format!(
-                    "Placed {} · {} with no way down (red) · N to visit",
-                    plural(stats.tips, "tip", "tips"),
-                    stats.failed
-                )
-            } else if gaps > 0 {
-                format!(
-                    "Placed {} · {} unsupported",
-                    plural(stats.tips, "tip", "tips"),
-                    plural(gaps, "spot", "spots")
-                )
-            } else if self
-                .doc
-                .object(id)
-                .is_some_and(|obj| obj.painted(paint::BLOCK).is_some())
-            {
-                format!(
-                    "Placed {} · none on red paint",
-                    plural(stats.tips, "tip", "tips")
-                )
-            } else {
-                format!(
-                    "Placed {} · all overhangs supported",
-                    plural(stats.tips, "tip", "tips")
-                )
-            };
-        } else {
-            self.status = "No supports needed".into();
-        }
+        self.start_support_job(
+            "Placing supports",
+            targets,
+            false,
+            crate::scene::Prepare::default(),
+            move |app, added, _, _| {
+                if added == 0 {
+                    app.status = "No supports needed".into();
+                    return;
+                }
+                if many > 1 {
+                    app.status =
+                        format!("Generated supports on {}", plural(many, "model", "models"));
+                    return;
+                }
+                let (stats, gaps) = app.support_numbers(id);
+                app.status = if stats.failed > 0 {
+                    format!(
+                        "Placed {} · {} with no way down (red) · N to visit",
+                        plural(stats.tips, "tip", "tips"),
+                        stats.failed
+                    )
+                } else if gaps > 0 {
+                    format!(
+                        "Placed {} · {} unsupported",
+                        plural(stats.tips, "tip", "tips"),
+                        plural(gaps, "spot", "spots")
+                    )
+                } else if app
+                    .doc
+                    .object(id)
+                    .is_some_and(|obj| obj.painted(paint::BLOCK).is_some())
+                {
+                    format!(
+                        "Placed {} · none on red paint",
+                        plural(stats.tips, "tip", "tips")
+                    )
+                } else {
+                    format!(
+                        "Placed {} · all overhangs supported",
+                        plural(stats.tips, "tip", "tips")
+                    )
+                };
+            },
+        );
     }
 
     fn fill_gaps(&mut self) {
@@ -7247,19 +7259,21 @@ impl AmberApp {
             self.status = "No model selected".into();
             return;
         }
-        let orig = self.doc.selection;
-        let mut total = 0usize;
-        for &tid in &targets {
-            self.doc.selection = Selection::Object(tid);
-            total += self.doc.fill_support_gaps();
-        }
-        self.doc.selection = orig;
-        if total > 0 {
-            self.invalidate_slice();
-            self.status = format!("Added {}", plural(total, "tip", "tips"));
-        } else {
-            self.status = "No gaps".into();
-        }
+        let before: usize = self.doc.supports.len();
+        self.start_support_job(
+            "Adding missing tips",
+            targets,
+            true,
+            crate::scene::Prepare::default(),
+            move |app, _, _, _| {
+                let total = app.doc.supports.len().saturating_sub(before);
+                app.status = if total > 0 {
+                    format!("Added {}", plural(total, "tip", "tips"))
+                } else {
+                    "No gaps".into()
+                };
+            },
+        );
     }
 
     fn support_ui(&mut self, ui: &mut egui::Ui) {
@@ -7326,12 +7340,12 @@ impl AmberApp {
                 .supports
                 .iter()
                 .any(|s| s.object_id == id && !s.manual);
+            self.status = format!("{} supports", PRESETS[i].name);
             if has_auto {
                 // Respace the automatic tips. Tips placed or moved by hand stay.
-                self.doc.add_auto_supports();
+                self.respace_supports(id, PRESETS[i].name);
             }
             self.invalidate_slice();
-            self.status = format!("{} supports", PRESETS[i].name);
         }
 
         ui.add_space(4.0);

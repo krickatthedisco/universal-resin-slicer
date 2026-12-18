@@ -50,6 +50,7 @@ pub enum AddTip {
     Missed,
 }
 
+#[derive(Clone)]
 struct Shape {
     key: u64,
     mesh: Arc<Mesh>,
@@ -68,6 +69,83 @@ pub struct Routed {
     pub forest: supports::Forest,
     pub parts: supports::SupportParts,
     pub raft: Option<Mesh>,
+}
+
+/// What a pass of automatic supports may do to a model first, as
+/// Auto-Prepare does.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Prepare {
+    /// Mend a mesh with holes or tangled edges.
+    pub repair: bool,
+    /// Turn it the way that needs the fewest supports.
+    pub orient: bool,
+    /// Stand its supports on a raft.
+    pub raft: bool,
+}
+
+/// Automatic supports for some models, worked out away from the window:
+/// a copy of the models and all a pass needs. A huge sculpt takes a while,
+/// and the window keeps answering meanwhile. Made by
+/// [`Document::support_job`].
+pub struct SupportJob {
+    doc: Document,
+    ids: Vec<u64>,
+    keep_auto: bool,
+    prepare: Prepare,
+    changed: u64,
+}
+
+/// What a [`SupportJob`] made, for [`Document::take_supports`].
+pub struct SupportsMade {
+    doc: Document,
+    /// Tips placed, models mended and models turned.
+    pub added: usize,
+    pub mended: usize,
+    pub turned: usize,
+    changed: u64,
+}
+
+impl SupportJob {
+    /// The pass itself: any steps of Auto-Prepare, then supports, then the
+    /// routes, so the plate need not route them again.
+    pub fn run(mut self) -> SupportsMade {
+        let (mut added, mut mended, mut turned) = (0, 0, 0);
+        for &id in &self.ids {
+            let Some(rev) = self.doc.object(id).map(|o| o.mesh_rev) else {
+                continue;
+            };
+            self.doc.selection = Selection::Object(id);
+            if self.prepare.repair {
+                let needs = self.doc.object(id).is_some_and(|o| {
+                    let h = o.mesh.health();
+                    h.open_edges > 0 || h.nonmanifold_edges > 0
+                });
+                if needs {
+                    self.doc.repair(id);
+                }
+            }
+            if self.prepare.orient && self.doc.auto_orient(id).is_some_and(|found| found.turned) {
+                turned += 1;
+            }
+            if self.prepare.raft
+                && let Some(obj) = self.doc.object_mut(id)
+            {
+                obj.support.raft = true;
+            }
+            added += self.doc.grow_supports(self.keep_auto);
+            if self.doc.object(id).is_some_and(|o| o.mesh_rev != rev) {
+                mended += 1;
+            }
+        }
+        let _ = self.doc.routed_forests();
+        SupportsMade {
+            doc: self.doc,
+            added,
+            mended,
+            turned,
+            changed: self.changed,
+        }
+    }
 }
 
 /// Counts for the support panel.
@@ -3395,6 +3473,131 @@ impl Document {
             self.supports.push(tip);
         }
         added
+    }
+
+    /// Automatic supports for models `ids`, to work out away from the
+    /// window: a copy of the models and all a pass needs. Run it on any
+    /// thread, then give what it made to [`Document::take_supports`].
+    pub fn support_job(&self, ids: &[u64], keep_auto: bool, prepare: Prepare) -> SupportJob {
+        let mut doc = self.empty_like();
+        let mut owners: Vec<u64> = Vec::new();
+        for &id in ids {
+            let owner = self.owner(id);
+            if !owners.contains(&owner) {
+                owners.push(owner);
+            }
+        }
+        let groups: HashSet<u64> = owners
+            .iter()
+            .filter_map(|&id| self.object(id).map(|o| o.assembly_id()))
+            .collect();
+        doc.objects = self
+            .objects
+            .iter()
+            .filter(|o| groups.contains(&o.assembly_id()))
+            .cloned()
+            .collect();
+        let copied: HashSet<u64> = doc.objects.iter().map(|o| o.id).collect();
+        doc.supports = self
+            .supports
+            .iter()
+            .filter(|s| copied.contains(&s.object_id))
+            .copied()
+            .collect();
+        doc.drains = self.drains.clone();
+        doc.next_id = self.next_id;
+        {
+            let from = self.cache.borrow();
+            let mut to = doc.cache.borrow_mut();
+            for id in &copied {
+                if let Some(shape) = from.shapes.get(id) {
+                    to.shapes.insert(*id, shape.clone());
+                }
+                if let Some(entry) = from.closed.get(id) {
+                    to.closed.insert(*id, *entry);
+                }
+                if let Some(entry) = from.textured.get(id) {
+                    to.textured.insert(*id, entry.clone());
+                }
+                if let Some(entry) = from.islands.get(id) {
+                    to.islands.insert(*id, entry.clone());
+                }
+            }
+            to.mended = from.mended.clone();
+        }
+        SupportJob {
+            doc,
+            ids: owners,
+            keep_auto,
+            prepare,
+            changed: self.changed,
+        }
+    }
+
+    /// Takes what a [`SupportJob`] made onto the plate, as the same steps
+    /// to undo as a pass in the window: the models it mended or turned,
+    /// then the supports. False, and nothing changes, when the plate
+    /// changed while the job ran.
+    pub fn take_supports(&mut self, made: SupportsMade) -> bool {
+        if made.changed != self.changed {
+            return false;
+        }
+        let SupportsMade { doc: job, .. } = made;
+        let copied: HashSet<u64> = job.objects.iter().map(|o| o.id).collect();
+        let before = self.supports.clone();
+        let mut lifted = Vec::new();
+        let job_cache = job.cache.into_inner();
+        for done in job.objects {
+            let Some(index) = self.objects.iter().position(|o| o.id == done.id) else {
+                continue;
+            };
+            let was = &self.objects[index];
+            let reshaped = was.mesh_rev != done.mesh_rev
+                || was.rotation_deg != done.rotation_deg
+                || was.scale != done.scale
+                || was.support.raft != done.support.raft;
+            if reshaped {
+                self.push_undo(Undo::Object(Box::new(was.clone())));
+            } else if was.position != done.position {
+                lifted.push((was.id, was.position));
+            }
+            self.objects[index] = done;
+        }
+        self.push_undo(Undo::Supports {
+            list: before,
+            lifted,
+            fins: Vec::new(),
+        });
+        self.supports.retain(|s| !copied.contains(&s.object_id));
+        self.supports.extend(job.supports);
+        self.next_id = self.next_id.max(job.next_id);
+        {
+            // What the job worked out holds for the plate too: its shapes,
+            // routes and island checks are for these models as they now are.
+            let mut cache = self.cache.borrow_mut();
+            for id in &copied {
+                for (to, from) in [(&mut cache.shapes, &job_cache.shapes)] {
+                    if let Some(entry) = from.get(id) {
+                        to.insert(*id, entry.clone());
+                    }
+                }
+                if let Some(entry) = job_cache.routes.get(id) {
+                    cache.routes.insert(*id, Arc::clone(entry));
+                }
+                if let Some(entry) = job_cache.closed.get(id) {
+                    cache.closed.insert(*id, *entry);
+                }
+                if let Some(entry) = job_cache.islands.get(id) {
+                    cache.islands.insert(*id, entry.clone());
+                }
+                if let Some(entry) = job_cache.textured.get(id) {
+                    cache.textured.insert(*id, entry.clone());
+                }
+            }
+            cache.mended.extend(job_cache.mended);
+        }
+        self.touch();
+        true
     }
 
     /// New tips that found no way down move to the nearest spot on offer
@@ -7234,5 +7437,45 @@ mod tests {
         assert!(top.paint.is_none());
         let (_, tmax) = Document::world_bounds(top).unwrap();
         assert!(tmax.x > max.x + 0.7, "{}", tmax.x);
+    }
+}
+
+#[cfg(test)]
+mod job_tests {
+    use super::*;
+    use crate::mesh::box_mesh;
+
+    #[test]
+    fn supports_worked_out_on_another_thread_land_like_a_pass_here() {
+        let lifted = |doc: &mut Document| {
+            let id = doc.add_mesh("box".into(), box_mesh([0.0; 3], [10.0, 10.0, 10.0]));
+            doc.selection = Selection::Object(id);
+            id
+        };
+        let mut here = Document::new();
+        let a = lifted(&mut here);
+        assert!(here.add_auto_supports());
+        let mut away = Document::new();
+        let b = lifted(&mut away);
+        let job = away.support_job(&[b], false, Prepare::default());
+        let made = std::thread::spawn(move || job.run()).join().unwrap();
+        assert!(made.added > 0);
+        assert!(away.take_supports(made));
+        let tips =
+            |doc: &Document, id: u64| doc.supports.iter().filter(|s| s.object_id == id).count();
+        assert_eq!(tips(&here, a), tips(&away, b));
+        assert_eq!(
+            here.object(a).unwrap().position,
+            away.object(b).unwrap().position
+        );
+        // One undo takes the supports and the lift away again.
+        away.undo();
+        assert_eq!(tips(&away, b), 0);
+        assert_eq!(away.object(b).unwrap().position.z, 0.0);
+        // A plate that changed meanwhile keeps what it has.
+        let job = away.support_job(&[b], false, Prepare::default());
+        away.touch();
+        assert!(!away.take_supports(job.run()));
+        assert_eq!(tips(&away, b), 0);
     }
 }
