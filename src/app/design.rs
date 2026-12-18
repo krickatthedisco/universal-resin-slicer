@@ -139,7 +139,10 @@ impl AmberApp {
             ),
             (
                 Tool::Cut,
-                format!("{}  Cut · any angle, with pegs or pins", icon::KNIFE),
+                format!(
+                    "{}  Cut · any angle, with pegs, pins or magnets",
+                    icon::KNIFE
+                ),
             ),
             (
                 Tool::Combine,

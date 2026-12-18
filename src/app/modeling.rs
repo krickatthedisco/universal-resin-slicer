@@ -80,6 +80,9 @@ pub(super) struct Cad {
     pub keep: CutKeep,
     pub lay_flat: bool,
     pub connectors: Connectors,
+    /// Loose pins are printed with the pieces; off when they are cut from
+    /// metal rod instead.
+    pub print_pins: bool,
     pub hole: Hole,
     /// Drill straight down or up instead of square to the surface.
     pub plumb: bool,
@@ -121,6 +124,7 @@ impl Default for Cad {
             keep: CutKeep::Both,
             lay_flat: false,
             connectors: Connectors::default(),
+            print_pins: true,
             hole: Hole::default(),
             plumb: false,
             simplify_mm: 0.05,
@@ -659,7 +663,11 @@ impl AmberApp {
     fn connector_ui(&mut self, ui: &mut egui::Ui) {
         let sides = self.cut_sides();
         let one_cut = self.cad.method == CutMethod::Plane;
-        let c = &mut self.cad.connectors;
+        let Cad {
+            connectors: c,
+            print_pins,
+            ..
+        } = &mut self.cad;
         let was = c.kind;
         ui.strong("Connectors");
         ui.horizontal_wrapped(|ui| {
@@ -764,9 +772,13 @@ impl AmberApp {
                             c.size_mm = across;
                             c.shape = ConnectorShape::Round;
                             c.design = ConnectorDesign::Straight;
+                            *print_pins = false;
                         }
                     }
                 });
+                ui.checkbox(print_pins, "Print the pins").on_hover_text(
+                    "Off for pins cut from rod: only the sockets are made, and the status line says how long to cut them",
+                );
             }
             let long_tip = if c.kind == ConnectorKind::Dowel {
                 "The whole pin, half in each piece · made shorter by itself where it would come out through the model"
@@ -1020,21 +1032,26 @@ impl AmberApp {
             margin_mm: self.cad.fit_margin_mm,
         };
         let numbers = self.cad.numbers;
+        let print_pins = self.cad.print_pins;
         self.start_shape_job("Cutting into pieces", move |cancel| {
-            let split = match method {
+            let mut split = match method {
                 CutMethod::Grid => cutting::grid(&world, &grid, &connectors, Some(cancel)),
                 CutMethod::Wedges => cutting::radial(&world, &radial, &connectors, Some(cancel)),
                 CutMethod::Fit => cutting::fit(&world, &fit, &connectors, Some(cancel)),
                 CutMethod::Plane => return Err("Pick a way to cut".into()),
             }
             .map_err(|err| err.to_string())?;
-            Ok(Box::new(move |app: &mut AmberApp| app.land_split(id, split, numbers)) as Finish)
+            let rod = rod_to_cut(&mut split.pins, print_pins, connectors.size_mm);
+            Ok(
+                Box::new(move |app: &mut AmberApp| app.land_split(id, split, numbers, rod))
+                    as Finish,
+            )
         });
     }
 
     /// Puts a model cut into pieces on the plate, numbered, with any that
     /// do not fit going onto new plates.
-    fn land_split(&mut self, id: u64, split: cutting::Split, numbers: bool) {
+    fn land_split(&mut self, id: u64, split: cutting::Split, numbers: bool, rod: Option<String>) {
         let count = split.parts.len();
         if count < 2 {
             self.status = "The cuts miss the model · nothing to cut".into();
@@ -1103,6 +1120,9 @@ impl AmberApp {
                 " · {} on new plates",
                 plural(new_plates, "plate", "plates")
             ));
+        }
+        if let Some(rod) = rod {
+            status.push_str(&format!(" · {rod}"));
         }
         self.status = status;
     }
@@ -1175,13 +1195,14 @@ impl AmberApp {
         };
         let keep = self.cad.keep;
         let lay_flat = self.cad.lay_flat;
+        let print_pins = self.cad.print_pins;
         self.start_shape_job("Cutting", move |cancel| {
-            let pieces = csg::cut_with(&world, &frame, &connectors, &spots, Some(cancel)).map_err(
-                |err| match err {
+            let mut pieces = csg::cut_with(&world, &frame, &connectors, &spots, Some(cancel))
+                .map_err(|err| match err {
                     csg::CsgError::Empty => "The plane misses the model".to_string(),
                     other => other.to_string(),
-                },
-            )?;
+                })?;
+            let rod = rod_to_cut(&mut pieces.pins, print_pins, connectors.size_mm);
             Ok(Box::new(move |app: &mut AmberApp| {
                 let (made, wanted, shorter) = (pieces.made, pieces.wanted, pieces.shorter);
                 let plate = app.plate();
@@ -1207,6 +1228,9 @@ impl AmberApp {
                 if shorter > 0 && out.len() == 2 {
                     app.status
                         .push_str(" · some made shorter to stay inside the model");
+                }
+                if let Some(rod) = rod {
+                    app.status.push_str(&format!(" · {rod}"));
                 }
             }) as Finish)
         });
@@ -1814,6 +1838,33 @@ pub(super) enum MeshEdit {
 }
 
 /// What each kind of connector is for, for the person.
+/// For pins cut from metal rod instead of printed: takes the loose `pins`
+/// away and says how many to cut, of what length, from rod `across` mm
+/// wide. None when the pins are printed, or there are none.
+fn rod_to_cut(pins: &mut Vec<crate::mesh::Mesh>, print: bool, across: f32) -> Option<String> {
+    if print || pins.is_empty() {
+        return None;
+    }
+    // Each pin stands on the plate, as long as it is tall.
+    let mut lengths: Vec<(f32, usize)> = Vec::new();
+    for pin in pins.drain(..) {
+        let Some((lo, hi)) = pin.bounds() else {
+            continue;
+        };
+        let long = ((hi[2] - lo[2]) * 10.0).round() / 10.0;
+        match lengths.iter_mut().find(|(l, _)| (*l - long).abs() < 0.05) {
+            Some(entry) => entry.1 += 1,
+            None => lengths.push((long, 1)),
+        }
+    }
+    lengths.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let each: Vec<String> = lengths
+        .iter()
+        .map(|(long, n)| format!("{n} × {long:.1} mm"))
+        .collect();
+    Some(format!("cut from {across} mm rod: {}", each.join(", ")))
+}
+
 fn kind_about(kind: ConnectorKind) -> &'static str {
     match kind {
         ConnectorKind::None => "Pegs, pins or magnets line the pieces up again",
@@ -1824,5 +1875,25 @@ fn kind_about(kind: ConnectorKind) -> &'static str {
         ConnectorKind::Magnet => {
             "A pocket in each piece · mark which way up the magnets pull before gluing them in"
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::box_mesh;
+
+    #[test]
+    fn pins_cut_from_rod_are_counted_by_length_and_not_printed() {
+        let pin = |long: f32| box_mesh([-1.0, -1.0, 0.0], [1.0, 1.0, long]);
+        let mut pins = vec![pin(6.0), pin(4.5), pin(6.0)];
+        assert_eq!(rod_to_cut(&mut pins, true, 2.0), None);
+        assert_eq!(pins.len(), 3, "printed pins stay");
+        assert_eq!(
+            rod_to_cut(&mut pins, false, 2.0).as_deref(),
+            Some("cut from 2 mm rod: 2 × 6.0 mm, 1 × 4.5 mm")
+        );
+        assert!(pins.is_empty(), "pins cut from rod are not printed");
+        assert_eq!(rod_to_cut(&mut pins, false, 2.0), None);
     }
 }
