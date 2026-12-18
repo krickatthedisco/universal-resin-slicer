@@ -35,8 +35,9 @@ impl<T: Send + 'static> Running<T> {
         let done = Arc::new(Mutex::new(None));
         let slot = Arc::clone(&done);
         std::thread::spawn(move || {
-            let answer =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&token))).ok();
+            let answer = crate::in_work_pool(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&token))).ok()
+            });
             if let Ok(mut slot) = slot.lock() {
                 *slot = Some(answer);
             }

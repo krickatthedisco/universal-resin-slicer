@@ -18,7 +18,22 @@ pub fn data_dir() -> Option<std::path::PathBuf> {
     }
 }
 
-pub mod ai;
+/// Runs heavy work, from a thread of its own, on threads kept for work done
+/// away from the window. The parallel parts of the window's own drawing then
+/// never wait in line behind it.
+pub fn in_work_pool<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+    static POOL: std::sync::LazyLock<Option<rayon::ThreadPool>> = std::sync::LazyLock::new(|| {
+        rayon::ThreadPoolBuilder::new()
+            .thread_name(|i| format!("amber-work-{i}"))
+            .build()
+            .ok()
+    });
+    match &*POOL {
+        Some(pool) => pool.install(work),
+        None => work(),
+    }
+}
+
 pub mod anet;
 pub mod anycubic_zip;
 pub mod app;
@@ -34,7 +49,6 @@ pub mod ctb;
 pub mod cutting;
 pub mod cws;
 pub mod cxdlp;
-pub mod describe;
 pub mod emboss;
 pub mod exposure_test;
 pub mod formats;
@@ -137,7 +151,6 @@ pub fn start() -> anyhow::Result<()> {
         Some("convert") => return cli::convert(&args[1..]),
         Some("check") => return cli::check(&args[1..]),
         Some("repair") => return cli::repair(&args[1..]),
-        Some("texture") => return cli::texture(&args[1..]),
         Some("lithophane") => return cli::lithophane(&args[1..]),
         Some("case") => return cli::case(&args[1..]),
         Some("remote") => return cli::network::run(&args[1..]),

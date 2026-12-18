@@ -80,6 +80,9 @@ pub enum Pattern {
     Billow,
     Ridged,
     Voronoi,
+    /// A surface scanned from life, one of [`SCANS`]. It is known by its
+    /// place in that list, so new scans only ever go at the end.
+    Scan(u16),
     /// A picture someone added. Its grey levels are the heights.
     Custom(u64),
 }
@@ -104,6 +107,10 @@ pub enum Category {
     Grip,
     Lines,
     Tiles,
+    /// Scanned walls, paving, rock and gravel.
+    Stone,
+    /// Scanned bricks, roofs, boards and sheet metal.
+    Buildings,
     Nature,
     Fabric,
     Noise,
@@ -111,10 +118,12 @@ pub enum Category {
 }
 
 impl Category {
-    pub const ALL: [Category; 7] = [
+    pub const ALL: [Category; 9] = [
         Category::Grip,
         Category::Lines,
         Category::Tiles,
+        Category::Stone,
+        Category::Buildings,
         Category::Nature,
         Category::Fabric,
         Category::Noise,
@@ -126,6 +135,8 @@ impl Category {
             Category::Grip => "Grip",
             Category::Lines => "Lines",
             Category::Tiles => "Tiles",
+            Category::Stone => "Stone",
+            Category::Buildings => "Buildings",
             Category::Nature => "Nature",
             Category::Fabric => "Fabric",
             Category::Noise => "Fuzzy skin",
@@ -142,6 +153,7 @@ impl Category {
                 .collect(),
             _ => Pattern::BUILT_IN
                 .into_iter()
+                .chain(Pattern::scans())
                 .filter(|p| p.category() == self)
                 .collect(),
         }
@@ -191,6 +203,11 @@ impl Pattern {
         Pattern::Ridged,
         Pattern::Voronoi,
     ];
+
+    /// Every scanned surface, in the order of [`SCANS`].
+    pub fn scans() -> impl Iterator<Item = Pattern> {
+        (0..SCANS.len() as u16).map(Pattern::Scan)
+    }
 
     /// The name on the pattern's tile, with the picture's own name for one
     /// someone added.
@@ -248,6 +265,7 @@ impl Pattern {
             Pattern::WoodGrain | Pattern::Stone | Pattern::Bark => 6.0,
             Pattern::TreadPlate | Pattern::Quilted => 8.0,
             Pattern::Sand | Pattern::Fuzzy => 1.0,
+            Pattern::Scan(i) => scan(i).map_or(30.0, |s| s.size_mm),
             Pattern::Custom(_) => 30.0,
         }
     }
@@ -259,7 +277,7 @@ impl Pattern {
 
     fn kind(self) -> Kind {
         match self {
-            Pattern::Custom(_) => Kind::Picture,
+            Pattern::Custom(_) | Pattern::Scan(_) => Kind::Picture,
             Pattern::Fuzzy => Kind::Points,
             Pattern::WoodGrain
             | Pattern::Stone
@@ -446,6 +464,15 @@ impl Pattern {
                 "Flat facets at random heights, like a cut crystal",
                 8.0,
             ),
+            Pattern::Scan(i) => match scan(i) {
+                Some(s) => (s.name, s.shelf, s.about, 12.0),
+                None => (
+                    "Missing scan",
+                    Mine,
+                    "A scan this Amber does not have",
+                    12.0,
+                ),
+            },
             Pattern::Custom(_) => (
                 "Picture",
                 Mine,
@@ -789,6 +816,7 @@ impl Texture {
         let mut h = crate::supports::Fnv::new();
         let (code, picture) = match t.pattern {
             Pattern::Custom(id) => (u64::MAX, id),
+            Pattern::Scan(i) => (u64::MAX - 1, u64::from(i)),
             p => (
                 Pattern::BUILT_IN.iter().position(|&b| b == p).unwrap_or(0) as u64,
                 0,
@@ -1066,6 +1094,191 @@ fn tidy_name(name: &str) -> String {
         out = "Picture".into();
     }
     out
+}
+
+/// A surface scanned from life: a grey picture that repeats without a seam,
+/// light standing highest.
+pub struct Scan {
+    pub name: &'static str,
+    pub about: &'static str,
+    pub shelf: Category,
+    /// The repeat it starts at: about as big as the surface would be on a 28
+    /// to 32 mm miniature (1:56), with straws and weaves a little bigger so
+    /// they print.
+    pub size_mm: f32,
+    png: &'static [u8],
+}
+
+macro_rules! scan {
+    ($name:literal, $file:literal, $shelf:ident, $size:literal, $about:literal) => {
+        Scan {
+            name: $name,
+            about: $about,
+            shelf: Category::$shelf,
+            size_mm: $size,
+            png: include_bytes!(concat!("../assets/textures/", $file, ".png")),
+        }
+    };
+}
+
+/// Surfaces scanned by Poly Haven and given to everyone (CC0): see
+/// `assets/textures/README.md`. A saved texture keeps its scan by its place
+/// here, so new ones go at the end.
+pub const SCANS: [Scan; 20] = [
+    scan!(
+        "Cobblestones",
+        "cobblestones",
+        Stone,
+        42.0,
+        "Rounded cobbles in rows, worn smooth"
+    ),
+    scan!(
+        "Fan cobbles",
+        "fan-cobbles",
+        Stone,
+        44.0,
+        "Small setts laid in overlapping fans"
+    ),
+    scan!(
+        "Crazy paving",
+        "crazy-paving",
+        Stone,
+        36.0,
+        "Flat slabs of every shape with open joints"
+    ),
+    scan!(
+        "Stone setts",
+        "stone-setts",
+        Stone,
+        33.0,
+        "Square-cut stones in offset rows"
+    ),
+    scan!(
+        "Stone wall",
+        "stone-wall",
+        Stone,
+        34.0,
+        "Many-sided stones fitted tight"
+    ),
+    scan!(
+        "Slate wall",
+        "slate-wall",
+        Stone,
+        44.0,
+        "Thin slates stacked without mortar"
+    ),
+    scan!(
+        "Rock ledges",
+        "rock-ledges",
+        Stone,
+        36.0,
+        "Big blocks of layered rock, split along the beds"
+    ),
+    scan!(
+        "Rubble wall",
+        "rubble-wall",
+        Stone,
+        26.0,
+        "Rough stones set deep in mortar"
+    ),
+    scan!(
+        "Cliff",
+        "cliff",
+        Stone,
+        32.0,
+        "Weathered rock in long bands"
+    ),
+    scan!(
+        "Gravel",
+        "gravel",
+        Stone,
+        32.0,
+        "Loose stones and grit, for the ground of a base"
+    ),
+    scan!(
+        "Brick wall",
+        "brick-wall",
+        Buildings,
+        36.0,
+        "Worn bricks in courses"
+    ),
+    scan!(
+        "Herringbone",
+        "herringbone",
+        Buildings,
+        32.0,
+        "Brick paving laid in a herringbone"
+    ),
+    scan!(
+        "Roof tiles",
+        "roof-tiles",
+        Buildings,
+        36.0,
+        "Rows of fluted clay tiles"
+    ),
+    scan!(
+        "Roof slates",
+        "roof-slates",
+        Buildings,
+        54.0,
+        "Overlapping slates, rows staggered"
+    ),
+    scan!(
+        "Thatch",
+        "thatch",
+        Buildings,
+        18.0,
+        "Reed thatch, the straws running down"
+    ),
+    scan!(
+        "Rough planks",
+        "rough-planks",
+        Buildings,
+        34.0,
+        "Sawn boards of mixed lengths"
+    ),
+    scan!(
+        "Floorboards",
+        "floorboards",
+        Buildings,
+        26.0,
+        "Long boards side by side"
+    ),
+    scan!(
+        "Corrugated iron",
+        "corrugated-iron",
+        Buildings,
+        20.0,
+        "Sheet metal in even waves"
+    ),
+    scan!(
+        "Burlap",
+        "burlap",
+        Fabric,
+        8.0,
+        "Coarse hessian weave, as on a sack"
+    ),
+    scan!(
+        "Pine bark",
+        "pine-bark",
+        Nature,
+        30.0,
+        "Deep plates of pine bark"
+    ),
+];
+
+fn scan(i: u16) -> Option<&'static Scan> {
+    SCANS.get(usize::from(i))
+}
+
+/// A scan's heights, read from its picture the first time it is used.
+fn scan_picture(i: u16) -> Option<Arc<Heightmap>> {
+    static READ: LazyLock<Vec<std::sync::OnceLock<Option<Arc<Heightmap>>>>> =
+        LazyLock::new(|| SCANS.iter().map(|_| std::sync::OnceLock::new()).collect());
+    let s = scan(i)?;
+    READ.get(usize::from(i))?
+        .get_or_init(|| Heightmap::from_png_named(s.png, s.name).ok().map(Arc::new))
+        .clone()
 }
 
 static PICTURES: LazyLock<RwLock<HashMap<u64, Arc<Heightmap>>>> = LazyLock::new(Default::default);
@@ -1723,6 +1936,7 @@ impl Sampler {
         let (sin, cos) = t.angle_deg.to_radians().sin_cos();
         let map = match t.pattern {
             Pattern::Custom(id) => picture(id),
+            Pattern::Scan(i) => scan_picture(i),
             _ => None,
         };
         Sampler {
@@ -2319,8 +2533,13 @@ pub fn apply(mesh: &Mesh, paint: &Paint, texture: &Texture, scale: Vec3) -> Opti
     // rarely needs loosening; the even start takes at most a quarter of
     // the budget.
     let (even, pixel) = match texture.pattern {
-        Pattern::Custom(id) => {
-            let pixel = picture(id).map_or(texture.size_mm / 64.0, |map| {
+        Pattern::Custom(_) | Pattern::Scan(_) => {
+            let map = match texture.pattern {
+                Pattern::Custom(id) => picture(id),
+                Pattern::Scan(i) => scan_picture(i),
+                _ => None,
+            };
+            let pixel = map.map_or(texture.size_mm / 64.0, |map| {
                 texture.size_mm / map.width.max(map.height) as f32
             });
             (4.0 * pixel, pixel)
@@ -2420,7 +2639,7 @@ pub fn apply(mesh: &Mesh, paint: &Paint, texture: &Texture, scale: Vec3) -> Opti
     // smooth between its pixels already, and fuzzy skin moves each corner
     // its own way.
     let spot = match texture.pattern {
-        Pattern::Custom(_) => 1.2 * finest,
+        Pattern::Custom(_) | Pattern::Scan(_) => 1.2 * finest,
         _ if !follows => 0.0,
         _ => 1.5 * finest,
     };
@@ -3183,25 +3402,13 @@ pub fn swatch(texture: &Texture, px: usize, dark: bool) -> Vec<u8> {
     swatch_shade(&heights, n, px, step, dark)
 }
 
-/// The texture's heights as a picture `px` across, about two repeats wide:
-/// what `amber texture` saves for one of Amber's own textures.
-pub fn pattern_picture(texture: &Texture, px: usize) -> Result<Heightmap, String> {
-    let px = px.max(4);
-    let (heights, _) = swatch_heights(texture, px);
-    let n = px + 2;
-    let inner: Vec<f32> = (0..px)
-        .flat_map(|row| heights[(row + 1) * n + 1..(row + 1) * n + 1 + px].to_vec())
-        .collect();
-    Heightmap::from_heights(&texture.pattern.name(), px as u32, px as u32, &inner)
-}
-
 /// Heights for a swatch, with a pixel's border round it for the shading,
 /// and the size of a pixel in repeats.
 fn swatch_heights(texture: &Texture, px: usize) -> (Vec<f32>, f32) {
     let t = texture.sanitized();
     let sampler = Sampler::new(t);
     let span = match t.pattern {
-        Pattern::Custom(_) => 1.0,
+        Pattern::Custom(_) | Pattern::Scan(_) => 1.0,
         Pattern::Fuzzy => 5.0,
         Pattern::Leather => 6.0,
         Pattern::Stone | Pattern::Hammered | Pattern::Crackle | Pattern::Voronoi => 4.0,
@@ -3335,8 +3542,44 @@ mod tests {
             assert_ne!(p.category(), Category::Mine);
             assert!(Category::ALL.contains(&p.category()));
         }
-        let shelved: usize = Category::ALL[..6].iter().map(|c| c.patterns().len()).sum();
-        assert_eq!(shelved, Pattern::BUILT_IN.len());
+        for p in Pattern::scans() {
+            assert!(names.insert(p.label()), "{p:?} shares a name");
+            assert!(!p.about().is_empty());
+            assert_ne!(p.category(), Category::Mine);
+        }
+        let shelved: usize = Category::ALL
+            .iter()
+            .filter(|&&c| c != Category::Mine)
+            .map(|c| c.patterns().len())
+            .sum();
+        assert_eq!(shelved, Pattern::BUILT_IN.len() + SCANS.len());
+    }
+
+    #[test]
+    fn every_scan_reads_repeats_and_spans_its_heights() {
+        for p in Pattern::scans() {
+            let Pattern::Scan(i) = p else { unreachable!() };
+            let map = scan_picture(i).unwrap_or_else(|| panic!("{p:?} does not read"));
+            assert_eq!((map.width, map.height), (512, 512), "{p:?}");
+            let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+            for y in 0..map.height {
+                for x in 0..map.width {
+                    let h = map.at(x, y);
+                    lo = lo.min(h);
+                    hi = hi.max(h);
+                }
+            }
+            assert!(hi - lo > 0.9, "{p:?} only spans {lo}..{hi}");
+            // A whole repeat lands on the same height, so it meets itself.
+            for k in 0..200 {
+                let (u, v) = (
+                    (k as f32 * 0.618_034).fract(),
+                    (k as f32 * 0.754_877_7).fract(),
+                );
+                let (a, b) = (map.sample(u, v), map.sample(u + 1.0, v - 1.0));
+                assert!((a - b).abs() < 1e-3, "{p:?} at ({u}, {v})");
+            }
+        }
     }
 
     #[test]
@@ -3528,7 +3771,10 @@ mod tests {
 
     #[test]
     fn a_textured_top_stays_closed_and_only_the_top_moves() {
-        for pattern in Pattern::BUILT_IN {
+        for pattern in Pattern::BUILT_IN
+            .into_iter()
+            .chain(Pattern::scans().take(2))
+        {
             for sunken in [false, true] {
                 let (mesh, paint) = top_painted(20.0);
                 let texture = Texture {
@@ -4366,7 +4612,7 @@ mod tests {
 
     #[test]
     fn every_swatch_is_drawn_with_light_and_shade() {
-        for pattern in Pattern::BUILT_IN {
+        for pattern in Pattern::BUILT_IN.into_iter().chain(Pattern::scans()) {
             let rgba = swatch(
                 &Texture {
                     pattern,
@@ -4398,7 +4644,10 @@ mod sheet {
         };
         let px = 128;
         let cols = 8;
-        let all = Pattern::BUILT_IN;
+        let all: Vec<Pattern> = Pattern::BUILT_IN
+            .into_iter()
+            .chain(Pattern::scans())
+            .collect();
         let rows = all.len().div_ceil(cols);
         let (w, h) = (cols * (px + 4), rows * (px + 4));
         let mut sheet = vec![30u8; w * h * 4];

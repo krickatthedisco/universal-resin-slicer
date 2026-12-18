@@ -336,6 +336,34 @@ FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
 
 ------------------------------------------------------------------------
+Scanned textures that come with Amber for the Texture tool (assets/textures)
+
+Surfaces scanned by Poly Haven (https://polyhaven.com) and given to
+everyone under CC0 1.0: no rights reserved. They need no notice; this
+says where each came from and who scanned it.
+
+cobblestones.png: Cobblestone Floor 001 by Rob Tuytel, https://polyhaven.com/a/cobblestone_floor_001
+fan-cobbles.png: Patterned Cobblestone by Rob Tuytel, https://polyhaven.com/a/patterned_cobblestone
+crazy-paving.png: Slate Floor 02 by Dimitrios Savva, https://polyhaven.com/a/slate_floor_02
+stone-setts.png: Stone Floor by Dimitrios Savva, https://polyhaven.com/a/stone_floor
+stone-wall.png: Japanese Stone Wall by Rico Cilliers, Charlotte Baglioni, Dario Barresi, https://polyhaven.com/a/japanese_stone_wall
+slate-wall.png: Castle Wall Slates by Rob Tuytel, https://polyhaven.com/a/castle_wall_slates
+rock-ledges.png: Dry Riverbed Rock by Amal Kumar, https://polyhaven.com/a/dry_riverbed_rock
+rubble-wall.png: Medieval Blocks 02 by Rob Tuytel, https://polyhaven.com/a/medieval_blocks_02
+cliff.png: Cliff Side by James Ray Cock, Jenelle van Heerden, Dario Barresi, https://polyhaven.com/a/cliff_side
+gravel.png: Rocky Gravel by Dario Barresi, Dimitrios Savva, https://polyhaven.com/a/rocky_gravel
+brick-wall.png: Large Red Bricks by Rob Tuytel, https://polyhaven.com/a/large_red_bricks
+herringbone.png: Herringbone Brick by Rob Tuytel, https://polyhaven.com/a/herringbone_brick
+roof-tiles.png: Roof Tiles by Stephan Seeliger, https://polyhaven.com/a/roof_tiles
+roof-slates.png: Roof Slates 02 by Rob Tuytel, https://polyhaven.com/a/roof_slates_02
+thatch.png: Thatch Roof Angled by Rob Tuytel, Dimitrios Savva, https://polyhaven.com/a/thatch_roof_angled
+rough-planks.png: Raw Plank Wall by Dimitrios Savva, https://polyhaven.com/a/raw_plank_wall
+floorboards.png: Wood Planks by Amal Kumar, https://polyhaven.com/a/wood_planks
+corrugated-iron.png: Corrugated Iron by Jenelle van Heerden, Dimitrios Savva, https://polyhaven.com/a/corrugated_iron
+burlap.png: Hessian 230 by colormass, Rico Cilliers, https://polyhaven.com/a/hessian_230
+pine-bark.png: Pine Bark by Dimitrios Savva, https://polyhaven.com/a/pine_bark
+
+------------------------------------------------------------------------
 accesskit 0.25.2 (MIT OR Apache-2.0)
 https://github.com/AccessKit/accesskit
 Authors: The AccessKit contributors

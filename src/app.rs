@@ -1,7 +1,6 @@
 //! Prepare, design and preview window.
 
 mod carrying;
-mod describing;
 mod design;
 mod exposure;
 mod fixing;
@@ -408,6 +407,17 @@ struct PreviewPlate {
 }
 
 /// Support counts for the panel, refreshed when the plate's structure changes.
+/// A status line that waits for forests being routed away from the window,
+/// then says how many of the new tips have no way down.
+struct RouteCheck {
+    /// The models whose forests it waits for.
+    owners: Vec<u64>,
+    /// One tip placed by hand; otherwise every tip on those models counts.
+    tip: Option<u64>,
+    /// The line as first shown. A newer line is left alone.
+    status: String,
+}
+
 struct SupportCache {
     structure: u64,
     id: u64,
@@ -453,6 +463,10 @@ pub struct AmberApp {
     picked_drawn: u64,
     /// Textures made away from the window that the view has drawn.
     textures_drawn: u64,
+    /// Support forests routed away from the window that the view has drawn.
+    routes_drawn: u64,
+    /// A status line waiting for forests being routed away from the window.
+    route_check: Option<RouteCheck>,
     preview_index: usize,
     /// 0 fits the whole plate. Otherwise, screen pixels per printer pixel.
     preview_zoom: f32,
@@ -612,8 +626,6 @@ pub struct AmberApp {
     texture_template: texture::Texture,
     /// Texture previews drawn so far, by pattern and dark theme.
     swatches: std::collections::HashMap<(texture::Pattern, bool), egui::TextureHandle>,
-    /// Describe a texture: the words, what came of them, the image model.
-    describe: describing::Describe,
     /// The shape the Shapes tool adds next, and what it does.
     shape: crate::solids::Shape,
     shape_use: ShapeUse,
@@ -795,6 +807,8 @@ impl AmberApp {
             island_drawn: 0,
             picked_drawn: u64::MAX,
             textures_drawn: 0,
+            routes_drawn: 0,
+            route_check: None,
             preview_index: 0,
             preview_zoom: 0.0,
             preview_center: [0.0, 0.0],
@@ -890,12 +904,6 @@ impl AmberApp {
             texture_shelf: texture::Category::Grip,
             texture_template: texture::Texture::default(),
             swatches: std::collections::HashMap::new(),
-            describe: describing::Describe::with_setup(
-                cc.storage
-                    .and_then(|storage| storage.get_string("amber.ai"))
-                    .and_then(|raw| serde_json::from_str(&raw).ok())
-                    .unwrap_or_default(),
-            ),
             shape: crate::solids::Shape::default(),
             shape_use: ShapeUse::Model,
             // Settings from an older Amber come up to date once: a cube
@@ -1386,22 +1394,24 @@ impl AmberApp {
         std::thread::spawn(move || {
             // A fault inside the slicer still ends the job, so the window
             // does not wait on it for ever.
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if settings.variable_layers && passes == 1 {
-                    let solids: Vec<slice::Solid> =
-                        groups.iter().flat_map(|g| g.solids.clone()).collect();
-                    let planned = slice::heights::plan(&solids, &settings.sanitized(), max_z);
-                    total_thread.store(planned.len().max(1) as u32, Ordering::Relaxed);
-                }
-                slice::stack::slice_groups(
-                    groups,
-                    &drains,
-                    machine,
-                    &settings,
-                    Some(cancel_thread),
-                    Some(progress_thread),
-                )
-            }))
+            let result = crate::in_work_pool(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if settings.variable_layers && passes == 1 {
+                        let solids: Vec<slice::Solid> =
+                            groups.iter().flat_map(|g| g.solids.clone()).collect();
+                        let planned = slice::heights::plan(&solids, &settings.sanitized(), max_z);
+                        total_thread.store(planned.len().max(1) as u32, Ordering::Relaxed);
+                    }
+                    slice::stack::slice_groups(
+                        groups,
+                        &drains,
+                        machine,
+                        &settings,
+                        Some(cancel_thread),
+                        Some(progress_thread),
+                    )
+                }))
+            })
             .unwrap_or_else(|_| Err("Slicing failed · plate unchanged · try again".into()));
             if let Ok(mut guard) = done_thread.lock() {
                 *guard = Some(result);
@@ -1601,7 +1611,9 @@ impl AmberApp {
         let (machine, settings) = (self.machine, self.settings.clone());
         let target = path.clone();
         let worker = std::thread::spawn(move || {
-            write_print(&target, slice, from, machine, &settings, format)
+            crate::in_work_pool(move || {
+                write_print(&target, slice, from, machine, &settings, format)
+            })
         });
         self.status = format!("Writing {}…", path.display());
         self.export = Some(Export {
@@ -2904,6 +2916,10 @@ impl AmberApp {
 
     /// Select the next tip of this model that has no way down and look at it.
     fn focus_next_failed(&mut self, id: u64) {
+        if !self.doc.routes_ready(id) {
+            self.status = "Still routing the supports · try again in a moment".into();
+            return;
+        }
         let failed = self.doc.failed_tips_of(id);
         if failed.is_empty() {
             self.status = if self.doc.supports.iter().any(|s| s.object_id == id) {
@@ -2976,9 +2992,6 @@ impl eframe::App for AmberApp {
         };
         if let Ok(raw) = serde_json::to_string(&saved) {
             storage.set_string("amber.print", raw);
-        }
-        if let Ok(raw) = serde_json::to_string(&self.describe.setup) {
-            storage.set_string("amber.ai", raw);
         }
         if let Ok(raw) = serde_json::to_string(&self.carrying.params) {
             storage.set_string("amber.carrying", raw);
@@ -3099,9 +3112,17 @@ impl eframe::App for AmberApp {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(120));
         }
+        // So do support forests too big to route between two frames.
+        let routes_in = self.doc.collect_routes();
+        if self.doc.routing() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(60));
+        }
+        self.finish_route_check();
         let picked_now = self.picked_stamp();
         if self.draw_gen != self.doc.changed
             || self.textures_drawn != textures_in
+            || self.routes_drawn != routes_in
             || self.frame.is_none()
             || self.cad.drawn != cut_key
             || self.measure_drawn != self.measure_gen
@@ -3141,6 +3162,7 @@ impl eframe::App for AmberApp {
             self.view_drawn = self.view_rev;
             self.island_drawn = self.island_gen;
             self.textures_drawn = textures_in;
+            self.routes_drawn = routes_in;
         }
 
         egui::Panel::top("menu").show(ui, |ui| self.menu(ui));
@@ -5716,7 +5738,8 @@ impl AmberApp {
             return;
         };
         let (at, normal) = self.doc.support_world(&support);
-        let failed = self.doc.failed_tips_of(support.object_id).contains(&id);
+        let failed = self.doc.routes_ready(support.object_id)
+            && self.doc.failed_tips_of(support.object_id).contains(&id);
         ui.group(|ui| {
             ui.horizontal(|ui| {
                 ui.strong("Selected tip");
@@ -6749,8 +6772,12 @@ impl AmberApp {
             .support_cache
             .as_ref()
             .is_some_and(|c| c.id == id && c.structure == self.doc.structure);
-        // A drag changes the plate every frame. Keep the last numbers until it ends.
-        if !fresh && (!self.gesture || self.support_cache.as_ref().is_none_or(|c| c.id != id)) {
+        // A drag changes the plate every frame. Keep the last numbers until
+        // it ends, and while the forest they count is routed.
+        if !fresh
+            && (!self.gesture || self.support_cache.as_ref().is_none_or(|c| c.id != id))
+            && self.doc.routes_ready(id)
+        {
             let stats = self.doc.support_stats(id);
             let gaps = self.doc.unsupported_spots(id).len();
             self.support_cache = Some(SupportCache {
@@ -9474,17 +9501,11 @@ impl AmberApp {
         }
         let (placed, skipped) = self.doc.add_supports_at(&chosen);
         self.invalidate_slice();
-        let failed: usize = {
-            let mut owners: Vec<u64> = chosen.iter().map(|c| c.1).collect();
-            owners.sort_unstable();
-            owners.dedup();
-            owners
-                .iter()
-                .map(|&id| self.doc.failed_tips_of(id).len())
-                .sum()
-        };
+        let mut owners: Vec<u64> = chosen.iter().map(|c| c.1).collect();
+        owners.sort_unstable();
+        owners.dedup();
         self.status = format!(
-            "Placed {} {:.1} mm apart{}{}",
+            "Placed {} {:.1} mm apart{}",
             plural(placed, "tip", "tips"),
             spacing,
             if skipped > 0 {
@@ -9492,12 +9513,53 @@ impl AmberApp {
             } else {
                 String::new()
             },
-            if failed > 0 {
-                format!(" · {failed} with no way down (red)")
-            } else {
-                String::new()
-            }
         );
+        // Big forests are routed away from the window; the count of tips
+        // with no way down follows when they are.
+        self.route_check = Some(RouteCheck {
+            owners,
+            tip: None,
+            status: self.status.clone(),
+        });
+        self.finish_route_check();
+    }
+
+    /// Finishes a status line waiting for routed forests, once they are in.
+    fn finish_route_check(&mut self) {
+        let Some(check) = &self.route_check else {
+            return;
+        };
+        if self.status != check.status {
+            self.route_check = None;
+            return;
+        }
+        if !check.owners.iter().all(|&id| self.doc.routes_ready(id)) {
+            return;
+        }
+        let Some(check) = self.route_check.take() else {
+            return;
+        };
+        match check.tip {
+            Some(tip) => {
+                let failed = check
+                    .owners
+                    .iter()
+                    .any(|&id| self.doc.failed_tips_of(id).contains(&tip));
+                if failed {
+                    self.status = "Tip placed · no way down (red) · move it or press Delete".into();
+                }
+            }
+            None => {
+                let failed: usize = check
+                    .owners
+                    .iter()
+                    .map(|&id| self.doc.failed_tips_of(id).len())
+                    .sum();
+                if failed > 0 {
+                    self.status = format!("{} · {failed} with no way down (red)", check.status);
+                }
+            }
+        }
     }
 
     fn report_tip(&mut self, result: crate::scene::AddTip) {
@@ -9505,17 +9567,22 @@ impl AmberApp {
         match result {
             AddTip::Added(id) => {
                 self.invalidate_slice();
-                let failed = self
+                self.status = format!("Placed a {} tip", self.doc.tip_size.label().to_lowercase());
+                // Whether it has a way down shows once its forest is routed.
+                if let Some(owner) = self
                     .doc
                     .supports
                     .iter()
                     .find(|s| s.id == id)
-                    .is_some_and(|s| self.doc.failed_tips_of(s.object_id).contains(&id));
-                self.status = if failed {
-                    "Tip placed · no way down (red) · move it or press Delete".into()
-                } else {
-                    format!("Placed a {} tip", self.doc.tip_size.label().to_lowercase())
-                };
+                    .map(|s| s.object_id)
+                {
+                    self.route_check = Some(RouteCheck {
+                        owners: vec![owner],
+                        tip: Some(id),
+                        status: self.status.clone(),
+                    });
+                    self.finish_route_check();
+                }
             }
             AddTip::FacesUp => {
                 self.status = "Surface faces up · tips need an underside".into();

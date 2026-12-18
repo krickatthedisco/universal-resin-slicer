@@ -22,6 +22,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "assets", "licenses.txt")
 KEPT = os.path.join(ROOT, "packaging", "licenses")
 FONTS = os.path.join(ROOT, "assets", "fonts")
+TEXTURES = os.path.join(ROOT, "assets", "textures", "README.md")
 
 # The systems the downloads are built for.
 TARGETS = [
@@ -336,6 +337,23 @@ def build():
     for body in bodies:
         out.append("")
         out.append(body)
+
+    out.append("")
+    out.append(RULE)
+    out.append("Scanned textures that come with Amber for the Texture tool (assets/textures)")
+    out.append("")
+    out.append(
+        "Surfaces scanned by Poly Haven (https://polyhaven.com) and given to\n"
+        "everyone under CC0 1.0: no rights reserved. They need no notice; this\n"
+        "says where each came from and who scanned it."
+    )
+    out.append("")
+    for line in read(TEXTURES).splitlines():
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) != 3 or not cells[0].endswith(".png"):
+            continue
+        title, _, link = cells[1].partition("](")
+        out.append(f"{cells[0]}: {title.lstrip('[')} by {cells[2]}, {link.rstrip(')')}")
 
     shown = {}
     apache = {}

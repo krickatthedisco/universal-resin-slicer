@@ -1,5 +1,54 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **Pillars per group no longer jumps to 1 and sticks.** On a big model
+  with supports, every change to a support setting worked out all the
+  supports again, and every place the model wants a tip, on the window's
+  own thread: over two seconds a step on the Apocalypse Whale. A slider
+  dragged across that stalled at each step and was let go wherever the
+  pointer had got to, often all the way to the left. Now a big model's
+  supports are worked out away from the window, the last ones showing
+  until the new ones arrive, and where the model wants tips is kept until
+  the model or the settings that find them change. A change on the whale
+  answers in a fifth of a second.
+- Placing tips by hand on a big model no longer stalls the window either.
+  Whether a new tip has a way down is said once its supports are worked
+  out.
+
+### Textures
+
+- **Textures from words are gone**: both Amber's own pattern maker and the
+  image model it could fetch drew textures too messy to print, so they
+  are taken out, with `amber texture`. Your own pictures, under Mine, and
+  the library stay. Amber no longer uses the drawing model it fetched
+  (the `ai` folder beside its settings, about 5 GB), which can be deleted.
+- **Twenty surfaces scanned from life** join the library, by Poly Haven,
+  who give them to everyone (CC0). A new **Stone** shelf: cobblestones,
+  fan cobbles, crazy paving, stone setts, stone, slate and rubble walls,
+  rock ledges, cliff and gravel. A new **Buildings** shelf: brick wall,
+  herringbone, roof tiles and slates, thatch, rough planks, floorboards
+  and corrugated iron. Burlap joins the fabrics and Pine bark the nature
+  shelf. Each starts about as big as it would be on a 28 to 32 mm
+  miniature. Help → Licenses and [assets/textures](assets/textures/README.md)
+  say who scanned each.
+
+### Faster on big models
+
+- **Generate supports** on the whale takes 10 seconds instead of 14 the
+  first time: slicing the model alone for islands now runs beside the
+  search for the other tips. Pressed again with the same settings for
+  where tips go, it takes 0.6 seconds instead of starting over.
+- **Auto orient** takes 3.2 seconds instead of 4.0 on the whale and finds
+  the same way up: a direction is scored in full only while its overhang
+  and height alone could still beat the best so far.
+- One-pixel cracks in each layer are found eight pixels at a time, in the
+  island check and in the slice.
+- Heavy work away from the window runs on threads of its own, so the
+  window's own drawing never waits behind it.
+
 ## 0.5.6
 
 ### The window keeps answering

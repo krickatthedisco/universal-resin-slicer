@@ -1714,9 +1714,130 @@ fn fill_segments(segs: &[([f32; 2], [f32; 2])], machine: Machine, aa: u8) -> Ima
     }
 }
 
+/// 0x80 in each byte of `x` that is zero, and nothing in the others.
+#[inline]
+fn zero_bytes(x: u64) -> u64 {
+    const LOW7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    !((x & LOW7).wrapping_add(LOW7) | x | LOW7)
+}
+
+/// 0x80 in each byte of `x` that is not zero.
+#[inline]
+fn lit_bytes(x: u64) -> u64 {
+    !zero_bytes(x) & 0x8080_8080_8080_8080
+}
+
+/// Eight pixels from `i` on, as one word.
+#[inline]
+fn eight(pixels: &[u8], i: usize) -> u64 {
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&pixels[i..i + 8]);
+    u64::from_le_bytes(b)
+}
+
+/// Calls `found` with each pixel, from `i` on, whose byte is marked in `hits`.
+#[inline]
+fn each_hit(mut hits: u64, i: usize, mut found: impl FnMut(usize)) {
+    while hits != 0 {
+        found(i + (hits.trailing_zeros() / 8) as usize);
+        hits &= hits - 1;
+    }
+}
+
 /// Fill a one- or two-pixel crack that has solid resin on both sides.
 /// That is the missing line in an otherwise solid layer, not a real hole.
+/// Eight pixels are looked at together, so the solid and the empty parts of
+/// the layer, nearly all of it, pass at a glance.
 fn seal_hairlines(pixels: &mut [u8], width: i32, height: i32) {
+    let w = width as usize;
+    let h = height as usize;
+    if w < 3 || h < 3 {
+        return;
+    }
+    let mut extra: Vec<(usize, u8)> = Vec::new();
+    for y in 1..h - 1 {
+        let row = y * w;
+        let mut x = 0;
+        while x + 8 <= w {
+            let i = row + x;
+            let hits = zero_bytes(eight(pixels, i))
+                & lit_bytes(eight(pixels, i - w))
+                & lit_bytes(eight(pixels, i + w));
+            each_hit(hits, i, |k| {
+                extra.push((k, pixels[k - w].min(pixels[k + w])))
+            });
+            x += 8;
+        }
+        for x in x..w {
+            let i = row + x;
+            if pixels[i] == 0 && pixels[i - w] > 0 && pixels[i + w] > 0 {
+                extra.push((i, pixels[i - w].min(pixels[i + w])));
+            }
+        }
+    }
+    for y in 1..h.saturating_sub(2) {
+        let row = y * w;
+        let mut x = 0;
+        while x + 8 <= w {
+            let i = row + x;
+            let j = i + w;
+            let hits = zero_bytes(eight(pixels, i))
+                & zero_bytes(eight(pixels, j))
+                & lit_bytes(eight(pixels, i - w))
+                & lit_bytes(eight(pixels, j + w));
+            each_hit(hits, i, |k| {
+                let v = pixels[k - w].min(pixels[k + 2 * w]);
+                extra.push((k, v));
+                extra.push((k + w, v));
+            });
+            x += 8;
+        }
+        for x in x..w {
+            let i = row + x;
+            let j = i + w;
+            if pixels[i] == 0 && pixels[j] == 0 && pixels[i - w] > 0 && pixels[j + w] > 0 {
+                let v = pixels[i - w].min(pixels[j + w]);
+                extra.push((i, v));
+                extra.push((j, v));
+            }
+        }
+    }
+    for (i, v) in &extra {
+        if pixels[*i] < *v {
+            pixels[*i] = *v;
+        }
+    }
+    extra.clear();
+    for y in 0..h {
+        let row = y * w;
+        let mut x = 1;
+        while x + 9 <= w {
+            let i = row + x;
+            let hits = zero_bytes(eight(pixels, i))
+                & lit_bytes(eight(pixels, i - 1))
+                & lit_bytes(eight(pixels, i + 1));
+            each_hit(hits, i, |k| {
+                extra.push((k, pixels[k - 1].min(pixels[k + 1])))
+            });
+            x += 8;
+        }
+        for x in x..w - 1 {
+            let i = row + x;
+            if pixels[i] == 0 && pixels[i - 1] > 0 && pixels[i + 1] > 0 {
+                extra.push((i, pixels[i - 1].min(pixels[i + 1])));
+            }
+        }
+    }
+    for (i, v) in extra {
+        if pixels[i] < v {
+            pixels[i] = v;
+        }
+    }
+}
+
+/// [`seal_hairlines`] a pixel at a time, as the tests check it against.
+#[cfg(test)]
+fn seal_hairlines_plain(pixels: &mut [u8], width: i32, height: i32) {
     let w = width as usize;
     let h = height as usize;
     if w < 3 || h < 3 {
@@ -4373,6 +4494,38 @@ mod tests {
             (got - expected).abs() / expected < 0.06,
             "flipped nonzero {got} expected ~{expected}"
         );
+    }
+
+    #[test]
+    fn hairlines_sealed_eight_at_a_time_match_one_at_a_time() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..300 {
+            let width = 3 + (next() % 40) as i32;
+            let height = 3 + (next() % 30) as i32;
+            // Mostly solid or mostly empty, with cracks and specks, as
+            // layers are.
+            let lit = next() % 100;
+            let pixels: Vec<u8> = (0..width * height)
+                .map(|_| {
+                    if next() % 100 < lit {
+                        1 + (next() % 255) as u8
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+            let mut fast = pixels.clone();
+            let mut plain = pixels;
+            seal_hairlines(&mut fast, width, height);
+            seal_hairlines_plain(&mut plain, width, height);
+            assert_eq!(fast, plain, "case {case}: {width} × {height}");
+        }
     }
 
     #[test]

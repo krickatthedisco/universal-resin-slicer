@@ -688,7 +688,7 @@ impl Mesh {
                 if (0..3).any(|a| slo[a] < lo[a] || shi[a] > hi[a]) {
                     continue;
                 }
-                if !probes.iter().all(|p| self.inside_faces(*p, &shells[t])) {
+                if !self.inside_all(&probes, &shells[t]) {
                     continue;
                 }
                 let sz = size(&boxes[t]);
@@ -740,6 +740,50 @@ impl Mesh {
             })
             .count();
         crossings % 2 == 1
+    }
+
+    /// Whether every probe lies inside one shell, by ray parity. The first is
+    /// tried alone, as most shells it is outside end there; the rest are
+    /// counted together, so a big shell's faces are read once for them all.
+    fn inside_all(&self, probes: &[[f32; 3]], faces: &[u32]) -> bool {
+        let Some((first, rest)) = probes.split_first() else {
+            return true;
+        };
+        if !self.inside_faces(*first, faces) {
+            return false;
+        }
+        if rest.is_empty() {
+            return true;
+        }
+        let d = [0.000_123_f32, 0.000_371, 1.0];
+        let counts = faces
+            .par_iter()
+            .with_min_len(16_384)
+            .fold(
+                || vec![0usize; rest.len()],
+                |mut counts, &f| {
+                    let t = &self.indices[f as usize * 3..f as usize * 3 + 3];
+                    let a = self.vertices[t[0] as usize];
+                    let b = self.vertices[t[1] as usize];
+                    let c = self.vertices[t[2] as usize];
+                    for (n, p) in counts.iter_mut().zip(rest) {
+                        if ray_hits_triangle(*p, d, a, b, c) {
+                            *n += 1;
+                        }
+                    }
+                    counts
+                },
+            )
+            .reduce(
+                || vec![0usize; rest.len()],
+                |mut sum, part| {
+                    for (s, p) in sum.iter_mut().zip(part) {
+                        *s += p;
+                    }
+                    sum
+                },
+            );
+        counts.iter().all(|n| n % 2 == 1)
     }
 
     /// What every model goes through as it is opened, none of which

@@ -191,8 +191,10 @@ impl AmberApp {
         let done = Arc::new(Mutex::new(None));
         let slot = Arc::clone(&done);
         std::thread::spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&token)))
-                .unwrap_or_else(|_| Err("Geometry failed · nothing changed".into()));
+            let result = crate::in_work_pool(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&token)))
+            })
+            .unwrap_or_else(|_| Err("Geometry failed · nothing changed".into()));
             if let Ok(mut slot) = slot.lock() {
                 *slot = Some(result);
             }

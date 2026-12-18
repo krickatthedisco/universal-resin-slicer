@@ -71,6 +71,93 @@ pub struct Routed {
     pub raft: Option<Mesh>,
 }
 
+/// Slicing one model alone to find its islands, with everything it needs.
+struct IslandsWork {
+    key: u64,
+    solids: Vec<Solid>,
+    machine: crate::printer::Machine,
+    settings: crate::printer::PrintSettings,
+    /// Set to give up: the islands are no longer wanted.
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl IslandsWork {
+    fn run(self) -> Option<(u64, Arc<Vec<crate::slice::Island>>)> {
+        let found = crate::slice::islands_only(crate::slice::Request {
+            solids: &self.solids,
+            drains: &[],
+            machine: self.machine,
+            settings: &self.settings,
+            cancel: Some(self.stop),
+            progress: None,
+        })
+        .ok()?;
+        Some((self.key, Arc::new(found)))
+    }
+}
+
+/// Everything routing one model's forest needs.
+struct RouteWork {
+    key: u64,
+    tips_key: u64,
+    matrix: Mat4,
+    tips: Vec<supports::TipIn>,
+    bvh: Arc<Bvh>,
+    profile: ModelSupport,
+    /// The model's edges, when it has edge fins.
+    topo: Option<Arc<supports::detect::Topology>>,
+}
+
+impl RouteWork {
+    fn run(self) -> Routed {
+        let profile = self.profile;
+        let style = profile.style.sanitized();
+        let mut forest = supports::route::route(&self.tips, &self.bvh, &route_params(&profile));
+        let mut parts = forest.parts(&style);
+        if let Some(topo) = &self.topo {
+            let (fin_mesh, fin_bed) = supports::detect::build_edge_fins(
+                topo,
+                &self.bvh,
+                &style,
+                &profile.edge_fin,
+                profile.platform_only,
+                0.0,
+            );
+            if !fin_mesh.indices.is_empty() {
+                parts.trunks.append(&fin_mesh);
+                forest
+                    .bed_points
+                    .extend(fin_bed.into_iter().map(|p| (p.x, p.y)));
+            }
+        }
+        let raft = if profile.raft && !forest.bed_points.is_empty() {
+            let foot = if style.foot_diam_mm > 0.05 {
+                style.foot_diam_mm
+            } else {
+                style.trunk_mm * 2.1
+            };
+            supports::raft(
+                profile.raft_kind,
+                &forest.bed_points,
+                foot,
+                profile.raft_mm,
+                profile.raft_margin,
+                profile.raft_angle,
+            )
+        } else {
+            None
+        };
+        Routed {
+            key: self.key,
+            tips_key: self.tips_key,
+            matrix: self.matrix,
+            forest,
+            parts,
+            raft,
+        }
+    }
+}
+
 /// What a pass of automatic supports may do to a model first, as
 /// Auto-Prepare does.
 #[derive(Clone, Copy, Debug, Default)]
@@ -162,10 +249,25 @@ pub struct SupportStats {
 /// Where a texture made away from the window lands: empty until done.
 type TextureJob = Arc<std::sync::Mutex<Option<Option<Arc<texture::Textured>>>>>;
 
+/// Where a forest routed away from the window lands: empty until done.
+type RouteJob = Arc<std::sync::Mutex<Option<Arc<Routed>>>>;
+
+/// Forests with at most this many tips are routed on the window's own
+/// thread: they take less than a frame. Bigger ones go to another thread.
+const QUICK_TIPS: usize = 32;
+
 #[derive(Default)]
 struct Caches {
     shapes: HashMap<u64, Shape>,
     routes: HashMap<u64, Arc<Routed>>,
+    /// Forests being routed away from the window for the view, one a
+    /// model: the key each is for, and where it lands when done.
+    routing: HashMap<u64, (u64, RouteJob)>,
+    /// Counts forests arriving from those, so the view draws them.
+    routes_in: u64,
+    /// Where each model wants tips, keyed by [`Document::spots_key`]:
+    /// finding them on a big model takes seconds.
+    spots: HashMap<u64, (u64, Arc<Vec<supports::detect::Spot>>)>,
     /// Whether each object's mesh is closed, keyed by `mesh_rev`.
     closed: HashMap<u64, (u64, bool)>,
     /// Each model with its painted texture pressed in, keyed by
@@ -755,6 +857,8 @@ impl Document {
         let mut cache = self.cache.borrow_mut();
         cache.shapes.retain(|id, _| live.contains(id));
         cache.routes.retain(|id, _| live.contains(id));
+        cache.routing.retain(|id, _| live.contains(id));
+        cache.spots.retain(|id, _| live.contains(id));
         cache.closed.retain(|id, _| live.contains(id));
         cache.textured.retain(|id, _| live.contains(id));
         cache.links.retain(|id, _| live.contains(id));
@@ -1204,9 +1308,11 @@ impl Document {
             let (mesh, paint) = (obj.mesh.clone(), obj.painted(paint::TEXTURE).cloned());
             let (texture, scale) = (obj.texture, obj.scale);
             std::thread::spawn(move || {
-                let made = paint
-                    .and_then(|paint| texture::apply(&mesh, &paint, &texture, scale))
-                    .map(Arc::new);
+                let made = crate::in_work_pool(|| {
+                    paint
+                        .and_then(|paint| texture::apply(&mesh, &paint, &texture, scale))
+                        .map(Arc::new)
+                });
                 if let Ok(mut slot) = done.lock() {
                     *slot = Some(made);
                 }
@@ -3224,7 +3330,25 @@ impl Document {
         self.mend_for_supports(id);
         let list = self.supports.clone();
         let previous = self.raise_bottom(id, profile.lift_mm.max(0.0));
+        // Slicing the model alone for its islands takes a while on a big
+        // one. It needs only the model as it now stands, so it runs beside
+        // the search for the rest of the tips.
+        let (known, checking) = match self.islands_or_work(id) {
+            Some(Ok(found)) => (Some(found), None),
+            Some(Err(work)) => {
+                let stop = Arc::clone(&work.stop);
+                let thread = std::thread::spawn(move || crate::in_work_pool(move || work.run()));
+                (None, Some((stop, thread)))
+            }
+            None => (None, None),
+        };
+        let give_up = |checking: Option<(Arc<std::sync::atomic::AtomicBool>, _)>| {
+            if let Some((stop, _)) = checking {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
         let Some(obj) = self.object(id) else {
+            give_up(checking);
             return 0;
         };
         let kept: Vec<Vec3> = self
@@ -3233,9 +3357,8 @@ impl Document {
             .filter(|s| s.object_id == id && (keep_auto || s.manual))
             .map(|s| self.support_world(s).0)
             .collect();
-        let topo = self.topology(obj);
         let (_, bvh) = self.shape(obj);
-        let spots = supports::detect::candidates(&topo, &profile.style, 0.0, self.layer_mm);
+        let spots = self.wanted_spots(obj).as_ref().clone();
         let spots = Self::painted_spots(obj, &bvh, &profile.style, spots);
         // A tip on a hole's mouth would be cut away with the hole.
         let mouths: Vec<(Vec3, f32)> = self
@@ -3270,6 +3393,7 @@ impl Document {
         }
         let had_auto = self.supports.iter().any(|s| s.object_id == id && !s.manual);
         if fresh.is_empty() && (keep_auto || !had_auto) {
+            give_up(checking);
             if let Some(position) = previous
                 && let Some(obj) = self.object_mut(id)
             {
@@ -3301,7 +3425,14 @@ impl Document {
                 self.supports.retain(|s| !still_failed.contains(&s.id));
             }
         }
-        let held = self.hold_slice_islands(id);
+        let found = match checking {
+            Some((_, thread)) => match thread.join().ok().flatten() {
+                Some(made) => self.keep_islands(id, made),
+                None => self.model_islands(id),
+            },
+            None => known,
+        };
+        let held = found.map_or(0, |found| self.hold_slice_islands(id, &found));
         self.push_undo(Undo::Supports {
             list,
             lifted,
@@ -3315,11 +3446,36 @@ impl Document {
     /// [`Document::print`], kept until the model, its place, the printer or
     /// the layers change. None when the printer is not known.
     pub fn model_islands(&self, id: u64) -> Option<Arc<Vec<crate::slice::Island>>> {
+        match self.islands_or_work(id)? {
+            Ok(found) => Some(found),
+            Err(work) => self.keep_islands(id, work.run()?),
+        }
+    }
+
+    /// Keeps islands found by [`IslandsWork`] for model `id`.
+    fn keep_islands(
+        &self,
+        id: u64,
+        (key, found): (u64, Arc<Vec<crate::slice::Island>>),
+    ) -> Option<Arc<Vec<crate::slice::Island>>> {
+        self.cache
+            .borrow_mut()
+            .islands
+            .insert(id, (key, Arc::clone(&found)));
+        Some(found)
+    }
+
+    /// The islands of model `id` if they are known for how it stands, or
+    /// else the work of finding them, which can run on any thread.
+    fn islands_or_work(
+        &self,
+        id: u64,
+    ) -> Option<Result<Arc<Vec<crate::slice::Island>>, IslandsWork>> {
         let (machine, settings) = self.print.as_ref()?;
         let group = self.object(id)?.assembly_id();
         let solids = self.group_solids(group);
         if solids.is_empty() {
-            return Some(Arc::new(Vec::new()));
+            return Some(Ok(Arc::new(Vec::new())));
         }
         let mut h = supports::Fnv::new();
         for solid in &solids {
@@ -3372,33 +3528,22 @@ impl Document {
         if let Some((k, found)) = self.cache.borrow().islands.get(&id)
             && *k == key
         {
-            return Some(Arc::clone(found));
+            return Some(Ok(Arc::clone(found)));
         }
-        let found = crate::slice::islands_only(crate::slice::Request {
-            solids: &solids,
-            drains: &[],
+        Some(Err(IslandsWork {
+            key,
+            solids,
             machine: *machine,
-            settings: &s,
-            cancel: None,
-            progress: None,
-        })
-        .ok()?;
-        let found = Arc::new(found);
-        self.cache
-            .borrow_mut()
-            .islands
-            .insert(id, (key, Arc::clone(&found)));
-        Some(found)
+            settings: s,
+            stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }))
     }
 
     /// Tips under the islands a slice of model `id` alone still finds where
     /// none of its tips holds them: the few the low-point sweep cannot see,
     /// where a thin fin, a fine point or a flaw in the mesh shows on one
     /// layer and not the one below. Returns how many tips it added.
-    fn hold_slice_islands(&mut self, id: u64) -> usize {
-        let Some(found) = self.model_islands(id) else {
-            return 0;
-        };
+    fn hold_slice_islands(&mut self, id: u64, found: &[crate::slice::Island]) -> usize {
         let Some((machine, settings)) = self.print.clone() else {
             return 0;
         };
@@ -3522,6 +3667,9 @@ impl Document {
                 if let Some(entry) = from.islands.get(id) {
                     to.islands.insert(*id, entry.clone());
                 }
+                if let Some(entry) = from.spots.get(id) {
+                    to.spots.insert(*id, entry.clone());
+                }
             }
             to.mended = from.mended.clone();
         }
@@ -3589,6 +3737,9 @@ impl Document {
                 }
                 if let Some(entry) = job_cache.islands.get(id) {
                     cache.islands.insert(*id, entry.clone());
+                }
+                if let Some(entry) = job_cache.spots.get(id) {
+                    cache.spots.insert(*id, entry.clone());
                 }
                 if let Some(entry) = job_cache.textured.get(id) {
                     cache.textured.insert(*id, entry.clone());
@@ -4253,6 +4404,47 @@ impl Document {
         out
     }
 
+    /// What the places a model wants tips depend on: its shape where it
+    /// stands, the settings that find them, and the layer height.
+    fn spots_key(&self, obj: &Object) -> u64 {
+        let style = obj.support.style.sanitized();
+        let mut h = supports::Fnv::new();
+        h.u64(shape_key(obj));
+        for v in [
+            style.overhang_deg,
+            style.spacing_mm,
+            style.contact_mm,
+            self.layer_mm,
+        ] {
+            h.f32(v);
+        }
+        h.finish()
+    }
+
+    /// Every place a model wants a tip, before any are placed or thinned.
+    /// Kept until something it depends on changes, so a setting that only
+    /// shapes the trunks does not find them all again.
+    fn wanted_spots(&self, obj: &Object) -> Arc<Vec<supports::detect::Spot>> {
+        let key = self.spots_key(obj);
+        if let Some((made_for, spots)) = self.cache.borrow().spots.get(&obj.id)
+            && *made_for == key
+        {
+            return Arc::clone(spots);
+        }
+        let topo = self.topology(obj);
+        let spots = Arc::new(supports::detect::candidates(
+            &topo,
+            &obj.support.style,
+            0.0,
+            self.layer_mm,
+        ));
+        self.cache
+            .borrow_mut()
+            .spots
+            .insert(obj.id, (key, Arc::clone(&spots)));
+        spots
+    }
+
     fn topology(&self, obj: &Object) -> Arc<supports::detect::Topology> {
         let _ = self.shape(obj);
         let mut cache = self.cache.borrow_mut();
@@ -4313,47 +4505,124 @@ impl Document {
 
     /// The forest to draw for one model. While `live` (a drag in progress),
     /// a forest routed for the same tips is reused and moved with the model,
-    /// so the view keeps up. Returns the forest and the matrix that moves it.
+    /// so the view keeps up. A big forest that needs routing again is
+    /// routed away from the window; until it arrives the last one shows,
+    /// carried along with the model. Returns the forest and the matrix that
+    /// moves it, or None while a model's first big forest is under way.
     pub fn routed_view(&self, obj: &Object, live: bool) -> Option<(Arc<Routed>, Mat4)> {
         if !self.supports.iter().any(|s| s.object_id == obj.id) && !obj.support.edge_fin.enabled {
             return None;
         }
         let (key, tips_key) = self.route_keys(obj);
-        if let Some(entry) = self.cache.borrow().routes.get(&obj.id) {
-            if entry.key == key {
-                return Some((Arc::clone(entry), Mat4::IDENTITY));
-            }
+        let carried = |entry: &Routed| {
             let all_local = self
                 .supports
                 .iter()
                 .filter(|s| s.object_id == obj.id)
                 .all(|s| s.local);
-            if live && all_local && entry.tips_key == tips_key {
-                let delta = Self::matrix(obj) * entry.matrix.inverse();
-                if delta.is_finite() {
-                    return Some((Arc::clone(entry), delta));
-                }
+            let delta = Self::matrix(obj) * entry.matrix.inverse();
+            (all_local && delta.is_finite()).then_some(delta)
+        };
+        let last = self.cache.borrow().routes.get(&obj.id).cloned();
+        if let Some(entry) = last {
+            if entry.key == key {
+                return Some((entry, Mat4::IDENTITY));
+            }
+            if live
+                && entry.tips_key == tips_key
+                && let Some(delta) = carried(&entry)
+            {
+                return Some((entry, delta));
             }
         }
-        Some((self.routed(obj), Mat4::IDENTITY))
+        let entry = self.routed_or_last(obj, key, tips_key)?;
+        if entry.key == key {
+            return Some((entry, Mat4::IDENTITY));
+        }
+        let delta = carried(&entry).unwrap_or(Mat4::IDENTITY);
+        Some((entry, delta))
     }
 
-    fn routed(&self, obj: &Object) -> Arc<Routed> {
-        let mine: Vec<&Support> = self
+    /// The forest routed for a model as it stands or, while a big one is
+    /// being routed away from the window, the last one routed. A small
+    /// forest is routed here at once. A change made while one is under way
+    /// waits for it, so a dragged slider does not start a pile of them.
+    fn routed_or_last(&self, obj: &Object, key: u64, tips_key: u64) -> Option<Arc<Routed>> {
+        let last = {
+            let cache = self.cache.borrow();
+            match cache.routes.get(&obj.id) {
+                Some(entry) if entry.key == key => return Some(Arc::clone(entry)),
+                found => found.cloned(),
+            }
+        };
+        if self.cache.borrow().routing.contains_key(&obj.id) {
+            return last;
+        }
+        let work = self.route_work(obj, key, tips_key);
+        if work.tips.len() <= QUICK_TIPS {
+            let entry = Arc::new(work.run());
+            self.cache
+                .borrow_mut()
+                .routes
+                .insert(obj.id, Arc::clone(&entry));
+            return Some(entry);
+        }
+        let job: RouteJob = Arc::new(std::sync::Mutex::new(None));
+        let done = Arc::clone(&job);
+        std::thread::spawn(move || {
+            let made = Arc::new(crate::in_work_pool(move || work.run()));
+            if let Ok(mut slot) = done.lock() {
+                *slot = Some(made);
+            }
+        });
+        self.cache.borrow_mut().routing.insert(obj.id, (key, job));
+        last
+    }
+
+    /// Whether this model's forest is routed for its tips and settings as
+    /// they stand. When it is not, it starts being routed.
+    pub fn routes_ready(&self, id: u64) -> bool {
+        let Some(obj) = self.object(id) else {
+            return true;
+        };
+        if !self.supports.iter().any(|s| s.object_id == id) && !obj.support.edge_fin.enabled {
+            return true;
+        }
+        let (key, tips_key) = self.route_keys(obj);
+        self.routed_or_last(obj, key, tips_key)
+            .is_some_and(|entry| entry.key == key)
+    }
+
+    /// Takes in the forests routed away from the window. Returns a count
+    /// that rises each time one arrives, for the view to draw it.
+    pub fn collect_routes(&self) -> u64 {
+        let mut cache = self.cache.borrow_mut();
+        let done: Vec<(u64, Arc<Routed>)> = cache
+            .routing
+            .iter()
+            .filter_map(|(&id, (_, job))| Some((id, job.lock().ok()?.take()?)))
+            .collect();
+        for (id, made) in done {
+            cache.routing.remove(&id);
+            cache.routes.insert(id, made);
+            cache.routes_in = cache.routes_in.wrapping_add(1);
+        }
+        cache.routes_in
+    }
+
+    /// Some forest is still being routed away from the window.
+    pub fn routing(&self) -> bool {
+        !self.cache.borrow().routing.is_empty()
+    }
+
+    /// What routing a model's forest needs, gathered here so the work
+    /// itself can run on any thread.
+    fn route_work(&self, obj: &Object, key: u64, tips_key: u64) -> RouteWork {
+        let (_, bvh) = self.shape(obj);
+        let tips: Vec<supports::TipIn> = self
             .supports
             .iter()
             .filter(|s| s.object_id == obj.id)
-            .collect();
-        let profile = obj.support;
-        let (key, tips_key) = self.route_keys(obj);
-        if let Some(entry) = self.cache.borrow().routes.get(&obj.id)
-            && entry.key == key
-        {
-            return Arc::clone(entry);
-        }
-        let (_, bvh) = self.shape(obj);
-        let tips: Vec<supports::TipIn> = mine
-            .iter()
             .map(|s| {
                 let (pos, normal) = self.support_world(s);
                 supports::TipIn {
@@ -4365,51 +4634,27 @@ impl Document {
                 }
             })
             .collect();
-        let style = profile.style.sanitized();
-        let mut forest = supports::route::route(&tips, &bvh, &route_params(&profile));
-        let mut parts = forest.parts(&style);
-        if profile.edge_fin.enabled {
-            let topo = self.topology(obj);
-            let (fin_mesh, fin_bed) = supports::detect::build_edge_fins(
-                &topo,
-                &bvh,
-                &style,
-                &profile.edge_fin,
-                profile.platform_only,
-                0.0,
-            );
-            if !fin_mesh.indices.is_empty() {
-                parts.trunks.append(&fin_mesh);
-                forest
-                    .bed_points
-                    .extend(fin_bed.into_iter().map(|p| (p.x, p.y)));
-            }
-        }
-        let raft = if profile.raft && !forest.bed_points.is_empty() {
-            let foot = if style.foot_diam_mm > 0.05 {
-                style.foot_diam_mm
-            } else {
-                style.trunk_mm * 2.1
-            };
-            supports::raft(
-                profile.raft_kind,
-                &forest.bed_points,
-                foot,
-                profile.raft_mm,
-                profile.raft_margin,
-                profile.raft_angle,
-            )
-        } else {
-            None
-        };
-        let entry = Arc::new(Routed {
+        let profile = obj.support;
+        let topo = profile.edge_fin.enabled.then(|| self.topology(obj));
+        RouteWork {
             key,
             tips_key,
             matrix: Self::matrix(obj),
-            forest,
-            parts,
-            raft,
-        });
+            tips,
+            bvh,
+            profile,
+            topo,
+        }
+    }
+
+    fn routed(&self, obj: &Object) -> Arc<Routed> {
+        let (key, tips_key) = self.route_keys(obj);
+        if let Some(entry) = self.cache.borrow().routes.get(&obj.id)
+            && entry.key == key
+        {
+            return Arc::clone(entry);
+        }
+        let entry = Arc::new(self.route_work(obj, key, tips_key).run());
         self.cache
             .borrow_mut()
             .routes
@@ -4527,16 +4772,15 @@ impl Document {
         if obj.kind == VolumeKind::Negative {
             return Vec::new();
         }
-        let failed = self.failed_supports();
+        let failed: HashSet<u64> = self.failed_tips_of(id).into_iter().collect();
         let have: Vec<Vec3> = self
             .supports
             .iter()
             .filter(|s| s.object_id == id && !failed.contains(&s.id))
             .map(|s| self.support_world(s).0)
             .collect();
-        let topo = self.topology(obj);
         let (_, bvh) = self.shape(obj);
-        let spots = supports::detect::candidates(&topo, &obj.support.style, 0.0, self.layer_mm);
+        let spots = self.wanted_spots(obj).as_ref().clone();
         let spots = Self::painted_spots(obj, &bvh, &obj.support.style, spots);
         let mouths: Vec<(Vec3, f32)> = self
             .drains
@@ -7004,6 +7248,74 @@ mod tests {
         let (fresh, delta) = doc.routed_view(&again, true).unwrap();
         assert!(!Arc::ptr_eq(&settled, &fresh));
         assert_eq!(delta, Mat4::IDENTITY);
+    }
+
+    /// Polls the forests routed away from the window until `done` says so.
+    fn wait_for_routes(doc: &Document, mut done: impl FnMut() -> bool) {
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            doc.collect_routes();
+            if done() {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < give_up,
+                "the routing never arrived"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_big_forest_is_routed_away_from_the_window_and_the_last_one_shows_meanwhile() {
+        let mut doc = Document::new();
+        let id = doc.add_mesh("slab".into(), crate::shapes::slab(40.0, 40.0, 3.0));
+        doc.center_on_plate(id, 120.0, 80.0);
+        doc.drop_object(id);
+        assert!(doc.add_auto_supports());
+        let tips = doc.supports.iter().filter(|s| s.object_id == id).count();
+        assert!(tips > QUICK_TIPS, "only {tips} tips");
+        let obj = doc.object(id).unwrap().clone();
+        wait_for_routes(&doc, || doc.routes_ready(id));
+        let (first, delta) = doc.routed_view(&obj, false).unwrap();
+        assert_eq!(delta, Mat4::IDENTITY);
+        // A setting that only shapes the trunks: the old forest shows
+        // until the new one arrives.
+        doc.object_mut(id).unwrap().support.style.pillar_group = 5;
+        doc.touch();
+        let obj = doc.object(id).unwrap().clone();
+        let (shown, _) = doc.routed_view(&obj, false).unwrap();
+        assert!(
+            Arc::ptr_eq(&shown, &first),
+            "the window waited for the routing"
+        );
+        assert!(!doc.routes_ready(id));
+        wait_for_routes(&doc, || doc.routes_ready(id));
+        let (fresh, delta) = doc.routed_view(&obj, false).unwrap();
+        assert!(!Arc::ptr_eq(&fresh, &first));
+        assert_eq!(delta, Mat4::IDENTITY);
+        assert_eq!(fresh.key, doc.routed(&obj).key);
+    }
+
+    #[test]
+    fn tip_spots_are_found_again_only_when_what_finds_them_changes() {
+        let (mut doc, id) = supported_ball();
+        let obj = doc.object(id).unwrap().clone();
+        let first = doc.wanted_spots(&obj);
+        doc.object_mut(id).unwrap().support.style.pillar_group = 5;
+        doc.object_mut(id).unwrap().support.style.trunk_mm += 0.4;
+        let obj = doc.object(id).unwrap().clone();
+        assert!(
+            Arc::ptr_eq(&first, &doc.wanted_spots(&obj)),
+            "a trunk setting found them again"
+        );
+        doc.object_mut(id).unwrap().support.style.spacing_mm += 1.0;
+        let obj = doc.object(id).unwrap().clone();
+        assert!(!Arc::ptr_eq(&first, &doc.wanted_spots(&obj)));
+        doc.object_mut(id).unwrap().position.x += 5.0;
+        let moved = doc.object(id).unwrap().clone();
+        let spots = doc.wanted_spots(&moved);
+        assert!(!Arc::ptr_eq(&spots, &doc.wanted_spots(&obj)));
     }
 
     #[test]

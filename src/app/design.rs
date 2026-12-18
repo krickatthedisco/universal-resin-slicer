@@ -178,8 +178,6 @@ impl AmberApp {
             .map_or(self.texture_template, |obj| obj.texture);
         let before = texture;
         let mut settled = true;
-        self.describe_ui(ui, &mut texture);
-        ui.separator();
         self.texture_gallery(ui, &mut texture);
         ui.separator();
         self.texture_settings(ui, &mut texture, &mut settled);
@@ -238,13 +236,17 @@ impl AmberApp {
                     if (texture.size_mm - texture.pattern.size_mm()).abs() < 1e-3 {
                         texture.size_mm = pattern.size_mm();
                     }
-                    // Non-square imported pictures start shown once; square seamless tiles repeat.
+                    // Non-square imported pictures start shown once; square
+                    // seamless tiles repeat, and so do the scans.
                     if let Pattern::Custom(id) = pattern
                         && !matches!(texture.pattern, Pattern::Custom(_))
                     {
                         let square = texture::picture(id)
                             .is_some_and(|m| m.width == m.height);
                         texture.once = !square;
+                    }
+                    if matches!(pattern, Pattern::Scan(_)) {
+                        texture.once = false;
                     }
                     texture.pattern = pattern;
                 }
@@ -432,6 +434,9 @@ impl AmberApp {
             "Raise or cut depth · 0.3 to 0.6 mm reads well and stays comfortable to hold",
         );
         let picture = matches!(pattern, Pattern::Custom(_));
+        // Scans start the size their surface has on a miniature, so they
+        // need the room a picture has.
+        let wide = picture || matches!(pattern, Pattern::Scan(_));
         let (size_label, size_tip) = if pattern == Pattern::Fuzzy {
             ("point spacing", "Distance between random points")
         } else if picture && texture.once {
@@ -439,7 +444,7 @@ impl AmberApp {
         } else {
             ("repeat", "Size of one repeat on the part")
         };
-        let most = if picture { 150.0 } else { 20.0 };
+        let most = if wide { 150.0 } else { 20.0 };
         slider(
             ui,
             decimal_slider(&mut texture.size_mm, 0.3..=most)

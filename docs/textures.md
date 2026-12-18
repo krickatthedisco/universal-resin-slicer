@@ -10,55 +10,19 @@ good.
 - **The library.** Shelves of built-in textures: Grip (knurls, cross-hatch,
   bumps, tread plate…), Lines, Tiles (honeycomb, bricks, scales, studs…),
   Nature (wood, stone, bark, sand, noise…), Fabric and Fuzzy skin.
-- **Mine.** Pictures you add, and textures you make. Any greyscale picture
-  works: light stands up, dark sinks in.
-- **Describe a texture.** Type what you want, such as
-  `diamond plate with TK on every other diamond`, `10 mm bricks with "AMBER"
-  on every third brick` or `rough stone squares, 0.6 mm deep`, and press
-  **Make it**. Amber reads the layout, the pictures and letters on it, how
-  often they appear, sizes and depths, and draws a seamless heightmap. Words
-  it did not understand are listed, so you can rephrase.
-- **Draw with AI.** For anything the pattern maker cannot draw, such as
-  `dragon scales`, `weathered wooden planks with knots` or `sci-fi hull
-  panels with hexagons`, an image model on your own computer draws it.
-  Nothing leaves the machine. See
-  [Drawing with AI](#drawing-with-ai).
-
-## Drawing with AI
-
-Open **AI setup** and press **Get Amber's drawing model** once. Amber fetches
-about 5 GB, checks every byte against what the makers published, and keeps
-it in its own folder; stop it half way and it carries on next time. Then
-type what you want and press **Draw with AI**: on a recent graphics card, a
-texture takes ten seconds or so. With 12 GB of graphics memory everything
-fits on the card; with less, it is slower, and without a graphics card a
-picture takes minutes.
-
-| What it fetches | By | Licence |
-|---|---|---|
-| [FLUX.2 [klein] 4B](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B), which draws | Black Forest Labs | Apache 2.0 |
-| [Qwen3 4B](https://huggingface.co/Qwen/Qwen3-4B), which reads the words | Alibaba Cloud's Qwen team | Apache 2.0 |
-| [FLUX.2 small decoder](https://huggingface.co/black-forest-labs/FLUX.2-small-decoder) | Black Forest Labs | Apache 2.0 |
-| [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp), which runs them | leejet and contributors | MIT |
-
-Both licences allow any use, including selling what you make. `amber texture
---get-model` fetches it from the command line, and `amber texture "dragon
-scales" --ai -o scales.png` draws.
-
-Amber tells the model that brightness is height, and that the pattern must
-repeat without a seam. It then evens out any light across the picture,
-stretches the heights to the full range and softens the finest grain, so it
-prints cleanly.
-
-Say what the surface is made of and how its parts sit: `an old brick wall,
-the bricks rounded and the mortar sunk deep` works better than `bricks`.
-**Same picture each time** keeps a drawing you like while you change the
-words.
-
-Other models that stable-diffusion.cpp runs work too, under **Another
-model**: Stable Diffusion and its quick kinds (SDXS, Turbo, LCM), FLUX.2
-[klein] 9B and Z-Image. Put the program and the model's files in Amber's ai
-folder, or pick them.
+- **Scanned surfaces.** The Stone shelf (cobbles, fan cobbles, crazy
+  paving, setts, stone, slate and rubble walls, rock ledges, cliff, gravel)
+  and the Buildings shelf (brick wall, herringbone, roof tiles and slates,
+  thatch, planks, floorboards, corrugated iron), with Burlap and Pine bark
+  among the fabrics and nature, are surfaces scanned from life by
+  [Poly Haven](https://polyhaven.com) and free for any use (CC0). Each
+  starts at the size it would have on a 28 to 32 mm miniature, about 1:56;
+  change **repeat** for anything bigger. See
+  [assets/textures](../assets/textures/README.md) for where each came from.
+- **Mine.** Pictures you add. Any greyscale picture works: light stands
+  up, dark sinks in. A square picture starts out repeating like
+  wallpaper and any other starts out shown once; **Show it once** switches
+  between the two.
 
 ## How deep, how big
 
@@ -121,13 +85,3 @@ Use **Brush** to paint the texture where you want it, **Smart fill** to fill
 a face up to its edges, or **Texture the whole model**. Shift-drag or
 **Erase** takes it off. **Show the texture** turns the preview off while you
 work on a big model; it still prints.
-
-## From the command line
-
-```
-amber texture diamond plate with TK on every other diamond -o plate.png
-amber texture "weathered oak bark" --ai --steps 4 --seed 7
-```
-
-Both write a 16-bit greyscale PNG you can add to the library. See
-`amber --help` for every option.

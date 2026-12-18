@@ -50,9 +50,11 @@ impl<T: Send + 'static> Job<T> {
         let slot = Arc::clone(&done);
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("the work stopped unexpectedly")))
-                .map_err(|err| format!("{err:#}"));
+            let answer = crate::in_work_pool(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+            })
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("the work stopped unexpectedly")))
+            .map_err(|err| format!("{err:#}"));
             if let Ok(mut slot) = slot.lock() {
                 *slot = Some(answer);
             }

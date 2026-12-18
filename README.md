@@ -165,13 +165,11 @@ Amber shows this warning wherever they can be turned on.
   spacing, slant, turn and alignment. Text stays editable.
 - **SVG:** raise or sink a logo or drawing, mirrored for stamps if needed.
 - **Texture:** 39 built-in patterns (knurls, tread plate, honeycomb, wood,
-  stone, weaves, fuzzy skin…) and your own pictures, pressed into the
+  stone, weaves, fuzzy skin…), 20 surfaces scanned from life (cobbles,
+  stone and slate walls, cliffs, gravel, bricks, roof tiles, thatch, planks,
+  corrugated iron…) and your own pictures, pressed into the
   surface as real geometry. Mappings include triplanar, box, cylindrical,
   spherical, planar from any direction and a follow-the-surface unwrap.
-  **Describe a texture** in words ("diamond plate with TK on every other
-  diamond") and Amber draws it. For anything else, an image model on your
-  own computer draws it in seconds (FLUX.2 [klein], free for any use, set up
-  with one click).
 - **Lithophane:** pictures made into plates in nineteen outlines, light
   boxes for them, curved photos, cylinder, lampshade and prism lamps,
   picture boxes with lids or lit through the back, and moon globes. Every
@@ -310,7 +308,6 @@ amber resins --printer prusa-sl1s-speed         # resins with published times
 amber exposure-test --printer elegoo-saturn-4-ultra-12k --from 1.5 --to 4 --cards 8
 amber check model.stl --deep
 amber repair model.stl --smooth -o fixed.stl
-amber texture "hexagons with an eagle in each one" -o hex.png
 amber lithophane moon.jpg --preset moon --diameter 150
 amber remote scan
 amber remote camera "Workshop Saturn" --picture shot.png
@@ -391,8 +388,9 @@ SLA material presets and others), each with its source in the app. File
 layouts and network protocols follow their public documentation and the
 open-source projects that describe them; Amber's code is its own. Exact
 booleans use manifold-rust (Apache-2.0). Bundled fonts are under the SIL
-Open Font License ([assets/fonts](assets/fonts)). #3DBenchy is by Creative
-Tools, released to the public domain. Help → Licenses (or `amber --licenses`)
+Open Font License ([assets/fonts](assets/fonts)). The scanned textures are
+by Poly Haven, given to everyone under CC0 ([assets/textures](assets/textures)).
+#3DBenchy is by Creative Tools, released to the public domain. Help → Licenses (or `amber --licenses`)
 lists every library and font built into Amber with its license
 ([assets/licenses.txt](assets/licenses.txt)); the Linux and macOS downloads
 carry the same file.

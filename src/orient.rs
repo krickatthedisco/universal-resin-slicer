@@ -10,7 +10,7 @@
 use crate::mesh::Mesh;
 use glam::Vec3;
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// Directions tried before refining.
 const SPREAD: usize = 400;
@@ -140,7 +140,39 @@ impl Shape {
             .collect()
     }
 
-    fn cost(&self, up: Vec3, rule: &Rule) -> Cost {
+    /// The overhang and the height for one way up, without the low points:
+    /// never more than [`Shape::cost`]'s total, which only adds to them.
+    fn rough(&self, up: Vec3, rule: &Rule) -> Cost {
+        let overhang = self.overhang(up, rule);
+        let (low, high) = self
+            .points
+            .par_iter()
+            .with_min_len(65_536)
+            .fold(
+                || (f32::MAX, f32::MIN),
+                |(lo, hi), p| {
+                    let h = p.dot(up);
+                    (lo.min(h), hi.max(h))
+                },
+            )
+            .reduce(|| (f32::MAX, f32::MIN), |a, b| (a.0.min(b.0), a.1.max(b.1)));
+        Self::summed(overhang, 0, (high - low).max(0.0), rule)
+    }
+
+    /// The parts of a cost and their total, added the one way.
+    fn summed(overhang: f32, low_points: usize, height: f32, rule: &Rule) -> Cost {
+        Cost {
+            overhang_mm2: overhang,
+            low_points,
+            height_mm: height,
+            total: overhang
+                + low_points as f32 * rule.spacing_mm * rule.spacing_mm
+                + height * HEIGHT_COST,
+        }
+    }
+
+    /// Overhanging area seen from below, one face after another.
+    fn overhang(&self, up: Vec3, rule: &Rule) -> f32 {
         // Only faces in the few degrees just short of the support angle
         // need their slope worked out: those less steep count nothing and
         // those steeper count in full. The bounds sit a hundredth of a
@@ -164,34 +196,59 @@ impl Shape {
                 ((slope + 0.05 - (rule.angle_deg - MARGIN_DEG)) / MARGIN_DEG).clamp(0.0, 1.0);
             overhang += area * below * weight;
         }
-        let heights: Vec<f32> = self.points.iter().map(|p| p.dot(up)).collect();
+        overhang
+    }
+
+    fn cost(&self, up: Vec3, rule: &Rule) -> Cost {
+        self.finish(self.overhang(up, rule), up, rule)
+    }
+
+    /// The whole cost, given the overhang for this way up.
+    fn finish(&self, overhang: f32, up: Vec3, rule: &Rule) -> Cost {
+        // Heights, their range and the low points below come out the same
+        // whatever order they are found in, so they are found on every core.
+        let heights: Vec<f32> = self
+            .points
+            .par_iter()
+            .with_min_len(65_536)
+            .map(|p| p.dot(up))
+            .collect();
         let (low, high) = heights
-            .iter()
-            .fold((f32::MAX, f32::MIN), |(lo, hi), &h| (lo.min(h), hi.max(h)));
+            .par_iter()
+            .with_min_len(65_536)
+            .fold(
+                || (f32::MAX, f32::MIN),
+                |(lo, hi), &h| (lo.min(h), hi.max(h)),
+            )
+            .reduce(|| (f32::MAX, f32::MIN), |a, b| (a.0.min(b.0), a.1.max(b.1)));
         // A point lower than all its neighbours, on a surface facing down,
         // hangs in the air. Low points closer together than the tip spacing
         // share a tip.
-        let mut cells = HashSet::new();
-        for (v, &h) in heights.iter().enumerate() {
-            if self.normals[v].dot(up) > -0.1 {
-                continue;
-            }
-            let around = &self.neighbours[self.offsets[v] as usize..self.offsets[v + 1] as usize];
-            if !around.is_empty() && around.iter().all(|&u| heights[u as usize] > h + 1e-6) {
-                let cell = (self.points[v] / rule.spacing_mm).floor().as_ivec3();
-                cells.insert(cell.to_array());
-            }
-        }
-        let height = (high - low).max(0.0);
-        let low_points = cells.len();
-        Cost {
-            overhang_mm2: overhang,
-            low_points,
-            height_mm: height,
-            total: overhang
-                + low_points as f32 * rule.spacing_mm * rule.spacing_mm
-                + height * HEIGHT_COST,
-        }
+        let mut cells: Vec<[i32; 3]> = heights
+            .par_iter()
+            .enumerate()
+            .with_min_len(65_536)
+            .filter_map(|(v, &h)| {
+                if self.normals[v].dot(up) > -0.1 {
+                    return None;
+                }
+                let around =
+                    &self.neighbours[self.offsets[v] as usize..self.offsets[v + 1] as usize];
+                if !around.is_empty() && around.iter().all(|&u| heights[u as usize] > h + 1e-6) {
+                    Some(
+                        (self.points[v] / rule.spacing_mm)
+                            .floor()
+                            .as_ivec3()
+                            .to_array(),
+                    )
+                } else {
+                    None
+                }
+            })
+            .collect();
+        cells.par_sort_unstable();
+        cells.dedup();
+        Self::summed(overhang, cells.len(), (high - low).max(0.0), rule)
     }
 }
 
@@ -250,27 +307,18 @@ fn best_up(shape: &Shape, rule: &Rule) -> Vec3 {
         tried.push(-n);
     }
     tried.extend(spread(SPREAD));
-    let costs: Vec<Cost> = tried.par_iter().map(|&up| shape.cost(up, rule)).collect();
-    let Some((mut up, mut best)) = tried
-        .iter()
-        .zip(costs)
-        .min_by(|a, b| a.1.total.total_cmp(&b.1.total))
-        .map(|(&up, cost)| (up, cost))
-    else {
+    let Some((first, mut best)) = least(shape, rule, &tried) else {
         return Vec3::Z;
     };
+    let mut up = tried[first];
     // Smaller and smaller turns around the best so far.
     for step in [6.0f32, 3.0, 1.5, 0.75] {
         for _ in 0..8 {
             let around = ring(up, step.to_radians());
-            let costs: Vec<Cost> = around.par_iter().map(|&u| shape.cost(u, rule)).collect();
-            let Some((next, cost)) = around
-                .into_iter()
-                .zip(costs)
-                .min_by(|a, b| a.1.total.total_cmp(&b.1.total))
-            else {
+            let Some((next, cost)) = least(shape, rule, &around) else {
                 break;
             };
+            let next = around[next];
             if cost.total >= best.total - 1e-3 {
                 break;
             }
@@ -279,6 +327,41 @@ fn best_up(shape: &Shape, rule: &Rule) -> Vec3 {
         }
     }
     up
+}
+
+/// Which of `dirs` costs least, and its cost: the first of equals, as
+/// `min_by` over all of them gives. The rough cost of each comes first,
+/// on every core; a direction's full cost is only worked out while its
+/// rough one, never more, is no worse than the best full cost so far.
+fn least(shape: &Shape, rule: &Rule, dirs: &[Vec3]) -> Option<(usize, Cost)> {
+    let rough: Vec<Cost> = dirs.par_iter().map(|&up| shape.rough(up, rule)).collect();
+    let mut order: Vec<usize> = (0..dirs.len()).collect();
+    order.sort_by(|&a, &b| rough[a].total.total_cmp(&rough[b].total).then(a.cmp(&b)));
+    let mut full: Vec<Option<Cost>> = vec![None; dirs.len()];
+    let mut best = f32::INFINITY;
+    let mut next = 0;
+    let batch_size = rayon::current_num_threads().max(1);
+    while next < order.len() && rough[order[next]].total <= best {
+        let batch: Vec<usize> = order[next..]
+            .iter()
+            .copied()
+            .take_while(|&d| rough[d].total <= best)
+            .take(batch_size)
+            .collect();
+        let costs: Vec<Cost> = batch
+            .par_iter()
+            .map(|&d| shape.finish(rough[d].overhang_mm2, dirs[d], rule))
+            .collect();
+        for (&d, cost) in batch.iter().zip(costs) {
+            best = best.min(cost.total);
+            full[d] = Some(cost);
+        }
+        next += batch.len();
+    }
+    full.into_iter()
+        .enumerate()
+        .filter_map(|(d, cost)| cost.map(|cost| (d, cost)))
+        .min_by(|a, b| a.1.total.total_cmp(&b.1.total))
 }
 
 /// `count` directions spread evenly over the sphere.
