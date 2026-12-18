@@ -46,9 +46,10 @@
   least **Pillars per group**, three by default, that brace each other all
   the way up as a triangular tower. Where no other pillar stands near
   enough, posts are added beside it, on the plate and clear of the model.
-  Light groups pillars over 8 mm, Medium over 10, Heavy over 12 and
-  Hairpin over 6; a group of one lets a pillar stand alone. Both settings
-  are under Trunks and branches.
+  By default a pillar may stand alone up to ten times its width: 5 mm for
+  Hairpin, 8.5 for Light, 10.5 for Medium and 13.5 for Heavy. A group of
+  one lets a pillar stand alone. Both settings are under Trunks and
+  branches.
 
 ### Models with holes
 

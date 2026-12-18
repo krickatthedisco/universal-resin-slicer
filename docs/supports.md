@@ -74,10 +74,13 @@ nothing but the braces. The tower is wider for a taller pillar.
 
 | Preset | Longest lone pillar | Pillars per group |
 | --- | --- | --- |
-| Light | 8 mm | 3 |
-| Medium | 10 mm | 3 |
-| Heavy | 12 mm | 3 |
-| Hairpin | 6 mm | 3 |
+| Light | 8.5 mm | 3 |
+| Medium | 10.5 mm | 3 |
+| Heavy | 13.5 mm | 3 |
+| Hairpin | 5 mm | 3 |
+
+That is ten times the trunk's width; a style saved before these settings
+existed takes the same.
 
 A group of one lets every pillar stand alone. Turning off diagonal braces
 turns off the groups too.

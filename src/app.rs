@@ -8006,6 +8006,9 @@ impl AmberApp {
         );
         ui.label(egui::RichText::new("Branch angle: max lean · merge reach: sideways join distance · clearance: gap to the model").weak());
         ui.strong("Tall pillars");
+        if style.lone_pillar_mm <= 0.0 {
+            style.lone_pillar_mm = style.sanitized().lone_pillar_mm;
+        }
         changed |= drag_f32(
             ui,
             "Longest lone pillar",

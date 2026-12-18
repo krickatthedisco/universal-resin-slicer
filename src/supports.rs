@@ -234,7 +234,9 @@ pub struct SupportStyle {
     pub tip_tilt_deg: f32,
     /// The tallest a pillar may stand on its own. A thin pillar taller than
     /// this sways under the peel and snaps, so it is braced into a group.
-    #[serde(default = "default_lone_pillar")]
+    /// 0, as in styles saved before there was a choice, means ten times
+    /// the trunk's width.
+    #[serde(default)]
     pub lone_pillar_mm: f32,
     /// The fewest pillars in a group that a tall pillar is braced into:
     /// three make a triangular tower. Where too few stand near, more are
@@ -254,9 +256,6 @@ fn default_max_tips() -> u32 {
 }
 fn default_tip_tilt() -> f32 {
     50.0
-}
-fn default_lone_pillar() -> f32 {
-    10.0
 }
 fn default_pillar_group() -> u32 {
     3
@@ -293,7 +292,7 @@ pub const PRESETS: &[SupportPreset] = &[
             max_tips_per_trunk: 6,
             mode: SupportMode::Tree,
             tip_tilt_deg: 45.0,
-            lone_pillar_mm: 8.0,
+            lone_pillar_mm: 8.5,
             pillar_group: 3,
         },
     },
@@ -320,7 +319,7 @@ pub const PRESETS: &[SupportPreset] = &[
             max_tips_per_trunk: 8,
             mode: SupportMode::Tree,
             tip_tilt_deg: 50.0,
-            lone_pillar_mm: 10.0,
+            lone_pillar_mm: 10.5,
             pillar_group: 3,
         },
     },
@@ -347,7 +346,7 @@ pub const PRESETS: &[SupportPreset] = &[
             max_tips_per_trunk: 10,
             mode: SupportMode::Tree,
             tip_tilt_deg: 50.0,
-            lone_pillar_mm: 12.0,
+            lone_pillar_mm: 13.5,
             pillar_group: 3,
         },
     },
@@ -374,7 +373,7 @@ pub const PRESETS: &[SupportPreset] = &[
             max_tips_per_trunk: 6,
             mode: SupportMode::Tree,
             tip_tilt_deg: 40.0,
-            lone_pillar_mm: 6.0,
+            lone_pillar_mm: 5.0,
             pillar_group: 3,
         },
     },
@@ -413,7 +412,11 @@ impl SupportStyle {
             max_tips_per_trunk: self.max_tips_per_trunk.clamp(1, 64),
             mode: self.mode,
             tip_tilt_deg: fin(self.tip_tilt_deg, 0.0, 75.0, 50.0),
-            lone_pillar_mm: fin(self.lone_pillar_mm, 2.0, 300.0, 10.0),
+            lone_pillar_mm: if self.lone_pillar_mm.is_finite() && self.lone_pillar_mm > 0.0 {
+                self.lone_pillar_mm.clamp(2.0, 300.0)
+            } else {
+                (fin(self.trunk_mm, 0.3, 5.0, 1.2) * 10.0).clamp(2.0, 300.0)
+            },
             pillar_group: self.pillar_group.clamp(1, 6),
         }
     }
@@ -734,6 +737,18 @@ mod tests {
         let n = Vec3::new(1.0, 0.0, -1.0).normalize();
         assert!(needs_support(n.to_array(), 44.0));
         assert!(!needs_support(n.to_array(), 46.0));
+    }
+
+    #[test]
+    fn styles_saved_before_tall_pillar_groups_match_their_presets() {
+        for preset in PRESETS {
+            let mut json = serde_json::to_value(preset.style).unwrap();
+            let map = json.as_object_mut().unwrap();
+            assert!(map.remove("lone_pillar_mm").is_some());
+            assert!(map.remove("pillar_group").is_some());
+            let old: SupportStyle = serde_json::from_value(json).unwrap();
+            assert_eq!(old.sanitized(), preset.style.sanitized(), "{}", preset.name);
+        }
     }
 
     #[test]
