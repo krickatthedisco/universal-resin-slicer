@@ -121,8 +121,14 @@ combine, hollow, texture) that needs an exact inside.
   copy of the corner. Splitting a doubled edge pairs the faces round the
   edge by angle and direction, so two parts touching along an edge come
   apart cleanly and a fin is left with an open edge for the hole step.
-- F4. Turning faces keeps the way most faces of a part already face, turns
-  outermost parts outward, and keeps hollows hollow.
+- F4. Turning faces trusts the file where its faces already agree. Faces
+  that agree with their neighbours make patches; the biggest patch of each
+  part stays as the file has it, and every other patch, biggest first,
+  turns if most of its border with the patches already decided says so.
+  Stray faces then follow the surface round them, and a stray join between
+  two surfaces, such as a sculpt's skin welded to the wall of a hollow
+  where they touch, cannot turn a whole surface the wrong way. Then
+  outermost parts turn outward, and hollows stay hollow.
 - F5. Holes close with faces that follow the rim and do not cross each other
   or the model: small holes by the best triangulation of the rim, large
   ones by clipping the flattest corners first. A smooth fill option adds
@@ -190,6 +196,8 @@ combine, hollow, texture) that needs an exact inside.
 | A bent, non-convex hole closes without faces crossing each other. | F5 |
 | A smooth fill on a cut sphere stays close to the sphere. | F5 |
 | A cube with flipped faces, and an inside-out cube, both end up facing out. | F4 |
+| A sphere with a third of its faces turned, and a cap, ends up facing out with every edge agreeing, and turning it again changes nothing. | F4 |
+| A strip with half a twist, where one edge must disagree, keeps the winding it came with. | F4 |
 | A hollow box keeps its hollow through Fix all. | C4, F4 |
 | Fill turns a hollow box with a ball inside into one solid box with the box's volume, and fills two hollows side by side. | F13 |
 | Two cubes touching at a corner: one pinched corner, split into two closed cubes. | F3 |

@@ -278,8 +278,10 @@ impl Mesh {
             }
             i = j;
         }
-        // Walk each shell from a seed face, turning neighbours to agree.
-        let mut flip = vec![false; n];
+        // Which faces to turn so neighbours agree, decided patch by patch:
+        // see [`Mesh::agreeing_turns`].
+        let mut flip = self.agreeing_turns(&across);
+        // Walk each shell from a seed face.
         let mut shell = vec![u32::MAX; n];
         let mut shells: Vec<Vec<u32>> = Vec::new();
         let mut queue = Vec::new();
@@ -295,19 +297,10 @@ impl Mesh {
             while let Some(f) = queue.pop() {
                 let f = f as usize;
                 members.push(f as u32);
-                for (side, &g) in across[f].iter().enumerate() {
-                    if g == u32::MAX {
-                        continue;
-                    }
-                    let g = g as usize;
-                    // Agree when the shared edge runs the other way in g.
-                    let (u, v) = self.side(f, side, flip[f]);
-                    let runs_same = self.has_directed_edge(g, u, v);
-                    let want_flip = if runs_same { !flip[g] } else { flip[g] };
-                    if shell[g] == u32::MAX {
-                        shell[g] = id;
-                        flip[g] = want_flip;
-                        queue.push(g as u32);
+                for &g in &across[f] {
+                    if g != u32::MAX && shell[g as usize] == u32::MAX {
+                        shell[g as usize] = id;
+                        queue.push(g);
                     }
                 }
             }
@@ -627,6 +620,125 @@ impl Mesh {
     }
 
     /// Face `g`, as stored, has the directed edge `u → v`.
+    /// Which faces to turn so that faces sharing an edge agree on which way
+    /// they face, given each face's neighbour across each side.
+    ///
+    /// The file's own winding is trusted where it already agrees: faces
+    /// joined by edges they run opposite ways make one patch, which turns or
+    /// stays as a whole. Between patches, every edge they disagree on says
+    /// one of the two should turn. The biggest patch of each shell stays as
+    /// the file has it; then each patch beside those decided, biggest first,
+    /// turns if most of its border with them says so. So a few stray faces
+    /// follow the surface round them, and a stray join between two surfaces,
+    /// such as an outer skin welded to the wall of its hollow where they
+    /// touch, is outvoted by the rest of the border, rather than turning a
+    /// whole surface because a walk from face to face happened to reach it
+    /// that way first. Where every edge can agree, as on any sound mesh,
+    /// this is the one way to make them agree.
+    fn agreeing_turns(&self, across: &[[u32; 3]]) -> Vec<bool> {
+        fn root(parent: &mut [u32], mut x: u32) -> u32 {
+            while parent[x as usize] != x {
+                let up = parent[parent[x as usize] as usize];
+                parent[x as usize] = up;
+                x = up;
+            }
+            x
+        }
+        let n = across.len();
+        // Patches: faces joined across edges they already agree on.
+        let mut parent: Vec<u32> = (0..n as u32).collect();
+        let mut seams: Vec<(u32, u32)> = Vec::new();
+        for f in 0..n {
+            for (side, &g) in across[f].iter().enumerate() {
+                if g == u32::MAX || (g as usize) <= f {
+                    continue;
+                }
+                // They agree when the shared edge runs the other way in g.
+                let (u, v) = self.side(f, side, false);
+                if self.has_directed_edge(g as usize, u, v) {
+                    seams.push((f as u32, g));
+                } else {
+                    let (a, b) = (root(&mut parent, f as u32), root(&mut parent, g));
+                    if a != b {
+                        parent[a.max(b) as usize] = a.min(b);
+                    }
+                }
+            }
+        }
+        if seams.is_empty() {
+            return vec![false; n];
+        }
+        // Patches numbered as their first faces come, with their sizes.
+        let mut patch = vec![u32::MAX; n];
+        let mut number = vec![u32::MAX; n];
+        let mut sizes: Vec<u64> = Vec::new();
+        for f in 0..n {
+            let r = root(&mut parent, f as u32) as usize;
+            if number[r] == u32::MAX {
+                number[r] = sizes.len() as u32;
+                sizes.push(0);
+            }
+            patch[f] = number[r];
+            sizes[number[r] as usize] += 1;
+        }
+        // How many edges each pair of patches disagrees on.
+        let mut pairs: Vec<(u32, u32)> = seams
+            .iter()
+            .filter_map(|&(f, g)| {
+                let (a, b) = (patch[f as usize], patch[g as usize]);
+                // A patch that disagrees with itself cannot be helped.
+                (a != b).then_some((a.min(b), a.max(b)))
+            })
+            .collect();
+        pairs.sort_unstable();
+        let mut beside: Vec<Vec<(u32, u64)>> = vec![Vec::new(); sizes.len()];
+        for run in pairs.chunk_by(|x, y| x == y) {
+            let (a, b) = run[0];
+            beside[a as usize].push((b, run.len() as u64));
+            beside[b as usize].push((a, run.len() as u64));
+        }
+        // Biggest first, the first face breaking ties.
+        let key = |p: u32| (sizes[p as usize], std::cmp::Reverse(p));
+        let mut order: Vec<u32> = (0..sizes.len() as u32).collect();
+        order.sort_by_key(|&p| std::cmp::Reverse(key(p)));
+        let mut turn: Vec<Option<bool>> = vec![None; sizes.len()];
+        let mut next = std::collections::BinaryHeap::new();
+        for &start in &order {
+            if turn[start as usize].is_some() {
+                continue;
+            }
+            turn[start as usize] = Some(false);
+            for &(q, _) in &beside[start as usize] {
+                next.push((key(q), q));
+            }
+            while let Some((_, q)) = next.pop() {
+                if turn[q as usize].is_some() {
+                    continue;
+                }
+                // Each disagreeing edge with a decided patch asks for the
+                // opposite of what that patch did.
+                let (mut yes, mut no) = (0u64, 0u64);
+                for &(r, count) in &beside[q as usize] {
+                    match turn[r as usize] {
+                        Some(false) => yes += count,
+                        Some(true) => no += count,
+                        None => {}
+                    }
+                }
+                turn[q as usize] = Some(yes > no);
+                for &(r, _) in &beside[q as usize] {
+                    if turn[r as usize].is_none() {
+                        next.push((key(r), r));
+                    }
+                }
+            }
+        }
+        patch
+            .iter()
+            .map(|&p| turn[p as usize].unwrap_or(false))
+            .collect()
+    }
+
     fn has_directed_edge(&self, g: usize, u: u32, v: u32) -> bool {
         let t = &self.indices[g * 3..g * 3 + 3];
         (0..3).any(|k| t[k] == u && t[(k + 1) % 3] == v)
@@ -2400,6 +2512,71 @@ mod tests {
         inside_out.flip_winding();
         inside_out.orient();
         assert!(closed_and_out(&inside_out));
+    }
+
+    #[test]
+    fn orient_keeps_the_winding_a_strip_with_a_twist_came_with() {
+        // A ring of quads with half a twist: however it is wound, one edge
+        // must disagree. The file's own winding already has just that one,
+        // so nothing is turned, wherever a walk from face to face would
+        // have ended.
+        let n = 48;
+        let mut m = Mesh::empty();
+        for i in 0..n {
+            let a = i as f32 / n as f32 * std::f32::consts::TAU;
+            let radial = [a.cos(), a.sin(), 0.0];
+            let (c, s) = ((a / 2.0).cos(), (a / 2.0).sin());
+            let w = [radial[0] * c * 3.0, radial[1] * c * 3.0, s * 3.0];
+            let mid = [a.cos() * 20.0, a.sin() * 20.0, 0.0];
+            m.vertices
+                .push([mid[0] + w[0], mid[1] + w[1], mid[2] + w[2]]);
+            m.vertices
+                .push([mid[0] - w[0], mid[1] - w[1], mid[2] - w[2]]);
+        }
+        for i in 0..n as u32 {
+            let (a, b) = (2 * i, 2 * i + 1);
+            // The last quad closes onto the first with its sides swapped.
+            let (c, d) = if i + 1 < n as u32 {
+                (2 * i + 2, 2 * i + 3)
+            } else {
+                (1, 0)
+            };
+            m.indices.extend_from_slice(&[a, b, d, a, d, c]);
+        }
+        let before = m.indices.clone();
+        let h = m.orient();
+        assert_eq!(h.flipped, 0);
+        assert_eq!(m.indices, before);
+    }
+
+    #[test]
+    fn orient_makes_every_edge_agree_and_twice_turns_nothing_more() {
+        let mut m = crate::shapes::sphere(10.0);
+        m.weld(1e-4);
+        let faces = m.indices.len() / 3;
+        // A third of the faces turned here and there, and a whole cap.
+        let mut seed = 0x9e37_79b9u32;
+        for f in 0..faces {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let t = &m.indices[f * 3..f * 3 + 3];
+            let top = t.iter().all(|&v| m.vertices[v as usize][2] > 6.0);
+            if seed % 3 == 0 || top {
+                m.indices.swap(f * 3 + 1, f * 3 + 2);
+            }
+        }
+        assert!(m.health().flipped > 0);
+        m.orient();
+        let h = m.health();
+        assert_eq!(h.flipped, 0);
+        assert!(h.closed());
+        let full = 4.0 / 3.0 * std::f32::consts::PI * 1000.0;
+        let vol = m.signed_volume_mm3();
+        assert!(vol > 0.9 * full && vol < 1.01 * full, "{vol}");
+        let again = m.clone();
+        assert_eq!(m.orient().flipped, 0);
+        assert_eq!(m.indices, again.indices);
     }
 
     #[test]
