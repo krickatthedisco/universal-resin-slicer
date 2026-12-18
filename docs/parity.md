@@ -74,7 +74,7 @@ those programs; their editions and features change often.
 | Two-stage lift (TSMC) | Have |
 | Lift by layer area (dynamic lift) | Have |
 | Rest and light-off times | Have |
-| Resin profiles from manufacturers | Have (390 resins, about 1,480 rows) |
+| Resin profiles from manufacturers | Have (402 resins, about 1,600 rows) |
 | Custom printers and saved settings | Have |
 | Variable layer height | Have (each layer's exposure follows its thickness) |
 | Different exposure for parts of one layer | Have (each model its own time, cured in steps in files that hold them) |

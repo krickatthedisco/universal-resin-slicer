@@ -3,7 +3,7 @@
 Amber is a free desktop slicer for resin (MSLA, DLP and LCD) 3D printers. It
 prepares and supports models, slices them, and saves the file your printer
 reads. It knows **167 printers from 21 makers**, writes **23
-kinds of print file**, carries **390 resins** with about 1,480 published
+kinds of print file**, carries **402 resins** with about 1,600 published
 starting points, and can send a print to printers on your network and watch
 it run.
 
@@ -17,13 +17,12 @@ Nothing is uploaded anywhere, and no account is needed.
 Download `amber.exe` (Windows, 64-bit), `Amber-macos.dmg` (macOS 11 or newer,
 Apple silicon or Intel) or `amber-linux-x86_64.tar.gz` from the
 [latest release](https://github.com/krickatthedisco/universal-resin-slicer/releases/latest).
-`amber.exe` in this folder is the same Windows build. It needs no installer:
-copy it anywhere and double-click it.
+`amber.exe` needs no installer: copy it anywhere and double-click it.
 
 Windows Defender sometimes calls unsigned Rust programs
 `Trojan:Win32/Wacatac.B!ml`. That name is a machine-learning guess that also
 hits a hello-world built the same way. File Properties should show Amber,
-version 0.3.1, and Tyler Krick. If the download is blocked, open Properties
+its version, and Tyler Krick. If the download is blocked, open Properties
 and check Unblock. If Defender already quarantined it, open Windows Security,
 Protection history, and choose Restore. SmartScreen may say the publisher is
 unrecognized because the file is not code-signed: More info, then Run anyway.
@@ -376,7 +375,7 @@ cargo build --release --target x86_64-apple-darwin
 packaging/macos/make-app.sh
 ```
 
-GitHub builds all three on every pull request
+GitHub builds all three on every pull request and every push to main
 ([.github/workflows/build.yml](.github/workflows/build.yml)), and
 publishing a release attaches `Amber-macos.dmg`,
 `amber-linux-x86_64.tar.gz` and `amber.exe` to it.

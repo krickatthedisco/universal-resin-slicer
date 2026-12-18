@@ -3,4 +3,6 @@
 /agent-tools
 .DS_Store
 /dist
+# Each release carries the Windows program; the repository does not.
+/amber.exe
 __pycache__/
