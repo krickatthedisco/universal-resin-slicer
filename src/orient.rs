@@ -141,10 +141,21 @@ impl Shape {
     }
 
     fn cost(&self, up: Vec3, rule: &Rule) -> Cost {
+        // Only faces in the few degrees just short of the support angle
+        // need their slope worked out: those less steep count nothing and
+        // those steeper count in full. The bounds sit a hundredth of a
+        // degree outside that band, so every face counts exactly as it
+        // would with its slope worked out.
+        let calm = (rule.angle_deg - MARGIN_DEG - 0.06).to_radians().sin();
+        let steep = (rule.angle_deg - 0.04).to_radians().sin();
         let mut overhang = 0.0f32;
         for &(n, area) in &self.faces {
             let below = -n.dot(up);
-            if below <= 0.02 {
+            if below <= 0.02 || below < calm {
+                continue;
+            }
+            if below > steep {
+                overhang += area * below;
                 continue;
             }
             // Slope from vertical, as the supports measure it.
@@ -202,12 +213,7 @@ pub fn best_down(mesh: &Mesh, overhang_deg: f32, spacing_mm: f32) -> Option<Orie
         spacing_mm: spacing_mm.max(0.5),
     };
     let before = shape.cost(Vec3::Z, &rule);
-    // A sculpt of millions of faces is searched on a lighter copy of
-    // itself, its corners joined on a fine grid; the way up found there is
-    // then judged on the whole model, so it turns only when that pays.
-    let search =
-        (shape.faces.len() > SEARCH_FACES).then(|| Shape::new(&lighter(mesh, SEARCH_FACES)));
-    let up = best_up(search.as_ref().unwrap_or(&shape), &rule);
+    let up = best_up(&shape, &rule);
     let best = shape.cost(up, &rule);
     let turned = best.total < before.total * (1.0 - WORTH);
     Some(if turned {
@@ -226,9 +232,6 @@ pub fn best_down(mesh: &Mesh, overhang_deg: f32, spacing_mm: f32) -> Option<Orie
         }
     })
 }
-
-/// Faces past which the search for a way up runs on a lighter copy.
-const SEARCH_FACES: usize = 400_000;
 
 /// The way up with the least cost for `shape`: the current way, the largest
 /// flats and some four hundred directions, then smaller and smaller turns
@@ -279,59 +282,6 @@ fn best_up(shape: &Shape, rule: &Rule) -> Vec3 {
 }
 
 /// `count` directions spread evenly over the sphere.
-/// A lighter copy of `mesh` with about `faces` faces: its corners joined
-/// on a grid fine enough for that many, each where its corners sat on
-/// average. Its overhangs and low points are those of the model, without
-/// the finest detail.
-fn lighter(mesh: &Mesh, faces: usize) -> Mesh {
-    let area: f64 = mesh
-        .indices
-        .par_chunks_exact(3)
-        .map(|t| {
-            let [a, b, c] = [0, 1, 2].map(|k| Vec3::from_array(mesh.vertices[t[k] as usize]));
-            f64::from((b - a).cross(c - a).length() * 0.5)
-        })
-        .sum();
-    let cell = ((area / (faces as f64 * 0.5)).sqrt() as f32).max(1e-4);
-    let Some((lo, _)) = mesh.bounds() else {
-        return mesh.clone();
-    };
-    let lo = Vec3::from_array(lo);
-    let key = |p: [f32; 3]| -> u64 {
-        let q = ((Vec3::from_array(p) - lo) / cell).floor().as_uvec3();
-        (u64::from(q.x) & 0x1f_ffff)
-            | (u64::from(q.y) & 0x1f_ffff) << 21
-            | (u64::from(q.z) & 0x1f_ffff) << 42
-    };
-    let mut keyed: Vec<(u64, u32)> = mesh
-        .vertices
-        .par_iter()
-        .enumerate()
-        .map(|(i, p)| (key(*p), i as u32))
-        .collect();
-    keyed.par_sort_unstable();
-    let mut joined = vec![0u32; mesh.vertices.len()];
-    let mut vertices = Vec::new();
-    for run in keyed.chunk_by(|a, b| a.0 == b.0) {
-        let mut sum = Vec3::ZERO;
-        for &(_, i) in run {
-            sum += Vec3::from_array(mesh.vertices[i as usize]);
-            joined[i as usize] = vertices.len() as u32;
-        }
-        vertices.push((sum / run.len() as f32).to_array());
-    }
-    let indices: Vec<u32> = mesh
-        .indices
-        .par_chunks_exact(3)
-        .filter_map(|t| {
-            let [a, b, c] = [0, 1, 2].map(|k| joined[t[k] as usize]);
-            (a != b && b != c && c != a).then_some([a, b, c])
-        })
-        .flatten()
-        .collect();
-    Mesh { vertices, indices }
-}
-
 fn spread(count: usize) -> Vec<Vec3> {
     let golden = std::f32::consts::PI * (3.0 - 5f32.sqrt());
     (0..count)
