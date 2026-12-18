@@ -868,6 +868,8 @@ fn slice_with(opts: Options) -> Result<()> {
     if !opts.keep_place && spread && doc.objects.len() > 1 && !added.is_empty() {
         doc.auto_layout(machine.size_x, machine.size_y);
     }
+    doc.layer_mm = settings.finest_layer_mm();
+    doc.print = Some((machine, settings.clone()));
     if let Some(preset) = opts.supports {
         for &id in &added {
             doc.selection = Selection::Object(id);

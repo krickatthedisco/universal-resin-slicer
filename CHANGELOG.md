@@ -1,6 +1,86 @@
 # Changelog
 
-## Unreleased
+## 0.5.5
+
+### Automatic supports that leave no islands
+
+- **Every island gets a tip.** Automatic supports find islands the way the
+  slicer does: the model is swept upward a layer at a time, and every place
+  where a layer starts a new piece in mid-air gets a tip, however small or
+  close to the rest it is: a fin's edge, the low end of a scale, a claw,
+  the strands of a lattice. Filters meant to keep tips off sculpted skin
+  had thrown away real islands, whole rows of them along the underside of
+  a fin.
+- **Checked on the printer's own pixels.** With the tips placed, Amber
+  slices the model on its own, at the printer's pixel size and layer
+  height, and puts a tip under any island still there: thin points and
+  flaws in a mesh that show on one layer and not the one below. The check
+  is kept until the model moves or the printer or layers change, so trying
+  another preset is quick. On a model of millions of triangles the first
+  pass takes a while: about half a minute for the 5.3 million of the
+  Apocalypse Whale, mending its holes included.
+- A tip that holds an island is never thinned out, moved or dropped. Where
+  the usual tip finds no room, between the strands of a lattice or under a
+  fringe of points, a finer one goes in, and failing that a strut to the
+  model below it.
+- No piece of a support starts in mid-air any more. A trunk or strut that
+  comes down on the model at a slant stands on it with an upright foot,
+  and a contact sinks into the model only as deep as the model is thick,
+  so a tip on a thin fin or tentacle no longer pokes out the far side.
+- Tested on ten models, from a d20 to the Apocalypse Whale, each turned the
+  way auto orient turns it, with every preset as trees and as pillars, and
+  sliced at the UniFormation GK3 Ultra's 20 × 26 µm pixels and 0.05 mm
+  layers: all 88 runs left no island. Before, one pass left 575 islands
+  on the whale alone.
+
+### No tiny supports on upper surfaces
+
+- An overhang with the model less than 5 mm below it gets no tip of its
+  own: the roof of a pocket in a lattice, a crease in sculpted skin. Resin
+  bridges such a roof from its sides, and its tip stood on the model's own
+  surface as a tiny strut that left a scar. Islands keep their tips.
+
+### Tall pillars stand braced in groups
+
+- A pillar taller than **Longest lone pillar** is braced into a group of at
+  least **Pillars per group**, three by default, that brace each other all
+  the way up as a triangular tower. Where no other pillar stands near
+  enough, posts are added beside it, on the plate and clear of the model.
+  Light groups pillars over 8 mm, Medium over 10, Heavy over 12 and
+  Hairpin over 6; a group of one lets a pillar stand alone. Both settings
+  are under Trunks and branches.
+
+### Models with holes
+
+- Automatic supports mend a model with holes first, as Repair and
+  Auto-Prepare do. Holes split a sculpt into pieces that each turn on their
+  own, some inside out, and the slicer then filled some layers wrongly:
+  pieces vanished and left islands that no support could hold. A painted
+  model is left as it is, since mending would wipe its paint, and each
+  mesh is mended once. Mending is its own undo step.
+
+### For developers
+
+- `cargo run --release --example islands -- model.stl --orient` places
+  supports once with every preset and mode, slices at the GK3 Ultra's
+  pixels and reports the islands left. See [docs/supports.md](docs/supports.md).
+
+## 0.4.0 to 0.5.4
+
+These releases went out without notes of their own. Their commits name:
+
+- Continuous thin-fin edge supports along the sharp lower edges of dice and
+  other crisp parts, with breakaway teeth, crisp welded corners and vents
+  against suction (0.4.0, 0.4.1, 0.4.10).
+- The UniFormation GK3 Ultra, its RERF exposure test with start and step
+  controls, and a resin catalogue from UniFormation's printer profiles
+  (0.4.0, 0.4.1).
+- Bounding boxes for several selected models, and clearing every support
+  at once (0.4.0).
+- Solid section caps where the view clips through supports, an
+  orthographic camera, and speed on large models (0.4.10, 0.5.4).
+
+They also carried everything below, first listed as unreleased.
 
 ### Textures drawn from words, on your own computer
 

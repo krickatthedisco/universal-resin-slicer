@@ -228,8 +228,9 @@ pub fn face_spacing(normal: Vec3, style: &SupportStyle) -> f32 {
     style.spacing_mm * (1.6 - 0.6 * t)
 }
 
-/// Every place the model wants a tip, before any thinning.
-pub fn candidates(topo: &Topology, style: &SupportStyle, bed_z: f32) -> Vec<Spot> {
+/// Every place the model wants a tip, before any thinning. `layer_mm` is
+/// the layer height the print will use, which decides where islands start.
+pub fn candidates(topo: &Topology, style: &SupportStyle, bed_z: f32, layer_mm: f32) -> Vec<Spot> {
     let style = style.sanitized();
     let spacing = style.spacing_mm;
     let floor = bed_z + 0.05;
@@ -255,113 +256,8 @@ pub fn candidates(topo: &Topology, style: &SupportStyle, bed_z: f32) -> Vec<Spot
         }
     };
 
-    // Islands: local minima of height whose surface faces down. Flat
-    // bottoms are plateaus of equal height, so flood those first.
-    let (start, list) = topo.vertex_neighbours();
-    let vnormals = topo.vertex_normals();
-    let eps = 1.0e-3f32;
-    let mut seen = vec![false; topo.verts.len()];
-    let mut stack = Vec::new();
-    let mut plateau = Vec::new();
-    for v0 in 0..topo.verts.len() {
-        if seen[v0] || start[v0] == start[v0 + 1] {
-            continue;
-        }
-        let z0 = topo.verts[v0].z;
-        // Cheap reject: any lower neighbour means this is not a minimum.
-        let nb = &list[start[v0] as usize..start[v0 + 1] as usize];
-        if nb.iter().any(|&u| topo.verts[u as usize].z < z0 - eps) {
-            continue;
-        }
-        plateau.clear();
-        stack.clear();
-        stack.push(v0 as u32);
-        seen[v0] = true;
-        let mut minimum = true;
-        while let Some(v) = stack.pop() {
-            plateau.push(v);
-            for &u in &list[start[v as usize] as usize..start[v as usize + 1] as usize] {
-                let zu = topo.verts[u as usize].z;
-                if (zu - z0).abs() <= eps {
-                    if !seen[u as usize] {
-                        seen[u as usize] = true;
-                        stack.push(u);
-                    }
-                } else if zu < z0 {
-                    minimum = false;
-                }
-            }
-        }
-        if !minimum || z0 <= floor {
-            continue;
-        }
-        let mut n = Vec3::ZERO;
-        let mut centroid = Vec3::ZERO;
-        for &v in &plateau {
-            n += vnormals[v as usize];
-            centroid += topo.verts[v as usize];
-        }
-        let n = n.normalize_or_zero();
-        if n.z > -0.35 {
-            // Nearly vertical wall wrinkle or floor of a pit on an upper surface: not a floating island.
-            continue;
-        }
-        // Topological prominence check: if walking uphill by <= 1.2 mm along the
-        // surface immediately reaches a vertex lower than z0, this is a shallow
-        // sculpted skin bump/wrinkle on a wall, not a true hanging island.
-        {
-            const PROMINENCE_MM: f32 = 1.2;
-            const MAX_VISIT: usize = 256;
-            let mut visited: std::collections::HashSet<u32> =
-                std::collections::HashSet::with_capacity(64);
-            let mut bfs = std::collections::VecDeque::with_capacity(64);
-            for &pv in &plateau {
-                if visited.insert(pv) {
-                    bfs.push_back(pv);
-                }
-            }
-            let mut shallow_wrinkle = false;
-            while let Some(v) = bfs.pop_front() {
-                if visited.len() >= MAX_VISIT {
-                    break;
-                }
-                for &u in &list[start[v as usize] as usize..start[v as usize + 1] as usize] {
-                    let zu = topo.verts[u as usize].z;
-                    if zu < z0 - eps {
-                        shallow_wrinkle = true;
-                        break;
-                    }
-                    if zu <= z0 + PROMINENCE_MM && visited.insert(u) {
-                        bfs.push_back(u);
-                    }
-                }
-                if shallow_wrinkle {
-                    break;
-                }
-            }
-            if shallow_wrinkle {
-                continue;
-            }
-        }
-        centroid /= plateau.len() as f32;
-        let pick = plateau
-            .iter()
-            .copied()
-            .min_by(|a, b| {
-                let da = (topo.verts[*a as usize] - centroid).length_squared();
-                let db = (topo.verts[*b as usize] - centroid).length_squared();
-                da.total_cmp(&db)
-            })
-            .unwrap_or(v0 as u32);
-        // Every separate minimum starts its own region in mid-air, so only a
-        // tip practically on top of it makes it redundant.
-        out.push(Spot {
-            pos: topo.verts[pick as usize],
-            normal: n,
-            reason: Reason::Island,
-            radius: (spacing * 0.2).clamp(0.5, 1.0),
-        });
-    }
+    // Islands, the way the slicer finds them.
+    out.extend(islands(topo, &style, layer_mm, floor));
 
     // Ridges: near-level edges with both faces rising away from them.
     let max_rise = style.overhang_deg.to_radians().cos();
@@ -573,6 +469,150 @@ pub fn candidates(topo: &Topology, style: &SupportStyle, bed_z: f32) -> Vec<Spot
     out
 }
 
+/// The layer height to find islands for when the print's own is not known.
+pub const LAYER_MM: f32 = 0.05;
+
+/// An overhang this close above the model is a pocket's roof or a crease,
+/// which resin bridges from its sides: it gets no tip of its own.
+pub const BRIDGED_BELOW_MM: f32 = 5.0;
+
+/// Where the print starts a piece in mid-air, found the way the slicer finds
+/// it. Each layer's outline is cut on the plane through the middle of the
+/// layer, and a piece of an outline that nothing on the layer below holds is
+/// an island. On a closed surface such a piece begins at its lowest corner,
+/// so the corners are swept upward one layer at a time: the corners below a
+/// layer's plane join up along the edges between them, and a group that is
+/// new on this layer, joined to no corner of an earlier one, begins in
+/// mid-air when the solid lies above its lowest corner. When the solid lies
+/// under that corner instead, the group is the floor of a pit in an upper
+/// surface, held by the solid below it.
+///
+/// A bump shallower than a layer joins its neighbours on the layer it
+/// appears in and prints without a tip; one that hangs lower than that is a
+/// piece of its own for a layer or more, however small, and gets one.
+/// Thinner layers therefore find more islands.
+pub fn islands(topo: &Topology, style: &SupportStyle, layer_mm: f32, floor: f32) -> Vec<Spot> {
+    use rayon::prelude::*;
+    let n = topo.verts.len();
+    let mut out = Vec::new();
+    if n == 0 || topo.tris.is_empty() {
+        return out;
+    }
+    let h = if layer_mm.is_finite() {
+        layer_mm.clamp(0.005, 1.0)
+    } else {
+        LAYER_MM
+    };
+    // Layer k is cut at (k + 0.5) h; a corner at z is first cut on the
+    // layer whose plane is the first one above it.
+    let layer_of = |z: f32| -> i64 { (z / h + 0.5).floor() as i64 };
+    let (start, list) = topo.vertex_neighbours();
+    let vnormals = topo.vertex_normals();
+    let mut order: Vec<u32> = (0..n as u32)
+        .filter(|&v| start[v as usize] != start[v as usize + 1])
+        .collect();
+    order.par_sort_unstable_by(|&a, &b| {
+        topo.verts[a as usize]
+            .z
+            .total_cmp(&topo.verts[b as usize].z)
+            .then(a.cmp(&b))
+    });
+    const OUT: u32 = u32::MAX;
+    // Joined groups of corners: each root keeps the layer the group began
+    // on, its lowest corner and the sum of its corners' normals.
+    let mut parent = vec![OUT; n];
+    let mut born = vec![0i64; n];
+    let mut low = vec![0u32; n];
+    let mut facing = vec![Vec3::ZERO; n];
+    fn root(parent: &mut [u32], mut v: u32) -> u32 {
+        while parent[v as usize] != v {
+            let up = parent[parent[v as usize] as usize];
+            parent[v as usize] = up;
+            v = up;
+        }
+        v
+    }
+    let radius = (style.contact_mm * 0.5).clamp(0.05, 0.3);
+    let mut fresh: Vec<u32> = Vec::new();
+    let mut roots: Vec<u32> = Vec::new();
+    let mut i = 0;
+    while i < order.len() {
+        let k = layer_of(topo.verts[order[i] as usize].z);
+        fresh.clear();
+        while i < order.len() && layer_of(topo.verts[order[i] as usize].z) == k {
+            let v = order[i];
+            parent[v as usize] = v;
+            born[v as usize] = k;
+            low[v as usize] = v;
+            facing[v as usize] = vnormals[v as usize];
+            for &u in &list[start[v as usize] as usize..start[v as usize + 1] as usize] {
+                if parent[u as usize] == OUT {
+                    continue;
+                }
+                let (a, b) = (root(&mut parent, u), root(&mut parent, v));
+                if a == b {
+                    continue;
+                }
+                // The older group keeps its root, so the rest of its
+                // corners stay one step from it.
+                let (keep, gone) = if born[a as usize] <= born[b as usize] {
+                    (a, b)
+                } else {
+                    (b, a)
+                };
+                parent[gone as usize] = keep;
+                born[keep as usize] = born[keep as usize].min(born[gone as usize]);
+                let (lk, lg) = (low[keep as usize], low[gone as usize]);
+                if topo.verts[lg as usize].z < topo.verts[lk as usize].z {
+                    low[keep as usize] = lg;
+                }
+                let joined = facing[gone as usize];
+                facing[keep as usize] += joined;
+            }
+            fresh.push(v);
+            i += 1;
+        }
+        roots.clear();
+        for &v in &fresh {
+            let r = root(&mut parent, v);
+            if born[r as usize] == k {
+                roots.push(r);
+            }
+        }
+        roots.sort_unstable();
+        roots.dedup();
+        for &r in &roots {
+            let m = low[r as usize];
+            let p = topo.verts[m as usize];
+            if p.z <= floor {
+                // It rests on the plate.
+                continue;
+            }
+            // The solid lies above the lowest corner when the group, taken
+            // together, faces down. A pit's floor faces up.
+            let group = facing[r as usize].normalize_or_zero();
+            if group.z >= 0.1 {
+                continue;
+            }
+            let corner = vnormals[m as usize];
+            let normal = if corner.z < -0.2 {
+                corner
+            } else {
+                // A blade's lower edge or a pin's point: the corner's own
+                // normal leans sideways, but the tip comes from below.
+                (corner - Vec3::Z).normalize_or(-Vec3::Z)
+            };
+            out.push(Spot {
+                pos: p,
+                normal,
+                reason: Reason::Island,
+                radius,
+            });
+        }
+    }
+    out
+}
+
 /// How far from a rim that sits on material an overhang needs no tips: half
 /// the tip spacing, as a tip would hold, and never under 1.5 mm, which resin
 /// bridges whatever the tips (a 3 mm hole prints round without any).
@@ -710,31 +750,35 @@ fn rand01(seed: &mut u32) -> f32 {
     (*seed >> 8) as f32 / (1u32 << 24) as f32
 }
 
-/// Thin `spots` to the ones not already covered by `existing` tips or by
-/// each other, most important first. Returns the spots to add.
-/// Drops spots on faces that the mesh itself covers from below: the inside
-/// faces where two bodies of one file touch (a post under a beam, a part
-/// resting on a base), slots thinner than `gap`, and faces buried inside
-/// another body of the same file (the part of an arm inside the torso it
-/// passes through, a sword's grip inside a fist). Nothing can be printed
-/// there and nothing needs to be.
-/// True when a candidate spot is buried inside another body, sits inside a
-/// tiny sub-0.6 mm sculpted skin groove, or is a shallow wall wrinkle backed
-/// immediately below by solid resin.
+/// True for a spot on a face that the mesh itself covers: the inside faces
+/// where two bodies of one file touch (a post under a beam, a part resting
+/// on a base), slots thinner than `gap`, and faces buried inside another
+/// body of the same file (the part of an arm inside the torso it passes
+/// through, a sword's grip inside a fist). Nothing can be printed there and
+/// nothing needs to be.
+///
+/// Also true for an overhang spot with the model close under it: the roof
+/// of a pocket in a lattice or a crease in sculpted skin. Resin bridges such
+/// a roof from its sides, and a tip there would stand on the model's own
+/// surface as a tiny strut that leaves a scar. Islands are never dropped for
+/// that: they start in mid-air and need their tip however short it is.
 pub fn is_buried(s: &Spot, bvh: &Bvh, gap: f32) -> bool {
     let n = s.normal.normalize_or_zero();
     if n == Vec3::ZERO {
         return false;
     }
-    if s.reason != Reason::Painted {
-        // Fast single-ray reject for shallow sculpted skin creases/pores:
-        // sloped skin folds reject < 2.5 mm gaps; truly flat undersides (< 1.2 mm).
-        let min_gap = if n.z <= -0.85 { 1.2 } else { 2.5 };
-        if let Some(hit) = bvh.raycast(s.pos - Vec3::Z * 0.02, -Vec3::Z, min_gap)
-            && hit.normal.z > 0.05
-        {
-            return true;
-        }
+    let island = s.reason == Reason::Island;
+    if island {
+        // Solid right under the island holds it: the floor of a pit, a part
+        // resting on another, or a corner buried inside another body. The
+        // tests below would misread an island's own sharp point.
+        return bvh.inside_wound(s.pos - Vec3::Z * 0.03);
+    }
+    if s.reason != Reason::Painted
+        && let Some(hit) = bvh.raycast(s.pos - Vec3::Z * 0.02, -Vec3::Z, BRIDGED_BELOW_MM)
+        && hit.normal.z > 0.05
+    {
+        return true;
     }
     // Start just inside, so a face lying exactly on this one is seen.
     let back = 0.01;
@@ -768,6 +812,8 @@ pub fn drop_buried(spots: Vec<Spot>, bvh: &Bvh, gap: f32) -> Vec<Spot> {
         .collect()
 }
 
+/// Thin `spots` to the ones not already covered by `existing` tips or by
+/// each other, most important first. Returns the spots to add.
 pub fn select(spots: &[Spot], existing: &[Vec3]) -> Vec<Spot> {
     select_filtered(spots, existing, |_| true)
 }
@@ -2006,7 +2052,7 @@ mod tests {
         let m = sphere(Vec3::new(0.0, 0.0, 20.0), 5.0, 24);
         let topo = Topology::build(&m);
         let style = PRESETS[1].style;
-        let spots = candidates(&topo, &style, 0.0);
+        let spots = candidates(&topo, &style, 0.0, LAYER_MM);
         let islands: Vec<&Spot> = spots
             .iter()
             .filter(|s| s.reason == Reason::Island)
@@ -2032,10 +2078,10 @@ mod tests {
         let style = PRESETS[1].style;
         let on_bed = box_mesh([0.0, 0.0, 0.0], [20.0, 10.0, 5.0]);
         let topo = Topology::build(&on_bed);
-        assert!(select(&candidates(&topo, &style, 0.0), &[]).is_empty());
+        assert!(select(&candidates(&topo, &style, 0.0, LAYER_MM), &[]).is_empty());
         let lifted = box_mesh([0.0, 0.0, 5.0], [20.0, 10.0, 10.0]);
         let topo = Topology::build(&lifted);
-        let picked = select(&candidates(&topo, &style, 0.0), &[]);
+        let picked = select(&candidates(&topo, &style, 0.0, LAYER_MM), &[]);
         // 200 mm² at 3 mm spacing wants a couple of dozen tips, all on the floor.
         assert!(picked.len() >= 12 && picked.len() <= 60, "{}", picked.len());
         assert!(picked.iter().all(|s| (s.pos.z - 5.0).abs() < 1e-3));
@@ -2044,7 +2090,7 @@ mod tests {
         assert!(picked.iter().any(|s| s.pos.x > 18.4 && s.pos.y > 8.4));
         // Tips already there count.
         let existing: Vec<Vec3> = picked.iter().map(|s| s.pos).collect();
-        assert!(select(&candidates(&topo, &style, 0.0), &existing).is_empty());
+        assert!(select(&candidates(&topo, &style, 0.0, LAYER_MM), &existing).is_empty());
     }
 
     #[test]
@@ -2073,7 +2119,7 @@ mod tests {
         };
         let style = PRESETS[1].style;
         let topo = Topology::build(&m);
-        let spots = candidates(&topo, &style, 0.0);
+        let spots = candidates(&topo, &style, 0.0, LAYER_MM);
         assert!(spots.iter().all(|s| s.reason != Reason::Surface));
         let picked = select(&spots, &[]);
         let keel: Vec<&Spot> = picked
@@ -2104,7 +2150,7 @@ mod tests {
     fn picked_with(mesh: &Mesh, preset: usize) -> Vec<Spot> {
         let style = PRESETS[preset].style;
         let topo = Topology::build(mesh);
-        select(&candidates(&topo, &style, 0.0), &[])
+        select(&candidates(&topo, &style, 0.0, LAYER_MM), &[])
     }
 
     #[test]
@@ -2596,5 +2642,117 @@ mod tests {
             "welded corners must not overshoot cube footprint, max_xy = {:.3}",
             max_xy
         );
+    }
+
+    /// A closed slab `size` mm square on a grid `step` apart, its top and
+    /// bottom at the heights `top` and `bottom` give.
+    fn slab(
+        size: f32,
+        step: f32,
+        top: impl Fn(f32, f32) -> f32,
+        bottom: impl Fn(f32, f32) -> f32,
+    ) -> Mesh {
+        let n = (size / step).round() as usize + 1;
+        let mut vertices = Vec::new();
+        let grid = |height: &dyn Fn(f32, f32) -> f32, out: &mut Vec<[f32; 3]>| {
+            for i in 0..n {
+                for j in 0..n {
+                    let (x, y) = (i as f32 * step, j as f32 * step);
+                    out.push([x, y, height(x, y)]);
+                }
+            }
+        };
+        grid(&top, &mut vertices);
+        grid(&bottom, &mut vertices);
+        let t = |i: usize, j: usize| (i * n + j) as u32;
+        let b = |i: usize, j: usize| (n * n + i * n + j) as u32;
+        let mut indices = Vec::new();
+        for i in 0..n - 1 {
+            for j in 0..n - 1 {
+                let (a, bb, c, d) = (t(i, j), t(i + 1, j), t(i + 1, j + 1), t(i, j + 1));
+                indices.extend([a, bb, c, a, c, d]);
+                let (a, bb, c, d) = (b(i, j), b(i + 1, j), b(i + 1, j + 1), b(i, j + 1));
+                indices.extend([a, c, bb, a, d, c]);
+            }
+        }
+        for k in 0..n - 1 {
+            // Walls at y = 0, y = size, x = 0 and x = size, each facing out.
+            indices.extend([
+                b(k, 0),
+                b(k + 1, 0),
+                t(k + 1, 0),
+                b(k, 0),
+                t(k + 1, 0),
+                t(k, 0),
+            ]);
+            let m = n - 1;
+            indices.extend([
+                b(k + 1, m),
+                b(k, m),
+                t(k, m),
+                b(k + 1, m),
+                t(k, m),
+                t(k + 1, m),
+            ]);
+            indices.extend([
+                b(0, k + 1),
+                b(0, k),
+                t(0, k),
+                b(0, k + 1),
+                t(0, k),
+                t(0, k + 1),
+            ]);
+            indices.extend([
+                b(m, k),
+                b(m, k + 1),
+                t(m, k + 1),
+                b(m, k),
+                t(m, k + 1),
+                t(m, k),
+            ]);
+        }
+        Mesh { vertices, indices }
+    }
+
+    #[test]
+    fn islands_start_where_a_layer_first_cuts_a_low_point() {
+        // A slab floating at 10 mm with points hanging under it, 2 mm,
+        // 0.5 mm and 0.01 mm deep.
+        let points = [(2.5f32, 5.0f32, 2.0f32), (7.5, 5.0, 0.5), (5.0, 2.0, 0.01)];
+        let under = |x: f32, y: f32| {
+            10.0 - points
+                .iter()
+                .map(|&(px, py, d)| d * (1.0 - Vec2::new(x - px, y - py).length()).max(0.0))
+                .fold(0.0, f32::max)
+        };
+        let m = slab(10.0, 0.25, |_, _| 12.0, under);
+        let health = m.health();
+        assert!(health.closed() && health.flipped == 0, "{health:?}");
+        let topo = Topology::build(&m);
+        let style = PRESETS[1].style;
+        let found = islands(&topo, &style, 0.05, 0.05);
+        // The deep points start pieces of their own. The shallowest joins
+        // the slab on the layer it first shows on, and the slab joins the
+        // deepest point's piece.
+        assert_eq!(found.len(), 2, "{found:?}");
+        let near = |x: f32, y: f32, z: f32| {
+            found
+                .iter()
+                .any(|s| (s.pos - Vec3::new(x, y, z)).length() < 0.05 && s.normal.z < -0.5)
+        };
+        assert!(near(2.5, 5.0, 8.0) && near(7.5, 5.0, 9.5), "{found:?}");
+        // On 1 mm layers the middle point and the slab show on one layer.
+        assert_eq!(islands(&topo, &style, 1.0, 0.05).len(), 1);
+    }
+
+    #[test]
+    fn the_floor_of_a_pit_is_no_island() {
+        // A block on the plate with a pit sunk 3 mm into its top.
+        let pit = |x: f32, y: f32| {
+            8.0 - 3.0 * (1.0 - Vec2::new(x - 5.0, y - 5.0).length() / 2.0).max(0.0)
+        };
+        let m = slab(10.0, 0.25, pit, |_, _| 0.0);
+        let topo = Topology::build(&m);
+        assert!(islands(&topo, &PRESETS[1].style, 0.05, 0.05).is_empty());
     }
 }

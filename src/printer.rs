@@ -1099,6 +1099,18 @@ impl PrintSettings {
         Some(profile)
     }
 
+    /// The thinnest layer this print cuts above the bottom layers, which
+    /// decides where islands start: a bump that a thicker layer swallows
+    /// whole starts a piece of its own on a thinner one.
+    pub fn finest_layer_mm(&self) -> f32 {
+        let s = self.sanitized();
+        if s.variable_layers {
+            s.min_layer_mm.min(s.layer_mm)
+        } else {
+            s.layer_mm
+        }
+    }
+
     pub fn sanitized(&self) -> Self {
         let mut s = self.clone();
         // A value that is not a number takes the default first: a broken

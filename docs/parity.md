@@ -46,7 +46,10 @@ those programs; their editions and features change often.
 | Draw a line of tips, fill an area | Have |
 | Paint where supports must and must not go | Have |
 | Island detection and one-click tips on islands | Have |
+| Every island held by one pass of automatic supports, checked on the printer's pixels | Have (see [supports](supports.md)) |
+| No tiny supports in pockets and creases of upper surfaces | Have |
 | Braces between trunks | Have |
+| Tall pillars braced into groups, with posts added where none stand near | Have (longest lone pillar, pillars per group) |
 | Contact shape and size, neck, trunk, foot settings | Have |
 | Raft | Have (skate, solid or grid, with a lip) |
 | Supports only from the plate | Have |

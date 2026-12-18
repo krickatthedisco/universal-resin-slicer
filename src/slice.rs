@@ -481,6 +481,89 @@ pub fn slice(req: Request<'_>) -> Result<Slice, String> {
     })
 }
 
+/// The islands a slice of `req` would find, without making the rest of the
+/// slice: no layer files, pockets or picture. Quicker than [`slice`], for
+/// checking where supports are still needed.
+pub fn islands_only(req: Request<'_>) -> Result<Vec<Island>, String> {
+    let settings = req.settings.sanitized();
+    let machine = req.machine;
+    let scaled = shrink_solids(req.solids, &settings);
+    let solids: &[Solid] = scaled.as_deref().unwrap_or(req.solids);
+    if solids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let max_z = solids
+        .iter()
+        .flat_map(|s| s.vertices.iter().map(|v| v[2]))
+        .fold(0.0f32, f32::max)
+        .min(machine.size_z);
+    if max_z <= 0.0 {
+        return Ok(Vec::new());
+    }
+    let slabs = heights::plan(solids, &settings, max_z);
+    let layer_count = slabs.len() as u32;
+    let templates: Vec<Sweep> = solids.iter().map(Sweep::build).collect();
+    let cores = rayon::current_num_threads().max(1);
+    let bands = cores.saturating_mul(4).min(layer_count as usize).max(1);
+    let chunk = (layer_count as usize).div_ceil(bands);
+    let ranges: Vec<(u32, u32)> = (0..bands)
+        .map(|t| {
+            let start = (t * chunk) as u32;
+            (start, (((t + 1) * chunk) as u32).min(layer_count))
+        })
+        .filter(|(start, end)| start < end)
+        .collect();
+    let fields = hollow_fields(solids, machine);
+    let band = Band {
+        solids,
+        fields: &fields,
+        drains: req.drains,
+        machine,
+        settings: &settings,
+        slabs: &slabs,
+        cancel: &req.cancel,
+        progress: &req.progress,
+    };
+    let found: Vec<Vec<Island>> = ranges
+        .into_par_iter()
+        .map(|(start, end)| {
+            let mut sweeps: Vec<Sweep> = templates.iter().map(Sweep::fork).collect();
+            let mut below = Bits::new(machine.res_x as usize, machine.res_y as usize);
+            let mut spare = Vec::new();
+            let mut out = Vec::new();
+            // A band starts from the layer under its first, as the slice does.
+            for index in start.saturating_sub(1)..end {
+                if req
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|c| c.load(Ordering::Relaxed))
+                {
+                    return Err("Island check cancelled".to_string());
+                }
+                let image = layer_image(&band, &mut sweeps, index, &mut spare);
+                if image.width > 0 {
+                    let spans = lit_spans(&image);
+                    if index >= start && index > 0 {
+                        out.extend(find_islands(
+                            &image,
+                            &spans,
+                            &below,
+                            machine,
+                            slabs[index as usize].sample,
+                        ));
+                    }
+                    paint_bits(&mut below, &image, &spans);
+                } else {
+                    below.clear();
+                }
+                spare = image.pixels;
+            }
+            Ok(out)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(found.into_iter().flatten().collect())
+}
+
 /// Give each normal layer a trip that follows its cured area: the largest
 /// normal layer keeps the full lift, smaller ones lift less and faster.
 pub fn apply_dynamic_lift(layers: &mut [Layer], settings: &PrintSettings) {
@@ -568,14 +651,12 @@ fn raster_range(
     end: u32,
 ) -> Result<RangeProduct, String> {
     let Band {
-        solids,
-        fields,
-        drains,
         machine,
         settings,
         slabs,
         cancel,
         progress,
+        ..
     } = *band;
     let mut layers = Vec::with_capacity((end - start) as usize);
     let mut prev_solid = Bits::new(machine.res_x as usize, machine.res_y as usize);
@@ -594,70 +675,7 @@ fn raster_range(
         }
         let slab = slabs[index as usize];
         let z = slab.sample;
-        let mut parts = Vec::new();
-        let mut support_parts = Vec::new();
-        let mut cursor = 0;
-        while cursor < solids.len() {
-            if solids[cursor].negative {
-                cursor += 1;
-                continue;
-            }
-            let is_support = solids[cursor].support;
-            let sharp_support = is_support && settings.aa_exclude_supports;
-            let aa = if sharp_support {
-                1
-            } else {
-                settings.anti_alias
-            };
-            let hollow = solids[cursor].hollow;
-            let field = fields[cursor].as_ref();
-            let active = sweeps[cursor].activate(z).to_vec();
-            let mut part = raster_solid(&solids[cursor], z, machine, aa, &active);
-            // Close a one-pixel crack in a noisy mesh. A wider close, or
-            // filling every enclosed loop, packs the validation matrix: the
-            // line fan becomes a bar and the infinity mark becomes a square.
-            // A hollow is cut after this, so that cavity stays empty too.
-            if settings.fill_voids && !sharp_support {
-                heal_speckles(&mut part, 2);
-                fill_pinholes(&mut part, 4);
-            }
-            cursor += 1;
-            while cursor < solids.len() && solids[cursor].negative {
-                let active = sweeps[cursor].activate(z).to_vec();
-                let cut = raster_solid(&solids[cursor], z, machine, aa, &active);
-                blit_sub(&mut part, &cut);
-                cursor += 1;
-            }
-            if let (Some(hollow), Some(field)) = (hollow, field) {
-                let cap = z <= hollow.z_min + hollow.bottom_cap_mm
-                    || z >= hollow.z_max - hollow.top_cap_mm;
-                if !cap {
-                    field.carve(&mut part, &hollow, machine, z);
-                }
-            }
-            if sharp_support {
-                support_parts.push(part);
-            } else {
-                parts.push(part);
-            }
-        }
-        let mut image = merge_max(parts, &mut spare);
-        // Grow or shrink the cured shape, then punch drains so the hole
-        // stays the diameter you asked for.
-        offset_image(&mut image, settings.xy_offset_mm, machine);
-        if index < settings.bottom_layers {
-            offset_image(&mut image, -settings.elephant_foot_mm, machine);
-        }
-        apply_drains(&mut image, drains, z, machine);
-        if settings.image_blur > 0 {
-            box_blur(&mut image, settings.image_blur as i32);
-        }
-        if !support_parts.is_empty() {
-            if image.width > 0 {
-                support_parts.push(image);
-            }
-            image = merge_max(support_parts, &mut spare);
-        }
+        let image = layer_image(band, &mut sweeps, index, &mut spare);
         let exposure = settings.exposure_at(index, slab.thickness);
         let boundary = index == start && start > 0 && image.width > 0;
         let mut islands = Vec::new();
@@ -722,6 +740,88 @@ fn raster_range(
         head_map,
         tail_map: prev_map,
     })
+}
+
+/// Layer `index` of a slice as it is lit: each model cut on the layer's
+/// plane, its negatives and hollow taken out, grown or shrunk, the drains
+/// punched and the supports added.
+fn layer_image(band: &Band, sweeps: &mut [Sweep], index: u32, spare: &mut Vec<u8>) -> Image {
+    let Band {
+        solids,
+        fields,
+        drains,
+        machine,
+        settings,
+        slabs,
+        ..
+    } = *band;
+    let slab = slabs[index as usize];
+    let z = slab.sample;
+    let mut parts = Vec::new();
+    let mut support_parts = Vec::new();
+    let mut cursor = 0;
+    while cursor < solids.len() {
+        if solids[cursor].negative {
+            cursor += 1;
+            continue;
+        }
+        let is_support = solids[cursor].support;
+        let sharp_support = is_support && settings.aa_exclude_supports;
+        let aa = if sharp_support {
+            1
+        } else {
+            settings.anti_alias
+        };
+        let hollow = solids[cursor].hollow;
+        let field = fields[cursor].as_ref();
+        let active = sweeps[cursor].activate(z).to_vec();
+        let mut part = raster_solid(&solids[cursor], z, machine, aa, &active);
+        // Close a one-pixel crack in a noisy mesh. A wider close, or
+        // filling every enclosed loop, packs the validation matrix: the
+        // line fan becomes a bar and the infinity mark becomes a square.
+        // A hollow is cut after this, so that cavity stays empty too.
+        if settings.fill_voids && !sharp_support {
+            heal_speckles(&mut part, 2);
+            fill_pinholes(&mut part, 4);
+        }
+        cursor += 1;
+        while cursor < solids.len() && solids[cursor].negative {
+            let active = sweeps[cursor].activate(z).to_vec();
+            let cut = raster_solid(&solids[cursor], z, machine, aa, &active);
+            blit_sub(&mut part, &cut);
+            cursor += 1;
+        }
+        if let (Some(hollow), Some(field)) = (hollow, field) {
+            let cap =
+                z <= hollow.z_min + hollow.bottom_cap_mm || z >= hollow.z_max - hollow.top_cap_mm;
+            if !cap {
+                field.carve(&mut part, &hollow, machine, z);
+            }
+        }
+        if sharp_support {
+            support_parts.push(part);
+        } else {
+            parts.push(part);
+        }
+    }
+    let mut image = merge_max(parts, spare);
+    // Grow or shrink the cured shape, then punch drains so the hole
+    // stays the diameter you asked for.
+    offset_image(&mut image, settings.xy_offset_mm, machine);
+    if index < settings.bottom_layers {
+        offset_image(&mut image, -settings.elephant_foot_mm, machine);
+    }
+    apply_drains(&mut image, drains, z, machine);
+    if settings.image_blur > 0 {
+        box_blur(&mut image, settings.image_blur as i32);
+    }
+    if !support_parts.is_empty() {
+        if image.width > 0 {
+            support_parts.push(image);
+        }
+        image = merge_max(support_parts, spare);
+    }
+    image
 }
 
 /// Triangles sorted by the lowest vertex so a layer can skip the rest of a tall mesh.

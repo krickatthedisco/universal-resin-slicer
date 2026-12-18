@@ -232,6 +232,15 @@ pub struct SupportStyle {
     /// Steepest lean of a tip from vertical. Tips follow the surface normal up to this.
     #[serde(default = "default_tip_tilt")]
     pub tip_tilt_deg: f32,
+    /// The tallest a pillar may stand on its own. A thin pillar taller than
+    /// this sways under the peel and snaps, so it is braced into a group.
+    #[serde(default = "default_lone_pillar")]
+    pub lone_pillar_mm: f32,
+    /// The fewest pillars in a group that a tall pillar is braced into:
+    /// three make a triangular tower. Where too few stand near, more are
+    /// added beside it.
+    #[serde(default = "default_pillar_group")]
+    pub pillar_group: u32,
 }
 
 fn default_foot_diam() -> f32 {
@@ -245,6 +254,12 @@ fn default_max_tips() -> u32 {
 }
 fn default_tip_tilt() -> f32 {
     50.0
+}
+fn default_lone_pillar() -> f32 {
+    10.0
+}
+fn default_pillar_group() -> u32 {
+    3
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -278,6 +293,8 @@ pub const PRESETS: &[SupportPreset] = &[
             max_tips_per_trunk: 6,
             mode: SupportMode::Tree,
             tip_tilt_deg: 45.0,
+            lone_pillar_mm: 8.0,
+            pillar_group: 3,
         },
     },
     SupportPreset {
@@ -303,6 +320,8 @@ pub const PRESETS: &[SupportPreset] = &[
             max_tips_per_trunk: 8,
             mode: SupportMode::Tree,
             tip_tilt_deg: 50.0,
+            lone_pillar_mm: 10.0,
+            pillar_group: 3,
         },
     },
     SupportPreset {
@@ -328,6 +347,8 @@ pub const PRESETS: &[SupportPreset] = &[
             max_tips_per_trunk: 10,
             mode: SupportMode::Tree,
             tip_tilt_deg: 50.0,
+            lone_pillar_mm: 12.0,
+            pillar_group: 3,
         },
     },
     SupportPreset {
@@ -353,6 +374,8 @@ pub const PRESETS: &[SupportPreset] = &[
             max_tips_per_trunk: 6,
             mode: SupportMode::Tree,
             tip_tilt_deg: 40.0,
+            lone_pillar_mm: 6.0,
+            pillar_group: 3,
         },
     },
 ];
@@ -390,6 +413,8 @@ impl SupportStyle {
             max_tips_per_trunk: self.max_tips_per_trunk.clamp(1, 64),
             mode: self.mode,
             tip_tilt_deg: fin(self.tip_tilt_deg, 0.0, 75.0, 50.0),
+            lone_pillar_mm: fin(self.lone_pillar_mm, 2.0, 300.0, 10.0),
+            pillar_group: self.pillar_group.clamp(1, 6),
         }
     }
 
@@ -413,6 +438,7 @@ impl SupportStyle {
             s.brace_mm,
             s.clearance_mm,
             s.tip_tilt_deg,
+            s.lone_pillar_mm,
         ] {
             h.f32(v);
         }
@@ -420,6 +446,7 @@ impl SupportStyle {
         h.u64(s.section as u64);
         h.u64(s.mode as u64);
         h.u64(s.max_tips_per_trunk as u64);
+        h.u64(s.pillar_group as u64);
         h.finish()
     }
 }
@@ -485,6 +512,11 @@ pub struct Support {
     pub manual: bool,
     #[serde(default)]
     pub local: bool,
+    /// Holds an island, where the print would otherwise start a piece in
+    /// mid-air. Such a tip may not be moved or dropped, and its support may
+    /// stand on the model however short it is.
+    #[serde(default)]
+    pub island: bool,
 }
 
 impl Support {
@@ -507,6 +539,7 @@ impl Support {
             tip,
             manual,
             local: true,
+            island: false,
         }
     }
 
@@ -828,6 +861,7 @@ mod tests {
                 pos: Vec3::new(2.0 + (i % 3) as f32 * 3.0, 2.0 + (i / 3) as f32 * 3.0, 10.0),
                 normal: -Vec3::Z,
                 size: TipSize::Normal,
+                island: false,
             })
             .collect();
         let forest = route::route(

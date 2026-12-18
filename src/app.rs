@@ -3014,6 +3014,10 @@ impl eframe::App for AmberApp {
         apply_theme(&ctx, self.theme_mode, self.shown_scheme());
         // Plugs and other new pieces go where they fit on this plate.
         self.doc.plate_mm = Some(self.plate());
+        // Islands start where this print's layers cut the model, and
+        // automatic supports check them on this printer's own pixels.
+        self.doc.layer_mm = self.settings.finest_layer_mm();
+        self.doc.print = Some((self.machine, self.settings.clone()));
         self.poll_job(&ctx);
         self.poll_export(&ctx);
         self.poll_all_plates(&ctx);
@@ -8001,6 +8005,35 @@ impl AmberApp {
             "mm",
         );
         ui.label(egui::RichText::new("Branch angle: max lean · merge reach: sideways join distance · clearance: gap to the model").weak());
+        ui.strong("Tall pillars");
+        changed |= drag_f32(
+            ui,
+            "Longest lone pillar",
+            &mut style.lone_pillar_mm,
+            0.5,
+            2.0,
+            300.0,
+            "mm",
+        );
+        let mut group = style.pillar_group;
+        if ui
+            .add(
+                decimal_slider(&mut group, 1..=6)
+                    .update_while_editing(false)
+                    .text("Pillars per group")
+                    .clamping(egui::SliderClamping::Always),
+            )
+            .changed()
+        {
+            style.pillar_group = group;
+            changed = true;
+        }
+        ui.label(
+            egui::RichText::new(
+                "A pillar taller than this is braced into a group, with posts added beside it where none stand near · 3 make a triangular tower · 1 lets it stand alone",
+            )
+            .weak(),
+        );
         ui.strong("Foot");
         changed |= drag_f32(ui, "Foot height", &mut style.foot_mm, 0.02, 0.2, 3.0, "mm");
         let mut foot_diam = if style.foot_diam_mm > 0.05 {

@@ -1,0 +1,99 @@
+# Automatic supports
+
+How **Generate supports** decides where tips go and how they reach the plate,
+and how that is tested. The aim: one pass leaves no island, whatever the
+preset, and puts nothing on a surface that needs no support.
+
+## Where tips go
+
+A resin print hangs from the plate, so every layer must be joined to the
+layer below it. Three things need a tip.
+
+**Islands.** A piece of a layer that nothing on the layer below holds starts
+in mid-air: it cures on the film instead of on the print. Amber finds them
+the way the slicer does. The slicer cuts each layer's outline on the plane
+through the middle of the layer, so Amber sweeps the model's surface upward
+one layer at a time: the corners below each plane join along the edges
+between them, and a group of corners that is new on a layer, joined to
+nothing from an earlier one, starts a piece in mid-air when the model lies
+above it. The floor of a pit in an upper surface lies on the model, so it
+is no island. A bump shallower than a layer joins its neighbours on the
+layer it shows on and needs nothing; anything deeper gets a tip, however
+small. Thinner layers therefore find more islands, and Amber uses the
+print's own layer height.
+
+Then Amber slices the model alone, at the printer's own pixel size and
+layer height, and puts a tip under any island the slicer still finds that
+no tip holds: a thin point or a flaw in the mesh can show on one layer and
+not on the one below without being a low point of the surface. The result
+is kept until the model moves or the printer or layers change.
+
+**Ridges.** A downward edge that runs nearly level, like a keel, grows
+sideways on every layer, so it gets tips along its length.
+
+**Overhangs.** Faces flatter than the preset's overhang angle get tips
+spaced across them, closest on the flattest faces and along the edges where
+peeling curls them first. Near a rim that rests on the model below, such as
+the wall under a shelf or the sides of a slot, the resin bridges the gap
+and no tip is needed. An overhang with the model less than 5 mm below it,
+such as the roof of a pocket in a lattice or a crease in sculpted skin, is
+bridged from its sides too: it gets no tip, which would stand on the
+model's own surface and scar it. Islands always keep their tips.
+
+A model with holes, or with faces turned against their neighbours, is
+mended first, as Repair does, unless it is painted: the slicer fills such a
+model wrongly, and pieces that vanish from some layers leave islands that no
+support can hold.
+
+## How tips reach the plate
+
+Each tip leaves the model along its surface normal, leaning no more than
+the tip angle, and ends in a knee. From the highest knee down, a knee joins
+a nearby trunk, merges with a neighbour into a branch that both share, drops
+straight to the plate, steps aside to a clear column, or, when supports may
+stand on the model, comes down on it. Every piece keeps the clearance from
+the model and leans no further than the branch angle, so it prints on the
+layers below it. In **Pillars** mode every tip has its own trunk.
+
+A tip that holds an island is never moved or dropped. Where the usual tip
+finds no room, between lattice strands or under a fringe of points, a finer
+one goes in, and failing that a strut to the model below, however short.
+Where a trunk or strut comes down on the model at a slant, it ends just
+above the landing and stands on an upright foot, so no rim of it hangs in
+the air beside the landing. A contact sinks into the model only as deep as
+the model is thick there.
+
+## Tall pillars
+
+A thin pillar standing tall on its own sways under the peel and snaps. One
+taller than **Longest lone pillar** is braced into a group of at least
+**Pillars per group** that brace each other diagonally all the way up, as a
+triangular tower. Where too few pillars stand within the brace reach, posts
+are added beside it: they stand on the plate, clear of the model, and carry
+nothing but the braces. The tower is wider for a taller pillar.
+
+| Preset | Longest lone pillar | Pillars per group |
+| --- | --- | --- |
+| Light | 8 mm | 3 |
+| Medium | 10 mm | 3 |
+| Heavy | 12 mm | 3 |
+| Hairpin | 6 mm | 3 |
+
+A group of one lets every pillar stand alone. Turning off diagonal braces
+turns off the groups too.
+
+## How it is tested
+
+`cargo run --release --example islands -- model.stl --orient` turns the
+model the way auto orient does, places supports once with every preset as
+trees and as pillars, slices it at the UniFormation GK3 Ultra's 20 × 26 µm
+pixels and 0.05 mm layers, and prints the tips, the tips with no way down,
+the short supports standing on the model, and every island the slice still
+finds. Options choose the printer, layer, presets, modes and more.
+
+The unit tests check that a point hanging under a slab is an island while a
+bump shallower than a layer and the floor of a pit are not, that an island
+tip in a gap too narrow for a tree gets a strut, that a tall lone pillar
+gets two posts braced to it on every side, and that a ball, a ring, a lying
+cylinder and a bridge sliced with every preset in both modes leave no
+island.

@@ -112,12 +112,20 @@ Help → How to print (F1) repeats the steps.
   lean clear of the model, nearby tips share branches and trunks, trunks
   thicken with their load, and a tip with no way down lands on the model
   or shows red instead of passing through the part.
+- **One pass leaves no island.** Islands are found layer by layer, the way
+  the slicer finds them, then checked by slicing the model on the
+  printer's own pixels; every one gets a tip. Pockets and creases in upper
+  surfaces get none, so no tiny supports scar them. See
+  [docs/supports.md](docs/supports.md).
 - **Supports by hand:** click to place a tip (a ghost shows it first, red
   where the face points up), drag a tip, type its position, nudge it, erase
   tips in a radius, draw a **line** of tips, or fill an **area**. Tip size
   presets, contact shape and every diameter are adjustable.
 - **Paint** support enforcers (blue) and blockers (red) on the model;
   automatic supports follow the paint.
+- Tall pillars never stand alone: each is braced into a group of three or
+  more, as a triangular tower, with posts added beside it where none stand
+  near. The longest lone pillar and the pillars per group are settings.
 - Diagonal braces, a raft with a lip a scraper can get under (a **skate**
   of joined pads, a **solid** plate, or a **grid** of crossed bars round open
   squares that uses less resin and lets it drain), a lift off the plate, and

@@ -104,6 +104,12 @@ struct Caches {
     placed: HashMap<u64, (PlacedKey, Vec3, Vec3)>,
     /// Each model's unscaled volume in mm³, keyed by `mesh_rev`.
     volumes: HashMap<u64, (u64, f32)>,
+    /// Meshes, by `mesh_rev`, found sound or made by Repair: mending them
+    /// for supports again would change nothing.
+    mended: HashSet<u64>,
+    /// The islands a slice of each model alone finds, keyed by the model
+    /// as it stands and the printer and layers.
+    islands: HashMap<u64, (u64, Arc<Vec<crate::slice::Island>>)>,
 }
 
 /// The mesh and the placement a model's box on the plate depends on.
@@ -597,6 +603,12 @@ pub struct Document {
     pub plate_mm: Option<Vec3>,
     /// Skate-raft wall, measured from vertical. 0 is a straight edge.
     pub raft_angle: f32,
+    /// The print's layer height. Where islands start depends on it, so the
+    /// app keeps it in step with the print settings.
+    pub layer_mm: f32,
+    /// The printer and print settings, when known. Automatic supports then
+    /// slice each model on its own to find any island the tips missed.
+    pub print: Option<(crate::printer::Machine, crate::printer::PrintSettings)>,
     next_id: u64,
     undo: Vec<Undo>,
     redo: Vec<Undo>,
@@ -644,6 +656,8 @@ impl Document {
             plug_fit_mm: 0.1,
             plate_mm: None,
             raft_angle: 30.0,
+            layer_mm: supports::detect::LAYER_MM,
+            print: None,
             next_id: 1,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -2092,11 +2106,34 @@ impl Document {
         let obj = self.object_mut(id)?;
         let health = obj.mesh.repair();
         obj.mesh_rev = next_mesh_rev();
+        let rev = obj.mesh_rev;
         obj.drop_paint();
         cache_bounds(obj);
+        self.cache.borrow_mut().mended.insert(rev);
         self.push_undo(Undo::Object(Box::new(before)));
         self.touch();
         Some(health)
+    }
+
+    /// Mends model `id` as Repair does, once, when its surface has holes or
+    /// faces turned against their neighbours. The slicer fills such a model
+    /// wrongly: pieces vanish from some layers and leave islands that no
+    /// support can hold. A painted model is left as it is, as mending would
+    /// wipe its paint. True when it was mended.
+    pub fn mend_for_supports(&mut self, id: u64) -> bool {
+        let Some(obj) = self.object(id) else {
+            return false;
+        };
+        let rev = obj.mesh_rev;
+        if obj.paint.is_some() || self.cache.borrow().mended.contains(&rev) {
+            return false;
+        }
+        let health = obj.mesh.health();
+        if health.open_edges == 0 && health.flipped == 0 {
+            self.cache.borrow_mut().mended.insert(rev);
+            return false;
+        }
+        self.repair(id).is_some()
     }
 
     /// Gives model `id` a new mesh in its own frame: one a tool made again
@@ -2442,6 +2479,8 @@ impl Document {
         self.hole_keep = from.hole_keep;
         self.plug_fit_mm = from.plug_fit_mm;
         self.plate_mm = from.plate_mm;
+        self.layer_mm = from.layer_mm;
+        self.print = from.print.clone();
         self.tip_size = from.tip_size;
         self.touch();
     }
@@ -3104,6 +3143,7 @@ impl Document {
         if self.object(id).map(|o| o.kind) == Some(VolumeKind::Negative) {
             return 0;
         }
+        self.mend_for_supports(id);
         let list = self.supports.clone();
         let previous = self.raise_bottom(id, profile.lift_mm.max(0.0));
         let Some(obj) = self.object(id) else {
@@ -3117,7 +3157,7 @@ impl Document {
             .collect();
         let topo = self.topology(obj);
         let (_, bvh) = self.shape(obj);
-        let spots = supports::detect::candidates(&topo, &profile.style, 0.0);
+        let spots = supports::detect::candidates(&topo, &profile.style, 0.0, self.layer_mm);
         let spots = Self::painted_spots(obj, &bvh, &profile.style, spots);
         // A tip on a hole's mouth would be cut away with the hole.
         let mouths: Vec<(Vec3, f32)> = self
@@ -3137,10 +3177,18 @@ impl Document {
         });
         let mat = Self::matrix(obj);
         let mut fresh = Vec::with_capacity(picked.len());
+        // Tips that hold an island stay where they are: anywhere else the
+        // island would start in mid-air after all.
+        let mut islands = HashSet::new();
         for spot in &picked {
             let (p, n) = to_local(mat, spot.pos, spot.normal);
             let sid = self.alloc();
-            fresh.push(Support::new_local(sid, id, p, n, TipSize::Normal, false));
+            let mut tip = Support::new_local(sid, id, p, n, TipSize::Normal, false);
+            if spot.reason == supports::detect::Reason::Island {
+                islands.insert(sid);
+                tip.island = true;
+            }
+            fresh.push(tip);
         }
         let had_auto = self.supports.iter().any(|s| s.object_id == id && !s.manual);
         if fresh.is_empty() && (keep_auto || !had_auto) {
@@ -3161,24 +3209,192 @@ impl Document {
         let added = fresh.len();
         let fresh_ids: HashSet<u64> = fresh.iter().map(|s| s.id).collect();
         self.supports.extend(fresh);
-        self.move_stuck_tips(id, &spots, &fresh_ids);
+        let movable: HashSet<u64> = fresh_ids.difference(&islands).copied().collect();
+        self.move_stuck_tips(id, &spots, &movable);
         if !profile.platform_only {
+            // A tip with no way down is dropped, unless it holds an island:
+            // that one stays, drawn red, so the island is not hidden.
             let still_failed: HashSet<u64> = self
                 .failed_tips_of(id)
                 .into_iter()
-                .filter(|sid| fresh_ids.contains(sid))
+                .filter(|sid| movable.contains(sid))
                 .collect();
             if !still_failed.is_empty() {
                 self.supports.retain(|s| !still_failed.contains(&s.id));
             }
         }
+        let held = self.hold_slice_islands(id);
         self.push_undo(Undo::Supports {
             list,
             lifted,
             fins: Vec::new(),
         });
         self.touch();
-        added.max(1)
+        (added + held).max(1)
+    }
+
+    /// The islands a slice of model `id` alone finds on the printer in
+    /// [`Document::print`], kept until the model, its place, the printer or
+    /// the layers change. None when the printer is not known.
+    pub fn model_islands(&self, id: u64) -> Option<Arc<Vec<crate::slice::Island>>> {
+        let (machine, settings) = self.print.as_ref()?;
+        let group = self.object(id)?.assembly_id();
+        let solids = self.group_solids(group);
+        if solids.is_empty() {
+            return Some(Arc::new(Vec::new()));
+        }
+        let mut h = supports::Fnv::new();
+        for solid in &solids {
+            h.u64(solid.vertices.len() as u64);
+            h.u64(solid.indices.len() as u64);
+            h.u64(solid.negative as u64 | (solid.watertight as u64) << 1);
+            if let Some(hollow) = &solid.hollow {
+                for v in [
+                    hollow.wall_mm,
+                    hollow.bottom_cap_mm,
+                    hollow.top_cap_mm,
+                    hollow.infill_spacing_mm,
+                    hollow.infill_thickness_mm,
+                ] {
+                    h.f32(v);
+                }
+            }
+            let step = (solid.vertices.len() / 4096).max(1);
+            for v in solid.vertices.iter().step_by(step) {
+                h.vec3(Vec3::from_array(*v));
+            }
+        }
+        h.u64(machine.res_x as u64);
+        h.u64(machine.res_y as u64);
+        h.f32(machine.pixel_um);
+        h.f32(machine.pixel_um_y);
+        h.u64(
+            machine.mirror_x as u64
+                | (machine.mirror_y as u64) << 1
+                | (machine.rotate_180 as u64) << 2,
+        );
+        let s = settings.sanitized();
+        for v in [
+            s.layer_mm,
+            s.min_layer_mm,
+            s.max_layer_mm,
+            s.layer_detail,
+            s.xy_offset_mm,
+            s.elephant_foot_mm,
+            s.shrink_xy_pct,
+            s.shrink_z_pct,
+        ] {
+            h.f32(v);
+        }
+        h.u64(s.variable_layers as u64 | (s.fill_voids as u64) << 1);
+        h.u64(s.anti_alias as u64);
+        h.u64(s.bottom_layers as u64);
+        h.u64(s.image_blur as u64);
+        let key = h.finish();
+        if let Some((k, found)) = self.cache.borrow().islands.get(&id)
+            && *k == key
+        {
+            return Some(Arc::clone(found));
+        }
+        let found = crate::slice::islands_only(crate::slice::Request {
+            solids: &solids,
+            drains: &[],
+            machine: *machine,
+            settings: &s,
+            cancel: None,
+            progress: None,
+        })
+        .ok()?;
+        let found = Arc::new(found);
+        self.cache
+            .borrow_mut()
+            .islands
+            .insert(id, (key, Arc::clone(&found)));
+        Some(found)
+    }
+
+    /// Tips under the islands a slice of model `id` alone still finds where
+    /// none of its tips holds them: the few the low-point sweep cannot see,
+    /// where a thin fin, a fine point or a flaw in the mesh shows on one
+    /// layer and not the one below. Returns how many tips it added.
+    fn hold_slice_islands(&mut self, id: u64) -> usize {
+        let Some(found) = self.model_islands(id) else {
+            return 0;
+        };
+        let Some((machine, settings)) = self.print.clone() else {
+            return 0;
+        };
+        let Some(obj) = self.object(id) else {
+            return 0;
+        };
+        let style = obj.support.style.sanitized();
+        let reach = (style.contact_mm * 0.5).max(0.05);
+        let (_, bvh) = self.shape(obj);
+        let mat = Self::matrix(obj);
+        let px_area = machine.pixel_mm() * machine.pixel_mm_y();
+        let layer = settings.finest_layer_mm();
+        let tips: Vec<Vec3> = self
+            .supports
+            .iter()
+            .filter(|s| s.object_id == id)
+            .map(|s| self.support_world(s).0)
+            .collect();
+        let mut fresh: Vec<(Vec3, Vec3)> = Vec::new();
+        for isl in found.iter() {
+            let at = Vec3::new(isl.x_mm, isl.y_mm, isl.z_mm);
+            let size = (isl.area_px as f32 * px_area / std::f32::consts::PI).sqrt();
+            // A tip holds the island when its contact sits under the
+            // island's first layer, within the island and the contact's
+            // own width of its middle.
+            let held = tips.iter().chain(fresh.iter().map(|(p, _)| p)).any(|p| {
+                glam::Vec2::new(p.x - at.x, p.y - at.y).length() <= size + reach + 0.05
+                    && p.z <= at.z + 0.05
+                    && p.z >= at.z - layer * 1.5 - style.contact_depth
+            });
+            if held {
+                continue;
+            }
+            // The model's surface under the island's middle, half a layer
+            // down, where its lowest pixels come from.
+            let Some((_, q, _, n)) = bvh.closest_point(at - Vec3::Z * (layer * 0.5), 1.0) else {
+                continue;
+            };
+            // A tip comes from below: on a face that looks up, the island is
+            // the thin edge just beside it, so the tip points straight down.
+            let n = if n.z < -0.2 { n } else { -Vec3::Z };
+            fresh.push((q, n));
+        }
+        // An island tip with no way down that the slice sees no island at
+        // stood on a face inside the model, such as a part's hidden side:
+        // it holds nothing, and would only be drawn red.
+        let near_island = |p: Vec3| {
+            found.iter().any(|isl| {
+                let size = (isl.area_px as f32 * px_area / std::f32::consts::PI).sqrt();
+                glam::Vec2::new(p.x - isl.x_mm, p.y - isl.y_mm).length() <= size + reach + 0.5
+                    && p.z <= isl.z_mm + 0.1
+                    && p.z >= isl.z_mm - layer * 3.0 - 0.5
+            })
+        };
+        let stray: HashSet<u64> = self
+            .failed_tips_of(id)
+            .into_iter()
+            .filter(|sid| {
+                self.supports
+                    .iter()
+                    .find(|s| s.id == *sid)
+                    .is_some_and(|s| s.island && !s.manual && !near_island(self.support_world(s).0))
+            })
+            .collect();
+        self.supports.retain(|s| !stray.contains(&s.id));
+        let added = fresh.len();
+        for (p, n) in fresh {
+            let (lp, ln) = to_local(mat, p, n);
+            let sid = self.alloc();
+            let mut tip = Support::new_local(sid, id, lp, ln, TipSize::Normal, false);
+            tip.island = true;
+            self.supports.push(tip);
+        }
+        added
     }
 
     /// New tips that found no way down move to the nearest spot on offer
@@ -3204,6 +3420,7 @@ impl Document {
                     pos,
                     normal,
                     size: s.tip,
+                    island: s.island,
                 }
             })
             .collect();
@@ -3306,6 +3523,7 @@ impl Document {
                                 pos: spot.pos,
                                 normal: spot.normal,
                                 size: tip.tip,
+                                island: false,
                             }],
                             &bvh,
                             &probe_params,
@@ -3872,6 +4090,7 @@ impl Document {
             h.vec3(s.normal());
             h.u64(s.tip as u64);
             h.u64(s.local as u64);
+            h.u64(s.island as u64);
         }
         h.finish()
     }
@@ -3939,6 +4158,7 @@ impl Document {
                     pos,
                     normal,
                     size: s.tip,
+                    island: s.island,
                 }
             })
             .collect();
@@ -4113,7 +4333,7 @@ impl Document {
             .collect();
         let topo = self.topology(obj);
         let (_, bvh) = self.shape(obj);
-        let spots = supports::detect::candidates(&topo, &obj.support.style, 0.0);
+        let spots = supports::detect::candidates(&topo, &obj.support.style, 0.0, self.layer_mm);
         let spots = Self::painted_spots(obj, &bvh, &obj.support.style, spots);
         let mouths: Vec<(Vec3, f32)> = self
             .drains
@@ -5259,6 +5479,7 @@ fn face_areas(mesh: &Mesh) -> Vec<(Vec3, f32)> {
 mod tests {
     use super::*;
     use crate::mesh::box_mesh;
+    use crate::supports::SupportMode;
 
     #[test]
     fn a_models_resin_follows_its_scale_and_mesh() {
@@ -5354,21 +5575,33 @@ mod tests {
     /// number of tips, the tips that could not be routed, and the islands
     /// the slicer still finds.
     fn supported_slice(mesh: Mesh, preset: usize, layer: f32) -> (usize, usize, usize) {
+        supported_slice_in(mesh, preset, SupportMode::Tree, layer)
+    }
+
+    fn supported_slice_in(
+        mesh: Mesh,
+        preset: usize,
+        mode: SupportMode,
+        layer: f32,
+    ) -> (usize, usize, usize) {
+        let settings = crate::printer::PrintSettings {
+            layer_mm: layer,
+            ..Default::default()
+        };
         let mut doc = Document::new();
+        doc.layer_mm = layer;
+        doc.print = Some((crate::printer::Machine::photon_m3_max(), settings.clone()));
         let id = doc.add_mesh("part".into(), mesh);
         doc.center_on_plate(id, 120.0, 80.0);
         doc.drop_object(id);
         doc.set_preset(preset);
+        doc.object_mut(id).unwrap().support.style.mode = mode;
         assert!(doc.add_auto_supports(), "no supports were added");
         let failed = doc
             .routed_forests()
             .iter()
             .map(|(_, r)| r.forest.failed.len())
             .sum();
-        let settings = crate::printer::PrintSettings {
-            layer_mm: layer,
-            ..Default::default()
-        };
         let solids = doc.solids();
         let sliced = crate::slice::slice(crate::slice::Request {
             solids: &solids,
@@ -5400,11 +5633,15 @@ mod tests {
             ("bridge", crate::mesh::overhang_bridge(60.0, 40.0)),
         ];
         for (name, mesh) in cases {
-            for preset in [0, 1, 2] {
-                let (tips, failed, islands) = supported_slice(mesh.clone(), preset, 0.1);
-                assert!(tips > 0, "{name}/{preset}: no tips");
-                assert_eq!(failed, 0, "{name}/{preset}: {failed} of {tips} tips failed");
-                assert_eq!(islands, 0, "{name}/{preset}: {islands} islands left");
+            for preset in 0..supports::PRESETS.len() {
+                for mode in [SupportMode::Tree, SupportMode::Pillars] {
+                    let (tips, failed, islands) =
+                        supported_slice_in(mesh.clone(), preset, mode, 0.1);
+                    let what = format!("{name}/{preset}/{}", mode.label());
+                    assert!(tips > 0, "{what}: no tips");
+                    assert_eq!(failed, 0, "{what}: {failed} of {tips} tips failed");
+                    assert_eq!(islands, 0, "{what}: {islands} islands left");
+                }
             }
         }
     }
@@ -5470,6 +5707,39 @@ mod tests {
         let added = doc.fill_bed(id, 100.0, 50.0).unwrap();
         assert_eq!(added, 7);
         assert_eq!(doc.objects.len(), 8);
+    }
+
+    #[test]
+    fn supports_mend_a_model_with_a_hole_first_once() {
+        // A box with its top missing.
+        let mut open = box_mesh([0.0; 3], [10.0, 10.0, 10.0]);
+        open.indices = open
+            .indices
+            .chunks_exact(3)
+            .filter(|t| !t.iter().all(|&v| open.vertices[v as usize][2] == 10.0))
+            .flat_map(|t| [t[0], t[1], t[2]])
+            .collect();
+        let mut doc = Document::new();
+        let id = doc.add_mesh("open".into(), open.clone());
+        doc.selection = Selection::Object(id);
+        assert!(!doc.object(id).unwrap().mesh.health().closed());
+        assert!(doc.add_auto_supports());
+        let rev = doc.object(id).unwrap().mesh_rev;
+        assert!(
+            doc.object(id).unwrap().mesh.health().closed(),
+            "mended first"
+        );
+        // Mended once: supports again leave the mesh alone.
+        assert!(doc.add_auto_supports());
+        assert_eq!(doc.object(id).unwrap().mesh_rev, rev);
+        // A painted model keeps its paint and its holes.
+        let mut doc = Document::new();
+        let id = doc.add_mesh("open".into(), open);
+        doc.selection = Selection::Object(id);
+        let paint = crate::paint::Paint::new(&doc.object(id).unwrap().mesh);
+        doc.object_mut(id).unwrap().paint = Some(Arc::new(paint));
+        assert!(!doc.mend_for_supports(id));
+        assert!(!doc.object(id).unwrap().mesh.health().closed());
     }
 
     #[test]
@@ -6324,6 +6594,7 @@ mod tests {
             tip: TipSize::Normal,
             manual: true,
             local: true,
+            island: false,
         });
         let mut b = a.empty_like();
         assert_eq!((b.raft, b.plate_mm), (a.raft, a.plate_mm));

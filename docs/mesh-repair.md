@@ -154,6 +154,14 @@ combine, hollow, texture) that needs an exact inside.
   of every hollow, and then any part that sat inside a hollow, which is
   now hidden in solid. Fix all never fills, since a model can be hollow on
   purpose; Amber's own Hollow, with drain holes, can hollow it again.
+- F14. Automatic supports mend a model with holes or faces turned
+  against their neighbours first, the way Repair does it: corners joined,
+  faces turned, holes closed, faces turned again. Holes split a sculpt
+  into pieces that each turn on their own, some inside out, and the slicer
+  then fills some layers wrongly: pieces vanish and leave islands that no
+  support can hold. A painted model is left alone, since mending wipes the
+  paint; a mesh is mended once; opening a file still leaves it as it is,
+  so the check reports what the file holds.
 - F12. Thin walls are only reported: making a wall thicker changes the
   design, so Amber says where they are and leaves the choice to the user.
   Faces passing through others are reported the same way, as notes: the
@@ -193,6 +201,7 @@ combine, hollow, texture) that needs an exact inside.
 | Rebuild as one solid turns two overlapping open boxes into one closed part of about the right volume, and its result checks sound. | F8 |
 | A clean model goes through Fix all unchanged. | F10 |
 | A cube closed by a face with no area is mended and stays closed. | F2a |
+| Automatic supports on a box with its top missing mend it closed first, once; a painted one is left as it is. | F14 |
 | Every built-in primitive checks sound. | C1 |
 | The command line checks and repairs a file. | L1, L2 |
 

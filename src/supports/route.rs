@@ -32,6 +32,9 @@ pub struct TipIn {
     /// Outward surface normal there.
     pub normal: Vec3,
     pub size: TipSize,
+    /// Holds an island: when no ordinary tip fits, a finer one, or a strut
+    /// to the model below, is better than none.
+    pub island: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -162,7 +165,6 @@ enum NeckResult {
     ModelBridge {
         contact: Contact,
         landing: Vec3,
-        landing_normal: Vec3,
         r_mid: f32,
     },
     /// On or under the plate: nothing to print.
@@ -221,6 +223,41 @@ fn neck_directions(n: Vec3, st: &SupportStyle) -> Vec<Vec3> {
 }
 
 fn neck(tip: &TipIn, bvh: &Bvh, st: &SupportStyle, bed_z: f32, platform_only: bool) -> NeckResult {
+    let usual = neck_with(tip, bvh, st, bed_z, platform_only, &[1.0, 0.65, 0.4], false);
+    if !tip.island || !matches!(usual, NeckResult::Blocked) {
+        return usual;
+    }
+    // An island has to be held, or the print starts a piece in mid-air.
+    // Between strands of a lattice or the points of a fringe the usual tip
+    // finds no room: a finer, shorter one may, and failing that a strut to
+    // the model below, however short, holds it.
+    let fine = TipIn {
+        size: TipSize::Fine,
+        ..*tip
+    };
+    neck_with(
+        &fine,
+        bvh,
+        st,
+        bed_z,
+        platform_only,
+        &[0.5, 0.3, 0.18],
+        true,
+    )
+}
+
+/// A tip's neck with knees at `scales` of the tip length. With `island`,
+/// a strut to the model may be as short as the gap under the tip, and long
+/// enough to reach the model however far below it lies.
+fn neck_with(
+    tip: &TipIn,
+    bvh: &Bvh,
+    st: &SupportStyle,
+    bed_z: f32,
+    platform_only: bool,
+    scales: &[f32],
+    island: bool,
+) -> NeckResult {
     let dims = tip_dims(st, tip.size);
     let p = tip.pos;
     let avail = p.z - bed_z;
@@ -238,7 +275,7 @@ fn neck(tip: &TipIn, bvh: &Bvh, st: &SupportStyle, bed_z: f32, platform_only: bo
         dir: d,
         r_contact: dims.r_contact,
         r_neck: dims.r_top,
-        depth: st.contact_depth,
+        depth: seat_depth(bvh, p, d, st.contact_depth),
         ball: st.ball,
     };
     let dirs = neck_directions(n, st);
@@ -248,7 +285,7 @@ fn neck(tip: &TipIn, bvh: &Bvh, st: &SupportStyle, bed_z: f32, platform_only: bo
         let want = dims.r_knee + st.clearance_mm * 0.75;
         let mut fallback: Option<(f32, Vec3, Vec3)> = None;
         for &d in &dirs {
-            for scale in [1.0, 0.65, 0.4] {
+            for &scale in scales {
                 let len = dims.len * scale;
                 let knee = p + d * len;
                 if knee.z < bed_z + 1.0 || !neck_clear(bvh, p, n, d, len, &dims) {
@@ -309,33 +346,161 @@ fn neck(tip: &TipIn, bvh: &Bvh, st: &SupportStyle, bed_z: f32, platform_only: bo
     // When on-model supports are allowed, bridge short gaps directly to an
     // upward-facing model surface below (e.g., upper jaw to lower jaw, fin to body).
     if !platform_only {
-        let max_bridge = (dims.len + 6.0).min(avail);
+        let max_bridge = if island {
+            avail.min(60.0)
+        } else {
+            (dims.len + 6.0).min(avail)
+        };
         let mut best: Option<(f32, Vec3, Vec3, Vec3)> = None;
-        for &d in dirs.iter().take(12) {
-            if -d.z < 0.7 {
+        for &d in dirs.iter().take(if island { dirs.len() } else { 12 }) {
+            if -d.z < if island { 0.5 } else { 0.7 } {
                 continue;
             }
-            let min_bridge = if n.z <= -0.80 { 1.8 } else { 3.0 };
+            let min_bridge = if island {
+                0.0
+            } else if n.z <= -0.80 {
+                1.8
+            } else {
+                3.0
+            };
+            let landing = if island { 0.05 } else { 0.25 };
             if let Some(hit) = bvh.raycast(p + d * 0.04, d, max_bridge)
                 && hit.t >= min_bridge
-                && hit.normal.z > 0.25
-                && !bvh.inside_wound(p + d * (hit.t * 0.5))
+                && hit.normal.z > landing
+                && !bvh.inside_wound(p + d * (hit.t * 0.5 + 0.02))
             {
-                if best.is_none_or(|(bt, _, _, _)| hit.t < bt) {
-                    best = Some((hit.t, d, hit.point, hit.normal));
+                // Shorter is better, and upright better than leaning.
+                let score = hit.t * (2.0 + d.z);
+                if best.is_none_or(|(bs, _, _, _)| score < bs) {
+                    best = Some((score, d, hit.point, hit.normal));
                 }
             }
         }
-        if let Some((_, d, landing, landing_normal)) = best {
+        if let Some((_, d, landing, _)) = best {
             return NeckResult::ModelBridge {
                 contact: contact(d),
                 landing,
-                landing_normal,
                 r_mid: dims.r_top.max(dims.r_contact),
             };
         }
     }
     NeckResult::Blocked
+}
+
+/// How deep a contact may sink into the model at `surface`, along `-dir`:
+/// `depth`, or less where the model is thinner than that, so the contact's
+/// point stays inside instead of coming out the far side. Out there it
+/// would print as a spike on a finished face, or hang under a thin fin as
+/// a piece of its own.
+fn seat_depth(bvh: &Bvh, surface: Vec3, dir: Vec3, depth: f32) -> f32 {
+    match bvh.raycast(surface - dir * 0.01, -dir, depth + 0.05) {
+        Some(hit) => (hit.t * 0.6).min(depth).max(0.02),
+        None => depth,
+    }
+}
+
+/// Pieces for a tip that needs no tree: a stub straight to the plate or a
+/// strut to the model. False when the tip found no way down.
+fn place_simple(
+    forest: &mut Forest,
+    tip: &TipIn,
+    result: &NeckResult,
+    st: &SupportStyle,
+    bvh: &Bvh,
+) -> bool {
+    match result {
+        NeckResult::Skip => {}
+        NeckResult::Blocked => return false,
+        NeckResult::ModelBridge {
+            contact,
+            landing,
+            r_mid,
+        } => {
+            // The strut comes down along its lean to a knee just above the
+            // landing and stands on it with an upright foot as wide as the
+            // strut. A strut that met the model at its lean would leave the
+            // low edge of its end in the air beside the landing; over the
+            // foot, that edge always has the foot under it.
+            let d = contact.dir;
+            let span = (landing - contact.surface).length();
+            let drop = contact.surface.z - landing.z;
+            let lean_sin = (1.0 - d.z * d.z).max(0.0).sqrt();
+            let r_foot = r_mid.max(contact.r_neck);
+            let foot = (r_foot * lean_sin + 0.05).min(drop * 0.5).max(0.0);
+            let knee = *landing + Vec3::Z * foot;
+            forest.contacts.push(*contact);
+            forest.contacts.push(Contact {
+                support: contact.support,
+                surface: *landing,
+                dir: Vec3::Z,
+                r_contact: contact.r_contact,
+                r_neck: contact.r_neck,
+                depth: seat_depth(bvh, *landing, Vec3::Z, contact.depth),
+                ball: contact.ball,
+            });
+            if foot > 0.02 {
+                forest.segs.push(Seg {
+                    a: *landing,
+                    ra: r_foot,
+                    b: knee,
+                    rb: r_foot,
+                    part: Part::Neck,
+                });
+            }
+            if span < 0.8 {
+                // A gap thinner than two necks: one short post fills it.
+                forest.segs.push(Seg {
+                    a: contact.surface,
+                    ra: *r_mid,
+                    b: knee,
+                    rb: r_foot,
+                    part: Part::Neck,
+                });
+            } else {
+                let neck_h = (span * 0.35).clamp(0.25, st.tip_len_mm.min(1.6));
+                let top_knee = contact.surface + d * neck_h;
+                if (top_knee - contact.surface).length() > 0.05 {
+                    forest.segs.push(Seg {
+                        a: contact.surface,
+                        ra: contact.r_neck,
+                        b: top_knee,
+                        rb: *r_mid,
+                        part: Part::Neck,
+                    });
+                }
+                if (top_knee - knee).length() > 0.05 {
+                    forest.segs.push(Seg {
+                        a: top_knee,
+                        ra: *r_mid,
+                        b: knee,
+                        rb: r_foot,
+                        part: Part::Branch,
+                    });
+                    forest.joints.push((top_knee, *r_mid));
+                }
+            }
+            // The knee is rounded off, by a ball no deeper than the foot is
+            // tall, so it never reaches below the landing.
+            let round = r_foot.min(foot);
+            if round > 0.05 {
+                forest.joints.push((knee, round));
+            }
+            forest.on_model.push(tip.id);
+        }
+        NeckResult::Ok(n) if n.stub => {
+            forest.contacts.push(n.contact);
+            forest.segs.push(Seg {
+                a: n.contact.surface,
+                ra: n.r_top,
+                b: n.knee,
+                rb: n.r_knee.max(n.r_top),
+                part: Part::Neck,
+            });
+            forest.bed_points.push((n.knee.x, n.knee.y));
+        }
+        NeckResult::Ok(_) => return false,
+    }
+    true
 }
 
 /// Clearance test for a branch or trunk leaving a node. A knee may hug the
@@ -387,8 +552,6 @@ struct Pillar {
     on_model: bool,
     /// Where it lands on the model, when it does.
     landing: Vec3,
-    /// Outward surface normal where it lands (Vec3::Z on the build plate).
-    landing_normal: Vec3,
     /// Radius chosen when it was planted; grows as branches join.
     r: f32,
 }
@@ -491,77 +654,6 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
     let mut owned_contacts: Vec<(u32, Contact)> = Vec::new();
     for (i, result) in necks.iter().enumerate() {
         match result {
-            NeckResult::Skip => {}
-            NeckResult::Blocked => forest.failed.push(tips[i].id),
-            NeckResult::ModelBridge {
-                contact,
-                landing,
-                landing_normal,
-                r_mid,
-            } => {
-                let d = contact.dir;
-                let span = (landing - contact.surface).length();
-                let up_dir = if span < 2.0 {
-                    -d
-                } else {
-                    let ud = -tip_direction(-*landing_normal, st.tip_tilt_deg);
-                    if ud.z > 0.2 { ud } else { -d }
-                };
-                let neck_h = (span * 0.35).clamp(0.25, st.tip_len_mm.min(1.6));
-                let bottom_knee = *landing + up_dir * neck_h;
-                let top_knee = contact.surface + d * neck_h;
-                forest.contacts.push(*contact);
-                forest.contacts.push(Contact {
-                    support: contact.support,
-                    surface: *landing,
-                    dir: up_dir,
-                    r_contact: contact.r_contact,
-                    r_neck: contact.r_neck,
-                    depth: contact.depth,
-                    ball: contact.ball,
-                });
-                if (top_knee - contact.surface).length() > 0.05 {
-                    forest.segs.push(Seg {
-                        a: contact.surface,
-                        ra: contact.r_neck,
-                        b: top_knee,
-                        rb: *r_mid,
-                        part: Part::Neck,
-                    });
-                }
-                if (bottom_knee - *landing).length() > 0.05 {
-                    forest.segs.push(Seg {
-                        a: *landing,
-                        ra: contact.r_neck,
-                        b: bottom_knee,
-                        rb: *r_mid,
-                        part: Part::Neck,
-                    });
-                }
-                if (top_knee - bottom_knee).length() > 0.05 {
-                    forest.segs.push(Seg {
-                        a: top_knee,
-                        ra: *r_mid,
-                        b: bottom_knee,
-                        rb: *r_mid,
-                        part: Part::Branch,
-                    });
-                    forest.joints.push((top_knee, *r_mid));
-                    forest.joints.push((bottom_knee, *r_mid));
-                }
-                forest.on_model.push(tips[i].id);
-            }
-            NeckResult::Ok(n) if n.stub => {
-                forest.contacts.push(n.contact);
-                forest.segs.push(Seg {
-                    a: n.contact.surface,
-                    ra: n.r_top,
-                    b: n.knee,
-                    rb: n.r_knee.max(n.r_top),
-                    part: Part::Neck,
-                });
-                forest.bed_points.push((n.knee.x, n.knee.y));
-            }
             NeckResult::Ok(n) => {
                 let id = nodes.len() as u32;
                 nodes.push(Node {
@@ -587,6 +679,11 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
                     },
                 ));
                 owned_joints.push((id, n.knee, n.r_knee));
+            }
+            other => {
+                if !place_simple(&mut forest, &tips[i], other, &st, bvh) {
+                    forest.failed.push(tips[i].id);
+                }
             }
         }
     }
@@ -797,7 +894,6 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
                         weight: wa,
                         on_model: false,
                         landing: ground,
-                        landing_normal: Vec3::Z,
                         r: rt,
                     });
                     pillar_grid.insert(q, a.x, a.y);
@@ -845,7 +941,6 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
                 weight: wa,
                 on_model: false,
                 landing: Vec3::new(s.x, s.y, floor),
-                landing_normal: Vec3::Z,
                 r: rt,
             });
             pillar_grid.insert(q, s.x, s.y);
@@ -875,7 +970,6 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
                     weight: wa,
                     on_model: true,
                     landing: hit.point,
-                    landing_normal: hit.normal,
                     r: r_model,
                 });
                 pillar_grid.insert(q, a.x, a.y);
@@ -884,33 +978,50 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
                 nodes[ia].pillar = Some(q);
                 continue;
             }
-            // Try angled downward rays within branch_deg to land on a sloped model surface.
+            // Try leaning rays within the branch angle to land on a sloped
+            // surface. The trunk then ends straight above the landing and an
+            // upright foot stands on it: a foot leaning with the branch
+            // would tip its contact's lower rim off the slope, into the air.
             let max_lean = st.branch_deg.clamp(15.0, 45.0);
-            let mut best_angled: Option<(f32, Vec3, Vec3, Vec3)> = None;
-            for lean in [18.0f32.min(max_lean), max_lean] {
+            let lean_tan = max_lean.to_radians().tan();
+            let mut best_angled: Option<(f32, Vec3, Vec3)> = None;
+            for lean in [15.0f32, 28.0, max_lean - 6.0] {
+                let lean = lean.min(max_lean);
                 let (s, c) = lean.to_radians().sin_cos();
                 for az_i in 0..8 {
                     let az = az_i as f32 / 8.0 * std::f32::consts::TAU;
                     let dir = Vec3::new(s * az.cos(), s * az.sin(), -c);
                     let max_t = ((a.z - floor) / c).min(45.0);
-                    if let Some(hit) = bvh.raycast(a, dir, max_t)
-                        && hit.t >= 1.2
-                        && hit.normal.z > 0.25
-                        && best_angled.is_none_or(|(bt, _, _, _)| hit.t < bt)
+                    let Some(hit) = bvh.raycast(a, dir, max_t) else {
+                        continue;
+                    };
+                    if hit.t < 1.2
+                        || hit.normal.z <= 0.25
+                        || best_angled.is_some_and(|(bt, _, _)| hit.t >= bt)
                     {
-                        let end = hit.point - dir * cone_h.min(hit.t * 0.45);
-                        if path_clear(bvh, a, end, r_model * 0.85, clearance * 0.3) {
-                            best_angled = Some((hit.t, dir, hit.point, hit.normal));
-                        }
+                        continue;
+                    }
+                    // The upright foot as tall as fits under the branch angle.
+                    let mut ch = cone_h.min(hit.t * 0.45);
+                    let reach = Vec2::new(hit.point.x - a.x, hit.point.y - a.y).length();
+                    while ch > 0.3 && reach > (a.z - hit.point.z - ch) * lean_tan {
+                        ch *= 0.7;
+                    }
+                    let cone_top = hit.point + Vec3::Z * ch;
+                    if reach > (a.z - cone_top.z) * lean_tan + 1e-3 {
+                        continue;
+                    }
+                    if path_clear(bvh, a, cone_top, r_model * 0.85, clearance * 0.3)
+                        && bvh.segment_clear(hit.point + Vec3::Z * 0.1, cone_top, r_model * 0.6)
+                    {
+                        best_angled = Some((hit.t, hit.point, cone_top));
                     }
                 }
                 if best_angled.is_some() {
                     break;
                 }
             }
-            if let Some((t, dir, landing, landing_normal)) = best_angled {
-                let ch = cone_h.min(t * 0.45);
-                let cone_top = landing - dir * ch;
+            if let Some((_, landing, cone_top)) = best_angled {
                 nodes[ia].branch = Some(owned.len());
                 owned.push((
                     id,
@@ -932,7 +1043,6 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
                     weight: wa,
                     on_model: true,
                     landing,
-                    landing_normal,
                     r: r_model,
                 });
                 pillar_grid.insert(q, cone_top.x, cone_top.y);
@@ -1034,24 +1144,33 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
                     part: Part::Trunk,
                 });
             }
-            let up_dir = {
-                let ud = -tip_direction(-pq.landing_normal, st.tip_tilt_deg);
-                if ud.z > 0.2 { ud } else { Vec3::Z }
-            };
+            // The landing's neck points straight at where the trunk ends, so
+            // neck and trunk make one line that leans no more than a branch
+            // may. Following the surface instead would leave a short level
+            // piece between them whose underside prints on nothing.
+            let up_dir = (cone_top - pq.landing).normalize_or(Vec3::Z);
+            let up_dir = if up_dir.z > 0.2 { up_dir } else { Vec3::Z };
             let bdims = tip_dims(&st, TipSize::default());
             let r_contact = bdims.r_contact;
             let r_neck = bdims.r_top;
             let span = (cone_top - pq.landing).length();
             let neck_len = (bdims.len * 0.7).clamp(0.6, 2.2).min(span.max(0.4));
             let bottom_knee = pq.landing + up_dir * neck_len;
-            let r_knee = bdims.r_knee.min(r);
+            // When the neck reaches the trunk's end itself, it widens to the
+            // trunk there: a narrower top would leave the trunk's rim
+            // hanging out over it, and that rim starts on nothing.
+            let r_knee = if (cone_top - bottom_knee).length() <= 0.05 {
+                r
+            } else {
+                bdims.r_knee.min(r)
+            };
             forest.contacts.push(Contact {
                 support: 0,
                 surface: pq.landing,
                 dir: up_dir,
                 r_contact,
                 r_neck,
-                depth: st.contact_depth,
+                depth: seat_depth(bvh, pq.landing, up_dir, st.contact_depth),
                 ball: st.ball,
             });
             if (bottom_knee - pq.landing).length() > 0.05 {
@@ -1121,6 +1240,29 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
     }
     forest.on_model = on_model_tips;
 
+    // An island tip that found no way down, even one whose neck fitted but
+    // whose knee was boxed in, gets the strut of last resort: a fine tip
+    // straight to the plate or to the model below it, however short.
+    if !p.platform_only && tips.iter().any(|t| t.island) {
+        let failed = std::mem::take(&mut forest.failed);
+        for id in failed {
+            let held = tips
+                .iter()
+                .find(|t| t.id == id && t.island)
+                .is_some_and(|tip| {
+                    let fine = TipIn {
+                        size: TipSize::Fine,
+                        ..*tip
+                    };
+                    let strut = neck_with(&fine, bvh, &st, floor, false, &[], true);
+                    place_simple(&mut forest, tip, &strut, &st, bvh)
+                });
+            if !held {
+                forest.failed.push(id);
+            }
+        }
+    }
+
     if p.braces {
         brace(&pillars, bvh, &st, p, &mut forest);
     }
@@ -1182,31 +1324,64 @@ fn side_step(
     tight_fallback
 }
 
-fn brace(pillars: &[Pillar], bvh: &Bvh, st: &SupportStyle, p: &RouteParams, forest: &mut Forest) {
-    let tall: Vec<usize> = (0..pillars.len())
-        .filter(|&i| pillars[i].top - pillars[i].bottom > 4.0)
-        .collect();
-    if tall.len() < 2 {
-        return;
+/// A post the braces tie together: a pillar the router planted, or one
+/// added here so that a tall pillar does not stand alone.
+#[derive(Clone, Copy)]
+struct Post {
+    x: f32,
+    y: f32,
+    bottom: f32,
+    top: f32,
+    on_model: bool,
+    r: f32,
+}
+
+impl Post {
+    fn at(&self) -> Vec2 {
+        Vec2::new(self.x, self.y)
     }
+
+    fn height(&self) -> f32 {
+        self.top - self.bottom
+    }
+}
+
+/// Diagonal braces between neighbouring pillars, and groups for the tall
+/// ones. A thin pillar taller than the style's `lone_pillar_mm` sways under
+/// the peel and snaps, so each one is tied into a group of at least
+/// `pillar_group` posts that brace each other as a triangular tower. Where
+/// no other pillar stands near enough, posts of its own are added beside
+/// it: they stand on the plate, clear of the model, and carry nothing but
+/// the braces.
+fn brace(pillars: &[Pillar], bvh: &Bvh, st: &SupportStyle, p: &RouteParams, forest: &mut Forest) {
+    let mut posts: Vec<Post> = pillars
+        .iter()
+        .map(|q| Post {
+            x: q.x,
+            y: q.y,
+            bottom: q.bottom,
+            top: q.top,
+            on_model: q.on_model,
+            r: q.r,
+        })
+        .collect();
     let max_d = p.brace_dist.clamp(1.0, 40.0);
+    let tall: Vec<usize> = (0..posts.len())
+        .filter(|&i| posts[i].height() > 4.0)
+        .collect();
     let mut grid = Grid::new(max_d);
     for &i in &tall {
-        grid.insert(i as u32, pillars[i].x, pillars[i].y);
+        grid.insert(i as u32, posts[i].x, posts[i].y);
     }
     let mut pairs = std::collections::BTreeSet::new();
     let mut near = Vec::new();
     for &i in &tall {
-        grid.near(pillars[i].x, pillars[i].y, max_d, &mut near);
+        grid.near(posts[i].x, posts[i].y, max_d, &mut near);
         let mut best: Vec<(f32, usize)> = near
             .iter()
             .map(|&j| j as usize)
             .filter(|&j| j != i)
-            .map(|j| {
-                let d =
-                    Vec2::new(pillars[j].x - pillars[i].x, pillars[j].y - pillars[i].y).length();
-                (d, j)
-            })
+            .map(|j| (posts[j].at().distance(posts[i].at()), j))
             .filter(|(d, _)| *d > 0.5 && *d <= max_d)
             .collect();
         best.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -1214,16 +1389,17 @@ fn brace(pillars: &[Pillar], bvh: &Bvh, st: &SupportStyle, p: &RouteParams, fore
             pairs.insert((i.min(j), i.max(j)));
         }
     }
+    group_tall_posts(&mut posts, &mut pairs, bvh, st, p, forest);
     let r = st.brace_mm * 0.5;
     let lean = p.brace_angle.clamp(20.0, 70.0).to_radians().tan();
     let pairs_vec: Vec<(usize, usize)> = pairs.into_iter().collect();
     let brace_segs: Vec<Seg> = pairs_vec
         .par_iter()
         .flat_map_iter(|&(i, j)| {
-            let (a, b) = (&pillars[i], &pillars[j]);
-            let d = Vec2::new(b.x - a.x, b.y - a.y).length();
+            let (a, b) = (&posts[i], &posts[j]);
+            let d = a.at().distance(b.at());
             let rise = d / lean;
-            let start_z = |q: &Pillar| {
+            let start_z = |q: &Post| {
                 if q.on_model {
                     q.bottom + 0.8
                 } else {
@@ -1235,7 +1411,7 @@ fn brace(pillars: &[Pillar], bvh: &Bvh, st: &SupportStyle, p: &RouteParams, fore
             let mut from_a = true;
             let mut rungs = 0;
             let mut local = Vec::new();
-            while z + rise <= top && rungs < 12 {
+            while z + rise <= top && rungs < 400 {
                 let (p0, p1) = if from_a {
                     (Vec3::new(a.x, a.y, z), Vec3::new(b.x, b.y, z + rise))
                 } else {
@@ -1258,6 +1434,213 @@ fn brace(pillars: &[Pillar], bvh: &Bvh, st: &SupportStyle, p: &RouteParams, fore
         })
         .collect();
     forest.segs.extend(brace_segs);
+}
+
+/// Ties every pillar taller than the style's `lone_pillar_mm` into a group
+/// of `pillar_group` posts: its braced neighbours, and new posts beside it
+/// where too few stand near. New posts go into `posts`, with their braces
+/// in `pairs`, their columns and feet in `forest`.
+fn group_tall_posts(
+    posts: &mut Vec<Post>,
+    pairs: &mut std::collections::BTreeSet<(usize, usize)>,
+    bvh: &Bvh,
+    st: &SupportStyle,
+    p: &RouteParams,
+    forest: &mut Forest,
+) {
+    let want = st.pillar_group as usize;
+    if want < 2 {
+        return;
+    }
+    let lone = st.lone_pillar_mm;
+    let max_d = p.brace_dist.clamp(1.0, 40.0);
+    let clearance = st.clearance_mm;
+    let r_post = (st.trunk_mm * 0.5).max(0.2);
+    let pad_r = if st.foot_diam_mm > 0.05 {
+        st.foot_diam_mm * 0.5
+    } else {
+        r_post * 2.1
+    };
+    let floor = p.bed_z;
+    let mut order: Vec<usize> = (0..posts.len())
+        .filter(|&i| !posts[i].on_model && posts[i].height() > lone)
+        .collect();
+    // The tallest first, as their towers are the widest.
+    order.sort_by(|&a, &b| posts[b].height().total_cmp(&posts[a].height()));
+    for i in order {
+        let partners = |posts: &Vec<Post>, pairs: &std::collections::BTreeSet<(usize, usize)>| {
+            pairs
+                .iter()
+                .filter_map(|&(a, b)| {
+                    if a == i {
+                        Some(b)
+                    } else if b == i {
+                        Some(a)
+                    } else {
+                        None
+                    }
+                })
+                .filter(|&j| posts[j].top - floor > lone.min(posts[i].height()) * 0.5)
+                .collect::<Vec<usize>>()
+        };
+        let mine = partners(posts, pairs);
+        // Already in a triangle of braced posts, and in a group big enough?
+        let in_triangle = mine.iter().any(|&a| {
+            mine.iter()
+                .any(|&b| a != b && pairs.contains(&(a.min(b), a.max(b))))
+        });
+        if mine.len() + 1 >= want && (want < 3 || in_triangle) {
+            continue;
+        }
+        let pi = posts[i];
+        let h = pi.height();
+        // A wider tower for a taller pillar, within the brace reach.
+        let side = (h / 8.0).clamp(3.0, max_d.max(3.0));
+        // Where a new post may stand: on the plate, its column clear of the
+        // model, apart from the other posts.
+        let fits = |posts: &Vec<Post>, at: Vec2, top: f32| -> bool {
+            if posts
+                .iter()
+                .any(|q| q.at().distance(at) < q.r + r_post + 0.6)
+            {
+                return false;
+            }
+            let base = Vec3::new(at.x, at.y, floor);
+            let head = Vec3::new(at.x, at.y, top);
+            !bvh.ray_any(head, -Vec3::Z, top - floor + 0.01)
+                && bvh.segment_clear(base, head, r_post + clearance)
+        };
+        // The new posts reach as high as the pillar they hold, less a
+        // little, or as high as their column stays clear of the model.
+        let top_for = |posts: &Vec<Post>, at: Vec2| -> Option<f32> {
+            let mut top = pi.top - 1.0;
+            let lowest = floor + h * 0.6;
+            while top >= lowest {
+                if fits(posts, at, top) {
+                    return Some(top);
+                }
+                top -= h * 0.1;
+            }
+            None
+        };
+        let mut added: Vec<Post> = Vec::new();
+        if let Some(&a) = mine.first() {
+            // One partner: a third post at the far corner of a triangle on
+            // the two, on whichever side has room.
+            let pa = posts[a];
+            let mid = (pi.at() + pa.at()) * 0.5;
+            let along = pa.at() - pi.at();
+            let len = along.length().max(1e-3);
+            let across = Vec2::new(-along.y, along.x) / len;
+            'found: for scale in [0.87, 0.65, 0.45] {
+                for sign in [1.0f32, -1.0] {
+                    let at = mid + across * (sign * len.max(side * 0.6) * scale);
+                    if let Some(top) = top_for(posts, at) {
+                        added.push(Post {
+                            x: at.x,
+                            y: at.y,
+                            bottom: floor,
+                            top,
+                            on_model: false,
+                            r: r_post,
+                        });
+                        break 'found;
+                    }
+                }
+            }
+            if let Some(&h_post) = added.first() {
+                let n = posts.len();
+                posts.push(h_post);
+                pairs.insert((i.min(n), i.max(n)));
+                pairs.insert((a.min(n), a.max(n)));
+            }
+        } else {
+            // Alone: two posts making a triangle with it.
+            'pair: for scale in [1.0f32, 0.75, 0.55] {
+                for step in 0..12 {
+                    let turn = step as f32 / 12.0 * std::f32::consts::TAU;
+                    let s = side * scale;
+                    let a1 = pi.at() + Vec2::new(turn.cos(), turn.sin()) * s;
+                    let t2 = turn + std::f32::consts::FRAC_PI_3;
+                    let a2 = pi.at() + Vec2::new(t2.cos(), t2.sin()) * s;
+                    let Some(top1) = top_for(posts, a1) else {
+                        continue;
+                    };
+                    let Some(top2) = top_for(posts, a2) else {
+                        continue;
+                    };
+                    added.push(Post {
+                        x: a1.x,
+                        y: a1.y,
+                        bottom: floor,
+                        top: top1,
+                        on_model: false,
+                        r: r_post,
+                    });
+                    added.push(Post {
+                        x: a2.x,
+                        y: a2.y,
+                        bottom: floor,
+                        top: top2,
+                        on_model: false,
+                        r: r_post,
+                    });
+                    break 'pair;
+                }
+            }
+            if added.len() == 2 {
+                let n = posts.len();
+                posts.push(added[0]);
+                posts.push(added[1]);
+                pairs.insert((i.min(n), i.max(n)));
+                pairs.insert((i.min(n + 1), i.max(n + 1)));
+                pairs.insert((n, n + 1));
+            }
+        }
+        // Groups of more than three get further posts round the pillar.
+        let mut extra = 0;
+        while partners(posts, pairs).len() + 1 < want && extra < 6 {
+            extra += 1;
+            let turn = extra as f32 * 2.4;
+            let at = pi.at() + Vec2::new(turn.cos(), turn.sin()) * side;
+            if let Some(top) = top_for(posts, at) {
+                let n = posts.len();
+                posts.push(Post {
+                    x: at.x,
+                    y: at.y,
+                    bottom: floor,
+                    top,
+                    on_model: false,
+                    r: r_post,
+                });
+                pairs.insert((i.min(n), i.max(n)));
+                added.push(posts[n]);
+            }
+        }
+        // The new posts' columns and feet.
+        for q in added {
+            let fh = st.foot_mm.min(q.height() * 0.45).max(0.0);
+            let foot_top = Vec3::new(q.x, q.y, q.bottom + fh);
+            forest.segs.push(Seg {
+                a: foot_top,
+                ra: q.r,
+                b: Vec3::new(q.x, q.y, q.top),
+                rb: q.r,
+                part: Part::Trunk,
+            });
+            forest.joints.push((Vec3::new(q.x, q.y, q.top), q.r));
+            if fh > 0.05 {
+                forest.feet.push(Foot {
+                    base: Vec3::new(q.x, q.y, q.bottom),
+                    r_base: pad_r.max(q.r * 1.6),
+                    top: foot_top,
+                    r_top: q.r,
+                    on_model: false,
+                });
+            }
+            forest.bed_points.push((q.x, q.y));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1290,6 +1673,7 @@ mod tests {
                     pos: Vec3::new(x, y, lo[2]),
                     normal: -Vec3::Z,
                     size: TipSize::Normal,
+                    island: false,
                 });
                 id += 1;
                 y += spacing;
@@ -1361,18 +1745,21 @@ mod tests {
                 pos: Vec3::new(-4.0, 0.0, 24.0),
                 normal: -Vec3::Z,
                 size: TipSize::default(),
+                island: false,
             },
             TipIn {
                 id: 2,
                 pos: Vec3::new(0.0, 0.0, 24.0),
                 normal: -Vec3::Z,
                 size: TipSize::default(),
+                island: false,
             },
             TipIn {
                 id: 3,
                 pos: Vec3::new(4.0, 0.0, 24.0),
                 normal: -Vec3::Z,
                 size: TipSize::default(),
+                island: false,
             },
         ];
         let mut st = PRESETS[1].style;
@@ -1422,6 +1809,7 @@ mod tests {
             pos: Vec3::new(10.0, 10.0, 16.0),
             normal: -Vec3::Z,
             size: TipSize::Normal,
+            island: false,
         }];
         let forest = route(&tips, &bvh, &params(style));
         assert!(forest.failed.is_empty());
@@ -1467,6 +1855,7 @@ mod tests {
             pos: Vec3::new(3.0, 3.0, 1.5),
             normal: -Vec3::Z,
             size: TipSize::Normal,
+            island: false,
         }];
         let forest = route(&tips, &bvh, &params(PRESETS[1].style));
         assert!(forest.failed.is_empty());
@@ -1482,5 +1871,80 @@ mod tests {
         // A lower node within reach is joined directly.
         let j = junction(Vec3::new(0.0, 0.0, 10.0), Vec3::new(2.0, 0.0, 5.0), k);
         assert!((j - Vec3::new(2.0, 0.0, 5.0)).length() < 1e-5);
+    }
+
+    #[test]
+    fn an_island_tip_over_a_narrow_gap_gets_a_strut() {
+        // A shelf 0.4 mm above a wide block: no tree fits under it.
+        let mut m = box_mesh([-20.0, -20.0, 0.0], [20.0, 20.0, 10.0]);
+        m.append(&box_mesh([-5.0, -5.0, 10.4], [5.0, 5.0, 12.0]));
+        let bvh = Bvh::build(&m.vertices, &m.indices);
+        let tip = |island| TipIn {
+            id: 1,
+            pos: Vec3::new(0.0, 0.0, 10.4),
+            normal: -Vec3::Z,
+            size: TipSize::Normal,
+            island,
+        };
+        let style = PRESETS[1].style;
+        let plain = route(&[tip(false)], &bvh, &params(style));
+        assert_eq!(plain.failed, vec![1], "an ordinary tip has no way down");
+        let held = route(&[tip(true)], &bvh, &params(style));
+        assert!(held.failed.is_empty(), "the island is held");
+        assert_eq!(held.on_model, vec![1]);
+        all_clear(&held, &bvh);
+    }
+
+    #[test]
+    fn a_tall_lone_pillar_stands_in_a_braced_triangle() {
+        // One tip 40 mm over an empty plate.
+        let m = box_mesh([-1.0, -1.0, 40.0], [1.0, 1.0, 42.0]);
+        let bvh = Bvh::build(&m.vertices, &m.indices);
+        let tips = [TipIn {
+            id: 1,
+            pos: Vec3::new(0.0, 0.0, 40.0),
+            normal: -Vec3::Z,
+            size: TipSize::Normal,
+            island: false,
+        }];
+        let style = PRESETS[1].style;
+        assert!(style.lone_pillar_mm < 30.0 && style.pillar_group == 3);
+        let forest = route(&tips, &bvh, &params(style));
+        assert!(forest.failed.is_empty());
+        // The pillar and two posts beside it, each on a foot of its own...
+        assert_eq!(forest.feet.len(), 3, "a pillar and two posts");
+        assert_eq!(forest.bed_points.len(), 3);
+        // ...braced to each other all the way up, on all three sides.
+        let braces: Vec<&Seg> = forest
+            .segs
+            .iter()
+            .filter(|s| s.part == Part::Brace)
+            .collect();
+        assert!(braces.len() >= 12, "{} braces", braces.len());
+        let top = braces.iter().map(|s| s.a.z.max(s.b.z)).fold(0.0, f32::max);
+        assert!(top > 30.0, "braces reach {top}");
+        let posts: Vec<Vec2> = forest
+            .feet
+            .iter()
+            .map(|f| Vec2::new(f.base.x, f.base.y))
+            .collect();
+        for (i, a) in posts.iter().enumerate() {
+            for b in &posts[i + 1..] {
+                let tied = braces.iter().any(|s| {
+                    let (p, q) = (Vec2::new(s.a.x, s.a.y), Vec2::new(s.b.x, s.b.y));
+                    (p.distance(*a) < 1e-3 && q.distance(*b) < 1e-3)
+                        || (p.distance(*b) < 1e-3 && q.distance(*a) < 1e-3)
+                });
+                assert!(tied, "every side of the triangle is braced");
+            }
+        }
+        all_clear(&forest, &bvh);
+        // A short pillar, or groups of one, stand alone.
+        let mut alone = style;
+        alone.pillar_group = 1;
+        assert_eq!(route(&tips, &bvh, &params(alone)).feet.len(), 1);
+        let mut short = style;
+        short.lone_pillar_mm = 60.0;
+        assert_eq!(route(&tips, &bvh, &params(short)).feet.len(), 1);
     }
 }
