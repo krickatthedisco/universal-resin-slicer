@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.7
 
 ### Fixes
 
@@ -17,6 +17,20 @@
 - Placing tips by hand on a big model no longer stalls the window either.
   Whether a new tip has a way down is said once its supports are worked
   out.
+- **A sculpt with tangled faces opens facing the right way.** Amber turned
+  faces to agree by walking from one face to the next, so where a sculpt's
+  edges cannot all agree, the walk's path decided which way whole surfaces
+  faced. The Apocalypse Whale opened with large parts facing inward and
+  read 26.8 ml instead of the 240 ml its layers hold; Repair took it to
+  8.5 ml, and checking what Repair saved found millions of faces still
+  turned. Faces are now turned patch by patch: faces that already agree
+  stay together, the biggest patch keeps the file's winding, and the rest
+  follow most of their border. The whale opens, checks, repairs and is
+  mended for supports at 240.65 ml with no faces left turned the wrong
+  way, so its resin estimate and exports are right. The Jetpack Bandit
+  Rifle, with 7,337 faces turned, opened at 0.81 ml and now opens at the
+  2.45 ml its layers hold. Models that were sound are turned exactly as
+  before.
 
 ### Textures
 
@@ -47,7 +61,11 @@
   and height alone could still beat the best so far.
 - Tested on the ten models and the whale, auto-oriented, every preset as
   trees and as pillars, at the GK3 Ultra's pixels: all 88 runs leave no
-  island and place exactly the same tips as 0.5.6.
+  island. Nine of the models get exactly the same tips as in 0.5.6. The
+  rifle and the whale now open facing the right way, so auto orient turns
+  them differently, and the whale needs about a tenth fewer tips. On the
+  whale with Hairpin trees, one tip in 1,754, high on its new pose, finds
+  no way down and is drawn red; it leaves no island.
 - One-pixel cracks in each layer are found eight pixels at a time, in the
   island check and in the slice.
 - Heavy work away from the window runs on threads of its own, so the
