@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.5.8
+
+### Supports
+
+- **Supports that stand on the model end in a proper tip.** Where a
+  support comes down onto the model, it now ends in the same tip used
+  everywhere else, angled to meet the surface, instead of a large ball.
+- **Supports no longer cut into the model.** Pillars that stand on the
+  model keep clear of it all the way down, on slopes and in creases too.
+  A tight gap, such as one part hovering just above another, gets a thin
+  strut between them instead.
+- **Ball contacts are now the default.** Each tip ends in a small ball
+  sitting just outside the surface, so a support snaps off above it and
+  leaves a small nub that sands flush, rather than pulling a crater out of
+  the part. Each ball sizes itself to the space it has, and a plain cone
+  is still one checkbox away.
+- **Smoother supports.** Contact balls and joints are drawn at a much
+  higher resolution, so they print round. Pillars stay hexagonal for
+  strength.
+
 ## 0.5.7
 
 ### Fixes

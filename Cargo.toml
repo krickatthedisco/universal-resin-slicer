@@ -1,6 +1,6 @@
 [package]
 name = "amber"
-version = "0.5.7"
+version = "0.5.8"
 edition = "2024"
 description = "Amber, a desktop resin slicer"
 license = "MIT"
