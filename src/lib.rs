@@ -151,6 +151,13 @@ pub fn start() -> anyhow::Result<()> {
         Some("convert") => return cli::convert(&args[1..]),
         Some("check") => return cli::check(&args[1..]),
         Some("repair") => return cli::repair(&args[1..]),
+        // Textures from words were taken out in 0.5.7: say so, rather than
+        // open the window on files called "texture".
+        Some("texture") => anyhow::bail!(
+            "amber texture was taken out in 0.5.7: the textures it drew from words came \
+             out too messy to print. Add your own picture as a texture in the window's \
+             Texture tool, under Mine, or use the library's patterns and scanned surfaces."
+        ),
         Some("lithophane") => return cli::lithophane(&args[1..]),
         Some("case") => return cli::case(&args[1..]),
         Some("remote") => return cli::network::run(&args[1..]),
