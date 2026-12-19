@@ -68,12 +68,13 @@ those programs; their editions and features change often.
 
 | Capability | Amber |
 | --- | --- |
-| Anti-aliasing, image blur | Have |
-| XY offset, elephant-foot compensation, shrink compensation | Have |
+| Anti-aliasing, image blur | Have (edges shaded both ways; grey floor, curve and cutoff; smooth blur) |
+| XY offset, elephant-foot compensation, shrink compensation | Have (inset, dimmed edge or both; fades over the transition layers; holes apart; thin walls kept) |
 | Bottom, transition and normal exposure | Have |
 | Two-stage lift (TSMC) | Have |
 | Lift by layer area (dynamic lift) | Have |
-| Rest and light-off times | Have |
+| Rest and light-off times | Have (a longer rest on the first layers, in files that keep each layer's wait) |
+| UV light power (PWM) | Have (bottom and normal, in every format with a light power field) |
 | Resin profiles from manufacturers | Have (402 resins, about 1,600 rows) |
 | Custom printers and saved settings | Have |
 | Variable layer height | Have (each layer's exposure follows its thickness) |

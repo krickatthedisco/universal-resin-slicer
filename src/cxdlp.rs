@@ -211,8 +211,8 @@ pub fn encode_cxdlp(
         round16(s.lift_mm).max(1),
         round16(s.lift_speed).max(1),
         round16(s.retract_speed).max(1),
-        255,
-        255,
+        s.light_pwm(true),
+        s.light_pwm(false),
     ] {
         out.extend_from_slice(&v.to_be_bytes());
     }
@@ -420,8 +420,8 @@ pub fn encode_cxdlp_v4(
     le32(&mut out, 0);
     le32(&mut out, 68);
     le32(&mut out, s.anti_alias as u32);
-    out.extend_from_slice(&255u16.to_le_bytes());
-    out.extend_from_slice(&255u16.to_le_bytes());
+    out.extend_from_slice(&s.light_pwm(false).to_le_bytes());
+    out.extend_from_slice(&s.light_pwm(true).to_le_bytes());
     le32(&mut out, 0); // no layer encryption
     let addr_slicer = out.len();
     le32(&mut out, 0);
@@ -533,6 +533,8 @@ pub fn encode_cxdlp_v4(
             let m = slice.written_move(layer, &s, LiftSupport::ALL, TripAt::After);
             let [(lift, up), (lift2, up2)] = m.lift_stages();
             let [(_, down), (retract2, down2)] = m.retract_stages();
+            // The first layers wait longer before the cure.
+            let wait = wait + s.extra_rest_at(layer.index, layer.z_top_mm);
             for v in [
                 lift,
                 up * 60.0,
@@ -544,7 +546,7 @@ pub fn encode_cxdlp_v4(
                 0.0,
                 s.rest_after_lift_s,
                 wait,
-                255.0,
+                s.light_pwm(layer.index < s.bottom_layers) as f32,
             ] {
                 lef(&mut out, v);
             }
@@ -730,6 +732,49 @@ mod tests {
             let size = le32(&b, d + 16) as usize;
             let data = &b[at + V4_LAYER_EX..at + size];
             assert_eq!(decode_rle7(data, 64 * 40), expect_gray(img));
+        }
+    }
+
+    #[test]
+    fn light_power_and_the_first_layers_rest_reach_both_versions() {
+        let (slice, _) = sample_slice();
+        let s = PrintSettings {
+            bottom_layers: 1,
+            light_off_s: 0.5,
+            rest_before_s: 1.0,
+            bottom_rest_before_s: 20.0,
+            bottom_rest_height_mm: 0.0,
+            light_pwm_pct: 75,
+            bottom_light_pwm_pct: 60,
+            ..PrintSettings::default()
+        };
+        // Versions 2 and 3: bottom, then normal, at the end of the settings.
+        let b = encode_cxdlp(&slice, machine("creality-halot-one-cl-60"), &s, 3).unwrap();
+        let mut at = 19 + be32(&b, 15) as usize + 6 + 64;
+        for (w, h) in PREVIEWS {
+            at += (w * h * 2) as usize + 2;
+        }
+        for _ in 0..3 {
+            at += 4 + be32(&b, at) as usize;
+        }
+        let u16_be = |at: usize| u16::from_be_bytes([b[at], b[at + 1]]);
+        assert_eq!((u16_be(at + 18), u16_be(at + 20)), (153, 191));
+        // Version 4: normal, then bottom, in the header, and each layer's own.
+        let b = encode_cxdlp_v4(&slice, machine("creality-halot-mage-cl-103l"), &s).unwrap();
+        let h = 19 + be32(&b, 15) as usize;
+        let u16_le = |at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
+        assert_eq!((u16_le(h + 64), u16_le(h + 66)), (191, 153));
+        let defs = le32(&b, h + 32) as usize;
+        for i in 0..3 {
+            let def = defs + i * V4_LAYER_DEF;
+            let ex = le32(&b, def + 12) as usize;
+            let (rest, power) = if i == 0 { (20.5, 153.0) } else { (1.5, 191.0) };
+            assert_eq!(
+                (lef(&b, def + 8), lef(&b, ex + 36)),
+                (rest, rest),
+                "layer {i}"
+            );
+            assert_eq!(lef(&b, ex + 40), power, "layer {i}");
         }
     }
 

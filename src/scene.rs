@@ -3515,15 +3515,37 @@ impl Document {
             s.layer_detail,
             s.xy_offset_mm,
             s.elephant_foot_mm,
+            s.elephant_foot_inner_mm,
+            s.elephant_foot_dim_pct,
+            s.elephant_foot_min_wall_mm,
+            s.aa_gamma,
+            s.exposure_s,
+            s.bottom_exposure_s,
             s.shrink_xy_pct,
             s.shrink_z_pct,
         ] {
             h.f32(v);
         }
-        h.u64(s.variable_layers as u64 | (s.fill_voids as u64) << 1);
+        h.u64(
+            s.variable_layers as u64
+                | (s.fill_voids as u64) << 1
+                | (s.aa_exclude_bottom as u64) << 2
+                | (s.blur_smooth as u64) << 3
+                | (s.elephant_foot_exclude_supports as u64) << 4
+                | (s.aa_exclude_supports as u64) << 5,
+        );
         h.u64(s.anti_alias as u64);
         h.u64(s.bottom_layers as u64);
+        h.u64(s.transition_layers as u64);
         h.u64(s.image_blur as u64);
+        h.u64(
+            s.aa_gray_floor as u64
+                | (s.aa_heal_cutoff as u64) << 8
+                | (s.image_gray_pct as u64) << 16
+                | (s.elephant_foot_mode as u64) << 24
+                | (s.elephant_foot_taper as u64) << 32
+                | (s.elephant_foot_layers as u64) << 40,
+        );
         let key = h.finish();
         if let Some((k, found)) = self.cache.borrow().islands.get(&id)
             && *k == key

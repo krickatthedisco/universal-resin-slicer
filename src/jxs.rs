@@ -22,8 +22,12 @@ use zip::ZipWriter;
 /// The only screen the format drives.
 pub const RESOLUTION: (u32, u32) = (4920, 2880);
 const HEADER: [&str; 4] = ["G21", "G91", "M17", "M106 S0"];
-const LIGHT_ON: &str = "M106 S255";
 const LIGHT_OFF: &str = "M106 S0";
+
+/// The light on at `power`, 0 to 255.
+fn light_on(power: u16) -> String {
+    format!("M106 S{power}")
+}
 
 pub fn write_jxs(
     path: &Path,
@@ -160,12 +164,14 @@ fn plan(slice: &Slice, machine: Machine, s: &PrintSettings) -> Plan {
         } else if step != 0 {
             footer = push_move(&mut actions, step, trip.lift_speed);
         }
-        if before_cure > 0 {
-            actions.push(json!(["delay", before_cure]));
+        let rest = before_cure + ms(s.extra_rest_at(layer.index, layer.z_top_mm));
+        if rest > 0 {
+            actions.push(json!(["delay", rest]));
         }
         actions.push(json!(["layerno", i + 1]));
         actions.push(json!(["slice", format!("{{PWD}}/{i:05}.png")]));
-        actions.push(json!(["gcode", LIGHT_ON]));
+        let power = s.light_pwm(layer.index < s.bottom_layers);
+        actions.push(json!(["gcode", light_on(power)]));
         actions.push(json!(["delay", ms(exposure_s)]));
         actions.push(json!(["gcode", LIGHT_OFF]));
         actions.push(json!(["slice", "<BLANK>"]));
@@ -215,7 +221,7 @@ fn config(slice: &Slice, s: &PrintSettings, name: &str, plan: &Plan) -> String {
     );
     line("ZMoveTimeCompensation", before_cure.to_string());
     line("ZMoveTimeCompensationBottom", before_cure.to_string());
-    line("OnLightCode", LIGHT_ON.into());
+    line("OnLightCode", light_on(s.light_pwm(false)));
     line("OffLightCode", LIGHT_OFF.into());
     line("GcodeHeader", HEADER.join("|"));
     line("GcodeFooter", plan.footer.clone());
@@ -421,7 +427,7 @@ mod tests {
                         assert!(n.as_u64().unwrap() as f32 >= secs * 1000.0 - 0.5);
                     }
                 }
-                ("gcode", Value::String(g)) if g == LIGHT_ON => {
+                ("gcode", Value::String(g)) if g.starts_with("M106 S") && g != LIGHT_OFF => {
                     let want = (slice.layers[layer].z_top_mm as f64 * 1000.0).round() as i64;
                     assert_eq!(z_um, want, "layer {layer}");
                     light = true;
@@ -439,6 +445,38 @@ mod tests {
         assert!(!light);
         // Parked at the top of the axis.
         assert_eq!(z_um, (gkone().size_z as f64 * 1000.0).round() as i64);
+    }
+
+    #[test]
+    fn light_power_and_the_first_layers_rest_reach_the_actions() {
+        let slice = gkone_slice(3);
+        let s = PrintSettings {
+            bottom_layers: 1,
+            light_off_s: 0.5,
+            rest_before_s: 1.0,
+            bottom_rest_before_s: 20.0,
+            bottom_rest_height_mm: 0.0,
+            light_pwm_pct: 75,
+            bottom_light_pwm_pct: 60,
+            ..PrintSettings::default()
+        };
+        let plan = plan(&slice, gkone(), &s);
+        let lights: Vec<&str> = plan
+            .actions
+            .iter()
+            .filter_map(|a| a[1].as_str())
+            .filter(|g| g.starts_with("M106 S") && *g != LIGHT_OFF)
+            .collect();
+        assert_eq!(lights, ["M106 S153", "M106 S191", "M106 S191"]);
+        // The wait just before each layer is shown.
+        let rests: Vec<u64> = plan
+            .actions
+            .windows(2)
+            .filter(|w| w[1][0] == "layerno")
+            .map(|w| w[0][1].as_u64().unwrap())
+            .collect();
+        assert_eq!(rests, [20_500, 1_500, 1_500]);
+        assert!(config(&slice, &s, "x", &plan).contains("OnLightCode=M106 S191\r\n"));
     }
 
     #[test]

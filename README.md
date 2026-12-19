@@ -207,8 +207,18 @@ Amber shows this warning wherever they can be turned on.
 
 - Layers are sliced in parallel with an oriented non-zero fill, so
   overlapping supports and models merge cleanly and modeled holes stay
-  open. Anti-aliasing 2×, 4× or 8×, image blur, XY offset, elephant-foot
-  compensation, XY/Z shrink compensation, and healing of hairline gaps.
+  open. XY offset that moves anti-aliased edges by part of a pixel, XY/Z
+  shrink compensation, and healing of hairline gaps.
+- **Anti-aliasing** 2×, 4× or 8× shades every edge, whichever way it runs
+  across the screen, with an optional grey floor, curve and cutoff for the
+  resin's cure threshold, and a dimmer model brightness. Burn-in layers
+  keep hard edges. Image blur, box or smooth, never softens drain holes.
+- **Elephant's foot:** the first layers' edge is pulled in, lit dimmer, or
+  both, fading out over the transition layers with no step. Holes can take
+  their own amount, thin walls and lettering on the plate keep a minimum
+  width, and supports and rafts keep their full size. A longer rest before
+  the cure on the first layers, and UV light power for bottom and normal
+  layers, go into the files that hold them.
 - **Variable layer height:** thin layers where a shallow surface would
   show steps, thick layers on upright walls, and a layer that ends exactly
   on each flat ledge. Set the thinnest and thickest layer and how much

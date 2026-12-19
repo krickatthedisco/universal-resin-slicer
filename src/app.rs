@@ -8444,6 +8444,7 @@ impl AmberApp {
         let format = self.chosen_format();
         let support = self.machine.lift_support(format);
         let ext = self.machine.format_extension(format);
+        let keeps_first_rest = self.machine.keeps_first_rest(format);
         let s = &mut self.settings;
         let mut changed = false;
         changed |= drag_f32(ui, "Layer height", &mut s.layer_mm, 0.005, 0.01, 0.2, "mm");
@@ -8482,6 +8483,51 @@ impl AmberApp {
             20.0,
             "s",
         );
+        changed |= drag_f32(
+            ui,
+            "First layers rest",
+            &mut s.bottom_rest_before_s,
+            0.5,
+            0.0,
+            60.0,
+            "s",
+        );
+        if s.bottom_rest_before_s > s.rest_before_s {
+            changed |= drag_f32(
+                ui,
+                "Easing out by",
+                &mut s.bottom_rest_height_mm,
+                0.01,
+                0.0,
+                3.0,
+                "mm",
+            );
+            ui.weak(if keeps_first_rest {
+                "A longer rest before the cure while pressed-out resin flows away, \
+                 against a lip at the base"
+                    .to_string()
+            } else {
+                format!(
+                    "A longer rest before the cure while pressed-out resin flows away · \
+                     .{ext} files keep one rest for every layer, so this one is left out"
+                )
+            });
+        }
+        changed |= drag_int(ui, "Light power", &mut s.light_pwm_pct, 0.2, 20, 100, "%");
+        changed |= drag_int(
+            ui,
+            "Bottom light power",
+            &mut s.bottom_light_pwm_pct,
+            0.2,
+            20,
+            100,
+            "%",
+        );
+        if !format.keeps_light_power() {
+            ui.weak(format!(
+                ".{ext} files have no light power setting; the printer uses its own"
+            ));
+        }
         changed |= drag_f32(
             ui,
             "Rest after lift",
@@ -8626,6 +8672,42 @@ impl AmberApp {
         });
         changed |= drag_int(ui, "Image blur", &mut s.image_blur, 0.05, 0, 4, "px");
         ui.weak("Blur softens edges and slows slicing");
+        if s.image_blur > 0 {
+            changed |= ui
+                .checkbox(&mut s.blur_smooth, "Smooth blur")
+                .on_hover_text(
+                    "A Gaussian blur, softer than the box blur and without its square halo",
+                )
+                .changed();
+        }
+        changed |= ui
+            .checkbox(&mut s.aa_exclude_bottom, "Hard edges on bottom layers")
+            .on_hover_text(
+                "No anti-aliasing or blur on the burn-in layers: their long exposure cures \
+                 grey edge pixels into a soft rim",
+            )
+            .changed();
+        if s.anti_alias > 1 || s.image_blur > 0 {
+            ui.collapsing("Edge grey", |ui| {
+                changed |= drag_int(ui, "Grey floor", &mut s.aa_gray_floor, 0.5, 0, 240, "");
+                changed |= drag_f32(ui, "Grey curve", &mut s.aa_gamma, 0.01, 0.25, 3.0, "");
+                changed |= drag_int(ui, "Cutoff", &mut s.aa_heal_cutoff, 0.5, 0, 220, "");
+                changed |= drag_int(
+                    ui,
+                    "Model brightness",
+                    &mut s.image_gray_pct,
+                    0.2,
+                    50,
+                    100,
+                    "%",
+                );
+                ui.weak(
+                    "Floor: the dimmest an edge pixel is lit, so it still cures · curve under 1 \
+                     lifts faint edges · cutoff: greys at or below go dark · brightness dims the \
+                     model, not its supports",
+                );
+            });
+        }
         changed |= ui
             .checkbox(&mut s.aa_exclude_supports, "Keep supports sharp (exclude AA & blur)")
             .on_hover_text("Renders support tips, trunks, rafts, and edge fins at full crisp 1-bit strength while keeping anti-aliasing on models")
@@ -8645,10 +8727,83 @@ impl AmberApp {
                 0.5,
                 "mm",
             );
+            if s.elephant_foot_mm > 0.0 {
+                ui.horizontal(|ui| {
+                    ui.label("Edge");
+                    for mode in crate::printer::FootMode::ALL {
+                        changed |= ui
+                            .selectable_value(&mut s.elephant_foot_mode, mode, mode.label())
+                            .changed();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Fade");
+                    for taper in crate::printer::FootTaper::ALL {
+                        changed |= ui
+                            .selectable_value(&mut s.elephant_foot_taper, taper, taper.label())
+                            .changed();
+                    }
+                });
+                let mut holes_apart = s.elephant_foot_inner_mm >= 0.0;
+                if ui
+                    .checkbox(&mut holes_apart, "Holes their own amount")
+                    .changed()
+                {
+                    s.elephant_foot_inner_mm = if holes_apart { s.elephant_foot_mm } else { -1.0 };
+                    changed = true;
+                }
+                if holes_apart {
+                    changed |= drag_f32(
+                        ui,
+                        "Holes",
+                        &mut s.elephant_foot_inner_mm,
+                        0.01,
+                        0.0,
+                        0.5,
+                        "mm",
+                    );
+                }
+                if s.elephant_foot_mode != crate::printer::FootMode::Dim {
+                    changed |= drag_f32(
+                        ui,
+                        "Keep walls at least",
+                        &mut s.elephant_foot_min_wall_mm,
+                        0.01,
+                        0.0,
+                        1.0,
+                        "mm",
+                    );
+                }
+                if s.elephant_foot_mode != crate::printer::FootMode::Erode {
+                    changed |= drag_f32(
+                        ui,
+                        "Dim edge to",
+                        &mut s.elephant_foot_dim_pct,
+                        0.5,
+                        0.0,
+                        90.0,
+                        "%",
+                    );
+                    ui.weak("0 follows the normal exposure over the layer's own");
+                }
+                changed |= drag_int(
+                    ui,
+                    "Up to layer",
+                    &mut s.elephant_foot_layers,
+                    0.1,
+                    0,
+                    60,
+                    "",
+                );
+                ui.weak("0: the bottom and transition layers");
+                changed |= ui
+                    .checkbox(&mut s.elephant_foot_exclude_supports, "Leave supports and rafts full size")
+                    .changed();
+            }
             changed |= drag_f32(ui, "Shrink XY", &mut s.shrink_xy_pct, 0.01, 0.0, 5.0, "%");
             changed |= drag_f32(ui, "Shrink Z", &mut s.shrink_z_pct, 0.01, 0.0, 5.0, "%");
             changed |= drag_f32(ui, "Price", &mut s.price_per_liter, 1.0, 0.0, 200.0, "/L");
-            ui.weak("XY offset: + grows the part · elephant foot insets bottom layers · shrink scales up for cure shrinkage");
+            ui.weak("XY offset: + grows the part · elephant foot pulls in or dims the first layers' edge · shrink scales up for cure shrinkage");
         });
         ui.collapsing("Bottom lift and image", |ui| {
             changed |= drag_f32(

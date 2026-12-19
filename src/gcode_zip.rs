@@ -254,17 +254,21 @@ pub fn gcode(
         } else if st.z != last_z {
             let _ = writeln!(g, "{mv} Z{z} F{};Move Z", num(st.trip.lift_speed * 60.0, 2));
         }
-        let _ = writeln!(g, "G4 P{};Wait before cure", ms(before_cure));
+        // The first layers wait longer, and the light runs at the power
+        // the bottom or the normal layers get.
+        let rest = before_cure + s.extra_rest_at(layer.index, layer.z_top_mm);
+        let power = s.light_pwm(layer.index < s.bottom_layers);
+        let _ = writeln!(g, "G4 P{};Wait before cure", ms(rest));
         match flavor {
             Flavor::Chitubox => {
-                g.push_str("M106 S255;Turn LED ON\n");
+                let _ = writeln!(g, "M106 S{power};Turn LED ON");
                 let _ = writeln!(g, "G4 P{};Cure time/delay", ms(st.exposure_s));
                 g.push_str("M106 S0;Turn LED OFF\n");
             }
             Flavor::Klipper => {
                 let _ = writeln!(
                     g,
-                    "M1400 S255 P{};Exposure for {}s",
+                    "M1400 S{power} P{};Exposure for {}s",
                     ms(st.exposure_s),
                     num(st.exposure_s, 2)
                 );
@@ -388,8 +392,8 @@ fn chitubox_header(
         ),
         ("bottomLightOffTime", num(wait, 3)),
         ("lightOffTime", num(wait, 3)),
-        ("bottomPWMLight", "255".into()),
-        ("PWMLight", "255".into()),
+        ("bottomPWMLight", s.light_pwm(true).to_string()),
+        ("PWMLight", s.light_pwm(false).to_string()),
         ("antiAliasLevel", s.anti_alias.to_string()),
     ];
     for (key, value) in lines {
@@ -474,8 +478,8 @@ fn klipper_header(
         ("RetractSpeed2", d2),
         ("BottomWaitTimeAfterLift", num(s.rest_after_lift_s, 3)),
         ("WaitTimeAfterLift", num(s.rest_after_lift_s, 3)),
-        ("BottomLightPWM", "255".into()),
-        ("LightPWM", "255".into()),
+        ("BottomLightPWM", s.light_pwm(true).to_string()),
+        ("LightPWM", s.light_pwm(false).to_string()),
         ("AntiAliasing", s.anti_alias.to_string()),
         ("BoundingRectanglePx", format!("{px0},{py0},{pw},{ph}")),
         (
@@ -549,6 +553,38 @@ mod tests {
             let mut buf = vec![0; reader.output_buffer_size().unwrap()];
             reader.next_frame(&mut buf).unwrap();
             assert_eq!(&buf, img);
+        }
+    }
+
+    #[test]
+    fn light_power_and_the_first_layers_rest_reach_the_script() {
+        let (slice, _) = sample_slice();
+        let s = PrintSettings {
+            bottom_layers: 1,
+            light_off_s: 0.5,
+            rest_before_s: 1.0,
+            bottom_rest_before_s: 20.0,
+            bottom_rest_height_mm: 0.0,
+            light_pwm_pct: 75,
+            bottom_light_pwm_pct: 60,
+            ..PrintSettings::default()
+        };
+        for flavor in [Flavor::Chitubox, Flavor::Klipper] {
+            let script = gcode(&slice, machine(), &s, flavor, "x");
+            let layers: Vec<&str> = script.split(";LAYER_START:").skip(1).collect();
+            assert_eq!(layers.len(), 3);
+            for (i, layer) in layers.iter().enumerate() {
+                let (rest, power) = if i == 0 { (20_500, 153) } else { (1_500, 191) };
+                assert!(
+                    layer.contains(&format!("G4 P{rest};Wait before cure")),
+                    "{flavor:?} layer {i}: {layer}"
+                );
+                let light = match flavor {
+                    Flavor::Chitubox => format!("M106 S{power};Turn LED ON"),
+                    Flavor::Klipper => format!("M1400 S{power} P"),
+                };
+                assert!(layer.contains(&light), "{flavor:?} layer {i}: {layer}");
+            }
         }
     }
 

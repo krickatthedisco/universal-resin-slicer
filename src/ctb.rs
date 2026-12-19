@@ -199,6 +199,8 @@ struct Job<'a> {
     bottom: Stages,
     normal: Stages,
     waits: Waits,
+    /// The waits go in the rest times, not the light-off.
+    rests: bool,
     per_layer: bool,
     stamp: u32,
 }
@@ -215,7 +217,8 @@ impl<'a> Job<'a> {
         };
         let bottom = Stages::of(support.global(s.layer_move(0)));
         let normal = Stages::of(support.global(s.layer_move(s.bottom_layers)));
-        let rests = version >= 4 && (s.rest_before_s > 0.0 || s.rest_after_lift_s > 0.0);
+        let rests = version >= 4
+            && (s.rest_before_s > 0.0 || s.rest_after_lift_s > 0.0 || s.bottom_rest_before_s > 0.0);
         let waits = if rests {
             Waits {
                 light_off: 0.0,
@@ -245,6 +248,7 @@ impl<'a> Job<'a> {
             bottom,
             normal,
             waits,
+            rests,
             per_layer,
             stamp,
             s,
@@ -266,6 +270,15 @@ impl<'a> Job<'a> {
     fn layer_motion(&self, layer: &crate::slice::Layer) -> (Stages, Waits) {
         let mut m = self.stages(layer);
         let mut w = self.waits;
+        // The first layers' longer wait, in each layer's own record.
+        let extra = self.s.extra_rest_at(layer.index, layer.z_top_mm);
+        if extra > 0.0 {
+            if self.rests {
+                w.before_cure += extra;
+            } else {
+                w.light_off += extra;
+            }
+        }
         if self.support.per_layer && m.lift <= 0.0 {
             m.lift = CHITU_STEP_LIFT_MM;
             m.lift2 = 0.0;
@@ -505,7 +518,7 @@ fn write_classic<W: Write + Seek>(out: &mut Out<W>, job: &Job) -> io::Result<()>
                 .f32(40, m.lift)
                 .f32(44, m.lift_speed)
                 .f32(56, m.retract_speed)
-                .f32(80, 255.0);
+                .f32(80, s.light_pwm(layer.index < s.bottom_layers) as f32);
             if v >= 4 {
                 ex.f32(48, m.lift2)
                     .f32(52, m.lift2_speed)
@@ -546,8 +559,8 @@ fn write_classic<W: Write + Seek>(out: &mut Out<W>, job: &Job) -> io::Result<()>
         .u32(0x58, PRINT_PARAMS as u32)
         // The real level is in the slicer block; 1 here means one layer table.
         .u32(0x5C, 1)
-        .u16(0x60, 255)
-        .u16(0x62, 255)
+        .u16(0x60, s.light_pwm(false))
+        .u16(0x62, s.light_pwm(true))
         .u32(0x64, 0)
         .u32(0x68, slicer_at)
         .u32(0x6C, SLICER_INFO as u32);
@@ -701,8 +714,8 @@ fn write_cbddlp<W: Write + Seek>(out: &mut Out<W>, job: &Job) -> io::Result<()> 
         .u32(0x54, params_at)
         .u32(0x58, PRINT_PARAMS as u32)
         .u32(0x5C, planes)
-        .u16(0x60, 255)
-        .u16(0x62, 255);
+        .u16(0x60, s.light_pwm(false))
+        .u16(0x62, s.light_pwm(true));
     out.patch(0, &head.0)
 }
 
@@ -756,7 +769,7 @@ fn write_encrypted<W: Write + Seek>(out: &mut Out<W>, job: &Job) -> io::Result<(
             .f32(64, m.retract2_speed)
             .f32(72, w.after_lift)
             .f32(76, w.before_cure)
-            .f32(80, 255.0);
+            .f32(80, s.light_pwm(layer.index < s.bottom_layers) as f32);
         out.put(&def.0)?;
         out.put(blob)?;
         Ok(())
@@ -804,8 +817,8 @@ fn write_encrypted<W: Write + Seek>(out: &mut Out<W>, job: &Job) -> io::Result<(
         .f32(112, job.cost())
         .f32(116, job.waits.light_off)
         .u32(120, 1)
-        .u16(124, 255)
-        .u16(126, 255)
+        .u16(124, s.light_pwm(false))
+        .u16(126, s.light_pwm(true))
         .u32(128, ENC_LAYER_KEY)
         .f32(132, job.bottom.lift2)
         .f32(136, job.bottom.lift2_speed)
@@ -1483,6 +1496,47 @@ pub(crate) mod tests {
             let len = rd32(&bytes, large + 12) as usize;
             decode_rle15(&bytes[at..at + len], 400 * 300);
         }
+    }
+
+    #[test]
+    fn light_power_goes_in_the_header_and_each_layer() {
+        let (slice, _) = sample_slice();
+        let m = machine(64, 40);
+        let u16_at = |b: &[u8], at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
+        let full = encode_ctb(&slice, m, &settings(), CtbKind::Classic(4)).unwrap();
+        assert_eq!((u16_at(&full, 0x60), u16_at(&full, 0x62)), (255, 255));
+        let mut s = settings();
+        s.light_pwm_pct = 75;
+        s.bottom_light_pwm_pct = 60;
+        let v4 = encode_ctb(&slice, m, &s, CtbKind::Classic(4)).unwrap();
+        assert_eq!(u16_at(&v4, 0x60), 191, "light power");
+        assert_eq!(u16_at(&v4, 0x62), 153, "bottom light power");
+        let table = rd32(&v4, 0x40) as usize;
+        for i in 0..3 {
+            let data = rd32(&v4, table + i * LAYER_DEF + 12) as usize;
+            let want = if i == 0 { 153.0 } else { 191.0 };
+            assert_eq!(rdf(&v4, data - LAYER_DEF_EX + 80), want, "layer {i}");
+        }
+    }
+
+    #[test]
+    fn the_first_layers_rest_longer_in_their_own_records() {
+        let (slice, _) = sample_slice();
+        let mut s = settings();
+        s.rest_before_s = 1.0;
+        s.bottom_rest_before_s = 20.0;
+        s.bottom_rest_height_mm = 0.0;
+        let v4 = encode_ctb(&slice, machine(64, 40), &s, CtbKind::Classic(4)).unwrap();
+        let info = rd32(&v4, 0x68) as usize;
+        assert_eq!(rdf(&v4, info + 52), 2.5, "the header keeps the usual rest");
+        assert_ne!(v4[info + 39], 0, "each layer's own values are read");
+        let table = rd32(&v4, 0x40) as usize;
+        let rest = |i: usize| {
+            let data = rd32(&v4, table + i * LAYER_DEF + 12) as usize;
+            rdf(&v4, data - LAYER_DEF_EX + 76)
+        };
+        assert_eq!(rest(0), 21.5, "light-off 1.5, rest 20");
+        assert_eq!(rest(2), 2.5);
     }
 
     #[test]

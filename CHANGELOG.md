@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### Slicing
+
+- **Smoother anti-aliasing.** Edges are now softened in every direction,
+  not only side to side, for smoother curved surfaces. New controls set the
+  dimmest grey an edge pixel uses, so faint edges still cure, and can dim
+  the model as a whole.
+- **Crisper first layers.** The burn-in layers print with hard edges, and
+  blur no longer softens drain holes.
+- **Better elephant's foot control.** Compensation now fades out over the
+  transition layers instead of stopping abruptly, leaves supports and rafts
+  at full size, keeps thin walls and lettering on the plate from
+  disappearing, can treat holes separately, and can dim the edge instead
+  of shrinking it.
+- **First-layer rest and light power.** A longer wait before curing the
+  first layers lets pressed-out resin settle, and UV light power can be set
+  for bottom and normal layers. Both go into every print file that has room
+  for them, and the settings panel says when the chosen file does not.
+- **Truer XY offset.** Growing or shrinking a part keeps its anti-aliased
+  edges smooth, and an offset smaller than a pixel now takes effect.
+
 ## 0.5.8
 
 ### Supports

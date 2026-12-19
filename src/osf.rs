@@ -218,8 +218,8 @@ fn encode_into<W: Write>(
         .u16(machine.res_y as u16)
         .u16((pixel_um * 100.0).round().min(u16::MAX as f32) as u16)
         .u8(mirror)
-        .u8(255)
-        .u8(255)
+        .u8(s.light_pwm(true) as u8)
+        .u8(s.light_pwm(false) as u8)
         .u8(u8::from(s.anti_alias > 1))
         .u8(0)
         .u8(0)
@@ -337,6 +337,30 @@ mod tests {
         assert_eq!(runs, lines);
         assert_eq!(p % w, 0, "runs end at a row end");
         out
+    }
+
+    #[test]
+    fn light_power_goes_in_the_settings() {
+        let (slice, _) = sample_slice();
+        let mut m = Machine::from_profile(crate::catalog::find("peopoly-phenom-forge").unwrap());
+        m.res_x = 64;
+        m.res_y = 40;
+        let s = PrintSettings {
+            bottom_layers: 1,
+            light_off_s: 0.5,
+            rest_before_s: 1.0,
+            bottom_rest_before_s: 20.0,
+            bottom_rest_height_mm: 0.0,
+            light_pwm_pct: 75,
+            bottom_light_pwm_pct: 60,
+            ..PrintSettings::default()
+        };
+        let bytes = encode_osf(&slice, m, &s).unwrap();
+        let header_len = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+        let set = header_len - SETTINGS;
+        assert_eq!(u16::from_be_bytes([bytes[set], bytes[set + 1]]), 64);
+        // Bottom, then normal, one byte each after the mirror byte.
+        assert_eq!((bytes[set + 7], bytes[set + 8]), (153, 191));
     }
 
     #[test]

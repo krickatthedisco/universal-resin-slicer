@@ -235,8 +235,8 @@ fn encode_into<W: Write + Seek>(
             put_u32(&mut h, 48, slice.seconds);
             put_u32(&mut h, 52, projector);
             put_u32(&mut h, 56, 1);
-            put_u16(&mut h, 60, 255);
-            put_u16(&mut h, 62, 255);
+            put_u16(&mut h, 60, s.light_pwm(false));
+            put_u16(&mut h, 62, s.light_pwm(true));
             put_f32(&mut h, 72, total_height);
             put_f32(&mut h, 76, machine.size_x);
             put_f32(&mut h, 80, machine.size_y);
@@ -274,8 +274,8 @@ fn encode_into<W: Write + Seek>(
             put_u32(&mut h, 52, table_at);
             put_u32(&mut h, 56, slice.seconds);
             put_u32(&mut h, 60, 1);
-            put_u16(&mut h, 64, 255);
-            put_u16(&mut h, 66, 255);
+            put_u16(&mut h, 64, s.light_pwm(false));
+            put_u16(&mut h, 66, s.light_pwm(true));
             put_f32(&mut h, 76, total_height);
             put_f32(&mut h, 80, machine.size_x);
             put_f32(&mut h, 84, machine.size_y);
@@ -367,6 +367,31 @@ mod tests {
                 (g << 1) | (g & 1)
             })
             .collect()
+    }
+
+    #[test]
+    fn light_power_goes_in_the_header() {
+        let (slice, _) = sample_slice();
+        let mut m = Machine::from_profile(crate::catalog::find("voxelab-polaris-5-5").unwrap());
+        m.res_x = 64;
+        m.res_y = 40;
+        let s = PrintSettings {
+            bottom_layers: 1,
+            light_off_s: 0.5,
+            rest_before_s: 1.0,
+            bottom_rest_before_s: 20.0,
+            bottom_rest_height_mm: 0.0,
+            light_pwm_pct: 75,
+            bottom_light_pwm_pct: 60,
+            ..PrintSettings::default()
+        };
+        let u16_at = |b: &[u8], at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
+        for (kind, at) in [(Kind::Phz, 60), (Kind::Fdg, 64)] {
+            let bytes = encode(&slice, m, &s, kind).unwrap();
+            assert_eq!((u16_at(&bytes, at), u16_at(&bytes, at + 2)), (191, 153));
+            let full = encode(&slice, m, &PrintSettings::default(), kind).unwrap();
+            assert_eq!((u16_at(&full, at), u16_at(&full, at + 2)), (255, 255));
+        }
     }
 
     #[test]

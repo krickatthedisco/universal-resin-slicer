@@ -394,8 +394,10 @@ pub fn gcode(slice: &Slice, machine: Machine, s: &PrintSettings) -> String {
                 num(up * 60.0, 2)
             );
         }
-        let _ = writeln!(g, ";<Delay> {}", ms(before_cure));
-        g.push_str("M106 S255;Turn LED ON\n");
+        let rest = before_cure + s.extra_rest_at(layer.index, layer.z_top_mm);
+        let _ = writeln!(g, ";<Delay> {}", ms(rest));
+        let power = s.light_pwm(layer.index < s.bottom_layers);
+        let _ = writeln!(g, "M106 S{power};Turn LED ON");
         let _ = writeln!(g, ";<Delay> {}", ms(exposure));
         g.push_str("M106 S0;Turn LED OFF\n");
         g.push_str(";LAYER_END\n\n");
@@ -481,6 +483,29 @@ mod tests {
         assert_eq!(script.matches("M106 S255").count(), 3);
         assert!(script.contains("G91;"));
         assert!(script.trim_end().ends_with(";<Completed>"));
+    }
+
+    #[test]
+    fn light_power_and_the_first_layers_rest_reach_the_script() {
+        let (slice, _) = sample_slice();
+        let s = PrintSettings {
+            bottom_layers: 1,
+            light_off_s: 0.5,
+            rest_before_s: 1.0,
+            bottom_rest_before_s: 20.0,
+            bottom_rest_height_mm: 0.0,
+            light_pwm_pct: 75,
+            bottom_light_pwm_pct: 60,
+            ..PrintSettings::default()
+        };
+        let script = gcode(&slice, machine("nova3d-bene4", 64), &s);
+        let layers: Vec<&str> = script.split(";LAYER_START:").skip(1).collect();
+        assert_eq!(layers.len(), 3);
+        for (i, layer) in layers.iter().enumerate() {
+            let (rest, power) = if i == 0 { (20_500, 153) } else { (1_500, 191) };
+            let want = format!(";<Delay> {rest}\nM106 S{power};Turn LED ON");
+            assert!(layer.contains(&want), "layer {i}: {layer}");
+        }
     }
 
     #[test]

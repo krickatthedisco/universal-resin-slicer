@@ -136,8 +136,9 @@ pub fn gcode(slice: &Slice, machine: Machine, s: &PrintSettings) -> String {
         } else if at != z {
             let _ = writeln!(g, "G0 Z{} F{};", num(at, 3), cm_min(trip.lift_speed));
         }
-        let _ = writeln!(g, "G4 P{before_cure};");
-        let _ = writeln!(g, "M106 S{LED_POWER};");
+        let rest = before_cure + ms(s.extra_rest_at(layer.index, layer.z_top_mm));
+        let _ = writeln!(g, "G4 P{rest};");
+        let _ = writeln!(g, "M106 S{};", led_power(s, layer.index < s.bottom_layers));
         let _ = writeln!(g, "G4 P{};", ms(exposure_s));
         g.push_str("M106 S0;\n");
         z = at;
@@ -410,8 +411,14 @@ impl Modulus {
     }
 }
 
+/// The light power the script sets, on the IBEE's scale up to 300.
+fn led_power(s: &PrintSettings, bottom: bool) -> u32 {
+    (LED_POWER as f32 * s.light_pwm(bottom) as f32 / 255.0).round() as u32
+}
+
 fn task_xml(slice: &Slice, machine: Machine, s: &PrintSettings, name: &str) -> String {
     let before_cure = ms(s.light_off_s + s.rest_before_s);
+    let power = led_power(s, false);
     let price = slice.cured_ml / 1000.0 * s.price_per_liter;
     let mut x = String::with_capacity(1024);
     x.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<Print>\n");
@@ -426,7 +433,7 @@ fn task_xml(slice: &Slice, machine: Machine, s: &PrintSettings, name: &str) -> S
     let _ = writeln!(x, "  <Profile name=\"{}\">", xml_escape(&s.resin));
     let _ = writeln!(
         x,
-        "    <Slice bottom_layers=\"{}\" exposure_bottom=\"{}\" exposure=\"{}\" height_bottom=\"{}\" speed_bottom=\"{}\" height=\"{}\" speed=\"{}\" cooldown_bottom=\"{before_cure}\" cooldown=\"{before_cure}\" thickness=\"{}\" anti_aliasing_level=\"{}\" anti_aliasing_grey_level=\"0\" led_power=\"{LED_POWER}\" />",
+        "    <Slice bottom_layers=\"{}\" exposure_bottom=\"{}\" exposure=\"{}\" height_bottom=\"{}\" speed_bottom=\"{}\" height=\"{}\" speed=\"{}\" cooldown_bottom=\"{before_cure}\" cooldown=\"{before_cure}\" thickness=\"{}\" anti_aliasing_level=\"{}\" anti_aliasing_grey_level=\"0\" led_power=\"{power}\" />",
         s.bottom_layers,
         ms(s.bottom_exposure_s),
         ms(s.exposure_s),
@@ -542,6 +549,26 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn light_power_and_the_first_layers_rest_reach_the_script() {
+        let (slice, _) = sample_slice();
+        let s = PrintSettings {
+            bottom_layers: 1,
+            light_off_s: 0.5,
+            rest_before_s: 1.0,
+            bottom_rest_before_s: 20.0,
+            bottom_rest_height_mm: 0.0,
+            light_pwm_pct: 75,
+            bottom_light_pwm_pct: 60,
+            ..PrintSettings::default()
+        };
+        // The IBEE's light runs up to S300.
+        let g = gcode(&slice, ibee(), &s);
+        assert_eq!(g.matches("G4 P20500;\nM106 S180;").count(), 1, "{g}");
+        assert_eq!(g.matches("G4 P1500;\nM106 S225;").count(), 2, "{g}");
+        assert!(task_xml(&slice, ibee(), &s, "x").contains("led_power=\"225\""));
     }
 
     #[test]

@@ -60,6 +60,29 @@ pub enum PrintFormat {
 }
 
 impl PrintFormat {
+    /// True when files of this kind say how bright the UV light is, so the
+    /// light power settings reach the printer.
+    pub fn keeps_light_power(self) -> bool {
+        matches!(
+            self,
+            PrintFormat::Ctb
+                | PrintFormat::CtbEncrypted
+                | PrintFormat::Goo
+                | PrintFormat::Cbddlp
+                | PrintFormat::Phz
+                | PrintFormat::Fdg
+                | PrintFormat::NanoDlp
+                | PrintFormat::Cws
+                | PrintFormat::Cxdlp
+                | PrintFormat::CxdlpV4
+                | PrintFormat::ChituZip
+                | PrintFormat::KlipperZip
+                | PrintFormat::Osf
+                | PrintFormat::Jxs
+                | PrintFormat::Zcode
+        )
+    }
+
     /// Every container Amber writes, in the order the export menu lists them.
     pub const ALL: [PrintFormat; 23] = [
         Self::Photon,
@@ -221,6 +244,24 @@ impl Machine {
     pub fn native_format(self) -> Option<PrintFormat> {
         let format = self.default_format();
         self.reads_format(format).then_some(format)
+    }
+
+    /// True when a file of `format` for this printer keeps each layer's
+    /// wait before the cure, so a longer one on the first layers reaches
+    /// the printer.
+    pub fn keeps_first_rest(self, format: PrintFormat) -> bool {
+        match format {
+            PrintFormat::Ctb => self.ctb_kind(format).version() >= 3,
+            PrintFormat::CtbEncrypted
+            | PrintFormat::Goo
+            | PrintFormat::CxdlpV4
+            | PrintFormat::ChituZip
+            | PrintFormat::KlipperZip
+            | PrintFormat::Cws
+            | PrintFormat::Jxs
+            | PrintFormat::Zcode => true,
+            _ => false,
+        }
     }
 
     /// The container this printer should get unless the user picks another.
@@ -440,6 +481,87 @@ fn default_aa_exclude_supports() -> bool {
     true
 }
 
+fn yes() -> bool {
+    true
+}
+
+fn one() -> f32 {
+    1.0
+}
+
+fn full_pct() -> u8 {
+    100
+}
+
+fn match_outer() -> f32 {
+    -1.0
+}
+
+fn default_min_wall_mm() -> f32 {
+    0.15
+}
+
+fn default_first_rest_height_mm() -> f32 {
+    0.8
+}
+
+/// What elephant's foot compensation does to the edge of the first layers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FootMode {
+    /// Pulls the edge in, so the extra light of the burn-in layers spreads
+    /// it back out to where it belongs.
+    #[default]
+    #[serde(rename = "erode")]
+    Erode,
+    /// Keeps the edge where it is and lights a band along it more dimly,
+    /// which keeps fine detail the inset would take away.
+    #[serde(rename = "dim")]
+    Dim,
+    /// Pulls the edge in halfway and lights the rest of the band dimly.
+    #[serde(rename = "hybrid")]
+    Hybrid,
+}
+
+impl FootMode {
+    pub const ALL: [FootMode; 3] = [FootMode::Erode, FootMode::Dim, FootMode::Hybrid];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FootMode::Erode => "Inset",
+            FootMode::Dim => "Dim edge",
+            FootMode::Hybrid => "Both",
+        }
+    }
+}
+
+/// How elephant's foot compensation fades out after the bottom layers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FootTaper {
+    /// Full on the bottom layers, then easing out over the transition
+    /// layers as their exposure comes down, with no step where it stops.
+    #[default]
+    #[serde(rename = "smooth")]
+    Smooth,
+    /// Falls off evenly over the transition layers.
+    #[serde(rename = "linear")]
+    Linear,
+    /// The bottom layers only, stopping at once.
+    #[serde(rename = "bottom_only")]
+    BottomOnly,
+}
+
+impl FootTaper {
+    pub const ALL: [FootTaper; 3] = [FootTaper::Smooth, FootTaper::Linear, FootTaper::BottomOnly];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FootTaper::Smooth => "Ease out",
+            FootTaper::Linear => "Even",
+            FootTaper::BottomOnly => "Bottom only",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PrintSettings {
     pub resin: String,
@@ -456,6 +578,14 @@ pub struct PrintSettings {
     /// light-off in files that have no rest times of their own.
     #[serde(default)]
     pub rest_after_lift_s: f32,
+    /// A longer wait before the cure on the first layers, while the resin
+    /// the plate pressed out is still flowing away, easing back to
+    /// `rest_before_s` by `bottom_rest_height_mm`. Curing before it settles
+    /// sets a lip around the base. 0 keeps `rest_before_s` throughout.
+    #[serde(default)]
+    pub bottom_rest_before_s: f32,
+    #[serde(default = "default_first_rest_height_mm")]
+    pub bottom_rest_height_mm: f32,
     pub lift_mm: f32,
     pub lift_speed: f32,
     pub retract_speed: f32,
@@ -470,6 +600,28 @@ pub struct PrintSettings {
     /// Keep supports sharp (no anti-aliasing, blur, or XY inset) for stronger tips and fins.
     #[serde(default = "default_aa_exclude_supports")]
     pub aa_exclude_supports: bool,
+    /// Hard edges on the bottom layers: no anti-aliasing or blur, which the
+    /// long burn-in exposure would only cure into a soft rim.
+    #[serde(default = "yes")]
+    pub aa_exclude_bottom: bool,
+    /// The dimmest grey an edge pixel is lit with (0 to 240). Grey below
+    /// the resin's cure threshold gels into loose film instead of edge.
+    #[serde(default)]
+    pub aa_gray_floor: u8,
+    /// The curve from how much of a pixel the part covers to its grey above
+    /// the floor: under 1 lifts faint edge pixels, over 1 lowers them.
+    #[serde(default = "one")]
+    pub aa_gamma: f32,
+    /// Grey at or below this is not lit at all (0 keeps every edge pixel).
+    #[serde(default)]
+    pub aa_heal_cutoff: u8,
+    /// How bright the model is lit on normal layers, in percent of full.
+    /// Dims the model only; supports stay at full strength.
+    #[serde(default = "full_pct")]
+    pub image_gray_pct: u8,
+    /// A smooth (Gaussian) blur in place of the box blur.
+    #[serde(default)]
+    pub blur_smooth: bool,
     pub density_g_ml: f32,
     /// Positive grows the solid (and shrinks holes). Millimetres.
     #[serde(default)]
@@ -477,6 +629,36 @@ pub struct PrintSettings {
     /// Extra inset on the bottom layers, against elephant's foot.
     #[serde(default)]
     pub elephant_foot_mm: f32,
+    /// Inset the edge, dim it, or both.
+    #[serde(default)]
+    pub elephant_foot_mode: FootMode,
+    /// The same for the edges of holes; below zero, as much as the outside.
+    #[serde(default = "match_outer")]
+    pub elephant_foot_inner_mm: f32,
+    /// How the compensation fades out after the bottom layers.
+    #[serde(default)]
+    pub elephant_foot_taper: FootTaper,
+    /// Layers the compensation reaches up to; 0 is the bottom and transition layers.
+    #[serde(default)]
+    pub elephant_foot_layers: u32,
+    /// How bright a dimmed edge is lit, in percent; 0 follows the normal
+    /// exposure over the layer's own.
+    #[serde(default)]
+    pub elephant_foot_dim_pct: f32,
+    /// The narrowest a feature of the first layers is kept, however far the
+    /// compensation pulls the edge in; 0 lets thin features go.
+    #[serde(default = "default_min_wall_mm")]
+    pub elephant_foot_min_wall_mm: f32,
+    /// Leave supports, rafts and their feet out of the compensation, so
+    /// what holds the print to the plate keeps its full size.
+    #[serde(default = "yes")]
+    pub elephant_foot_exclude_supports: bool,
+    /// UV light power on normal layers, in percent, for files that store it.
+    #[serde(default = "full_pct")]
+    pub light_pwm_pct: u8,
+    /// UV light power on the bottom layers, in percent.
+    #[serde(default = "full_pct")]
+    pub bottom_light_pwm_pct: u8,
     /// How much the resin shrinks in XY. The slice is scaled up to match.
     #[serde(default)]
     pub shrink_xy_pct: f32,
@@ -820,6 +1002,8 @@ impl PrintSettings {
             light_off_s: preset.light_off_s,
             rest_before_s: 0.0,
             rest_after_lift_s: 0.0,
+            bottom_rest_before_s: 0.0,
+            bottom_rest_height_mm: default_first_rest_height_mm(),
             lift_mm: preset.lift_mm,
             lift_speed: preset.lift_speed,
             retract_speed: preset.retract_speed,
@@ -829,9 +1013,24 @@ impl PrintSettings {
             anti_alias: 4,
             image_blur: 0,
             aa_exclude_supports: true,
+            aa_exclude_bottom: true,
+            aa_gray_floor: 0,
+            aa_gamma: 1.0,
+            aa_heal_cutoff: 0,
+            image_gray_pct: 100,
+            blur_smooth: false,
             density_g_ml: 1.10,
             xy_offset_mm: 0.0,
             elephant_foot_mm: 0.0,
+            elephant_foot_mode: FootMode::Erode,
+            elephant_foot_inner_mm: -1.0,
+            elephant_foot_taper: FootTaper::Smooth,
+            elephant_foot_layers: 0,
+            elephant_foot_dim_pct: 0.0,
+            elephant_foot_min_wall_mm: default_min_wall_mm(),
+            elephant_foot_exclude_supports: true,
+            light_pwm_pct: 100,
+            bottom_light_pwm_pct: 100,
             shrink_xy_pct: 0.0,
             shrink_z_pct: 0.0,
             price_per_liter: 0.0,
@@ -1008,6 +1207,72 @@ impl PrintSettings {
         m.canonical()
     }
 
+    /// How much of the elephant's foot compensation layer `index` gets:
+    /// all of it on the bottom layers, then fading out over the transition
+    /// layers (or `elephant_foot_layers`) as the taper says, and none above.
+    /// Stopping at once where the bottom layers end leaves a step in the
+    /// wall there.
+    pub fn elephant_foot_factor(&self, index: u32) -> f32 {
+        let b = self.bottom_layers;
+        if index < b {
+            return 1.0;
+        }
+        let total = if self.elephant_foot_layers > 0 {
+            self.elephant_foot_layers.max(b)
+        } else {
+            b + self.transition_layers
+        };
+        if self.elephant_foot_taper == FootTaper::BottomOnly || index >= total {
+            return 0.0;
+        }
+        let span = (total - b) as f32;
+        let u = ((index - b + 1) as f32 / (span + 1.0)).clamp(0.0, 1.0);
+        match self.elephant_foot_taper {
+            FootTaper::Smooth => 1.0 - u * u * (3.0 - 2.0 * u),
+            FootTaper::Linear => 1.0 - u,
+            FootTaper::BottomOnly => 0.0,
+        }
+    }
+
+    /// The wait before the cure at layer `index`, whose top is `z_top_mm`
+    /// above the plate: `bottom_rest_before_s` on the bottom layers, easing
+    /// to `rest_before_s` by `bottom_rest_height_mm`, then `rest_before_s`.
+    pub fn rest_before_at(&self, index: u32, z_top_mm: f32) -> f32 {
+        let base = self.rest_before_s;
+        let first = self.bottom_rest_before_s;
+        if first <= base {
+            return base;
+        }
+        if index < self.bottom_layers {
+            return first;
+        }
+        let start = self.bottom_layers as f32 * self.layer_mm;
+        let end = self.bottom_rest_height_mm.max(start);
+        if z_top_mm >= end || end - start < 1e-4 {
+            return base;
+        }
+        let u = ((z_top_mm - start) / (end - start)).clamp(0.0, 1.0);
+        first + (base - first) * u
+    }
+
+    /// How much longer than `rest_before_s` layer `index`, whose top is
+    /// `z_top_mm` above the plate, waits before its cure: the first
+    /// layers' extra rest, or 0.
+    pub fn extra_rest_at(&self, index: u32, z_top_mm: f32) -> f32 {
+        (self.rest_before_at(index, z_top_mm) - self.rest_before_s).max(0.0)
+    }
+
+    /// UV light power as print files store it, 0 to 255: on the bottom
+    /// layers, or on the rest. Full power is 255.
+    pub fn light_pwm(&self, bottom: bool) -> u16 {
+        let pct = if bottom {
+            self.bottom_light_pwm_pct
+        } else {
+            self.light_pwm_pct
+        };
+        (pct.clamp(20, 100) as f32 * 2.55).round() as u16
+    }
+
     /// A layer's exposure: the bottom time, a ramp through the transition
     /// layers, then the normal time.
     pub fn layer_exposure(&self, index: u32) -> f32 {
@@ -1133,6 +1398,8 @@ impl PrintSettings {
             light_off_s,
             rest_before_s,
             rest_after_lift_s,
+            bottom_rest_before_s,
+            bottom_rest_height_mm,
             lift_mm,
             lift_speed,
             retract_speed,
@@ -1142,6 +1409,10 @@ impl PrintSettings {
             density_g_ml,
             xy_offset_mm,
             elephant_foot_mm,
+            elephant_foot_inner_mm,
+            elephant_foot_dim_pct,
+            elephant_foot_min_wall_mm,
+            aa_gamma,
             shrink_xy_pct,
             shrink_z_pct,
             price_per_liter,
@@ -1172,6 +1443,8 @@ impl PrintSettings {
         s.light_off_s = s.light_off_s.clamp(0.0, 30.0);
         s.rest_before_s = s.rest_before_s.clamp(0.0, 30.0);
         s.rest_after_lift_s = s.rest_after_lift_s.clamp(0.0, 30.0);
+        s.bottom_rest_before_s = s.bottom_rest_before_s.clamp(0.0, 60.0);
+        s.bottom_rest_height_mm = s.bottom_rest_height_mm.clamp(0.0, 3.0);
         s.lift_mm = s.lift_mm.clamp(1.0, 20.0);
         s.bottom_lift_mm = s.bottom_lift_mm.clamp(1.0, 20.0);
         s.lift_speed = s.lift_speed.clamp(0.2, 10.0);
@@ -1188,6 +1461,20 @@ impl PrintSettings {
         s.density_g_ml = s.density_g_ml.clamp(0.8, 2.0);
         s.xy_offset_mm = s.xy_offset_mm.clamp(-1.0, 1.0);
         s.elephant_foot_mm = s.elephant_foot_mm.clamp(0.0, 1.0);
+        s.elephant_foot_inner_mm = if s.elephant_foot_inner_mm < 0.0 {
+            -1.0
+        } else {
+            s.elephant_foot_inner_mm.min(1.0)
+        };
+        s.elephant_foot_layers = s.elephant_foot_layers.min(60);
+        s.elephant_foot_dim_pct = s.elephant_foot_dim_pct.clamp(0.0, 90.0);
+        s.elephant_foot_min_wall_mm = s.elephant_foot_min_wall_mm.clamp(0.0, 1.0);
+        s.aa_gray_floor = s.aa_gray_floor.min(240);
+        s.aa_gamma = s.aa_gamma.clamp(0.25, 3.0);
+        s.aa_heal_cutoff = s.aa_heal_cutoff.min(220);
+        s.image_gray_pct = s.image_gray_pct.clamp(50, 100);
+        s.light_pwm_pct = s.light_pwm_pct.clamp(20, 100);
+        s.bottom_light_pwm_pct = s.bottom_light_pwm_pct.clamp(20, 100);
         s.shrink_xy_pct = s.shrink_xy_pct.clamp(-2.0, 8.0);
         s.shrink_z_pct = s.shrink_z_pct.clamp(-2.0, 8.0);
         s.price_per_liter = s.price_per_liter.clamp(0.0, 500.0);
@@ -1406,6 +1693,109 @@ mod tests {
         assert!(s.max_layer_mm >= s.min_layer_mm);
         assert_eq!(s.layer_detail, 1.0);
         assert_eq!(s.cure_depth_mm, DEFAULT_CURE_DEPTH_MM);
+    }
+
+    #[test]
+    fn settings_saved_before_edge_and_foot_controls_still_load() {
+        let mut json = serde_json::to_value(PrintSettings::default()).unwrap();
+        let map = json.as_object_mut().unwrap();
+        for key in [
+            "aa_exclude_bottom",
+            "aa_gray_floor",
+            "aa_gamma",
+            "aa_heal_cutoff",
+            "image_gray_pct",
+            "blur_smooth",
+            "elephant_foot_mode",
+            "elephant_foot_inner_mm",
+            "elephant_foot_taper",
+            "elephant_foot_layers",
+            "elephant_foot_dim_pct",
+            "elephant_foot_min_wall_mm",
+            "elephant_foot_exclude_supports",
+            "light_pwm_pct",
+            "bottom_light_pwm_pct",
+            "bottom_rest_before_s",
+            "bottom_rest_height_mm",
+        ] {
+            assert!(map.remove(key).is_some(), "{key}");
+        }
+        let s: PrintSettings = serde_json::from_value(json).unwrap();
+        assert!(s.aa_exclude_bottom && s.elephant_foot_exclude_supports);
+        assert_eq!(
+            (s.aa_gray_floor, s.aa_heal_cutoff, s.image_gray_pct),
+            (0, 0, 100)
+        );
+        assert_eq!(s.aa_gamma, 1.0);
+        assert_eq!(s.elephant_foot_mode, FootMode::Erode);
+        assert_eq!(s.elephant_foot_taper, FootTaper::Smooth);
+        assert_eq!(s.elephant_foot_inner_mm, -1.0);
+        assert_eq!(s.elephant_foot_min_wall_mm, 0.15);
+        assert_eq!((s.light_pwm(false), s.light_pwm(true)), (255, 255));
+        assert_eq!(s.bottom_rest_before_s, 0.0);
+    }
+
+    #[test]
+    fn elephant_foot_fades_out_over_the_transition_layers() {
+        let s = PrintSettings {
+            bottom_layers: 4,
+            transition_layers: 5,
+            ..PrintSettings::default()
+        };
+        for i in 0..4 {
+            assert_eq!(s.elephant_foot_factor(i), 1.0);
+        }
+        let fade: Vec<f32> = (4..9).map(|i| s.elephant_foot_factor(i)).collect();
+        assert!(fade.windows(2).all(|w| w[1] < w[0]), "{fade:?}");
+        assert!(fade[0] < 1.0 && fade[4] > 0.0);
+        assert_eq!(s.elephant_foot_factor(9), 0.0);
+        let even = PrintSettings {
+            elephant_foot_taper: FootTaper::Linear,
+            ..s.clone()
+        };
+        assert!((even.elephant_foot_factor(4) - 5.0 / 6.0).abs() < 1e-6);
+        let stop = PrintSettings {
+            elephant_foot_taper: FootTaper::BottomOnly,
+            ..s.clone()
+        };
+        assert_eq!(
+            (stop.elephant_foot_factor(3), stop.elephant_foot_factor(4)),
+            (1.0, 0.0)
+        );
+        // With no transition layers it is the bottom layers only, as it was.
+        let plain = PrintSettings {
+            transition_layers: 0,
+            ..s
+        };
+        assert_eq!(plain.elephant_foot_factor(4), 0.0);
+    }
+
+    #[test]
+    fn the_first_layers_rest_longer_and_ease_back() {
+        let s = PrintSettings {
+            layer_mm: 0.05,
+            bottom_layers: 4,
+            rest_before_s: 1.0,
+            bottom_rest_before_s: 21.0,
+            bottom_rest_height_mm: 0.8,
+            ..PrintSettings::default()
+        };
+        assert_eq!(s.rest_before_at(0, 0.05), 21.0);
+        assert_eq!(s.rest_before_at(3, 0.20), 21.0);
+        let mid = s.rest_before_at(9, 0.50);
+        assert!(mid < 21.0 && mid > 1.0, "{mid}");
+        assert_eq!(s.rest_before_at(20, 1.0), 1.0);
+        let off = PrintSettings {
+            bottom_rest_before_s: 0.0,
+            ..s
+        };
+        assert_eq!(off.rest_before_at(0, 0.05), 1.0);
+        let lit = PrintSettings {
+            light_pwm_pct: 75,
+            bottom_light_pwm_pct: 60,
+            ..PrintSettings::default()
+        };
+        assert_eq!((lit.light_pwm(false), lit.light_pwm(true)), (191, 153));
     }
 
     #[test]

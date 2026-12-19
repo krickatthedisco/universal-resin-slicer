@@ -5,7 +5,7 @@
 //! the printer's layer count. Blank layers under a floating part are kept:
 //! the Photon exposes layer 0 on the plate and then steps by the layer height.
 
-use crate::printer::{LiftSupport, Machine, Move, PrintSettings};
+use crate::printer::{FootMode, LiftSupport, Machine, Move, PrintSettings};
 use rayon::prelude::*;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -440,10 +440,14 @@ pub fn slice(req: Request<'_>) -> Result<Slice, String> {
     let mut seconds = 0.0f32;
     // Time the trips the printer's own file will hold.
     let support = machine.lift_support(machine.default_format());
+    let first_rest = machine.keeps_first_rest(machine.default_format());
     for layer in &layers {
         cured_mm3 += layer.coverage * pixel_area * layer.thickness_mm as f64;
         let trip = support.written(layer.motion, settings.layer_move(layer.index));
         seconds += layer.exposure_s + settings.wait_s() + trip.seconds();
+        if first_rest {
+            seconds += settings.extra_rest_at(layer.index, layer.z_top_mm);
+        }
     }
     let cured_ml = (cured_mm3 / 1000.0) as f32;
     let cavity_ml = (cavity_px_mm * pixel_area / 1000.0) as f32;
@@ -743,7 +747,8 @@ fn raster_range(
 }
 
 /// Layer `index` of a slice as it is lit: each model cut on the layer's
-/// plane, its negatives and hollow taken out, grown or shrunk, the drains
+/// plane, its negatives and hollow taken out, grown or shrunk, compensated
+/// for elephant's foot, blurred and given its grey curve, the drains
 /// punched and the supports added.
 fn layer_image(band: &Band, sweeps: &mut [Sweep], index: u32, spare: &mut Vec<u8>) -> Image {
     let Band {
@@ -757,7 +762,13 @@ fn layer_image(band: &Band, sweeps: &mut [Sweep], index: u32, spare: &mut Vec<u8
     } = *band;
     let slab = slabs[index as usize];
     let z = slab.sample;
+    let bottom = index < settings.bottom_layers;
+    // The burn-in layers' long exposure cures a grey edge into a soft rim:
+    // they keep hard edges, with no blur.
+    let hard = bottom && settings.aa_exclude_bottom;
     let mut parts = Vec::new();
+    // Supports drawn like the models, when they are not kept sharp.
+    let mut soft_supports = Vec::new();
     let mut support_parts = Vec::new();
     let mut cursor = 0;
     while cursor < solids.len() {
@@ -767,7 +778,7 @@ fn layer_image(band: &Band, sweeps: &mut [Sweep], index: u32, spare: &mut Vec<u8
         }
         let is_support = solids[cursor].support;
         let sharp_support = is_support && settings.aa_exclude_supports;
-        let aa = if sharp_support {
+        let aa = if sharp_support || hard {
             1
         } else {
             settings.anti_alias
@@ -800,21 +811,67 @@ fn layer_image(band: &Band, sweeps: &mut [Sweep], index: u32, spare: &mut Vec<u8
         }
         if sharp_support {
             support_parts.push(part);
+        } else if is_support {
+            soft_supports.push(part);
         } else {
             parts.push(part);
         }
     }
+    let foot = settings.elephant_foot_factor(index);
+    // Grow or shrink the cured shape, pull the first layers' edge in
+    // against elephant's foot, blur, and give the edge its grey curve. The
+    // drains are punched after all that, so a hole stays the diameter you
+    // asked for and its rim is not blurred.
+    // A dimmed foot is lit last, so the grey curve cannot brighten or cut
+    // the band it dims.
+    // The grey steps an edge moved by part of a pixel is shaded in.
+    let levels = if hard {
+        1
+    } else {
+        aa_level(settings.anti_alias)
+    };
+    let finish = |image: &mut Image, support: bool| {
+        offset_image(image, settings.xy_offset_mm, machine, levels);
+        let footed = foot > 0.0 && !(support && settings.elephant_foot_exclude_supports);
+        if footed {
+            elephant_foot(
+                image,
+                settings,
+                index,
+                foot,
+                machine,
+                FootStage::Inset,
+                levels,
+            );
+        }
+        if settings.image_blur > 0 && !hard {
+            blur_image(image, settings, machine);
+        }
+        if let Some(curve) = gray_curve(settings, bottom, !support) {
+            for p in image.pixels.iter_mut() {
+                *p = curve[*p as usize];
+            }
+        }
+        if footed {
+            elephant_foot(
+                image,
+                settings,
+                index,
+                foot,
+                machine,
+                FootStage::Dim,
+                levels,
+            );
+        }
+    };
     let mut image = merge_max(parts, spare);
-    // Grow or shrink the cured shape, then punch drains so the hole
-    // stays the diameter you asked for.
-    offset_image(&mut image, settings.xy_offset_mm, machine);
-    if index < settings.bottom_layers {
-        offset_image(&mut image, -settings.elephant_foot_mm, machine);
+    finish(&mut image, false);
+    if !soft_supports.is_empty() {
+        let mut soft = merge_max(soft_supports, &mut Vec::new());
+        finish(&mut soft, true);
+        blit_max(&mut image, &soft);
     }
     apply_drains(&mut image, drains, z, machine);
-    if settings.image_blur > 0 {
-        box_blur(&mut image, settings.image_blur as i32);
-    }
     if !support_parts.is_empty() {
         if image.width > 0 {
             support_parts.push(image);
@@ -1416,119 +1473,319 @@ fn fill_nonzero(segs: &[([f32; 2], [f32; 2])], machine: Machine, aa: u8) -> Imag
     if segs.len() < 2 {
         return Image::empty();
     }
-    let mut min_x = f32::MAX;
-    let mut min_y = f32::MAX;
-    let mut max_x = f32::MIN;
-    let mut max_y = f32::MIN;
-    for (a, b) in segs {
-        min_x = min_x.min(a[0]).min(b[0]);
-        min_y = min_y.min(a[1]).min(b[1]);
-        max_x = max_x.max(a[0]).max(b[0]);
-        max_y = max_y.max(a[1]).max(b[1]);
-    }
-    let x0 = (min_x.floor() as i32 - 2).clamp(0, machine.res_x as i32);
-    let y0 = (min_y.floor() as i32 - 2).clamp(0, machine.res_y as i32);
-    let x1 = (max_x.ceil() as i32 + 3).clamp(0, machine.res_x as i32);
-    let y1 = (max_y.ceil() as i32 + 3).clamp(0, machine.res_y as i32);
-    if x1 <= x0 || y1 <= y0 {
+    let Some(frame) = Frame::around(segs, machine) else {
         return Image::empty();
+    };
+    let edges = frame.buckets(segs, true);
+    let mut hits: Vec<(f32, i32)> = Vec::new();
+    frame.fill(&edges, aa_level(aa), |active, y, spans| {
+        nonzero_spans(active, y, &mut hits, spans)
+    })
+}
+
+/// The pixels a slice outline covers: its box on the plate, with a margin.
+struct Frame {
+    x0: i32,
+    y0: i32,
+    width: i32,
+    height: i32,
+}
+
+/// One edge of an outline as a scanline fill sees it.
+#[derive(Clone, Copy)]
+struct Edge {
+    ax: f32,
+    ay: f32,
+    bx: f32,
+    by: f32,
+    y_lo: f32,
+    y_hi: f32,
+    wind: i32,
+}
+
+impl Frame {
+    fn around(segs: &[([f32; 2], [f32; 2])], machine: Machine) -> Option<Frame> {
+        let mut min_x = f32::MAX;
+        let mut min_y = f32::MAX;
+        let mut max_x = f32::MIN;
+        let mut max_y = f32::MIN;
+        for (a, b) in segs {
+            min_x = min_x.min(a[0]).min(b[0]);
+            min_y = min_y.min(a[1]).min(b[1]);
+            max_x = max_x.max(a[0]).max(b[0]);
+            max_y = max_y.max(a[1]).max(b[1]);
+        }
+        let x0 = (min_x.floor() as i32 - 2).clamp(0, machine.res_x as i32);
+        let y0 = (min_y.floor() as i32 - 2).clamp(0, machine.res_y as i32);
+        let x1 = (max_x.ceil() as i32 + 3).clamp(0, machine.res_x as i32);
+        let y1 = (max_y.ceil() as i32 + 3).clamp(0, machine.res_y as i32);
+        (x1 > x0 && y1 > y0).then_some(Frame {
+            x0,
+            y0,
+            width: x1 - x0,
+            height: y1 - y0,
+        })
     }
-    let width = x1 - x0;
-    let height = y1 - y0;
-    let mut pixels = vec![0u8; (width * height) as usize];
-    let aa = match aa {
+
+    /// The edges by the first pixel row each reaches into. Every scanline
+    /// tests an edge again, so one that starts or ends inside a row counts
+    /// on that row's lower or upper scanlines only.
+    fn buckets(&self, segs: &[([f32; 2], [f32; 2])], wound: bool) -> Vec<Vec<Edge>> {
+        let y0f = self.y0 as f32;
+        let mut buckets: Vec<Vec<Edge>> = vec![Vec::new(); self.height as usize];
+        for (a, b) in segs {
+            let y_lo = a[1].min(b[1]);
+            let y_hi = a[1].max(b[1]);
+            if y_hi - y_lo < 1e-8 || y_hi <= y0f {
+                continue;
+            }
+            let row = ((y_lo - y0f).floor() as i32).max(0);
+            if row >= self.height {
+                continue;
+            }
+            buckets[row as usize].push(Edge {
+                ax: a[0],
+                ay: a[1],
+                bx: b[0],
+                by: b[1],
+                y_lo,
+                y_hi,
+                wind: if !wound || b[1] > a[1] { 1 } else { -1 },
+            });
+        }
+        buckets
+    }
+
+    /// Fills the frame row by row from `spans`, which lists where a
+    /// scanline at height `y` is inside the outline. Without anti-aliasing
+    /// a pixel is lit when the scanline through its middle is inside it.
+    /// With it, `aa` scanlines cross each row and a pixel's grey is how much
+    /// of it they cover, so an edge gets grey pixels whichever way it runs:
+    /// one scanline through the middle only shades the edges that run up
+    /// and down the plate, and leaves those running across it stepped.
+    fn fill(
+        &self,
+        buckets: &[Vec<Edge>],
+        aa: u8,
+        mut spans: impl FnMut(&[Edge], f32, &mut Vec<(f32, f32)>),
+    ) -> Image {
+        let (width, height) = (self.width, self.height);
+        let mut pixels = vec![0u8; (width * height) as usize];
+        let y0f = self.y0 as f32;
+        let scans = if aa > 1 { aa as usize } else { 1 };
+        let mut cover = (aa > 1).then(|| RowCover::new(width as usize));
+        let mut active: Vec<Edge> = Vec::new();
+        let mut found: Vec<(f32, f32)> = Vec::new();
+        for row in 0..height {
+            let top = y0f + row as f32;
+            active.retain(|e| e.y_hi > top);
+            active.extend_from_slice(&buckets[row as usize]);
+            if active.is_empty() {
+                continue;
+            }
+            for k in 0..scans {
+                let y = top + (k as f32 + 0.5) / scans as f32;
+                spans(&active, y, &mut found);
+                for &(s, e) in &found {
+                    match cover.as_mut() {
+                        Some(c) => c.add(s - self.x0 as f32, e - self.x0 as f32),
+                        None => paint_span(&mut pixels, width, self.x0, row, s, e, 1),
+                    }
+                }
+            }
+            if let Some(c) = cover.as_mut() {
+                let base = row as usize * width as usize;
+                c.flush(&mut pixels[base..base + width as usize], aa);
+            }
+        }
+        Image {
+            x0: self.x0,
+            y0: self.y0,
+            width,
+            height,
+            pixels,
+        }
+    }
+}
+
+/// 2, 4 or 8 grey steps, or 1 for hard edges.
+fn aa_level(aa: u8) -> u8 {
+    match aa {
         2 => 2,
         4 => 4,
         8 => 8,
         _ => 1,
-    };
-    #[derive(Clone, Copy)]
-    struct Edge {
-        ax: f32,
-        ay: f32,
-        bx: f32,
-        by: f32,
-        y_lo: f32,
-        y_hi: f32,
-        wind: i32,
     }
-    let y0f = y0 as f32;
-    let mut buckets: Vec<Vec<Edge>> = vec![Vec::new(); height as usize];
-    for (a, b) in segs {
-        let y_lo = a[1].min(b[1]);
-        let y_hi = a[1].max(b[1]);
-        if y_hi - y_lo < 1e-8 {
-            continue;
-        }
-        let mut row = ((y_lo - y0f - 0.5).ceil() as i32).max(0);
-        if row >= height {
-            continue;
-        }
-        if y0f + row as f32 + 0.5 < y_lo {
-            row += 1;
-        }
-        if row >= height || y0f + row as f32 + 0.5 >= y_hi {
-            continue;
-        }
-        buckets[row as usize].push(Edge {
-            ax: a[0],
-            ay: a[1],
-            bx: b[0],
-            by: b[1],
-            y_lo,
-            y_hi,
-            wind: if b[1] > a[1] { 1 } else { -1 },
-        });
-    }
-    let mut active: Vec<Edge> = Vec::new();
-    let mut hits: Vec<(f32, i32)> = Vec::new();
-    for row in 0..height {
-        let y = y0f + row as f32 + 0.5;
-        active.retain(|e| y >= e.y_lo && y < e.y_hi);
-        for edge in &buckets[row as usize] {
-            if y >= edge.y_lo && y < edge.y_hi {
-                active.push(*edge);
-            }
-        }
-        if active.len() < 2 {
-            continue;
-        }
-        hits.clear();
-        for edge in &active {
-            let t = (y - edge.ay) / (edge.by - edge.ay);
-            hits.push((edge.ax + t * (edge.bx - edge.ax), edge.wind));
-        }
-        hits.sort_by(|p, q| p.0.total_cmp(&q.0));
-        let balance: i32 = hits.iter().map(|h| h.1).sum();
-        if balance != 0 {
-            // An outline this row crosses is still open. Pair the crossings
-            // instead, which is what the forgiving fill would do.
-            let mut i = 0;
-            while i + 1 < hits.len() {
-                paint_span(&mut pixels, width, x0, row, hits[i].0, hits[i + 1].0, aa);
-                i += 2;
-            }
-            continue;
-        }
-        let mut winding = 0i32;
-        let mut start = 0.0f32;
-        for &(x, wind) in &hits {
-            let was = winding != 0;
-            winding += wind;
-            let now = winding != 0;
-            if !was && now {
-                start = x;
-            } else if was && !now {
-                paint_span(&mut pixels, width, x0, row, start, x, aa);
-            }
+}
+
+/// Where the scanline at `y` is inside the outline by winding number. An
+/// outline the scanline crosses that is still open pairs the crossings
+/// instead, which is what the forgiving fill does.
+fn nonzero_spans(active: &[Edge], y: f32, hits: &mut Vec<(f32, i32)>, spans: &mut Vec<(f32, f32)>) {
+    hits.clear();
+    spans.clear();
+    for e in active {
+        if y >= e.y_lo && y < e.y_hi {
+            let t = (y - e.ay) / (e.by - e.ay);
+            hits.push((e.ax + t * (e.bx - e.ax), e.wind));
         }
     }
-    Image {
-        x0,
-        y0,
-        width,
-        height,
-        pixels,
+    if hits.len() < 2 {
+        return;
+    }
+    // Crossings at the same place light nothing between them, in either
+    // order, so the faster unstable sort draws the same pixels.
+    hits.sort_unstable_by(|p, q| p.0.total_cmp(&q.0));
+    let balance: i32 = hits.iter().map(|h| h.1).sum();
+    if balance != 0 {
+        let mut i = 0;
+        while i + 1 < hits.len() {
+            spans.push((hits[i].0, hits[i + 1].0));
+            i += 2;
+        }
+        return;
+    }
+    let mut winding = 0i32;
+    let mut start = 0.0f32;
+    for &(x, wind) in hits.iter() {
+        let was = winding != 0;
+        winding += wind;
+        let now = winding != 0;
+        if !was && now {
+            start = x;
+        } else if was && !now {
+            spans.push((start, x));
+        }
+    }
+}
+
+/// Where the scanline at `y` is inside the outline, even-odd across unique
+/// crossings. A sculpted STL often has flipped or doubled faces; non-zero
+/// winding turns those into empty stripes. Each model is filled on its own
+/// and then unioned, so two objects that overlap still print as one solid.
+///
+/// Only exact duplicate hits are merged. A wider merge was collapsing two
+/// real walls into one crossing and leaving the rest of that scanline blank.
+fn even_odd_spans(
+    active: &[Edge],
+    y: f32,
+    xs: &mut Vec<f32>,
+    crossings: &mut Vec<f32>,
+    spans: &mut Vec<(f32, f32)>,
+) {
+    xs.clear();
+    spans.clear();
+    for e in active {
+        if y >= e.y_lo && y < e.y_hi {
+            let denom = e.by - e.ay;
+            if denom.abs() < 1e-12 {
+                continue;
+            }
+            let t = (y - e.ay) / denom;
+            xs.push(e.ax + t * (e.bx - e.ax));
+        }
+    }
+    if xs.is_empty() {
+        return;
+    }
+    xs.sort_unstable_by(|p, q| p.total_cmp(q));
+    crossings.clear();
+    for &x in xs.iter() {
+        if let Some(prev) = crossings.last()
+            && (x - *prev).abs() < 0.02
+        {
+            continue;
+        }
+        crossings.push(x);
+    }
+    // An odd count is a tangent or a cracked edge, not a license to pair
+    // this shape with the next one. A near-duplicate is dropped. Anything
+    // else, the most isolated hit is the stray, and removing a real wall
+    // instead would paint a line across the gap.
+    repair_odd_crossings(crossings);
+    if crossings.len() < 2 {
+        return;
+    }
+    let mut i = 0;
+    while i + 1 < crossings.len() {
+        spans.push((crossings[i], crossings[i + 1]));
+        i += 2;
+    }
+}
+
+/// The light one pixel row gathers from several scanlines across it:
+/// whole pixels inside a span on a running tally, the pixels where a span
+/// ends by how much of them it covers. Only the stretch of the row the
+/// spans touched is visited, so a wide plate costs no more than the spans.
+struct RowCover {
+    full: Vec<i32>,
+    part: Vec<f32>,
+    lo: usize,
+    top: usize,
+}
+
+impl RowCover {
+    fn new(width: usize) -> Self {
+        Self {
+            full: vec![0; width + 1],
+            part: vec![0.0; width],
+            lo: usize::MAX,
+            top: 0,
+        }
+    }
+
+    /// Adds the span from `s` to `e`, in pixels from the row's left end.
+    fn add(&mut self, s: f32, e: f32) {
+        let w = self.part.len();
+        if w == 0 {
+            return;
+        }
+        let s = s.max(0.0);
+        let e = e.min(w as f32);
+        if e.partial_cmp(&s) != Some(std::cmp::Ordering::Greater) {
+            return;
+        }
+        let si = (s.floor() as usize).min(w - 1);
+        let ei = (e.floor() as usize).min(w);
+        self.lo = self.lo.min(si);
+        self.top = self.top.max(ei);
+        if si == ei {
+            self.part[si] += e - s;
+            return;
+        }
+        self.part[si] += (si + 1) as f32 - s;
+        if ei > si + 1 {
+            self.full[si + 1] += 1;
+            self.full[ei] -= 1;
+        }
+        if ei < w {
+            self.part[ei] += e - ei as f32;
+        }
+    }
+
+    /// Writes the row as `aa` grey steps, the brighter where a pixel is
+    /// already lit, and clears what it used for the next row.
+    fn flush(&mut self, row: &mut [u8], aa: u8) {
+        if self.lo == usize::MAX {
+            return;
+        }
+        let w = self.part.len();
+        let n = aa as f32;
+        let mut run = 0i32;
+        for x in self.lo..=self.top {
+            run += self.full[x];
+            self.full[x] = 0;
+            if x < w {
+                let c = ((run as f32 + self.part[x]) / n).clamp(0.0, 1.0);
+                self.part[x] = 0.0;
+                let v = ((c * n).round() / n * 255.0).round() as u8;
+                if v > row[x] {
+                    row[x] = v;
+                }
+            }
+        }
+        self.lo = usize::MAX;
+        self.top = 0;
     }
 }
 
@@ -1570,148 +1827,17 @@ fn fill_segments(segs: &[([f32; 2], [f32; 2])], machine: Machine, aa: u8) -> Ima
     if segs.is_empty() {
         return Image::empty();
     }
-    let mut min_x = f32::MAX;
-    let mut min_y = f32::MAX;
-    let mut max_x = f32::MIN;
-    let mut max_y = f32::MIN;
-    for (a, b) in segs {
-        min_x = min_x.min(a[0]).min(b[0]);
-        min_y = min_y.min(a[1]).min(b[1]);
-        max_x = max_x.max(a[0]).max(b[0]);
-        max_y = max_y.max(a[1]).max(b[1]);
-    }
-    let x0 = (min_x.floor() as i32 - 2).clamp(0, machine.res_x as i32);
-    let y0 = (min_y.floor() as i32 - 2).clamp(0, machine.res_y as i32);
-    let x1 = (max_x.ceil() as i32 + 3).clamp(0, machine.res_x as i32);
-    let y1 = (max_y.ceil() as i32 + 3).clamp(0, machine.res_y as i32);
-    if x1 <= x0 || y1 <= y0 {
+    let Some(frame) = Frame::around(segs, machine) else {
         return Image::empty();
-    }
-    let width = x1 - x0;
-    let height = y1 - y0;
-    let mut pixels = vec![0u8; (width * height) as usize];
-    let aa = match aa {
-        2 => 2,
-        4 => 4,
-        8 => 8,
-        _ => 1,
     };
-    // Active edges. A row only tests segments that cross it, which is the
-    // same half-open rule as walking every segment: y in [min(y), max(y)).
-    #[derive(Clone, Copy)]
-    struct Edge {
-        ax: f32,
-        ay: f32,
-        bx: f32,
-        by: f32,
-        y_lo: f32,
-        y_hi: f32,
-    }
-    let y0f = y0 as f32;
-    let mut buckets: Vec<Vec<Edge>> = vec![Vec::new(); height as usize];
-    for (a, b) in segs {
-        let y_lo = a[1].min(b[1]);
-        let y_hi = a[1].max(b[1]);
-        if y_hi - y_lo < 1e-8 {
-            continue;
-        }
-        let mut row = ((y_lo - y0f - 0.5).ceil() as i32).max(0);
-        if row >= height {
-            continue;
-        }
-        let y_here = y0f + row as f32 + 0.5;
-        if y_here < y_lo {
-            row += 1;
-        }
-        if row >= height {
-            continue;
-        }
-        let y_here = y0f + row as f32 + 0.5;
-        if y_here >= y_hi {
-            continue;
-        }
-        buckets[row as usize].push(Edge {
-            ax: a[0],
-            ay: a[1],
-            bx: b[0],
-            by: b[1],
-            y_lo,
-            y_hi,
-        });
-    }
-    let mut active: Vec<Edge> = Vec::new();
-    for row in 0..height {
-        let y = y0f + row as f32 + 0.5;
-        active.retain(|e| y >= e.y_lo && y < e.y_hi);
-        for edge in &buckets[row as usize] {
-            if y >= edge.y_lo && y < edge.y_hi {
-                active.push(*edge);
-            }
-        }
-        if active.is_empty() {
-            continue;
-        }
-        let mut hits: Vec<(f32, i32)> = Vec::with_capacity(active.len());
-        for edge in &active {
-            let denom = edge.by - edge.ay;
-            if denom.abs() < 1e-12 {
-                continue;
-            }
-            let t = (y - edge.ay) / denom;
-            let x = edge.ax + t * (edge.bx - edge.ax);
-            hits.push((x, 0));
-        }
-        if hits.is_empty() {
-            continue;
-        }
-        hits.sort_by(|p, q| p.0.total_cmp(&q.0));
-        // Even-odd across unique crossings. A sculpted STL often has flipped
-        // or doubled faces; non-zero winding turns those into empty stripes.
-        // Each model is filled on its own and then unioned, so two objects
-        // that overlap still print as one solid.
-        //
-        // Only exact duplicate hits are merged. A wider merge was collapsing
-        // two real walls into one crossing and leaving the rest of that
-        // scanline blank.
-        let mut crossings: Vec<f32> = Vec::with_capacity(hits.len());
-        for (x, _) in hits {
-            if let Some(prev) = crossings.last()
-                && (x - *prev).abs() < 0.02
-            {
-                continue;
-            }
-            crossings.push(x);
-        }
-        // An odd count is a tangent or a cracked edge, not a license to
-        // pair this shape with the next one. A near-duplicate is dropped.
-        // Anything else, the most isolated hit is the stray, and removing
-        // a real wall instead would paint a line across the gap.
-        repair_odd_crossings(&mut crossings);
-        if crossings.len() < 2 {
-            continue;
-        }
-        let mut i = 0;
-        while i + 1 < crossings.len() {
-            paint_span(
-                &mut pixels,
-                width,
-                x0,
-                row,
-                crossings[i],
-                crossings[i + 1],
-                aa,
-            );
-            i += 2;
-        }
-    }
-    seal_hairlines(&mut pixels, width, height);
-    Image {
-        x0,
-        y0,
-        width,
-        height,
-        pixels,
-    }
+    let edges = frame.buckets(segs, false);
+    let mut xs: Vec<f32> = Vec::new();
+    let mut crossings: Vec<f32> = Vec::new();
+    let mut img = frame.fill(&edges, aa_level(aa), |active, y, spans| {
+        even_odd_spans(active, y, &mut xs, &mut crossings, spans)
+    });
+    seal_hairlines(&mut img.pixels, img.width, img.height);
+    img
 }
 
 /// 0x80 in each byte of `x` that is zero, and nothing in the others.
@@ -2103,24 +2229,52 @@ fn shrink_solids(solids: &[Solid], settings: &PrintSettings) -> Option<Vec<Solid
     )
 }
 
-fn offset_image(img: &mut Image, delta_mm: f32, machine: Machine) {
-    if img.width == 0 || delta_mm.abs() < 0.001 {
+/// Grows the lit shape by `delta_mm`, or shrinks it when that is below
+/// zero. Where the edge is anti-aliased it moves by part of a pixel, as
+/// far as its grey says, and comes out shaded in `levels` steps of grey
+/// (1 keeps it hard, moved to the nearest whole pixel). Moving it a whole
+/// pixel at a time hardened the edge on the way in and left the old grey
+/// as a dim ring just inside it on the way out.
+fn offset_image(img: &mut Image, delta_mm: f32, machine: Machine, levels: u8) {
+    if img.width <= 0 || img.height <= 0 || delta_mm.abs() < 0.001 {
         return;
     }
     let steps = Steps::of(machine);
-    let limit = ((delta_mm.abs() * 1000.0 * Steps::PER_UM).round() as u32).max(1);
+    let amount = delta_mm.abs() * 1000.0 * Steps::PER_UM;
     if delta_mm > 0.0 {
         let finest = machine.pixel_mm().min(machine.pixel_mm_y()).max(1e-4);
-        dilate_image(
+        pad_image(
             img,
             (delta_mm / finest).ceil() as i32 + 1,
-            limit,
-            steps,
             machine.res_x as i32,
             machine.res_y as i32,
         );
+    }
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let n = w * h;
+    if img.pixels.len() < n {
+        return;
+    }
+    // A pixel at no distance, or farther than the offset and a step, keeps
+    // what it has: only those near the edge are worked out.
+    let far = EdgeDistance::beyond(amount, steps);
+    if delta_mm > 0.0 {
+        let out = EdgeDistance::outside(&img.pixels[..n], w, h, steps);
+        for (i, p) in img.pixels[..n].iter_mut().enumerate() {
+            let q = out.packed[i];
+            if q != 0 && q < far {
+                *p = shade(out.grown(i, amount, steps), levels);
+            }
+        }
     } else {
-        erode_image(img, limit, steps);
+        let inside = EdgeDistance::inside(&img.pixels[..n], w, h, steps, |_| true);
+        for (i, p) in img.pixels[..n].iter_mut().enumerate() {
+            let q = inside.packed[i];
+            if q != 0 && q < far {
+                *p = shade(inside.inset(i, amount, steps), levels);
+            }
+        }
     }
 }
 
@@ -2151,69 +2305,642 @@ impl Steps {
     }
 }
 
-fn dilate_image(img: &mut Image, pad: i32, limit: u32, steps: Steps, plate_w: i32, plate_h: i32) {
-    let pad = pad.max(1);
+/// Which kind of step carried a distance its last stretch.
+const BY_ACROSS: u8 = 0;
+const BY_DOWN: u8 = 1;
+const BY_CORNER: u8 = 2;
+
+/// A distance no seed reached.
+const UNREACHED: u32 = u32::MAX / 2;
+
+impl Steps {
+    /// How long a step of kind `by` is.
+    fn length(self, by: u8) -> u32 {
+        match by {
+            BY_ACROSS => self.across,
+            BY_DOWN => self.down,
+            _ => self.corner,
+        }
+    }
+}
+
+/// How far each pixel reaches from the lit shape's edge, finer than a
+/// pixel: the distance from the edge to the pixel's far side. An
+/// anti-aliased edge pixel's grey says how much of it the shape covers,
+/// so the edge runs that far from its far side; distances go on from
+/// there a step at a time, and each pixel keeps the kind of step that
+/// reached it last, to read its distance back as a share of a pixel. The
+/// kind sits in the low bits of the distance, so the distance transform
+/// costs no more than a plain one.
+struct EdgeDistance {
+    packed: Vec<u32>,
+}
+
+/// The low bits of a packed distance: the kind of step that reached it.
+const KIND_BITS: u32 = 2;
+const KIND_MASK: u32 = (1 << KIND_BITS) - 1;
+
+impl EdgeDistance {
+    /// Distances in from the edge, from the pixels the shape does not fill
+    /// that `from` picks.
+    fn inside(px: &[u8], w: usize, h: usize, steps: Steps, from: impl Fn(usize) -> bool) -> Self {
+        Self::measure(px, w, h, steps, |i| {
+            (px[i] < 255 && from(i)).then_some(px[i])
+        })
+    }
+
+    /// Distances out from the edge, from every lit pixel.
+    fn outside(px: &[u8], w: usize, h: usize, steps: Steps) -> Self {
+        Self::measure(px, w, h, steps, |i| (px[i] > 0).then_some(255 - px[i]))
+    }
+
+    /// Distances from the pixels `seed` gives a share for: how far, in
+    /// 255ths of a step, the edge inside one lies from its far side.
+    fn measure(
+        px: &[u8],
+        w: usize,
+        h: usize,
+        steps: Steps,
+        seed: impl Fn(usize) -> Option<u8>,
+    ) -> Self {
+        let mut packed: Vec<u32> = (0..w * h)
+            .map(|i| match seed(i) {
+                Some(0) => 0,
+                Some(share) => {
+                    let axis = edge_axis(px, w, h, i);
+                    let d = (share as u32 * steps.length(axis) + 127) / 255;
+                    (d << KIND_BITS) | axis as u32
+                }
+                None => UNREACHED,
+            })
+            .collect();
+        chamfer_packed(&mut packed, w, h, steps);
+        Self { packed }
+    }
+
+    /// The packed value from which a pixel lies farther than `amount` and
+    /// a whole step from the edge, so moving the edge by `amount` leaves
+    /// it as it is.
+    fn beyond(amount: f32, steps: Steps) -> u32 {
+        let longest = steps.across.max(steps.down).max(steps.corner) as f32;
+        let d = (amount.max(0.0) + longest)
+            .ceil()
+            .min((UNREACHED >> KIND_BITS) as f32);
+        (d as u32) << KIND_BITS
+    }
+
+    /// Pixel `i`'s distance, and how long the step that reached it is.
+    fn at(&self, i: usize, steps: Steps) -> Option<(f32, f32)> {
+        let q = self.packed[i];
+        (q < UNREACHED).then(|| {
+            let len = steps.length((q & KIND_MASK) as u8);
+            ((q >> KIND_BITS) as f32, len as f32)
+        })
+    }
+
+    /// Pixel `i`'s distance alone.
+    fn distance(&self, i: usize) -> u32 {
+        let q = self.packed[i];
+        if q < UNREACHED {
+            q >> KIND_BITS
+        } else {
+            UNREACHED
+        }
+    }
+
+    /// The share of pixel `i` still inside an edge brought in by `amount`.
+    fn inset(&self, i: usize, amount: f32, steps: Steps) -> f32 {
+        match self.at(i, steps) {
+            Some((d, len)) => ((d - amount) / len).clamp(0.0, 1.0),
+            None => 1.0,
+        }
+    }
+
+    /// The share of pixel `i` inside an edge taken out by `amount`.
+    fn grown(&self, i: usize, amount: f32, steps: Steps) -> f32 {
+        match self.at(i, steps) {
+            Some((d, len)) => (1.0 - (d - amount) / len).clamp(0.0, 1.0),
+            None => 0.0,
+        }
+    }
+}
+
+/// Which way an edge pixel's grey measures distance: down the plate when
+/// the grey changes more from the pixel above to the one below than from
+/// left to right, across otherwise.
+fn edge_axis(px: &[u8], w: usize, h: usize, i: usize) -> u8 {
+    let (x, y) = (i % w, i / w);
+    let get = |x: usize, y: usize| px[y * w + x] as i32;
+    let left = if x > 0 { get(x - 1, y) } else { 0 };
+    let right = if x + 1 < w { get(x + 1, y) } else { 0 };
+    let above = if y > 0 { get(x, y - 1) } else { 0 };
+    let below = if y + 1 < h { get(x, y + 1) } else { 0 };
+    if (above - below).abs() > (left - right).abs() {
+        BY_DOWN
+    } else {
+        BY_ACROSS
+    }
+}
+
+/// [`chamfer`] over packed distances, each keeping in its low bits the
+/// kind of step that carried it the last stretch. A seed with a distance
+/// of its own above zero can still be reached sooner from a neighbour.
+fn chamfer_packed(dist: &mut [u32], w: usize, h: usize, steps: Steps) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let step = |len: u32, kind: u8| (len << KIND_BITS) | kind as u32;
+    let across = step(steps.across, BY_ACROSS);
+    let down = step(steps.down, BY_DOWN);
+    let corner = step(steps.corner, BY_CORNER);
+    let via = |from: u32, cost: u32| (from & !KIND_MASK).saturating_add(cost);
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let mut d = dist[i];
+            if d == 0 {
+                continue;
+            }
+            if x > 0 {
+                d = d.min(via(dist[i - 1], across));
+            }
+            if y > 0 {
+                d = d.min(via(dist[i - w], down));
+                if x > 0 {
+                    d = d.min(via(dist[i - w - 1], corner));
+                }
+                if x + 1 < w {
+                    d = d.min(via(dist[i - w + 1], corner));
+                }
+            }
+            dist[i] = d;
+        }
+    }
+    for y in (0..h).rev() {
+        for x in (0..w).rev() {
+            let i = y * w + x;
+            let mut d = dist[i];
+            if d == 0 {
+                continue;
+            }
+            if x + 1 < w {
+                d = d.min(via(dist[i + 1], across));
+            }
+            if y + 1 < h {
+                d = d.min(via(dist[i + w], down));
+                if x + 1 < w {
+                    d = d.min(via(dist[i + w + 1], corner));
+                }
+                if x > 0 {
+                    d = d.min(via(dist[i + w - 1], corner));
+                }
+            }
+            dist[i] = d;
+        }
+    }
+}
+
+/// A share of a pixel as the grey it is lit with, in `levels` steps; with
+/// 1 it is on when at least half covered.
+fn shade(cover: f32, levels: u8) -> u8 {
+    if levels <= 1 {
+        if cover >= 0.5 { 255 } else { 0 }
+    } else {
+        let n = levels as f32;
+        ((cover * n).round() / n * 255.0).round() as u8
+    }
+}
+
+/// The two passes of elephant's foot compensation: the inset, before the
+/// blur, and the dimming, after the grey curve.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FootStage {
+    Inset,
+    Dim,
+}
+
+/// Elephant's foot compensation, at `factor` of its full amount: the
+/// edge of the lit shape pulled in by `elephant_foot_mm`, the edges of its
+/// holes by `elephant_foot_inner_mm`, or the band along them lit dimly
+/// instead, as the mode says; both does half of each. A feature narrower
+/// than twice the inset would be taken away whole; it keeps a band
+/// `elephant_foot_min_wall_mm` wide down its middle instead, so thin walls
+/// and lettering on the plate stay. An anti-aliased edge comes in by part
+/// of a pixel and stays shaded in `levels` steps of grey.
+fn elephant_foot(
+    img: &mut Image,
+    s: &PrintSettings,
+    index: u32,
+    factor: f32,
+    machine: Machine,
+    stage: FootStage,
+    levels: u8,
+) {
+    // How far in from the present edge this pass reaches, as a share of the
+    // amount. After half an inset, the dimmed band is the other half.
+    let share = match (s.elephant_foot_mode, stage) {
+        (FootMode::Erode, FootStage::Inset) | (FootMode::Dim, FootStage::Dim) => 1.0,
+        (FootMode::Hybrid, _) => 0.5,
+        _ => return,
+    };
+    if img.width <= 0 || img.height <= 0 || img.pixels.len() < (img.width * img.height) as usize {
+        return;
+    }
+    let units = |mm: f32| mm.max(0.0) * 1000.0 * Steps::PER_UM * share;
+    let outer = units(s.elephant_foot_mm * factor);
+    let inner = if s.elephant_foot_inner_mm >= 0.0 {
+        units(s.elephant_foot_inner_mm * factor)
+    } else {
+        outer
+    };
+    if outer < 0.5 && inner < 0.5 {
+        return;
+    }
+    let steps = Steps::of(machine);
+    match stage {
+        FootStage::Inset => foot_inset(img, s, outer, inner, steps, levels),
+        FootStage::Dim => foot_dim(img, s, index, outer, inner, steps),
+    }
+}
+
+/// The inset of [`elephant_foot`]: the edge comes in by `outer` and the
+/// edges of holes by `inner`, in hundredths of a micron.
+fn foot_inset(
+    img: &mut Image,
+    s: &PrintSettings,
+    outer: f32,
+    inner: f32,
+    steps: Steps,
+    levels: u8,
+) {
+    let (w, h) = (img.width as usize, img.height as usize);
+    let n = w * h;
+    let px = &img.pixels[..n];
+    let fields = FootFields::new(px, w, h, steps, (outer - inner).abs() >= 0.5);
+    // How much of each pixel stays lit, in 255ths: as it was, unless it
+    // lies near enough an edge for the inset to reach.
+    let mut cover: Vec<u8> = px.to_vec();
+    for (i, c) in cover.iter_mut().enumerate() {
+        if *c > 0 && fields.near(i, outer, inner, steps) {
+            *c = (fields.inset(i, outer, inner, steps) * 255.0).round() as u8;
+        }
+    }
+    let min_wall = s.elephant_foot_min_wall_mm.max(0.0) * 1000.0 * Steps::PER_UM;
+    if min_wall > 0.0 {
+        let reach = outer.max(inner);
+        keep_thin_walls(
+            px,
+            &fields.nearest(),
+            &mut cover,
+            w,
+            h,
+            steps,
+            reach,
+            min_wall * 0.5,
+        );
+    }
+    for (p, c) in img.pixels[..n].iter_mut().zip(cover) {
+        if c != *p {
+            *p = shade(c as f32 / 255.0, levels);
+        }
+    }
+}
+
+/// The dimming of [`elephant_foot`]: the band an inset of the same amounts
+/// would take off is lit at the dimmed level instead. It is measured from
+/// where the edge is half lit, so a blur before it does not push the band
+/// out into its glow.
+fn foot_dim(img: &mut Image, s: &PrintSettings, index: u32, outer: f32, inner: f32, steps: Steps) {
+    let (w, h) = (img.width as usize, img.height as usize);
+    let n = w * h;
+    let half_lit: Vec<u8> = img.pixels[..n]
+        .iter()
+        .map(|&p| if p >= 128 { 255 } else { 0 })
+        .collect();
+    let fields = FootFields::new(&half_lit, w, h, steps, (outer - inner).abs() >= 0.5);
+    let dim = if s.elephant_foot_dim_pct > 0.0 {
+        (255.0 * s.elephant_foot_dim_pct / 100.0)
+            .round()
+            .clamp(1.0, 255.0) as u8
+    } else {
+        let ratio = s.exposure_s / s.layer_exposure(index).max(1e-3);
+        (255.0 * ratio.clamp(0.15, 0.85)).round() as u8
+    };
+    for (i, p) in img.pixels[..n].iter_mut().enumerate() {
+        if *p > 0
+            && fields.near(i, outer, inner, steps)
+            && fields.inset(i, outer, inner, steps) < 0.5
+        {
+            *p = (*p).min(dim);
+        }
+    }
+}
+
+/// The distances an elephant's foot pass goes by: in from the open space
+/// round the parts, and in from their holes when those take their own
+/// amount.
+struct FootFields {
+    outer: EdgeDistance,
+    holes: Option<EdgeDistance>,
+}
+
+impl FootFields {
+    fn new(px: &[u8], w: usize, h: usize, steps: Steps, holes_apart: bool) -> Self {
+        let open = holes_apart.then(|| open_space(w, h, |i| px[i] < 255));
+        let outer = EdgeDistance::inside(px, w, h, steps, |i| open.as_ref().is_none_or(|o| o[i]));
+        let holes = open
+            .as_ref()
+            .map(|o| EdgeDistance::inside(px, w, h, steps, |i| !o[i]));
+        Self { outer, holes }
+    }
+
+    /// The share of pixel `i` left lit by an inset of `outer` from the
+    /// outside and `inner` from the holes.
+    fn inset(&self, i: usize, outer: f32, inner: f32, steps: Steps) -> f32 {
+        let c = self.outer.inset(i, outer, steps);
+        match &self.holes {
+            Some(holes) => c.min(holes.inset(i, inner, steps)),
+            None => c,
+        }
+    }
+
+    /// Whether pixel `i` lies near enough an edge for an inset of `outer`
+    /// from the outside or `inner` from the holes to reach it.
+    fn near(&self, i: usize, outer: f32, inner: f32, steps: Steps) -> bool {
+        self.outer.packed[i] < EdgeDistance::beyond(outer, steps)
+            || self
+                .holes
+                .as_ref()
+                .is_some_and(|holes| holes.packed[i] < EdgeDistance::beyond(inner, steps))
+    }
+
+    /// Each pixel's distance from the nearest edge, outside or hole.
+    fn nearest(&self) -> Vec<u32> {
+        (0..self.outer.packed.len())
+            .map(|i| {
+                let d = self.outer.distance(i);
+                match &self.holes {
+                    Some(holes) => d.min(holes.distance(i)),
+                    None => d,
+                }
+            })
+            .collect()
+    }
+}
+
+/// The pixels `dark` picks that reach the image's border, 4-connected: the
+/// open space around the parts. The rest of the dark is holes in them.
+fn open_space(w: usize, h: usize, dark: impl Fn(usize) -> bool) -> Vec<bool> {
+    let mut open = vec![false; w * h];
+    let mut queue: Vec<usize> = Vec::new();
+    let seed = |i: usize, open: &mut Vec<bool>, queue: &mut Vec<usize>| {
+        if !open[i] && dark(i) {
+            open[i] = true;
+            queue.push(i);
+        }
+    };
+    for x in 0..w {
+        seed(x, &mut open, &mut queue);
+        seed((h - 1) * w + x, &mut open, &mut queue);
+    }
+    for y in 0..h {
+        seed(y * w, &mut open, &mut queue);
+        seed(y * w + w - 1, &mut open, &mut queue);
+    }
+    while let Some(i) = queue.pop() {
+        let (x, y) = (i % w, i / w);
+        if x > 0 {
+            seed(i - 1, &mut open, &mut queue);
+        }
+        if x + 1 < w {
+            seed(i + 1, &mut open, &mut queue);
+        }
+        if y > 0 {
+            seed(i - w, &mut open, &mut queue);
+        }
+        if y + 1 < h {
+            seed(i + w, &mut open, &mut queue);
+        }
+    }
+    open
+}
+
+/// Gives back the middle of every feature an inset of `reach` took away
+/// whole: a lit pixel that no kept pixel comes within `reach` of was part
+/// of a feature narrower than twice it. Its ridge, the pixels farthest
+/// across it from the edge (`dist`), is kept with `half` either side; and
+/// the ridge is followed on through the inset rim to what was kept, so a
+/// thin wall stays joined to the body it stands out from instead of
+/// starting a gap away. `cover` is each pixel's lit share in 255ths.
+#[allow(clippy::too_many_arguments)]
+fn keep_thin_walls(
+    px: &[u8],
+    dist: &[u32],
+    cover: &mut [u8],
+    w: usize,
+    h: usize,
+    steps: Steps,
+    reach: f32,
+    half: f32,
+) {
+    let n = w * h;
+    let mut near: Vec<u32> = cover
+        .iter()
+        .map(|&c| if c >= 128 { 0 } else { UNREACHED })
+        .collect();
+    chamfer(&mut near, w, h, steps);
+    let slack = steps.across.max(steps.down) as f32;
+    // Lit before the inset, and taken off by it.
+    let removed: Vec<bool> = (0..n).map(|i| px[i] >= 128 && cover[i] < 128).collect();
+    let mut on = vec![false; n];
+    let mut queue: Vec<usize> = (0..n)
+        .filter(|&i| removed[i] && near[i] as f32 > reach + slack && ridge_at(dist, w, h, i))
+        .collect();
+    for &i in &queue {
+        on[i] = true;
+    }
+    while let Some(i) = queue.pop() {
+        let (x, y) = (i % w, i / w);
+        for ny in y.saturating_sub(1)..(y + 2).min(h) {
+            for nx in x.saturating_sub(1)..(x + 2).min(w) {
+                let j = ny * w + nx;
+                if !on[j] && removed[j] && ridge_at(dist, w, h, j) {
+                    on[j] = true;
+                    queue.push(j);
+                }
+            }
+        }
+    }
+    let mut band: Vec<u32> = on.iter().map(|&o| if o { 0 } else { UNREACHED }).collect();
+    chamfer(&mut band, w, h, steps);
+    for i in 0..n {
+        if removed[i] && band[i] as f32 <= half {
+            cover[i] = cover[i].max(px[i]);
+        }
+    }
+}
+
+/// Whether pixel `i` is on a ridge of `dist`: in some direction no nearer
+/// the edge than the pixels either side of it, and farther than one.
+fn ridge_at(dist: &[u32], w: usize, h: usize, i: usize) -> bool {
+    let (x, y) = ((i % w) as i64, (i / w) as i64);
+    let d = dist[i];
+    let at = |x: i64, y: i64| {
+        (x >= 0 && y >= 0 && x < w as i64 && y < h as i64)
+            .then(|| dist[y as usize * w + x as usize])
+    };
+    [(1, 0), (0, 1), (1, 1), (1, -1)]
+        .into_iter()
+        .any(|(dx, dy)| match (at(x - dx, y - dy), at(x + dx, y + dy)) {
+            (Some(a), Some(b)) => d >= a && d >= b && (d > a || d > b),
+            _ => false,
+        })
+}
+
+/// Blurs the lit shape as the settings ask, a box or a smooth (Gaussian)
+/// blur `image_blur` pixels wide; both spread the light as far, the smooth
+/// one without the box's square halo. The image is widened first by as
+/// far as the blur reaches, so the glow around an edge fades out instead
+/// of stopping at the old border.
+fn blur_image(img: &mut Image, s: &PrintSettings, machine: Machine) {
+    let r = s.image_blur.min(8) as i32;
+    if r == 0 || img.width <= 0 || img.height <= 0 {
+        return;
+    }
+    let (plate_w, plate_h) = (machine.res_x as i32, machine.res_y as i32);
+    if s.blur_smooth {
+        // A box `r` pixels each way spreads light over (r * r + r) / 3
+        // square pixels; the Gaussian is given the same.
+        let sigma = (((r * r + r) as f32) / 3.0).sqrt();
+        let reach = (3.0 * sigma).ceil() as i32;
+        pad_image(img, reach, plate_w, plate_h);
+        gauss_blur(img, sigma, reach as usize);
+    } else {
+        pad_image(img, r, plate_w, plate_h);
+        box_blur(img, r);
+    }
+}
+
+/// A Gaussian blur of spread `sigma` pixels, out to `reach` pixels each
+/// way, along the rows and then down the columns.
+fn gauss_blur(img: &mut Image, sigma: f32, reach: usize) {
+    let w = img.width.max(0) as usize;
+    let h = img.height.max(0) as usize;
+    if w == 0 || h == 0 || img.pixels.len() < w * h {
+        return;
+    }
+    let kernel: Vec<u32> = (0..=2 * reach)
+        .map(|k| {
+            let d = k as f32 - reach as f32;
+            ((-d * d / (2.0 * sigma * sigma)).exp() * 4096.0)
+                .round()
+                .max(1.0) as u32
+        })
+        .collect();
+    let mut sums = Vec::new();
+    let mut across = vec![0u8; w * h];
+    for (src, dst) in img.pixels[..w * h]
+        .chunks_exact(w)
+        .zip(across.chunks_exact_mut(w))
+    {
+        blur_line(src, dst, &kernel, reach, &mut sums);
+    }
+    let (mut column, mut out) = (vec![0u8; h], vec![0u8; h]);
+    for x in 0..w {
+        for (y, c) in column.iter_mut().enumerate() {
+            *c = across[y * w + x];
+        }
+        blur_line(&column, &mut out, &kernel, reach, &mut sums);
+        for (y, &v) in out.iter().enumerate() {
+            img.pixels[y * w + x] = v;
+        }
+    }
+}
+
+/// One line of [`gauss_blur`], weighting by the part of the kernel that
+/// falls on the line. Where the window is all dark or all lit, which is
+/// most of a layer, the answer is known without it.
+fn blur_line(src: &[u8], dst: &mut [u8], kernel: &[u32], reach: usize, sums: &mut Vec<u32>) {
+    let n = src.len();
+    sums.clear();
+    sums.push(0);
+    let mut run = 0u32;
+    for &v in src {
+        run += v as u32;
+        sums.push(run);
+    }
+    for x in 0..n {
+        let lo = x.saturating_sub(reach);
+        let hi = (x + reach).min(n - 1);
+        let total = sums[hi + 1] - sums[lo];
+        if total == 0 || total == 255 * (hi - lo + 1) as u32 {
+            dst[x] = src[x];
+            continue;
+        }
+        let (mut light, mut weight) = (0u32, 0u32);
+        for (j, &v) in src.iter().enumerate().take(hi + 1).skip(lo) {
+            let k = kernel[j + reach - x];
+            light += k * v as u32;
+            weight += k;
+        }
+        dst[x] = ((light + weight / 2) / weight) as u8;
+    }
+}
+
+/// Widens an image by `pad` dark pixels on every side, within the plate.
+fn pad_image(img: &mut Image, pad: i32, plate_w: i32, plate_h: i32) {
     let x0 = (img.x0 - pad).clamp(0, plate_w);
     let y0 = (img.y0 - pad).clamp(0, plate_h);
     let x1 = (img.x0 + img.width + pad).clamp(0, plate_w);
     let y1 = (img.y0 + img.height + pad).clamp(0, plate_h);
-    let w = (x1 - x0) as usize;
-    let h = (y1 - y0) as usize;
-    if w == 0 || h == 0 {
+    if (x0, y0, x1 - x0, y1 - y0) == (img.x0, img.y0, img.width, img.height) {
         return;
     }
-    const INF: u32 = u32::MAX / 2;
-    let mut dist = vec![INF; w * h];
-    let mut gray = vec![0u8; w * h];
-    for y in 0..img.height {
-        for x in 0..img.width {
-            let v = img.pixels[(y * img.width + x) as usize];
-            if v == 0 {
-                continue;
-            }
-            let nx = (img.x0 + x - x0) as usize;
-            let ny = (img.y0 + y - y0) as usize;
-            let i = ny * w + nx;
-            dist[i] = 0;
-            gray[i] = v;
-        }
-    }
-    chamfer(&mut dist, w, h, steps);
-    let mut pixels = vec![0u8; w * h];
-    for i in 0..w * h {
-        if dist[i] == 0 {
-            pixels[i] = gray[i];
-        } else if dist[i] <= limit {
-            pixels[i] = 255;
-        }
-    }
-    *img = Image {
+    let mut grown = Image {
         x0,
         y0,
-        width: w as i32,
-        height: h as i32,
-        pixels,
+        width: x1 - x0,
+        height: y1 - y0,
+        pixels: vec![0u8; ((x1 - x0) * (y1 - y0)) as usize],
     };
+    max_into(&mut grown, img);
+    *img = grown;
 }
 
-fn erode_image(img: &mut Image, limit: u32, steps: Steps) {
-    let w = img.width as usize;
-    let h = img.height as usize;
-    if w == 0 || h == 0 {
-        return;
+/// The grey each anti-aliased level becomes. A floor keeps faint edge
+/// pixels above the light the resin needs to set at all (grey below that
+/// gels into loose film); a curve above it lifts or lowers the faint
+/// ones; a cutoff turns what is left at or below it off; and on normal
+/// layers a model may be lit dimmer as a whole. None when it changes
+/// nothing, which is the default.
+fn gray_curve(s: &PrintSettings, bottom: bool, model: bool) -> Option<[u8; 256]> {
+    let ceiling = if bottom || !model {
+        255.0
+    } else {
+        255.0 * s.image_gray_pct.clamp(50, 100) as f32 / 100.0
+    };
+    let floor = (s.aa_gray_floor.min(240) as f32).min(ceiling);
+    let gamma = if s.aa_gamma.is_finite() {
+        s.aa_gamma.clamp(0.25, 3.0)
+    } else {
+        1.0
+    };
+    let cutoff = s.aa_heal_cutoff.min(220);
+    if ceiling >= 255.0 && floor == 0.0 && (gamma - 1.0).abs() < 1e-6 && cutoff == 0 {
+        return None;
     }
-    const INF: u32 = u32::MAX / 2;
-    let pixels = &mut img.pixels[..w * h];
-    let mut dist: Vec<u32> = pixels
-        .iter()
-        .map(|&p| if p > 0 { INF } else { 0 })
-        .collect();
-    chamfer(&mut dist, w, h, steps);
-    for (p, &d) in pixels.iter_mut().zip(&dist) {
-        if d <= limit {
-            *p = 0;
-        }
+    let mut curve = [0u8; 256];
+    for (raw, out) in curve.iter_mut().enumerate().skip(1) {
+        let a = raw as f32 / 255.0;
+        let v = if raw == 255 {
+            ceiling
+        } else {
+            floor + (ceiling - floor) * a.powf(gamma)
+        };
+        let v = v.round().clamp(0.0, 255.0) as u8;
+        *out = if v <= cutoff { 0 } else { v };
     }
+    Some(curve)
 }
 
 /// Chamfer distance, each step costing what [`Steps`] says.
@@ -3453,6 +4180,7 @@ impl Slice {
     /// their own exposure and trip.
     pub fn layers_vary(&self, s: &PrintSettings, support: LiftSupport) -> bool {
         s.transition_layers > 0
+            || s.bottom_rest_before_s > s.rest_before_s
             || self.moves_vary(s, support)
             || self.exposures_vary(s)
             || self.heights_vary()
@@ -3955,12 +4683,426 @@ pub fn layer_on_plate(
 mod tests {
     use super::*;
     use crate::mesh::box_mesh;
-    use crate::printer::{PrintFormat, PrintSettings};
+    use crate::printer::{FootMode, PrintFormat, PrintSettings};
 
     fn machine_no_flip() -> Machine {
         let mut m = Machine::photon_m3_max();
         m.rotate_180 = false;
         m
+    }
+
+    /// A closed square outline, wound one way, from (x0, y0) to (x1, y1) in pixels.
+    fn square(x0: f32, y0: f32, x1: f32, y1: f32) -> Vec<([f32; 2], [f32; 2])> {
+        vec![
+            ([x0, y0], [x1, y0]),
+            ([x1, y0], [x1, y1]),
+            ([x1, y1], [x0, y1]),
+            ([x0, y1], [x0, y0]),
+        ]
+    }
+
+    fn at(img: &Image, x: i32, y: i32) -> u8 {
+        img.pixels[((y - img.y0) * img.width + (x - img.x0)) as usize]
+    }
+
+    #[test]
+    fn anti_aliasing_shades_edges_across_the_plate_as_well_as_along_it() {
+        // Every edge of this square covers three quarters of its pixels, so
+        // with 4x anti-aliasing all four get the same grey: the top and
+        // bottom ones too, which one scanline per row used to leave stepped.
+        let outline = square(10.25, 30.25, 20.75, 40.75);
+        for fill in [
+            fill_nonzero as fn(&[([f32; 2], [f32; 2])], Machine, u8) -> Image,
+            fill_segments,
+        ] {
+            let img = fill(&outline, machine_no_flip(), 4);
+            assert_eq!(at(&img, 10, 35), 191, "left edge");
+            assert_eq!(at(&img, 20, 35), 191, "right edge");
+            assert_eq!(at(&img, 15, 30), 191, "top edge");
+            assert_eq!(at(&img, 15, 40), 191, "bottom edge");
+            assert_eq!(at(&img, 10, 30), 128, "a corner, a quarter in each way");
+            assert_eq!(at(&img, 15, 35), 255);
+            assert_eq!(at(&img, 9, 35), 0);
+            // Without anti-aliasing a pixel is lit when its middle is inside.
+            let hard = fill(&outline, machine_no_flip(), 1);
+            assert!(hard.pixels.iter().all(|&p| p == 0 || p == 255));
+            assert_eq!(at(&hard, 10, 35), 255);
+            assert_eq!(at(&hard, 15, 30), 255);
+            assert_eq!(at(&hard, 15, 41), 0);
+            assert_eq!(hard.pixels.iter().filter(|&&p| p == 255).count(), 11 * 11);
+        }
+    }
+
+    #[test]
+    fn the_grey_curve_changes_nothing_until_asked() {
+        let mut s = PrintSettings::default();
+        assert!(gray_curve(&s, false, true).is_none());
+        s.aa_gray_floor = 128;
+        let c = gray_curve(&s, false, true).unwrap();
+        assert_eq!((c[0], c[255]), (0, 255));
+        assert!(c[1] >= 128 && c[64] > 128 && c[128] < c[200]);
+        s.aa_gray_floor = 0;
+        s.aa_heal_cutoff = 100;
+        let c = gray_curve(&s, false, true).unwrap();
+        assert_eq!((c[64], c[100], c[101], c[200]), (0, 0, 101, 200));
+        s.aa_heal_cutoff = 0;
+        s.aa_gamma = 0.5;
+        let c = gray_curve(&s, false, true).unwrap();
+        assert!(c[64] > 64, "a curve under 1 lifts faint edges");
+        s.aa_gamma = 1.0;
+        s.image_gray_pct = 80;
+        assert_eq!(gray_curve(&s, false, true).unwrap()[255], 204);
+        // The bottom layers and supports keep full strength.
+        assert!(gray_curve(&s, true, true).is_none());
+        assert!(gray_curve(&s, false, false).is_none());
+    }
+
+    /// An image at (100, 100) with these blocks lit, (x0, y0, x1, y1) each.
+    fn blocks(w: i32, h: i32, lit: &[(i32, i32, i32, i32)]) -> Image {
+        let mut img = Image {
+            x0: 100,
+            y0: 100,
+            width: w,
+            height: h,
+            pixels: vec![0; (w * h) as usize],
+        };
+        for &(x0, y0, x1, y1) in lit {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    img.pixels[(y * w + x) as usize] = 255;
+                }
+            }
+        }
+        img
+    }
+
+    /// The lit pixels of row `y`, as columns of the image.
+    fn lit_in_row(img: &Image, y: i32) -> Vec<i32> {
+        (0..img.width)
+            .filter(|&x| img.pixels[(y * img.width + x) as usize] > 0)
+            .collect()
+    }
+
+    /// Both passes of elephant's foot compensation on a bottom layer.
+    fn foot_both(img: &mut Image, s: &PrintSettings, m: Machine) {
+        elephant_foot(img, s, 0, 1.0, m, FootStage::Inset, 1);
+        elephant_foot(img, s, 0, 1.0, m, FootStage::Dim, 1);
+    }
+
+    #[test]
+    fn a_foot_both_insets_half_and_dims_the_other_half() {
+        let m = machine_no_flip();
+        let mut s = foot_settings(0.20);
+        s.elephant_foot_mode = FootMode::Hybrid;
+        s.elephant_foot_dim_pct = 25.0;
+        s.aa_heal_cutoff = 100;
+        let mut img = blocks(240, 240, &[(20, 20, 220, 220)]);
+        foot_both(&mut img, &s, m);
+        let half = (0.10 * 1000.0 / m.pixel_um).floor() as i32;
+        let row = lit_in_row(&img, 120);
+        assert_eq!(row.first(), Some(&(20 + half)), "half the inset");
+        assert_eq!(
+            img.pixels[(120 * 240 + 20 + half) as usize],
+            64,
+            "then dimmed"
+        );
+        assert_eq!(img.pixels[(120 * 240 + 120) as usize], 255);
+    }
+
+    fn foot_settings(mm: f32) -> PrintSettings {
+        PrintSettings {
+            elephant_foot_mm: mm,
+            ..PrintSettings::default()
+        }
+    }
+
+    #[test]
+    fn elephant_foot_pulls_the_edge_in_but_keeps_a_thin_wall() {
+        let m = machine_no_flip();
+        let px = m.pixel_mm();
+        let rib = (0.30 / px).round() as i32;
+        let make = || blocks(400, 300, &[(20, 20, 220, 280), (260, 20, 260 + rib, 280)]);
+        let inset = (0.25 * 1000.0 / m.pixel_um).floor() as i32;
+        let mut s = foot_settings(0.25);
+        s.elephant_foot_min_wall_mm = 0.0;
+        let mut bare = make();
+        foot_both(&mut bare, &s, m);
+        let row = lit_in_row(&bare, 150);
+        assert_eq!(
+            row.first(),
+            Some(&(20 + inset)),
+            "the block's edge comes in"
+        );
+        assert!(
+            row.iter().all(|&x| x < 260),
+            "a rib this thin goes whole without the guard"
+        );
+        s.elephant_foot_min_wall_mm = 0.15;
+        let mut kept = make();
+        foot_both(&mut kept, &s, m);
+        let row = lit_in_row(&kept, 150);
+        assert_eq!(
+            row.first(),
+            Some(&(20 + inset)),
+            "the block still comes in as far"
+        );
+        let rib_left: Vec<i32> = row.iter().copied().filter(|&x| x >= 260).collect();
+        assert!(
+            !rib_left.is_empty() && rib_left.len() < rib as usize,
+            "{rib_left:?} of {rib}"
+        );
+        assert!(
+            (0.15 / px) as usize <= rib_left.len() + 1,
+            "at least the wall it keeps"
+        );
+    }
+
+    #[test]
+    fn holes_take_their_own_elephant_foot_compensation() {
+        let m = machine_no_flip();
+        let make = || {
+            let mut img = blocks(340, 340, &[(20, 20, 320, 320)]);
+            for y in 120..220 {
+                for x in 120..220 {
+                    img.pixels[(y * 340 + x) as usize] = 0;
+                }
+            }
+            img
+        };
+        let steps = |mm: f32| (mm * 1000.0 / m.pixel_um).round() as i32;
+        let mut s = foot_settings(0.30);
+        s.elephant_foot_inner_mm = 0.10;
+        let mut img = make();
+        foot_both(&mut img, &s, m);
+        let row = lit_in_row(&img, 170);
+        assert_eq!(
+            row.first(),
+            Some(&(20 + steps(0.30))),
+            "outside comes in 0.3 mm"
+        );
+        assert_eq!(row.last(), Some(&(319 - steps(0.30))));
+        let gap: Vec<i32> = (1..row.len())
+            .filter(|&k| row[k] - row[k - 1] > 1)
+            .map(|k| k as i32)
+            .collect();
+        assert_eq!(gap.len(), 1);
+        let k = gap[0] as usize;
+        assert_eq!(row[k - 1], 119 - steps(0.10), "the hole opens 0.1 mm");
+        assert_eq!(row[k], 220 + steps(0.10));
+    }
+
+    #[test]
+    fn a_dimmed_foot_keeps_its_outline_and_lights_its_edge_dimly() {
+        let m = machine_no_flip();
+        let mut s = foot_settings(0.20);
+        s.elephant_foot_mode = FootMode::Dim;
+        s.elephant_foot_dim_pct = 25.0;
+        let mut img = blocks(240, 240, &[(20, 20, 220, 220)]);
+        foot_both(&mut img, &s, m);
+        let row = lit_in_row(&img, 120);
+        assert_eq!(
+            (row.first(), row.last()),
+            (Some(&20), Some(&219)),
+            "outline unchanged"
+        );
+        assert_eq!(
+            img.pixels[(120 * 240 + 20) as usize],
+            64,
+            "edge at a quarter"
+        );
+        assert_eq!(
+            img.pixels[(120 * 240 + 120) as usize],
+            255,
+            "middle at full"
+        );
+    }
+
+    #[test]
+    fn supports_and_rafts_keep_their_size_under_elephant_foot() {
+        let m = machine_no_flip();
+        let model = solid_of(box_mesh([30.0, 30.0, 0.0], [40.0, 40.0, 2.0]));
+        let mut support = solid_of(box_mesh([80.0, 30.0, 0.0], [85.0, 35.0, 2.0]));
+        support.support = true;
+        let solids = vec![model, support];
+        let layer0 = |foot: f32| {
+            let s = PrintSettings {
+                layer_mm: 0.05,
+                aa_exclude_supports: false,
+                elephant_foot_mm: foot,
+                ..PrintSettings::default()
+            };
+            let sliced = slice(Request {
+                solids: &solids,
+                drains: &[],
+                machine: m,
+                settings: &s,
+                cancel: None,
+                progress: None,
+            })
+            .unwrap();
+            let img = decode_rle(&sliced.layers[0].rle, m.res_x, m.res_y).unwrap();
+            // Lit pixels per run of lit columns: the two blocks, by size.
+            let w = m.res_x as usize;
+            let cols: Vec<u64> = (0..w)
+                .map(|x| img.iter().skip(x).step_by(w).filter(|&&p| p > 0).count() as u64)
+                .collect();
+            let mut runs = Vec::new();
+            let mut sum = 0u64;
+            for &c in &cols {
+                if c > 0 {
+                    sum += c;
+                } else if sum > 0 {
+                    runs.push(sum);
+                    sum = 0;
+                }
+            }
+            runs.sort();
+            runs
+        };
+        let (plain, footed) = (layer0(0.0), layer0(0.4));
+        assert_eq!(plain.len(), 2);
+        assert_eq!(footed[0], plain[0], "the support keeps its size");
+        assert!(footed[1] < plain[1], "the model comes in");
+    }
+
+    #[test]
+    fn a_blur_fades_out_past_the_old_edge() {
+        let m = machine_no_flip();
+        let s = PrintSettings {
+            image_blur: 4,
+            ..PrintSettings::default()
+        };
+        let mut img = blocks(24, 24, &[(2, 2, 22, 22)]);
+        blur_image(&mut img, &s, m);
+        assert_eq!((img.width, img.x0), (32, 96), "widened by the blur's reach");
+        let row = 16;
+        let v = |x: i32| img.pixels[(row * img.width + x) as usize];
+        assert!(v(2) > 0 && v(1) == 0, "the glow reaches four pixels out");
+        for k in 0..8 {
+            assert_eq!(v(2 + k), v(29 - k), "even on both sides");
+        }
+        let mut smooth = blocks(24, 24, &[(2, 2, 22, 22)]);
+        let s = PrintSettings {
+            blur_smooth: true,
+            ..s
+        };
+        blur_image(&mut smooth, &s, m);
+        assert!(smooth.width > 24);
+    }
+
+    #[test]
+    fn an_offset_moves_an_anti_aliased_edge_by_part_of_a_pixel() {
+        let m = machine_no_flip();
+        let base = fill_nonzero(&square(10.25, 30.25, 40.75, 60.75), m, 4);
+        // The grey of each pixel along the square's middle row, whatever
+        // frame the image has been widened to.
+        let profile = |img: &Image| -> Vec<u8> {
+            (0..img.width)
+                .map(|x| img.pixels[((45 - img.y0) * img.width + x) as usize])
+                .collect()
+        };
+        let width = |p: &[u8]| p.iter().map(|&v| v as f32 / 255.0).sum::<f32>();
+        let before = width(&profile(&base));
+        // Each lands the edge part way into a pixel, so it stays grey.
+        for shift in [-0.6f32, -0.4, 0.4, 0.6] {
+            let mut img = base.clone();
+            offset_image(&mut img, shift * m.pixel_mm(), m, 4);
+            let p = profile(&img);
+            // Up to full and down again: no dim ring left inside the edge.
+            let top = p.iter().position(|&v| v == 255).unwrap();
+            assert!(p[..top].windows(2).all(|w| w[0] <= w[1]), "{shift}: {p:?}");
+            assert!(p[top..].windows(2).all(|w| w[0] >= w[1]), "{shift}: {p:?}");
+            assert!(p.iter().any(|&v| v > 0 && v < 255), "{shift}: shaded {p:?}");
+            let moved = (width(&p) - before) / 2.0;
+            assert!((moved - shift).abs() <= 0.15, "{shift}: moved {moved}");
+        }
+    }
+
+    #[test]
+    fn a_hard_edge_moves_by_the_nearest_whole_pixel() {
+        let m = machine_no_flip();
+        let base = blocks(80, 40, &[(20, 0, 60, 40)]);
+        // Lit pixels along the middle row of the plate.
+        let lit = |img: &Image| {
+            (0..img.width)
+                .filter(|&x| img.pixels[((120 - img.y0) * img.width + x) as usize] > 0)
+                .count()
+        };
+        for (shift, want) in [(-0.6f32, 38), (-0.4, 40), (0.4, 40), (0.6, 42)] {
+            let mut img = base.clone();
+            offset_image(&mut img, shift * m.pixel_mm(), m, 1);
+            assert_eq!(lit(&img), want, "{shift}");
+            assert!(img.pixels.iter().all(|&p| p == 0 || p == 255));
+        }
+    }
+
+    #[test]
+    fn a_thin_wall_kept_from_the_foot_stays_joined_to_the_body() {
+        let m = machine_no_flip();
+        let rib = (0.30 / m.pixel_mm()).round() as i32;
+        // A block with a thin rib standing out from its side.
+        let top = 150 - rib / 2;
+        let mut img = blocks(400, 300, &[(20, 20, 220, 280), (220, top, 330, top + rib)]);
+        let mut s = foot_settings(0.25);
+        s.elephant_foot_min_wall_mm = 0.15;
+        foot_both(&mut img, &s, m);
+        // Along the rib's middle the light runs unbroken from the body out
+        // along the rib.
+        let row = lit_in_row(&img, 150);
+        assert!(row.windows(2).all(|p| p[1] == p[0] + 1), "{row:?}");
+        assert!(*row.last().unwrap() > 300, "the rib is kept: {row:?}");
+    }
+
+    #[test]
+    fn a_dimmed_band_starts_where_a_blurred_edge_is_half_lit() {
+        let m = machine_no_flip();
+        let mut s = foot_settings(0.10);
+        s.elephant_foot_mode = FootMode::Dim;
+        s.elephant_foot_dim_pct = 25.0;
+        s.image_blur = 2;
+        let mut img = blocks(240, 240, &[(20, 20, 220, 220)]);
+        blur_image(&mut img, &s, m);
+        elephant_foot(&mut img, &s, 0, 1.0, m, FootStage::Dim, 4);
+        // The block's left edge was between plate columns 119 and 120; the
+        // blur leaves it half lit there, and the band runs on in from it.
+        let at = |x: i32| img.pixels[((220 - img.y0) * img.width + (x - img.x0)) as usize];
+        assert_eq!(
+            (at(120), at(121)),
+            (64, 64),
+            "the band, from the half-lit edge"
+        );
+        assert_eq!(at(122), 255, "past the band");
+        assert!(
+            at(118) > 0 && at(118) <= 64,
+            "the glow outside it is no brighter"
+        );
+    }
+
+    #[test]
+    fn a_smooth_blur_spreads_as_far_as_the_box_blur() {
+        let m = machine_no_flip();
+        for r in [1u8, 2, 3, 4] {
+            // The light that spreads out past a straight edge.
+            let glow = |smooth: bool| {
+                let s = PrintSettings {
+                    image_blur: r,
+                    blur_smooth: smooth,
+                    ..PrintSettings::default()
+                };
+                let mut img = blocks(80, 40, &[(40, 0, 80, 40)]);
+                blur_image(&mut img, &s, m);
+                let y = 120 - img.y0;
+                (0..img.width)
+                    .filter(|&x| x + img.x0 < 140)
+                    .map(|x| img.pixels[(y * img.width + x) as usize] as f32 / 255.0)
+                    .sum::<f32>()
+            };
+            let (boxed, smooth) = (glow(false), glow(true));
+            assert!(
+                (smooth - boxed).abs() <= 0.15 * boxed + 0.05,
+                "{r}: box {boxed}, smooth {smooth}"
+            );
+        }
     }
 
     /// Parts by flood fill over pixels, 8-connected, with the largest one's
@@ -5747,7 +6889,7 @@ mod tests {
         let (w, h) = size(&block());
         for delta in [-0.3f32, -0.12, 0.12, 0.3] {
             let mut img = block();
-            offset_image(&mut img, delta, machine);
+            offset_image(&mut img, delta, machine, 1);
             let (nw, nh) = size(&img);
             let (moved_x, moved_y) = ((nw - w) * 0.5, (nh - h) * 0.5);
             // Within a pixel of the distance asked, both ways.

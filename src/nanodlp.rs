@@ -339,7 +339,7 @@ fn encode_into<W: Write + Seek>(
         }
     }
 
-    let custom: Map<String, Value> = [
+    let mut custom: Map<String, Value> = [
         ("CdThreshold", "2000"),
         ("DwFlowEndSlope", "10"),
         ("FssEnableCrashdetection", "0"),
@@ -355,6 +355,16 @@ fn encode_into<W: Write + Seek>(
     .into_iter()
     .map(|(k, v)| (k.to_string(), json!(v)))
     .collect();
+    // The light's power as a share of full.
+    if s.light_pwm_pct < 100 {
+        custom.insert(
+            "UvPwmValue".into(),
+            json!(format!(
+                "{:.2}",
+                s.light_pwm_pct.clamp(20, 100) as f32 / 100.0
+            )),
+        );
+    }
     let mut profile = vec![
         ("ResinID", json!(0)),
         ("ProfileID", json!(0)),

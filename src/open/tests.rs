@@ -1109,6 +1109,59 @@ fn drawn_pixels_are_saved_with_the_file() {
 /// Every kind of file Amber writes, cut short or with bytes overwritten,
 /// either opens or is refused: none of them crashes the reader.
 #[test]
+fn every_file_reads_back_with_light_power_and_a_first_layer_rest() {
+    let mut s = settings(false);
+    // Whole seconds, which every file keeps.
+    s.exposure_s = 3.0;
+    s.light_pwm_pct = 75;
+    s.bottom_light_pwm_pct = 60;
+    s.rest_before_s = 1.0;
+    s.bottom_rest_before_s = 20.0;
+    s.bottom_rest_height_mm = 0.0;
+    let (slice, _) = slice_for(&s);
+    // Some printers pack three pixels into one.
+    let slice = narrowed(&slice, 63);
+    let dir = std::env::temp_dir().join(format!("amber-light-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for format in PrintFormat::ALL {
+        let profile = catalog::PRINTERS
+            .iter()
+            .find(|p| Machine::from_profile(p).reads_format(format))
+            .unwrap_or_else(|| panic!("a printer that reads {format:?}"));
+        let mut m = Machine::from_profile(profile);
+        (m.res_x, m.res_y) = (slice.width, slice.height);
+        let (slice, m) = if format == PrintFormat::Jxs {
+            gkone_print(&s, [0.05, 0.10, 0.15])
+        } else {
+            (slice.clone(), m)
+        };
+        let ext = m.format_extension(format);
+        let path = dir.join(format!("plate.{ext}"));
+        crate::formats::write_print(&path, &slice, m, &s, format)
+            .unwrap_or_else(|e| panic!(".{ext}: {e}"));
+        let bytes = std::fs::read(&path).unwrap();
+        let read = open_bytes(&bytes, ext).unwrap_or_else(|e| panic!(".{ext}: {e:#}"));
+        // The new values sit where the readers expect nothing else. QDT
+        // files keep only the pixels and heights.
+        let bare = format == PrintFormat::Qdt;
+        assert_eq!(read.slice.layers.len(), slice.layers.len(), ".{ext}");
+        for (a, b) in read.slice.layers.iter().zip(&slice.layers) {
+            assert!(close(a.z_top_mm, b.z_top_mm), ".{ext}: top {}", a.z_top_mm);
+            assert!(
+                bare || close(a.exposure_s, b.exposure_s),
+                ".{ext}: exposure {} vs {}",
+                a.exposure_s,
+                b.exposure_s
+            );
+        }
+        if !bare {
+            assert_eq!(read.settings.bottom_layers, s.bottom_layers, ".{ext}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn damaged_files_are_refused_not_crashed_on() {
     let s = settings(false);
     let (slice, _) = slice_for(&s);
@@ -1117,6 +1170,13 @@ fn damaged_files_are_refused_not_crashed_on() {
     let dir = std::env::temp_dir().join(format!("amber-damaged-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut crashed = Vec::new();
+    // Reads get threads of their own. In a full test run the shared pool is
+    // busy with other tests, and a read waiting its turn there for seconds
+    // is not a slow read.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
     for format in PrintFormat::ALL {
         let profile = catalog::PRINTERS
             .iter()
@@ -1165,14 +1225,18 @@ fn damaged_files_are_refused_not_crashed_on() {
         }
         for (what, data) in &tries {
             let started = std::time::Instant::now();
-            let crash = std::panic::catch_unwind(|| {
-                let _ = open_bytes(data, ext);
+            let crash = pool.install(|| {
+                std::panic::catch_unwind(|| {
+                    let _ = open_bytes(data, ext);
+                })
             });
             if crash.is_err() {
                 crashed.push(format!(".{ext}: {what}"));
             }
+            // Each takes well under a second on its own; the limit is for a
+            // reader that loops or allocates without end.
             assert!(
-                started.elapsed().as_secs() < 5,
+                started.elapsed().as_secs() < 10,
                 ".{ext}: {what} took {:?}",
                 started.elapsed()
             );

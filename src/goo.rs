@@ -194,8 +194,8 @@ fn encode_into<W: Write>(
         .f32(b_down2)
         .f32(retract2)
         .f32(down2)
-        .u16(255)
-        .u16(255)
+        .u16(s.light_pwm(true))
+        .u16(s.light_pwm(false))
         .u8(u8::from(advanced))
         .u32(slice.seconds)
         .f32(slice.cured_ml * 1000.0)
@@ -219,19 +219,23 @@ fn encode_into<W: Write>(
             .collect();
         for (layer, blob) in slice.layers[start..end].iter().zip(&blobs) {
             let m = slice.written_move(layer, &s, LiftSupport::ALL, TripAt::After);
+            // The first layers' longer wait before the cure.
+            let extra = s.extra_rest_at(layer.index, layer.z_top_mm);
             let mut d = Be(Vec::with_capacity(LAYER_DEF));
             d.u16(0)
                 .f32(machine.size_z)
                 .f32(layer.z_top_mm)
                 .f32(layer.exposure_s)
-                .f32(s.wait_s() + m.seconds())
+                .f32(s.wait_s() + extra + m.seconds())
                 .f32(0.0)
                 .f32(after_lift)
-                .f32(before_cure);
+                .f32(before_cure + extra);
             for v in stages(m) {
                 d.f32(v);
             }
-            d.u16(255).bytes(&DELIMITER).u32(blob.len() as u32);
+            d.u16(s.light_pwm(layer.index < s.bottom_layers))
+                .bytes(&DELIMITER)
+                .u32(blob.len() as u32);
             w.write_all(&d.0)?;
             w.write_all(blob)?;
             w.write_all(&DELIMITER)?;
@@ -471,6 +475,44 @@ mod tests {
             at += 2;
         }
         assert_eq!(&b[at..], &[0, 0, 0, 0x07, 0, 0, 0, 0x44, 0x4C, 0x50, 0]);
+    }
+
+    #[test]
+    fn light_power_and_the_first_layers_rest_reach_the_file() {
+        let (slice, _) = sample_slice();
+        let mut machine = crate::printer::Machine::photon_m3_max();
+        machine.res_x = 64;
+        machine.res_y = 40;
+        let s = PrintSettings {
+            bottom_layers: 1,
+            light_off_s: 1.0,
+            rest_before_s: 1.0,
+            bottom_rest_before_s: 20.0,
+            bottom_rest_height_mm: 0.0,
+            light_pwm_pct: 75,
+            bottom_light_pwm_pct: 60,
+            ..PrintSettings::default()
+        };
+        let b = encode_goo(&slice, machine, &s).unwrap();
+        let p = 194 + 116 * 116 * 2 + 2 + 290 * 290 * 2 + 2;
+        let u16_at = |at: usize| u16::from_be_bytes([b[at], b[at + 1]]);
+        assert_eq!(
+            (u16_at(p + 131), u16_at(p + 133)),
+            (153, 191),
+            "bottom, normal"
+        );
+        assert_eq!(b[p + 135], 1, "each layer's own values are read");
+        let mut at = HEADER;
+        for layer in &slice.layers {
+            let first = layer.index == 0;
+            assert_eq!(u16_at(at + 62), if first { 153 } else { 191 });
+            assert_eq!(
+                bef(&b, at + 26),
+                if first { 21.0 } else { 2.0 },
+                "rest before cure"
+            );
+            at += LAYER_DEF + be32(&b, at + 66) as usize + 2;
+        }
     }
 
     #[test]
