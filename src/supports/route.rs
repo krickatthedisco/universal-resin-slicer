@@ -17,8 +17,9 @@
 //! through it. Branches never lean further from vertical than the branch angle,
 //! which keeps every piece self-supporting as it prints.
 
+use super::geom::section_ring;
 use super::{SupportMode, SupportStyle, TipSize};
-use crate::bvh::Bvh;
+use crate::bvh::{Bvh, Hit};
 use glam::{Vec2, Vec3};
 use rayon::prelude::*;
 use std::cmp::Ordering;
@@ -78,7 +79,8 @@ pub struct Contact {
     pub r_neck: f32,
     /// How far the contact sinks into the model.
     pub depth: f32,
-    pub ball: bool,
+    /// Radius of the ball the contact ends in, or 0 for a cone.
+    pub r_ball: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -269,14 +271,21 @@ fn neck_with(
     } else {
         -Vec3::Z
     };
-    let contact = |d: Vec3| Contact {
-        support: tip.id,
-        surface: p,
-        dir: d,
-        r_contact: dims.r_contact,
-        r_neck: dims.r_top,
-        depth: seat_depth(bvh, p, d, st.contact_depth),
-        ball: st.ball,
+    let contact = |d: Vec3| {
+        let depth = seat_depth(bvh, p, d, st.contact_depth);
+        Contact {
+            support: tip.id,
+            surface: p,
+            dir: d,
+            r_contact: dims.r_contact,
+            r_neck: dims.r_top,
+            depth,
+            r_ball: if st.ball {
+                fitted_ball(bvh, p, d, dims.r_top, dims.r_contact, depth)
+            } else {
+                0.0
+            },
+        }
     };
     let dirs = neck_directions(n, st);
     if avail > dims.len * 0.6 + 1.2 {
@@ -477,6 +486,88 @@ impl Strut {
     }
 }
 
+/// How wide a ball contact is: half again as wide as the neck that leaves
+/// it, or as the contact if that is wider. The neck, where it comes out of
+/// the ball, is then the narrowest place between the model and the support,
+/// and it is outside the model: the support snaps off there and leaves the
+/// ball's cap on the face, a nub to sand flush, instead of tearing a crater
+/// out of the face as a cone that snaps at the face can.
+///
+/// A ball under a tip that leans, `dir` looking down, hangs its lowest point
+/// off to one side of the neck by its radius times the sine of the lean.
+/// Past the neck's own radius that point prints as a speck of its own in
+/// mid-air, so a ball that hangs from a leaning tip is no wider than keeps
+/// its lowest point over the neck. A ball under a foot rests on the model
+/// and keeps its size.
+pub fn ball_radius(r_neck: f32, r_contact: f32, dir: Vec3) -> f32 {
+    let mut r = (r_neck * 1.5).max(r_contact);
+    let lean = (1.0 - dir.z * dir.z).max(0.0).sqrt();
+    if dir.z < 0.0 && lean > 1e-3 {
+        r = r.min((r_neck * 0.85 / lean).max(r_neck));
+    }
+    r.max(0.08)
+}
+
+/// Where the middle of a ball contact `r` wide sits, on `surface` and
+/// leaving the face along `dir`: sunk into the model only as deep as
+/// `depth`, and never past seven tenths of its radius, so its widest ring
+/// stays outside the face.
+pub fn ball_middle(surface: Vec3, dir: Vec3, r: f32, depth: f32) -> Vec3 {
+    surface + dir * (r - depth.min(r * 0.7))
+}
+
+/// The ball a contact at `surface` ends in, leaving the face along `dir`:
+/// as wide as [`ball_radius`] has it, or narrower where the model comes
+/// near in front of the face. A ball through a thin sheet there would
+/// print the piece of it that comes out the far side of the sheet in
+/// mid-air. A ball under a foot must also rest on the model: where the
+/// face falls away under it, its lowest point would print as a speck in
+/// mid-air. (A ball that hangs from a tip has its lowest point over the
+/// neck.) Its widest ring may brush the face it holds, which only makes
+/// the joint a little wider. 0, a cone, where not even a ball as wide as
+/// the neck fits.
+fn fitted_ball(
+    bvh: &Bvh,
+    surface: Vec3,
+    dir: Vec3,
+    r_neck: f32,
+    r_contact: f32,
+    depth: f32,
+) -> f32 {
+    let want = ball_radius(r_neck, r_contact, dir);
+    let least = r_neck.max(0.08).min(want);
+    let ahead = bvh
+        .raycast(surface + dir * 0.01, dir, want * 2.0 + 0.2)
+        .map_or(f32::MAX, |h| h.t + 0.01);
+    let (u, v) = dir.any_orthonormal_pair();
+    for k in 0..3 {
+        let r = want + (least - want) * k as f32 / 2.0;
+        let mid = ball_middle(surface, dir, r, depth);
+        let out = (mid - surface).dot(dir);
+        let gap = 0.03;
+        if out + r + gap > ahead {
+            continue;
+        }
+        // Under a foot, the model must lie right under the lowest point.
+        if dir.z >= 0.0 && !bvh.inside(mid - Vec3::Z * (r + 0.03)) {
+            continue;
+        }
+        // Under a hanging tip, a ring halfway round to the front catches a
+        // sheet under the face that the line straight down from it misses.
+        // Over a foot a sheet only fuses to the ball's top, which stands
+        // on the rest of the ball.
+        let ring = |i: usize| {
+            let a = i as f32 / 8.0 * std::f32::consts::TAU;
+            let (s, c) = std::f32::consts::FRAC_PI_4.sin_cos();
+            mid + (dir * s + (u * a.cos() + v * a.sin()) * c) * r
+        };
+        if dir.z >= 0.0 || (0..8).all(|i| bvh.segment_clear(ring(i), ring(i + 1), 0.01)) {
+            return r;
+        }
+    }
+    0.0
+}
+
 /// How deep a contact may sink into the model at `surface`, along `-dir`:
 /// `depth`, or less where the model is thinner than that, so the contact's
 /// point stays inside instead of coming out the far side. Out there it
@@ -522,15 +613,53 @@ fn place_simple(
             let span = (landing - contact.surface).length();
             let foot = strut.foot(*landing);
             let knee = *landing + Vec3::Z * foot;
-            forest.contacts.push(*contact);
+            if span < Strut::SHORT {
+                // One short post runs from the tip straight to the knee, at
+                // its own lean: the contact is set along the post, or the
+                // rim of a contact set along the face would hang out under
+                // the post's low side, a speck in mid-air.
+                let along = (knee - contact.surface).normalize_or(d);
+                let depth = seat_depth(bvh, contact.surface, along, st.contact_depth);
+                forest.contacts.push(Contact {
+                    dir: along,
+                    depth,
+                    r_ball: if st.ball {
+                        fitted_ball(
+                            bvh,
+                            contact.surface,
+                            along,
+                            contact.r_neck,
+                            contact.r_contact,
+                            depth,
+                        )
+                    } else {
+                        0.0
+                    },
+                    ..*contact
+                });
+            } else {
+                forest.contacts.push(*contact);
+            }
+            let depth = seat_depth(bvh, *landing, Vec3::Z, contact.depth);
             forest.contacts.push(Contact {
                 support: contact.support,
                 surface: *landing,
                 dir: Vec3::Z,
                 r_contact: contact.r_contact,
                 r_neck: contact.r_neck,
-                depth: seat_depth(bvh, *landing, Vec3::Z, contact.depth),
-                ball: contact.ball,
+                depth,
+                r_ball: if st.ball {
+                    fitted_ball(
+                        bvh,
+                        *landing,
+                        Vec3::Z,
+                        contact.r_neck,
+                        contact.r_contact,
+                        depth,
+                    )
+                } else {
+                    0.0
+                },
             });
             if foot > 0.02 {
                 forest.segs.push(Seg {
@@ -596,6 +725,218 @@ fn place_simple(
     true
 }
 
+/// The way a foot leaves a face that looks up: the way a tip would leave
+/// a face looking the opposite way, turned over.
+fn up_tip_direction(normal: Vec3, max_deg: f32) -> Vec3 {
+    -tip_direction(-normal, max_deg)
+}
+
+/// Which way the model looks around `p`, a point on a face that looks up:
+/// across the plane through where four rays dropped around it meet the
+/// model, or along `face`, that face's own normal, when one misses. One
+/// face of a sculpt can lean well off the surface it is part of, and a
+/// foot set along it would lean with it.
+fn surface_up(bvh: &Bvh, p: Vec3, face: Vec3) -> Vec3 {
+    const R: f32 = 0.4;
+    let drop = |dx: f32, dy: f32| {
+        let from = Vec3::new(p.x + dx, p.y + dy, p.z + R * 3.0);
+        bvh.raycast(from, -Vec3::Z, R * 6.0)
+            .filter(|h| h.normal.z > 0.0)
+            .map(|h| h.point)
+    };
+    let (Some(e), Some(w), Some(n), Some(s)) =
+        (drop(R, 0.0), drop(-R, 0.0), drop(0.0, R), drop(0.0, -R))
+    else {
+        return face;
+    };
+    let up = (e - w).cross(n - s);
+    if up.z <= 1e-6 {
+        return face;
+    }
+    up.normalize()
+}
+
+/// The tip a support `r` wide stands on where it rests on the model at
+/// `landing`: a tip turned over, leaving the face along `d` for `len`, with
+/// the contact, radii and depth a tip has.
+fn foot_tip(bvh: &Bvh, st: &SupportStyle, landing: Vec3, d: Vec3, len: f32, r: f32) -> Neck {
+    let dims = tip_dims(st, TipSize::default());
+    let depth = seat_depth(bvh, landing, d, st.contact_depth);
+    Neck {
+        contact: Contact {
+            support: 0,
+            surface: landing,
+            dir: d,
+            r_contact: dims.r_contact,
+            r_neck: dims.r_top,
+            depth,
+            r_ball: if st.ball {
+                fitted_ball(bvh, landing, d, dims.r_top, dims.r_contact, depth)
+            } else {
+                0.0
+            },
+        },
+        knee: landing + d * len,
+        r_top: dims.r_top,
+        r_knee: dims.r_knee.min(r),
+        stub: false,
+    }
+}
+
+/// The ways a foot may leave a face looking along `n`, best first: along
+/// the normal tilted no further from upright than a tip may lean, then
+/// straight up.
+fn foot_directions(n: Vec3, st: &SupportStyle) -> Vec<Vec3> {
+    let lean = up_tip_direction(n, st.tip_tilt_deg);
+    if lean.z < 0.999 {
+        vec![lean, Vec3::Z]
+    } else {
+        vec![Vec3::Z]
+    }
+}
+
+/// How a trunk coming straight down from `a` stands on the model it meets
+/// at `hit`: on a tip turned over, set where its knee comes out right under
+/// `a`, so the trunk and the taper under it stand straight on the knee.
+/// The tip and the height where the trunk ends, with every piece clear of
+/// the model but the contact; None when nothing fits, leaning or upright.
+fn stand_on_model(
+    bvh: &Bvh,
+    st: &SupportStyle,
+    a: Vec3,
+    floor: f32,
+    hit: &Hit,
+    r: f32,
+) -> Option<(Neck, f32)> {
+    let dims = tip_dims(st, TipSize::default());
+    let n0 = surface_up(bvh, hit.point, hit.normal);
+    let dirs = foot_directions(n0, st);
+    for scale in [1.0, 0.65, 0.4] {
+        let len = dims.len * scale;
+        for &d in &dirs {
+            let (landing, n) = if d.z >= 0.999 {
+                (hit.point, n0)
+            } else {
+                // The knee is `len` along `d` from the landing, so the
+                // landing lies that far back against the lean.
+                let from = Vec3::new(a.x - d.x * len, a.y - d.y * len, a.z);
+                let Some(h) = bvh.raycast(from, -Vec3::Z, a.z - floor) else {
+                    continue;
+                };
+                if h.normal.z <= 0.25 {
+                    continue;
+                }
+                let n = surface_up(bvh, h.point, h.normal);
+                // The same face, or one that leans the same way.
+                if up_tip_direction(n, st.tip_tilt_deg).dot(d) < 0.94 {
+                    continue;
+                }
+                (h.point, n)
+            };
+            let knee = landing + d * len;
+            if knee.z > a.z - 0.3 || bvh.inside(knee) || !neck_clear(bvh, landing, n, d, len, &dims)
+            {
+                continue;
+            }
+            if let Some(end) = trunk_end(bvh, st, knee, a.z, dims.r_knee.min(r), r) {
+                return Some((foot_tip(bvh, st, landing, d, len, r), end));
+            }
+        }
+    }
+    None
+}
+
+/// The tip a branch leaning down from `a`, `r_branch` wide there, stands
+/// on where it meets the model at `hit`: a tip turned over, as under a
+/// trunk, with its knee where the branch reaches it within the branch
+/// angle, and the branch clear of the model on its way there.
+fn lean_onto_model(
+    bvh: &Bvh,
+    st: &SupportStyle,
+    a: Vec3,
+    r_branch: f32,
+    hit: &Hit,
+    lean_tan: f32,
+    clearance: f32,
+) -> Option<Neck> {
+    let dims = tip_dims(st, TipSize::default());
+    let n = surface_up(bvh, hit.point, hit.normal);
+    let dirs = foot_directions(n, st);
+    for scale in [1.0, 0.65, 0.4] {
+        let len = (dims.len * scale).min(hit.t * 0.45);
+        for &d in &dirs {
+            let knee = hit.point + d * len;
+            let reach = Vec2::new(knee.x - a.x, knee.y - a.y).length();
+            if knee.z > a.z - 0.3 || reach > (a.z - knee.z) * lean_tan + 1e-3 {
+                continue;
+            }
+            if !bvh.inside(knee)
+                && neck_clear(bvh, hit.point, n, d, len, &dims)
+                && path_clear(bvh, a, knee, r_branch * 0.85, clearance * 0.3)
+            {
+                return Some(foot_tip(bvh, st, hit.point, d, len, r_branch));
+            }
+        }
+    }
+    None
+}
+
+/// The height where a trunk coming down to `top` ends over a foot's knee.
+/// A taper stands on the knee, `r_knee` wide there, and widens to the
+/// trunk's `r` no faster than two out for three up, so each layer of it
+/// stands on the one below. The trunk ends as low as keeps the taper and
+/// the trunk clear of the model, corners and all: beside a bump or in a
+/// crease it ends higher, on a longer taper that stays thin where the
+/// model is near. None when no height below `top` does.
+fn trunk_end(
+    bvh: &Bvh,
+    st: &SupportStyle,
+    knee: Vec3,
+    top: f32,
+    r_knee: f32,
+    r: f32,
+) -> Option<f32> {
+    let (_, corner) = section_ring(st.section, 10);
+    let at = |z: f32| Vec3::new(knee.x, knee.y, z);
+    let lowest = knee.z + ((r - r_knee).max(0.0) * 1.5).max(0.3);
+    if lowest > top {
+        return None;
+    }
+    let highest = (lowest + 6.0).min(top);
+    // As drawn: a tall trunk is up to a fifth thicker.
+    let drawn = |end: f32| r * (1.0 + ((top - end - 40.0) / 200.0).clamp(0.0, 0.20));
+    for gap in [st.clearance_mm, st.clearance_mm * 0.4] {
+        // The trunk above the highest end is there whatever the end.
+        if top - highest > 1e-3 && !path_clear(bvh, at(top), at(highest), drawn(lowest), gap) {
+            continue;
+        }
+        let mut end = lowest;
+        loop {
+            let w = drawn(end);
+            let span = end - knee.z;
+            // The taper in four pieces, each as wide as its upper end, and
+            // allowed nearer the model at the knee than up at the trunk.
+            let taper = (0..4).all(|k| {
+                let (f0, f1) = (k as f32 / 4.0, (k + 1) as f32 / 4.0);
+                let reach =
+                    (r_knee + (w - r_knee) * f1) * corner + 0.05 + (gap - 0.05).max(0.0) * f1;
+                bvh.segment_clear(at(knee.z + span * f0), at(knee.z + span * f1), reach)
+            });
+            if taper
+                && (highest - end < 1e-3
+                    || bvh.segment_clear(at(end), at(highest), w * corner + gap))
+            {
+                return Some(end);
+            }
+            if end >= highest - 1e-3 {
+                break;
+            }
+            end = (end + 0.4).min(highest);
+        }
+    }
+    None
+}
+
 /// Clearance test for a branch or trunk leaving a node. A knee may hug the
 /// surface it supports closer than the full clearance, so the first stretch
 /// only has to clear the radius; the rest keeps the full gap.
@@ -643,8 +984,9 @@ struct Pillar {
     bottom: f32,
     weight: u32,
     on_model: bool,
-    /// Where it lands on the model, when it does.
-    landing: Vec3,
+    /// On the model, the tip it stands on: a tip turned over, its knee
+    /// right under the trunk, or where a leaning branch comes down to it.
+    foot: Option<Neck>,
     /// Radius chosen when it was planted; grows as branches join.
     r: f32,
 }
@@ -986,7 +1328,7 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
                         bottom: floor,
                         weight: wa,
                         on_model: false,
-                        landing: ground,
+                        foot: None,
                         r: rt,
                     });
                     pillar_grid.insert(q, a.x, a.y);
@@ -1033,7 +1375,7 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
                 bottom: floor,
                 weight: wa,
                 on_model: false,
-                landing: Vec3::new(s.x, s.y, floor),
+                foot: None,
                 r: rt,
             });
             pillar_grid.insert(q, s.x, s.y);
@@ -1048,21 +1390,20 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
         // Rest on the model below (straight down first, then angled within branch_deg).
         if !p.platform_only {
             let r_model = weight_radius(trunk_r, wa).max(ra).min(trunk_r * 1.2);
-            let cone_h = (st.tip_len_mm * 0.5).clamp(0.6, 2.0);
             if let Some(hit) = bvh.raycast(a, -Vec3::Z, a.z - floor)
                 && hit.t >= 0.8
                 && hit.normal.z > 0.25
+                && let Some((foot, end)) = stand_on_model(bvh, &st, a, floor, &hit, r_model)
             {
-                let top = hit.point.z + cone_h;
                 let q = pillars.len() as u32;
                 pillars.push(Pillar {
                     x: a.x,
                     y: a.y,
                     top: a.z,
-                    bottom: top.min(a.z),
+                    bottom: end,
                     weight: wa,
                     on_model: true,
-                    landing: hit.point,
+                    foot: Some(foot),
                     r: r_model,
                 });
                 pillar_grid.insert(q, a.x, a.y);
@@ -1072,12 +1413,13 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
                 continue;
             }
             // Try leaning rays within the branch angle to land on a sloped
-            // surface. The trunk then ends straight above the landing and an
-            // upright foot stands on it: a foot leaning with the branch
-            // would tip its contact's lower rim off the slope, into the air.
+            // surface. The branch comes down to the knee of a tip turned
+            // over, standing on the landing as a straight trunk's does, and
+            // meets it there with a tip's small knee ball.
             let max_lean = st.branch_deg.clamp(15.0, 45.0);
             let lean_tan = max_lean.to_radians().tan();
-            let mut best_angled: Option<(f32, Vec3, Vec3)> = None;
+            let r_branch = r_model.max(ra);
+            let mut best_angled: Option<(f32, Neck)> = None;
             for lean in [15.0f32, 28.0, max_lean - 6.0] {
                 let lean = lean.min(max_lean);
                 let (s, c) = lean.to_radians().sin_cos();
@@ -1090,55 +1432,46 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
                     };
                     if hit.t < 1.2
                         || hit.normal.z <= 0.25
-                        || best_angled.is_some_and(|(bt, _, _)| hit.t >= bt)
+                        || best_angled.is_some_and(|(bt, _)| hit.t >= bt)
                     {
                         continue;
                     }
-                    // The upright foot as tall as fits under the branch angle.
-                    let mut ch = cone_h.min(hit.t * 0.45);
-                    let reach = Vec2::new(hit.point.x - a.x, hit.point.y - a.y).length();
-                    while ch > 0.3 && reach > (a.z - hit.point.z - ch) * lean_tan {
-                        ch *= 0.7;
-                    }
-                    let cone_top = hit.point + Vec3::Z * ch;
-                    if reach > (a.z - cone_top.z) * lean_tan + 1e-3 {
-                        continue;
-                    }
-                    if path_clear(bvh, a, cone_top, r_model * 0.85, clearance * 0.3)
-                        && bvh.segment_clear(hit.point + Vec3::Z * 0.1, cone_top, r_model * 0.6)
+                    if let Some(foot) =
+                        lean_onto_model(bvh, &st, a, r_branch, &hit, lean_tan, clearance)
                     {
-                        best_angled = Some((hit.t, hit.point, cone_top));
+                        best_angled = Some((hit.t, foot));
                     }
                 }
                 if best_angled.is_some() {
                     break;
                 }
             }
-            if let Some((_, landing, cone_top)) = best_angled {
+            if let Some((_, foot)) = best_angled {
+                let knee = foot.knee;
                 nodes[ia].branch = Some(owned.len());
                 owned.push((
                     id,
                     Seg {
                         a,
-                        ra,
-                        b: cone_top,
-                        rb: r_model,
+                        ra: r_branch,
+                        b: knee,
+                        rb: foot.r_knee,
                         part: Part::Branch,
                     },
                 ));
-                owned_joints.push((id, a, r_model.max(ra)));
+                owned_joints.push((id, a, r_branch));
                 let q = pillars.len() as u32;
                 pillars.push(Pillar {
-                    x: cone_top.x,
-                    y: cone_top.y,
-                    top: cone_top.z,
-                    bottom: cone_top.z,
+                    x: knee.x,
+                    y: knee.y,
+                    top: knee.z,
+                    bottom: knee.z,
                     weight: wa,
                     on_model: true,
-                    landing,
-                    r: r_model,
+                    foot: Some(foot),
+                    r: foot.r_knee,
                 });
-                pillar_grid.insert(q, cone_top.x, cone_top.y);
+                pillar_grid.insert(q, knee.x, knee.y);
                 nodes[ia].fate = Fate::Pillar;
                 nodes[ia].pillar = Some(q);
                 continue;
@@ -1237,54 +1570,36 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
                     part: Part::Trunk,
                 });
             }
-            // The landing's neck points straight at where the trunk ends, so
-            // neck and trunk make one line that leans no more than a branch
-            // may. Following the surface instead would leave a short level
-            // piece between them whose underside prints on nothing.
-            let up_dir = (cone_top - pq.landing).normalize_or(Vec3::Z);
-            let up_dir = if up_dir.z > 0.2 { up_dir } else { Vec3::Z };
-            let bdims = tip_dims(&st, TipSize::default());
-            let r_contact = bdims.r_contact;
-            let r_neck = bdims.r_top;
-            let span = (cone_top - pq.landing).length();
-            let neck_len = (bdims.len * 0.7).clamp(0.6, 2.2).min(span.max(0.4));
-            let bottom_knee = pq.landing + up_dir * neck_len;
-            // When the neck reaches the trunk's end itself, it widens to the
-            // trunk there: a narrower top would leave the trunk's rim
-            // hanging out over it, and that rim starts on nothing.
-            let r_knee = if (cone_top - bottom_knee).length() <= 0.05 {
-                r
-            } else {
-                bdims.r_knee.min(r)
+            // The foot is a tip turned over: the same contact and neck,
+            // leaving the landing as a tip leaves the face it holds. A taper
+            // stands straight on the knee and widens to the trunk, so neck,
+            // taper and trunk meet face to face, with no ball between them
+            // to hang out over the thinner piece below. A neck that leans
+            // meets the taper with the small ball a tip's knee has, and so
+            // does a branch that comes down leaning onto the knee.
+            let Some(foot) = pq.foot else {
+                continue;
             };
-            forest.contacts.push(Contact {
-                support: 0,
-                surface: pq.landing,
-                dir: up_dir,
-                r_contact,
-                r_neck,
-                depth: seat_depth(bvh, pq.landing, up_dir, st.contact_depth),
-                ball: st.ball,
+            forest.contacts.push(foot.contact);
+            forest.segs.push(Seg {
+                a: foot.contact.surface,
+                ra: foot.r_top,
+                b: foot.knee,
+                rb: foot.r_knee,
+                part: Part::Neck,
             });
-            if (bottom_knee - pq.landing).length() > 0.05 {
+            let tapered = (cone_top - foot.knee).length() > 0.05;
+            if tapered {
                 forest.segs.push(Seg {
-                    a: pq.landing,
-                    ra: r_neck,
-                    b: bottom_knee,
-                    rb: r_knee,
-                    part: Part::Neck,
-                });
-                forest.joints.push((bottom_knee, r_knee));
-            }
-            if (cone_top - bottom_knee).length() > 0.05 {
-                forest.segs.push(Seg {
-                    a: bottom_knee,
-                    ra: r_knee,
+                    a: foot.knee,
+                    ra: foot.r_knee,
                     b: cone_top,
                     rb: r,
                     part: Part::Branch,
                 });
-                forest.joints.push((cone_top, r));
+            }
+            if !tapered || foot.contact.dir.z < 0.999 {
+                forest.joints.push((foot.knee, foot.r_knee));
             }
             continue;
         }
@@ -1333,23 +1648,31 @@ pub fn route(tips: &[TipIn], bvh: &Bvh, p: &RouteParams) -> Forest {
     }
     forest.on_model = on_model_tips;
 
-    // An island tip that found no way down, even one whose neck fitted but
-    // whose knee was boxed in, gets the strut of last resort: a fine tip
-    // straight to the plate or to the model below it, however short.
-    if !p.platform_only && tips.iter().any(|t| t.island) {
+    // A tip that found no way down, even one whose neck fitted but whose
+    // knee was boxed in, gets a strut where supports may stand on the model.
+    // An island tip gets the strut of last resort: a fine tip straight to
+    // the plate or to the model below it, however short. Any other tip gets
+    // its usual strut to the model below, which is what a gap too low for a
+    // trunk to stand in, such as a jaw over a jaw, takes.
+    if !p.platform_only && !forest.failed.is_empty() {
         let failed = std::mem::take(&mut forest.failed);
         for id in failed {
-            let held = tips
-                .iter()
-                .find(|t| t.id == id && t.island)
-                .is_some_and(|tip| {
+            let held = tips.iter().find(|t| t.id == id).is_some_and(|tip| {
+                if tip.island {
                     let fine = TipIn {
                         size: TipSize::Fine,
                         ..*tip
                     };
                     let strut = neck_with(&fine, bvh, &st, floor, false, &[], true);
                     place_simple(&mut forest, tip, &strut, &st, bvh)
-                });
+                } else {
+                    // Only a strut to the model: a thin stub all the way to
+                    // the plate is for an island, and for nothing else.
+                    let strut = neck_with(tip, bvh, &st, floor, false, &[], false);
+                    matches!(strut, NeckResult::ModelBridge { .. })
+                        && place_simple(&mut forest, tip, &strut, &st, bvh)
+                }
+            });
             if !held {
                 forest.failed.push(id);
             }
@@ -1887,6 +2210,235 @@ mod tests {
         assert!(
             braces > 0,
             "expected cross-braces between on-model pillars, got 0"
+        );
+    }
+
+    /// The tips under a ceiling at `z`, `x` apart along the x axis.
+    fn tips_along(xs: &[f32], z: f32) -> Vec<TipIn> {
+        xs.iter()
+            .enumerate()
+            .map(|(i, &x)| TipIn {
+                id: i as u64 + 1,
+                pos: Vec3::new(x, 0.0, z),
+                normal: -Vec3::Z,
+                size: TipSize::default(),
+                island: false,
+            })
+            .collect()
+    }
+
+    /// The neck standing on `c`, a contact that looks up, and the taper
+    /// that stands on the neck's knee.
+    fn foot_of<'a>(forest: &'a Forest, c: &Contact) -> (&'a Seg, &'a Seg) {
+        let neck = forest
+            .segs
+            .iter()
+            .find(|s| s.part == Part::Neck && (s.a - c.surface).length() < 1e-4)
+            .expect("a neck on the landing");
+        let taper = forest
+            .segs
+            .iter()
+            .find(|s| s.part == Part::Branch && (s.a - neck.b).length() < 1e-4)
+            .expect("a taper on the knee");
+        (neck, taper)
+    }
+
+    /// No ball on the foot standing on `c`, its neck or the taper on its
+    /// knee, is wider than a tip's knee ball.
+    fn no_ball_wider_than_a_knee(forest: &Forest, c: &Contact, dims: &TipDims) {
+        let on = |p: Vec3, s: &Seg| {
+            let ab = s.b - s.a;
+            let t = ((p - s.a).dot(ab) / ab.length_squared().max(1e-9)).clamp(0.0, 1.0);
+            (s.a + ab * t - p).length() < 1e-3
+        };
+        let foot: Vec<&Seg> = forest
+            .segs
+            .iter()
+            .filter(|s| s.part == Part::Neck && (s.a - c.surface).length() < 1e-4)
+            .flat_map(|neck| {
+                let taper = forest
+                    .segs
+                    .iter()
+                    .filter(move |s| s.part == Part::Branch && (s.a - neck.b).length() < 1e-4);
+                std::iter::once(neck).chain(taper)
+            })
+            .collect();
+        assert!(!foot.is_empty(), "no neck on the foot at {}", c.surface);
+        for &(at, r) in &forest.joints {
+            assert!(
+                !foot.iter().any(|s| on(at, s)) || r <= dims.r_knee + 1e-5,
+                "a ball {r} wide at {at} on the foot at {}",
+                c.surface
+            );
+        }
+    }
+
+    #[test]
+    fn a_trunk_on_the_model_stands_on_a_tip_turned_over() {
+        let mut m = box_mesh([-25.0, -25.0, 0.0], [25.0, 25.0, 8.0]);
+        m.append(&box_mesh([-12.0, -12.0, 24.0], [12.0, 12.0, 28.0]));
+        let bvh = Bvh::build(&m.vertices, &m.indices);
+        let mut st = PRESETS[1].style;
+        st.mode = SupportMode::Pillars;
+        let dims = tip_dims(&st, TipSize::default());
+        let forest = route(&tips_along(&[-4.0, 0.0, 4.0], 24.0), &bvh, &params(st));
+        assert_eq!(forest.on_model.len(), 3);
+        let feet: Vec<&Contact> = forest.contacts.iter().filter(|c| c.dir.z > 0.2).collect();
+        assert_eq!(feet.len(), 3);
+        for c in feet {
+            // The contact a tip has, square to the floor.
+            assert!((c.r_contact - dims.r_contact).abs() < 1e-5);
+            assert!((c.r_neck - dims.r_top).abs() < 1e-5);
+            assert!(c.dir.z > 0.999);
+            // The neck a tip has: as long, and as thin at both ends.
+            let (neck, taper) = foot_of(&forest, c);
+            assert!(((neck.b - neck.a).length() - dims.len).abs() < 1e-3);
+            assert!((neck.ra - dims.r_top).abs() < 1e-5);
+            assert!((neck.rb - dims.r_knee).abs() < 1e-5);
+            // The taper stands straight on the knee, widens no faster than
+            // two out for three up, and meets the trunk face to face.
+            assert!(Vec2::new(taper.b.x - taper.a.x, taper.b.y - taper.a.y).length() < 1e-4);
+            assert!((taper.ra - neck.rb).abs() < 1e-5);
+            assert!(taper.rb - taper.ra <= (taper.b.z - taper.a.z) * 2.0 / 3.0 + 1e-4);
+            let trunk = forest
+                .segs
+                .iter()
+                .find(|s| s.part == Part::Trunk && (s.a - taper.b).length() < 1e-4)
+                .expect("the trunk on the taper");
+            assert!((trunk.ra - taper.rb).abs() < 1e-5);
+            // Upright pieces meet face to face: no ball on the foot at all.
+            assert!(
+                forest
+                    .joints
+                    .iter()
+                    .all(|&(at, _)| (at - c.surface).length() > dims.len + 3.0),
+                "a ball on the upright foot at {}",
+                c.surface
+            );
+        }
+        all_clear(&forest, &bvh);
+    }
+
+    #[test]
+    fn on_a_slope_the_foot_meets_the_face_square_on() {
+        // A slab tilted 30 degrees, wide enough that the trunks from the
+        // ceiling above it cannot get round it to the plate.
+        let (s, c) = 30f32.to_radians().sin_cos();
+        let mut m = box_mesh([-40.0, -40.0, -3.0], [40.0, 40.0, 3.0])
+            .transformed(|[x, y, z]| [x * c - z * s, y, x * s + z * c + 25.0]);
+        m.append(&box_mesh([-8.0, -8.0, 45.0], [8.0, 8.0, 49.0]));
+        let bvh = Bvh::build(&m.vertices, &m.indices);
+        let slope = Vec3::new(-s, 0.0, c);
+        let mut st = PRESETS[1].style;
+        st.mode = SupportMode::Pillars;
+        let dims = tip_dims(&st, TipSize::default());
+        let forest = route(&tips_along(&[-4.0, 0.0, 4.0], 45.0), &bvh, &params(st));
+        assert!(forest.failed.is_empty());
+        assert_eq!(forest.on_model.len(), 3);
+        let feet: Vec<&Contact> = forest.contacts.iter().filter(|c| c.dir.z > 0.2).collect();
+        assert_eq!(feet.len(), 3);
+        for c in feet {
+            // Square to the face, as a tip on a face that leans so little is.
+            assert!(
+                c.dir.dot(slope) > 0.999,
+                "{:?} is not square to the slope",
+                c.dir
+            );
+            let (neck, taper) = foot_of(&forest, c);
+            assert!(((neck.b - neck.a).length() - dims.len).abs() < 1e-3);
+            // The knee comes out right under the trunk, so the taper on it
+            // stands straight, and it takes a tip's small knee ball.
+            assert!(Vec2::new(taper.b.x - taper.a.x, taper.b.y - taper.a.y).length() < 1e-4);
+            assert!(
+                forest
+                    .joints
+                    .iter()
+                    .any(|&(at, r)| (at - neck.b).length() < 1e-4 && (r - dims.r_knee).abs() < 1e-5)
+            );
+            no_ball_wider_than_a_knee(&forest, c, &dims);
+        }
+        all_clear(&forest, &bvh);
+    }
+
+    #[test]
+    fn a_trunk_never_cuts_into_the_model_beside_its_landing() {
+        // A thin post beside where the trunk would come straight down from
+        // the ceiling: the trunk's middle line misses it, its side would not.
+        let mut m = box_mesh([-25.0, -25.0, 0.0], [25.0, 25.0, 8.0]);
+        m.append(&box_mesh([-12.0, -12.0, 24.0], [12.0, 12.0, 28.0]));
+        m.append(&box_mesh([0.4, -0.5, 8.0], [1.4, 0.5, 19.0]));
+        let bvh = Bvh::build(&m.vertices, &m.indices);
+        let mut st = PRESETS[1].style;
+        st.mode = SupportMode::Pillars;
+        let dims = tip_dims(&st, TipSize::default());
+        let forest = route(&tips_along(&[0.0], 24.0), &bvh, &params(st));
+        assert!(forest.failed.is_empty());
+        assert_eq!(forest.on_model, vec![1]);
+        // Nothing but the necks at the contacts comes near the model, not
+        // even a corner of a six-sided piece.
+        let (_, corner) = section_ring(st.section, 10);
+        for s in forest.segs.iter().filter(|s| s.part != Part::Neck) {
+            assert!(
+                bvh.segment_clear(s.a, s.b, s.ra.max(s.rb) * corner),
+                "{s:?} cuts into the model"
+            );
+        }
+        for c in forest.contacts.iter().filter(|c| c.dir.z > 0.2) {
+            no_ball_wider_than_a_knee(&forest, c, &dims);
+        }
+    }
+
+    #[test]
+    fn a_ball_contact_fits_the_room_in_front_of_its_face() {
+        // A ceiling, a thin sheet hanging 0.3 mm under part of it, and a wall
+        // standing just beside another part.
+        let mut m = box_mesh([-10.0, -10.0, 20.0], [10.0, 10.0, 22.0]);
+        m.append(&box_mesh([2.0, -10.0, 19.6], [10.0, 10.0, 19.7]));
+        m.append(&box_mesh([-4.0, 3.15, 15.0], [4.0, 4.0, 20.0]));
+        let bvh = Bvh::build(&m.vertices, &m.indices);
+        let st = PRESETS[1].style;
+        let dims = tip_dims(&st, TipSize::Normal);
+        let down = -Vec3::Z;
+        let want = ball_radius(dims.r_top, dims.r_contact, down);
+        let fit = |x: f32, y: f32| {
+            fitted_ball(
+                &bvh,
+                Vec3::new(x, y, 20.0),
+                down,
+                dims.r_top,
+                dims.r_contact,
+                st.contact_depth,
+            )
+        };
+        // In the open the ball is as wide as it wants.
+        assert!((fit(-5.0, -5.0) - want).abs() < 1e-5);
+        // Over the sheet no ball as wide as the neck fits whole: a cone.
+        assert_eq!(fit(6.0, 0.0), 0.0);
+        // A foot standing on the lip of a step, leaning out over the drop:
+        // whatever ball it gets rests on the model.
+        let lip = Vec3::new(-9.97, 0.0, 22.0);
+        let out = Vec3::new(-0.7, 0.0, 0.71).normalize();
+        let whole = ball_radius(dims.r_top, dims.r_contact, out);
+        let hangs = ball_middle(lip, out, whole, st.contact_depth) - Vec3::Z * (whole + 0.03);
+        assert!(
+            !bvh.inside(hangs),
+            "the whole ball would rest on the step anyway"
+        );
+        let r = fitted_ball(&bvh, lip, out, dims.r_top, dims.r_contact, st.contact_depth);
+        assert!(r < whole);
+        if r > 0.0 {
+            let mid = ball_middle(lip, out, r, st.contact_depth);
+            assert!(
+                bvh.inside(mid - Vec3::Z * (r + 0.03)),
+                "a ball {r} wide hangs off the lip"
+            );
+        }
+        // A sheet in front of the face but off its middle line, which the
+        // line straight out misses: the ring halfway to the front finds it.
+        let off = fit(1.9, -5.0);
+        assert!(
+            off < want,
+            "a ball {off} wide goes through the sheet's edge"
         );
     }
 

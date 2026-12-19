@@ -58,14 +58,64 @@ layers below it. In **Pillars** mode every tip has its own trunk.
 A tip that holds an island is never moved or dropped. Where the usual tip
 finds no room, between lattice strands or under a fringe of points, a finer
 one goes in, and failing that a strut to the model below, however short.
-Where a trunk or strut comes down on the model at a slant, it ends just
-above the landing and stands on an upright foot, so no rim of it hangs in
-the air beside the landing. A short strut has room for only a low foot, so
+Any other tip whose trunk finds no room to stand, in a gap a couple of
+millimetres tall such as a jaw over a jaw, gets a strut to the model below
+it as well.
+A trunk that comes down on the model stands on a tip turned over: the
+same contact and neck as a tip at the top, leaving the face along its
+normal and leaning no more than the tip angle. A short taper stands
+straight on the neck's knee and widens to the trunk, so the pieces meet
+face to face with no ball between them. The trunk ends as low as keeps
+every piece but the contact clear of the model: beside a bump or in a
+crease it ends higher, on a longer taper that stays thin where the model
+is near. A trunk that cannot come straight down clear of the model comes
+down at a slant instead, its branch ending at the knee of the tip it
+stands on.
+
+A strut from the model to the model comes down at its lean to just above
+its landing and stands on an upright foot, so no rim of it hangs in the
+air beside the landing. A short strut has room for only a low foot, so
 the low edge of its end can reach below the landing: it lands only where
 the model under the landing is at least that thick, and goes through a
 thinner sheet, such as a crease or a sculpt's loose skin, to the floor
-under it. A contact sinks
-into the model only as deep as the model is thick there.
+under it. A strut too short for a neck and a branch is one post from the
+tip to its foot, and its tip is set along the post, so the contact's rim
+does not hang out under the post's low side.
+
+## Contacts
+
+A support snaps off where it is thinnest. With **Ball contact**, on in
+every preset, each tip ends in a ball half again as wide as the neck that
+leaves it. The ball sinks into the face only as deep as the contact depth
+allows, and never past seven tenths of its radius, so its widest ring
+stays outside the face. The neck, where it comes out of the ball, is then
+the thinnest place between the model and the support, and it is outside
+the model: the support breaks there and leaves the ball's cap on the
+face, a small nub to sand flush. A cone contact, with the ball off, is
+thinnest at the face itself and snaps there. It leaves a flatter mark,
+but it can pull a small crater out of the face.
+
+Each ball is fitted to the room it has, so it touches the model at its
+own contact only and never prints a speck in mid-air:
+
+- Where the model comes near in front of the face, a thin sheet under a
+  ceiling or the far side of a narrow gap, the ball is smaller. Where not
+  even a ball as wide as the neck fits, as in a gap a quarter of a
+  millimetre tall, the contact is a cone.
+- A ball hanging from a leaning tip puts its lowest point off to one
+  side of the neck. Past about 35 degrees of lean it is made smaller, so
+  that point stays over the neck.
+- A ball under a foot must rest on the model. Where the face falls away
+  under it, it is smaller or a cone.
+
+The feet that stand on the model have the same contact as the tips at
+the top. A contact sinks into the model only as deep as the model is
+thick there.
+
+Round parts are drawn finely: a ball's edges, and a round shaft's, stay
+within 5 µm of the true round shape, a quarter of a 20 µm pixel. Pillars
+keep the section the preset gives them, a hexagon, which is stiffer than
+a round pillar as wide across the flats.
 
 ## Tall pillars
 
@@ -106,4 +156,9 @@ tip in a gap too narrow for a tree gets a strut, that a short strut goes
 through a sheet its end would hang under, that a tall lone pillar
 gets two posts braced to it on every side, and that a ball, a ring, a lying
 cylinder and a bridge sliced with every preset in both modes leave no
-island.
+island. They also check that a trunk on the model stands on a tip turned
+over with no ball wider than a tip's knee, that on a slope that tip meets
+the face square on, that a trunk beside a post on the model keeps clear of
+it, corners and all, and that every preset's ball contact is thinnest
+outside the face, round to a quarter of a pixel, and fitted to the room
+in front of its face, over a step's edge and under a leaning tip.

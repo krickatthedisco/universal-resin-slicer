@@ -277,7 +277,7 @@ pub const PRESETS: &[SupportPreset] = &[
             spacing_mm: 2.0,
             contact_mm: 0.25,
             contact_depth: 0.20,
-            ball: false,
+            ball: true,
             tip_upper_mm: 0.30,
             tip_lower_mm: 0.55,
             tip_len_mm: 2.0,
@@ -304,7 +304,7 @@ pub const PRESETS: &[SupportPreset] = &[
             spacing_mm: 3.0,
             contact_mm: 0.40,
             contact_depth: 0.30,
-            ball: false,
+            ball: true,
             tip_upper_mm: 0.45,
             tip_lower_mm: 0.70,
             tip_len_mm: 2.4,
@@ -331,7 +331,7 @@ pub const PRESETS: &[SupportPreset] = &[
             spacing_mm: 4.2,
             contact_mm: 0.60,
             contact_depth: 0.40,
-            ball: false,
+            ball: true,
             tip_upper_mm: 0.65,
             tip_lower_mm: 0.95,
             tip_len_mm: 2.8,
@@ -358,7 +358,7 @@ pub const PRESETS: &[SupportPreset] = &[
             spacing_mm: 1.2,
             contact_mm: 0.15,
             contact_depth: 0.12,
-            ball: false,
+            ball: true,
             tip_upper_mm: 0.18,
             tip_lower_mm: 0.32,
             tip_len_mm: 1.2,
@@ -616,10 +616,49 @@ impl SupportParts {
 }
 
 /// The cone (or ball) that touches the model.
+/// Where a ball contact's middle sits, and its radius: see
+/// [`route::ball_radius`] for why it is as wide as it is.
+pub fn ball_contact(c: &route::Contact) -> (Vec3, f32) {
+    (
+        route::ball_middle(c.surface, c.dir, c.r_ball, c.depth),
+        c.r_ball,
+    )
+}
+
+/// How finely the round parts of supports are drawn: the edges of a
+/// contact's ball and of a round shaft stay within this of the true round
+/// shape, a quarter of a 20 µm pixel, and the middle of a ball's facet
+/// within twice it, so a ball prints as a ball and not as a die. Joint
+/// balls, mostly hidden inside the shafts that meet in them, are drawn
+/// half as finely.
+const ROUND_TOL: f32 = 0.005;
+
+/// Sides for a round shaft `r` in radius. A hexagon or square section
+/// keeps its own sides whatever this says.
+fn shaft_sides(r: f32) -> usize {
+    geom::round_sides(r, ROUND_TOL, 12, 48)
+}
+
+/// Stacks and slices for a ball `r` in radius, staying within `tol` of the
+/// true sphere.
+fn ball_grid(r: f32, tol: f32, most: usize) -> (usize, usize) {
+    let slices = geom::round_sides(r, tol, 16, most).div_ceil(2) * 2;
+    (slices / 2, slices)
+}
+
+/// A joint where shafts meet at `at`, swallowing the corners of every cap
+/// `r` in radius, `corner` times that at its corners, that ends in it.
+fn joint_mesh(at: Vec3, r: f32, corner: f32) -> Mesh {
+    let radius = r * corner * 1.02;
+    let (stacks, slices) = ball_grid(radius, ROUND_TOL * 2.0, 24);
+    ball(at, radius, stacks, slices)
+}
+
 fn contact_mesh(c: &route::Contact, section: SectionShape) -> Mesh {
-    if c.ball {
-        let r = c.r_contact.max(0.08);
-        return sphere(c.surface - c.dir * (c.depth * 0.45), r, 6, 8);
+    if c.r_ball > 0.0 {
+        let (middle, r) = ball_contact(c);
+        let (stacks, slices) = ball_grid(r, ROUND_TOL, 32);
+        return sphere(middle, r, stacks, slices);
     }
     let apex = c.surface - c.dir * c.depth;
     shaft(
@@ -628,7 +667,7 @@ fn contact_mesh(c: &route::Contact, section: SectionShape) -> Mesh {
         c.surface + c.dir * 0.02,
         c.r_contact.max(0.06),
         section,
-        10,
+        shaft_sides(c.r_contact),
     )
 }
 
@@ -641,7 +680,7 @@ impl Forest {
             parts.contacts.append(&contact_mesh(c, section));
         }
         for s in &self.segs {
-            let piece = shaft(s.a, s.ra, s.b, s.rb, section, 10);
+            let piece = shaft(s.a, s.ra, s.b, s.rb, section, shaft_sides(s.ra.max(s.rb)));
             match s.part {
                 Part::Neck => parts.necks.append(&piece),
                 Part::Branch => parts.branches.append(&piece),
@@ -653,12 +692,17 @@ impl Forest {
         // a corner hangs below the ball and prints as a speck in mid-air.
         let (_, corner) = section_ring(section, 10);
         for &(at, r) in &self.joints {
-            parts.branches.append(&ball(at, r * corner * 1.02, 6, 12));
+            parts.branches.append(&joint_mesh(at, r, corner));
         }
         for f in &self.feet {
-            parts
-                .feet
-                .append(&shaft(f.base, f.r_base, f.top, f.r_top, section, 12));
+            parts.feet.append(&shaft(
+                f.base,
+                f.r_base,
+                f.top,
+                f.r_top,
+                section,
+                shaft_sides(f.r_base.max(f.r_top)),
+            ));
         }
         parts
     }
@@ -677,7 +721,11 @@ pub fn tip_preview(pos: Vec3, normal: Vec3, size: TipSize, style: &SupportStyle)
         r_contact: dims.r_contact,
         r_neck: dims.r_top,
         depth: st.contact_depth,
-        ball: st.ball,
+        r_ball: if st.ball {
+            route::ball_radius(dims.r_top, dims.r_contact, dir)
+        } else {
+            0.0
+        },
     };
     let mut mesh = contact_mesh(&c, st.section);
     mesh.append(&shaft(
@@ -686,7 +734,7 @@ pub fn tip_preview(pos: Vec3, normal: Vec3, size: TipSize, style: &SupportStyle)
         pos + dir * dims.len,
         dims.r_knee,
         st.section,
-        10,
+        shaft_sides(dims.r_knee),
     ));
     mesh
 }
@@ -832,7 +880,7 @@ mod tests {
                     r_contact: 0.2,
                     r_neck: 0.25,
                     depth: 0.3,
-                    ball: ball_tip,
+                    r_ball: if ball_tip { 0.3 } else { 0.0 },
                 };
                 check(&contact_mesh(&c, section), "contact");
             }
@@ -846,6 +894,149 @@ mod tests {
     }
 
     #[test]
+    fn a_ball_contact_snaps_above_the_face_and_leaves_a_nub() {
+        for preset in PRESETS {
+            let st = preset.style.sanitized();
+            assert!(st.ball, "{} starts with cones", preset.name);
+            for size in TipSize::ALL {
+                let dims = route::tip_dims(&st, size);
+                let dir = Vec3::new(0.3, 0.0, -1.0).normalize();
+                let c = route::Contact {
+                    support: 1,
+                    surface: Vec3::new(3.0, 4.0, 20.0),
+                    dir,
+                    r_contact: dims.r_contact,
+                    r_neck: dims.r_top,
+                    depth: st.contact_depth,
+                    r_ball: route::ball_radius(dims.r_top, dims.r_contact, dir),
+                };
+                let (middle, r) = ball_contact(&c);
+                let up = (middle - c.surface).dot(c.dir);
+                let what = format!("{} {:?}", preset.name, size);
+                // Its widest ring is outside the face, and some of it inside.
+                assert!(
+                    up >= r * 0.29,
+                    "{what}: the ball's widest ring is in the model"
+                );
+                assert!(up < r, "{what}: the ball does not reach the model");
+                assert!((middle - c.surface).cross(c.dir).length() < 1e-5);
+                // Walk out along the neck to where it comes out of the ball.
+                let neck_r = |t: f32| dims.r_top + (dims.r_knee - dims.r_top) * t / dims.len;
+                let mut t = up;
+                while r * r - (t - up) * (t - up) > neck_r(t) * neck_r(t) {
+                    t += 0.0005;
+                }
+                // The neck is narrower there than the ball is where it meets
+                // the face, so that is where it snaps: outside the model.
+                let at_face = (r * r - up * up).sqrt();
+                assert!(
+                    neck_r(t) < at_face * 0.9,
+                    "{what}: the neck comes out {} wide, the ball meets the face {} wide",
+                    neck_r(t),
+                    at_face
+                );
+                // And it stands out from the face about as far as the
+                // ball is wide across, a nub, not a scrape.
+                assert!(t > r * 0.8, "{what}: it would snap right at the face");
+            }
+        }
+    }
+
+    #[test]
+    fn a_ball_under_a_leaning_tip_hangs_nothing_off_its_neck() {
+        // The ball's lowest point lies off the neck's middle line by its
+        // radius times the sine of the lean: it must stay inside the neck,
+        // or the bottom of the ball prints in mid-air.
+        for preset in PRESETS {
+            let st = preset.style.sanitized();
+            let dims = route::tip_dims(&st, TipSize::Normal);
+            for deg in [0.0f32, 20.0, 35.0, 45.0, 50.0, 65.0, 80.0] {
+                let (s, co) = deg.to_radians().sin_cos();
+                let dir = Vec3::new(s, 0.0, -co);
+                let c = route::Contact {
+                    support: 1,
+                    surface: Vec3::new(0.0, 0.0, 20.0),
+                    dir,
+                    r_contact: dims.r_contact,
+                    r_neck: dims.r_top,
+                    depth: st.contact_depth,
+                    r_ball: route::ball_radius(dims.r_top, dims.r_contact, dir),
+                };
+                let (middle, r) = ball_contact(&c);
+                let low = middle - Vec3::Z * r;
+                let off = (low - c.surface).cross(c.dir).length();
+                assert!(
+                    off <= dims.r_top * 0.86 + 1e-4 || r <= dims.r_top.max(0.08) + 1e-5,
+                    "{} at {deg} degrees: the ball's lowest point is {off} off the neck's line",
+                    preset.name
+                );
+                // Leaning a little, it is as big as ever.
+                if deg <= 30.0 {
+                    assert!((r - (dims.r_top * 1.5).max(0.08)).abs() < 1e-5);
+                }
+                // A foot standing on the model keeps the whole ball.
+                let up = Vec3::new(s, 0.0, co);
+                assert!(
+                    (route::ball_radius(dims.r_top, dims.r_contact, up)
+                        - (dims.r_top * 1.5).max(0.08))
+                    .abs()
+                        < 1e-5
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_ball_contact_is_drawn_round_enough_to_print_round() {
+        // Every facet of a contact's ball lies within half a 20 µm pixel of
+        // the true sphere, from the finest tip to the strongest.
+        for preset in PRESETS {
+            let st = preset.style.sanitized();
+            for size in TipSize::ALL {
+                let dims = route::tip_dims(&st, size);
+                let dir = -Vec3::Z;
+                let c = route::Contact {
+                    support: 1,
+                    surface: Vec3::new(0.0, 0.0, 10.0),
+                    dir,
+                    r_contact: dims.r_contact,
+                    r_neck: dims.r_top,
+                    depth: st.contact_depth,
+                    r_ball: route::ball_radius(dims.r_top, dims.r_contact, dir),
+                };
+                let (middle, r) = ball_contact(&c);
+                let ball = contact_mesh(&c, st.section);
+                for t in ball.indices.chunks_exact(3) {
+                    let [a, b, d] =
+                        [0, 1, 2].map(|k| Vec3::from_array(ball.vertices[t[k] as usize]));
+                    let inward = r - ((a + b + d) / 3.0 - middle).length();
+                    assert!(
+                        inward <= ROUND_TOL * 2.2,
+                        "{} {:?}: a facet {inward} mm inside the sphere",
+                        preset.name,
+                        size
+                    );
+                }
+            }
+        }
+        // A round shaft is round too; a hexagon keeps its six sides.
+        assert!(shaft_sides(0.6) >= 24);
+        let hex = shaft(
+            Vec3::ZERO,
+            0.6,
+            Vec3::Z * 5.0,
+            0.6,
+            SectionShape::Hexagon,
+            shaft_sides(0.6),
+        );
+        assert!(
+            (12..=14).contains(&hex.vertices.len()),
+            "{}",
+            hex.vertices.len()
+        );
+    }
+
+    #[test]
     fn joints_swallow_the_corners_of_the_caps_that_meet_in_them() {
         // A ball's facets sit inside its nominal radius and a hexagon's
         // corners stick out past its own. The joint must still contain them.
@@ -853,7 +1044,7 @@ mod tests {
         let (seg, corner) = geom::section_ring(style.section, 10);
         assert_eq!(seg, 6);
         let r = 0.5;
-        let joint = geom::ball(Vec3::ZERO, r * corner * 1.02, 6, 12);
+        let joint = joint_mesh(Vec3::ZERO, r, corner);
         let bvh = crate::bvh::Bvh::build(&joint.vertices, &joint.indices);
         for i in 0..24 {
             let t = i as f32 / 24.0 * std::f32::consts::TAU;

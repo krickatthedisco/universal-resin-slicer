@@ -110,7 +110,14 @@ Help → How to print (F1) repeats the steps.
   overhang rims and sampled areas get tips at the style's spacing. Tips
   lean clear of the model, nearby tips share branches and trunks, trunks
   thicken with their load, and a tip with no way down lands on the model
-  or shows red instead of passing through the part.
+  or shows red instead of passing through the part. A trunk that lands on
+  the model stands on the same tip as the ones at the top, clear of the
+  model all the way down.
+- **Ball contacts snap off above the face.** Each tip ends in a ball wider
+  than the tip, sitting just outside the face, so a support breaks above
+  the ball and leaves a small nub to sand flush rather than a crater. Each
+  ball is sized to the room it has, and a gap too tight for one gets a
+  cone. On in every preset; a plain cone is a checkbox away.
 - **One pass leaves no island.** Islands are found layer by layer, the way
   the slicer finds them, then checked by slicing the model on the
   printer's own pixels; every one gets a tip. Pockets and creases in upper

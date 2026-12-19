@@ -7905,9 +7905,20 @@ impl AmberApp {
         changed |= ui
             .checkbox(&mut style.ball, "Ball contact")
             .on_hover_text(
-                "Sphere contact instead of a cone · holds flat ceilings better, bigger mark",
+                "A ball wider than the tip, sitting just outside the face: the tip snaps \
+                 above it and leaves a nub to sand flush · off, a cone that snaps at the \
+                 face and can pull a small crater out of it",
             )
             .changed();
+        if style.ball {
+            let ball = style.tip_upper_mm.max(style.contact_mm) * 1.5;
+            ui.label(
+                egui::RichText::new(format!(
+                    "Ball up to {ball:.2} mm, half again the upper diameter; smaller where room is tight"
+                ))
+                    .weak(),
+            );
+        }
         changed |= drag_f32(
             ui,
             "Contact diameter",

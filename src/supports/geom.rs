@@ -20,6 +20,16 @@ pub fn section_ring(section: SectionShape, round_seg: usize) -> (usize, f32) {
     }
 }
 
+/// How many sides a round piece `r` in radius needs for its flats to stay
+/// within `tol` of the true circle, between `least` and `most`.
+pub fn round_sides(r: f32, tol: f32, least: usize, most: usize) -> usize {
+    if r <= tol {
+        return least;
+    }
+    let half = (1.0 - tol / r).clamp(-1.0, 1.0).acos();
+    ((std::f32::consts::PI / half).ceil() as usize).clamp(least, most)
+}
+
 /// A faceted ball that contains the true sphere of `radius`, so a joint
 /// always swallows the end caps of the shafts that meet in it.
 pub fn ball(center: Vec3, radius: f32, stacks: usize, slices: usize) -> Mesh {
