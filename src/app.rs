@@ -24,7 +24,7 @@ use crate::resins::{self, Resin};
 use crate::scene::{Document, Object, Selection, VolumeKind};
 use crate::shapes;
 use crate::slice::{self, Slice};
-use crate::supports::{PRESETS, SectionShape, SupportMode, TipSize};
+use crate::supports::{PRESETS, SectionShape, SupportKind, SupportMode, TipSize};
 use crate::texture;
 use crate::viewport::{self, Camera, MarkFrame, PlateFrame, PlateView, Renderer, ViewCache};
 use eframe::egui;
@@ -577,6 +577,12 @@ pub struct AmberApp {
     light_scheme: Scheme,
     /// Shift-clicked models. Assemble and the booleans use this set.
     picked: HashSet<u64>,
+    /// Selected support tips (single click or Shift+click multi-select).
+    selected_supports: HashSet<u64>,
+    /// Support id whose base handle is being dragged.
+    dragging_base: Option<u64>,
+    /// Whether the active tip/base drag has already pushed its one undo step.
+    drag_undo_armed: bool,
     /// Where a Ctrl-drag box that picks models started, in the view.
     marquee: Option<egui::Pos2>,
     /// The last plate frame moved a dragged model's old supports along.
@@ -878,6 +884,9 @@ impl AmberApp {
             dark_scheme,
             light_scheme,
             picked: HashSet::new(),
+            selected_supports: HashSet::new(),
+            dragging_base: None,
+            drag_undo_armed: false,
             marquee: None,
             frame_live: false,
             support_cache: None,
@@ -2368,7 +2377,31 @@ impl AmberApp {
         for &id in &self.picked {
             h ^= id.wrapping_add(17).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         }
+        for &id in &self.selected_supports {
+            h ^= id.wrapping_add(53).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
         h
+    }
+
+    fn selected_support_set(&self) -> HashSet<u64> {
+        let mut set: HashSet<u64> = self
+            .selected_supports
+            .iter()
+            .copied()
+            .filter(|id| self.doc.supports.iter().any(|s| s.id == *id))
+            .collect();
+        if let Selection::Support(id) = self.doc.selection
+            && self.doc.supports.iter().any(|s| s.id == id)
+        {
+            set.insert(id);
+        }
+        set
+    }
+
+    fn selected_support_ids(&self) -> Vec<u64> {
+        let mut ids: Vec<u64> = self.selected_support_set().into_iter().collect();
+        ids.sort_unstable();
+        ids
     }
 
     /// All top-level target model IDs for the current selection (all picked
@@ -2392,6 +2425,20 @@ impl AmberApp {
     }
 
     fn delete_selected(&mut self) {
+        let sup_ids = self.selected_support_ids();
+        if !sup_ids.is_empty()
+            && (matches!(self.doc.selection, Selection::Support(_))
+                || !self.selected_supports.is_empty())
+        {
+            let removed = self.doc.delete_supports(&sup_ids);
+            self.selected_supports.clear();
+            self.tip_field_for = None;
+            if removed > 0 {
+                self.invalidate_slice();
+                self.status = format!("Deleted {}", plural(removed, "tip", "tips"));
+            }
+            return;
+        }
         let picked = self.picked_ids();
         if picked.len() > 1 && matches!(self.doc.selection, Selection::Object(_)) {
             let carried = self.doc.lift(&picked, None);
@@ -2864,37 +2911,69 @@ impl AmberApp {
                 self.status = "Start point cleared".into();
             } else if self.erase_supports {
                 self.erase_supports = false;
-            } else if let Selection::Support(sid) = self.doc.selection {
-                let owner = self
-                    .doc
-                    .supports
-                    .iter()
-                    .find(|s| s.id == sid)
-                    .map(|s| s.object_id);
+            } else if matches!(self.doc.selection, Selection::Support(_))
+                || !self.selected_supports.is_empty()
+            {
+                let owner = match self.doc.selection {
+                    Selection::Support(sid) => self
+                        .doc
+                        .supports
+                        .iter()
+                        .find(|s| s.id == sid)
+                        .map(|s| s.object_id),
+                    _ => self.selected_support_ids().first().and_then(|&sid| {
+                        self.doc
+                            .supports
+                            .iter()
+                            .find(|s| s.id == sid)
+                            .map(|s| s.object_id)
+                    }),
+                };
+                self.selected_supports.clear();
                 self.doc.selection = owner.map_or(Selection::None, Selection::Object);
                 self.doc.touch_xform();
             }
         }
     }
 
-    /// Size for new tips, and for the selected tip if there is one.
+    /// Size for new tips, and for the selected tips if there are any.
     fn pick_tip_size(&mut self, size: TipSize) {
         self.doc.tip_size = size;
-        if let Selection::Support(id) = self.doc.selection {
-            let differs = self
-                .doc
-                .supports
-                .iter()
-                .any(|s| s.id == id && s.tip != size);
-            if differs {
-                self.doc.remember_supports();
-                self.doc.set_tip_size(id, size);
-                self.invalidate_slice();
-                self.status = format!("Tip set to {}", size.label());
-                return;
-            }
+        let ids = self.selected_support_ids();
+        if !ids.is_empty() && self.doc.set_supports_tip_size(&ids, size) {
+            self.invalidate_slice();
+            self.status = if ids.len() == 1 {
+                format!("Tip set to {}", size.label())
+            } else {
+                format!(
+                    "{} set to {}",
+                    plural(ids.len(), "tip", "tips"),
+                    size.label()
+                )
+            };
+            return;
         }
         self.status = format!("New tips: {}", size.label());
+    }
+
+    /// Routing kind for new manual supports, and for the selected tips if any.
+    fn pick_support_kind(&mut self, kind: SupportKind) {
+        self.doc.support_kind = kind;
+        let ids = self.selected_support_ids();
+        if !ids.is_empty() && self.doc.set_supports_kind(&ids, kind) {
+            self.invalidate_slice();
+            self.status = if ids.len() == 1 {
+                format!("Support kind set to {}", kind.label())
+            } else {
+                format!(
+                    "{} set to {}",
+                    plural(ids.len(), "support", "supports"),
+                    kind.label()
+                )
+            };
+            return;
+        }
+        self.status = format!("New supports: {}", kind.label());
     }
 
     /// Aim the camera at a point on the model from outside it, along the
@@ -3056,6 +3135,8 @@ impl eframe::App for AmberApp {
             self.gesture = false;
             self.stroke_saved = false;
             self.support_orbit = false;
+            self.dragging_base = None;
+            self.drag_undo_armed = false;
             self.text_dragging = false;
             if self.paint_stroke.take().is_some() {
                 self.doc.end_paint();
@@ -3131,11 +3212,14 @@ impl eframe::App for AmberApp {
             || self.picked_drawn != picked_now
             || self.frame_live != live
         {
+            self.selected_supports
+                .retain(|id| self.doc.supports.iter().any(|s| s.id == *id));
             let mut frame = self.view_cache.frame(
                 &self.doc,
                 self.plate(),
                 self.doc.selection,
                 &self.picked,
+                &self.selected_supports,
                 &self.plate_view,
                 &self.hidden_models,
                 live,
@@ -5741,13 +5825,21 @@ impl AmberApp {
         let failed = self.doc.routes_ready(support.object_id)
             && self.doc.failed_tips_of(support.object_id).contains(&id);
         ui.group(|ui| {
+            let count = self.selected_support_ids().len();
             ui.horizontal(|ui| {
-                ui.strong("Selected tip");
-                ui.label(if support.manual {
-                    "manual"
+                if count > 1 {
+                    ui.strong(format!("{count} tips selected"));
                 } else {
-                    "automatic"
+                    ui.strong("Selected tip");
+                }
+                ui.label(if support.manual {
+                    format!("manual · {}", support.kind.label())
+                } else {
+                    "automatic".into()
                 });
+                if support.base.is_some() {
+                    ui.weak("· pinned base");
+                }
             });
             if failed {
                 ui.colored_label(
@@ -5796,11 +5888,19 @@ impl AmberApp {
                 }
             }
             ui.weak("Arrow keys: 1 mm · Shift: 0.1 mm");
-            if ui.button("Delete tip").clicked() {
+            let del_label = if count > 1 {
+                format!("Delete {count} tips")
+            } else {
+                "Delete tip".into()
+            };
+            if ui.button(del_label).clicked() {
+                let ids = self.selected_support_ids();
                 self.tip_field_for = None;
-                if self.doc.delete_support(id) {
+                let removed = self.doc.delete_supports(&ids);
+                self.selected_supports.clear();
+                if removed > 0 {
                     self.invalidate_slice();
-                    self.status = "Tip deleted".into();
+                    self.status = format!("Deleted {}", plural(removed, "tip", "tips"));
                 }
             }
         });
@@ -7800,7 +7900,20 @@ impl AmberApp {
                     }
                 }
             });
-            ui.label("Click an underside: place · drag a tip: slide · right-click a tip: remove");
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Kind");
+                for kind in SupportKind::ALL {
+                    if ui
+                        .selectable_label(self.doc.support_kind == kind, kind.label())
+                        .clicked()
+                    {
+                        self.pick_support_kind(kind);
+                    }
+                }
+            });
+            ui.label(
+                "Click: place or select · Shift+click: multi-select · drag tip or base · right-click: remove",
+            );
         }
         ui.label(
             egui::RichText::new(
@@ -9176,13 +9289,17 @@ impl AmberApp {
         }
         if response.clicked_by(egui::PointerButton::Secondary) {
             let tip = if self.tool == Tool::Support {
-                self.pointer_ray(&response)
-                    .and_then(|(o, d)| self.doc.support_near_ray(o, d, self.tip_pick_mm()))
+                self.pointer_ray(&response).and_then(|(o, d)| {
+                    let hit = self.visible_hit(o, d);
+                    let (pick_r, max_t) = self.tip_pick_bounds(response.rect, o, d, hit);
+                    self.doc.support_near_ray(o, d, pick_r, max_t)
+                })
             } else {
                 None
             };
             if let Some(id) = tip {
                 self.tip_field_for = None;
+                self.selected_supports.remove(&id);
                 if self.doc.delete_support(id) {
                     self.invalidate_slice();
                     self.status = "Tip deleted".into();
@@ -9246,6 +9363,8 @@ impl AmberApp {
             callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
                 let gl = painter.gl().as_ref();
                 let vp = info.viewport_in_pixels();
+                // SAFETY: egui's paint callback, with egui's context current
+                // (rule 1 at the top of viewport.rs).
                 unsafe {
                     gl.viewport(
                         vp.left_px,
@@ -9272,7 +9391,6 @@ impl AmberApp {
                     aspect,
                     overhang,
                     clip,
-                    None,
                     ghost.as_slice(),
                     marks.as_ref(),
                 );
@@ -9522,16 +9640,16 @@ impl AmberApp {
         }
     }
 
-    fn island_near(&self, origin: Vec3, dir: Vec3) -> Option<Vec3> {
+    fn island_near(&self, origin: Vec3, dir: Vec3, radius: f32, max_t: f32) -> Option<Vec3> {
         if self.model_stamp() != self.island_stamp {
             return None;
         }
-        let limit = self.tip_pick_mm();
+        let limit = radius.max(0.0);
         let mut best: Option<(f32, Vec3)> = None;
         for &(x, y, z) in &self.island_marks {
             let tip = Vec3::new(x, y, z);
             let along = (tip - origin).dot(dir);
-            if along < 0.0 {
+            if along < 0.0 || along > max_t {
                 continue;
             }
             let dist = (tip - (origin + dir * along)).length();
@@ -9759,8 +9877,34 @@ impl AmberApp {
         }
     }
 
-    fn tip_pick_mm(&self) -> f32 {
-        (self.camera.distance * 0.02).clamp(1.2, 8.0)
+    /// About 10 screen pixels converted to millimetres at `depth`.
+    fn pick_radius_mm(&self, rect: egui::Rect, depth: f32) -> f32 {
+        let d = if self.camera.ortho {
+            self.camera.distance
+        } else {
+            depth.max(1.0)
+        };
+        let world_h = 2.0 * d * 20.0_f32.to_radians().tan();
+        let mm_per_px = world_h / rect.height().max(1.0);
+        (10.0 * mm_per_px).clamp(0.5, 2.5)
+    }
+
+    /// Pick radius and depth ceiling for a ray through `rect`: anything
+    /// behind the front model surface is ignored.
+    fn tip_pick_bounds(
+        &self,
+        rect: egui::Rect,
+        origin: Vec3,
+        dir: Vec3,
+        hit: Option<(u64, Vec3, Vec3)>,
+    ) -> (f32, f32) {
+        match hit {
+            Some((_, point, _)) => {
+                let hit_t = (point - origin).dot(dir).max(0.0);
+                (self.pick_radius_mm(rect, hit_t), hit_t + 0.5)
+            }
+            None => (self.pick_radius_mm(rect, self.camera.distance), f32::MAX),
+        }
     }
 
     fn pointer_ray(&self, response: &egui::Response) -> Option<(Vec3, Vec3)> {
@@ -9779,16 +9923,34 @@ impl AmberApp {
             if response.drag_started() {
                 self.gesture = true;
             }
-            self.erase_at(origin, dir, !self.stroke_saved);
+            self.erase_at(response.rect, origin, dir, !self.stroke_saved);
             return;
         }
         if response.drag_started() && !self.gesture && !self.support_orbit {
             // Pick with the point where the button went down, not where the
             // drag threshold was crossed.
             let (o, d) = self.press_ray(response).unwrap_or((origin, dir));
-            if let Some(id) = self.doc.support_near_ray(o, d, self.tip_pick_mm()) {
+            let hit = self.visible_hit(o, d);
+            let (pick_r, max_t) = self.tip_pick_bounds(response.rect, o, d, hit);
+            let sel_set = self.selected_support_set();
+            if let Some(id) = self
+                .doc
+                .support_base_near_ray(&sel_set, o, d, pick_r * 1.4, max_t)
+            {
                 self.doc.selection = Selection::Support(id);
-                self.doc.remember_supports();
+                self.selected_supports.insert(id);
+                self.dragging_base = Some(id);
+                self.drag_undo_armed = false;
+                self.gesture = true;
+                self.status = "Moving base".into();
+            } else if let Some(id) = self.doc.support_near_ray(o, d, pick_r, max_t) {
+                if !self.selected_supports.contains(&id) {
+                    self.selected_supports.clear();
+                    self.selected_supports.insert(id);
+                }
+                self.doc.selection = Selection::Support(id);
+                self.dragging_base = None;
+                self.drag_undo_armed = false;
                 self.gesture = true;
                 self.status = "Sliding tip".into();
             } else {
@@ -9802,10 +9964,49 @@ impl AmberApp {
         if !self.gesture {
             return;
         }
+        if let Some(id) = self.dragging_base {
+            let Some(support) = self.doc.supports.iter().find(|s| s.id == id).copied() else {
+                return;
+            };
+            let Some(obj) = self.doc.object(support.object_id) else {
+                return;
+            };
+            let bed_z = if obj.support.raft {
+                obj.support.raft_mm
+            } else {
+                0.0
+            };
+            let (tip_w, _) = self.doc.support_world(&support);
+            let model_target = if !obj.support.platform_only {
+                self.visible_hit(origin, dir)
+                    .filter(|(_, p, n)| n.z > 0.25 && p.z < tip_w.z - 0.5 && p.z > bed_z + 0.15)
+                    .map(|(_, p, _)| p)
+            } else {
+                None
+            };
+            let plate_target = hit_z(origin, dir, bed_z).map(|p| {
+                Vec3::new(
+                    p.x.clamp(0.0, self.machine.size_x),
+                    p.y.clamp(0.0, self.machine.size_y),
+                    bed_z,
+                )
+            });
+            let Some(target) = model_target.or(plate_target) else {
+                return;
+            };
+            if !self.drag_undo_armed {
+                self.doc.remember_supports();
+                self.drag_undo_armed = true;
+            }
+            if self.doc.relocate_support_base(id, target) {
+                self.invalidate_slice();
+            }
+            return;
+        }
         let Selection::Support(id) = self.doc.selection else {
             return;
         };
-        let Some((hit_id, point, _)) = self.visible_hit(origin, dir) else {
+        let Some((hit_id, point, normal)) = self.visible_hit(origin, dir) else {
             return;
         };
         let owner = self
@@ -9814,8 +10015,14 @@ impl AmberApp {
             .iter()
             .find(|s| s.id == id)
             .map(|s| s.object_id);
-        if owner == Some(hit_id) && self.doc.relocate_support(id, point) {
-            self.invalidate_slice();
+        if owner == Some(hit_id) && normal.z < crate::scene::UP_FACING {
+            if !self.drag_undo_armed {
+                self.doc.remember_supports();
+                self.drag_undo_armed = true;
+            }
+            if self.doc.relocate_support_hit(id, point, normal) {
+                self.invalidate_slice();
+            }
         }
     }
 
@@ -9962,17 +10169,18 @@ impl AmberApp {
         self.camera.ray(rel_x, rel_y, aspect)
     }
 
-    fn erase_at(&mut self, origin: Vec3, dir: Vec3, record_undo: bool) {
+    fn erase_at(&mut self, rect: egui::Rect, origin: Vec3, dir: Vec3, record_undo: bool) {
         let hit = self.visible_hit(origin, dir);
+        let (pick_r, max_t) = self.tip_pick_bounds(rect, origin, dir, hit);
         let object_id = self.doc.edit_target().or_else(|| hit.map(|(id, _, _)| id));
         let Some(object_id) = object_id else {
             self.status = "No model selected".into();
             return;
         };
         let point = hit.map(|(_, point, _)| point).or_else(|| {
-            let id =
-                self.doc
-                    .support_near_ray(origin, dir, self.erase_mm.max(self.tip_pick_mm()))?;
+            let id = self
+                .doc
+                .support_near_ray(origin, dir, self.erase_mm.max(pick_r), max_t)?;
             self.doc
                 .supports
                 .iter()
@@ -10061,6 +10269,8 @@ impl AmberApp {
             return Vec::new();
         };
         let (origin, dir) = self.ray_at(response, pos);
+        let hit = self.visible_hit(origin, dir);
+        let (pick_r, max_t) = self.tip_pick_bounds(response.rect, origin, dir, hit);
         let style_of = |id: u64| {
             self.doc
                 .object(id)
@@ -10068,25 +10278,31 @@ impl AmberApp {
                 .unwrap_or(self.doc.style)
         };
         if self.erase_supports {
-            let point = self
-                .visible_hit(origin, dir)
-                .map(|(_, p, _)| p)
-                .or_else(|| {
-                    let id = self.doc.support_near_ray(
-                        origin,
-                        dir,
-                        self.erase_mm.max(self.tip_pick_mm()),
-                    )?;
-                    let s = self.doc.supports.iter().find(|s| s.id == id)?;
-                    Some(self.doc.support_world(s).0)
-                });
+            let point = hit.map(|(_, p, _)| p).or_else(|| {
+                let id =
+                    self.doc
+                        .support_near_ray(origin, dir, self.erase_mm.max(pick_r), max_t)?;
+                let s = self.doc.supports.iter().find(|s| s.id == id)?;
+                Some(self.doc.support_world(s).0)
+            });
             let Some(point) = point else {
                 return Vec::new();
             };
             let ball = crate::shapes::uv_sphere(point.to_array(), self.erase_mm.max(0.2), 10, 20);
             return viewport::colored_tris(&ball, [0.95, 0.30, 0.25]);
         }
-        if let Some(id) = self.doc.support_near_ray(origin, dir, self.tip_pick_mm())
+        let sel_set = self.selected_support_set();
+        if let Some(id) = self
+            .doc
+            .support_base_near_ray(&sel_set, origin, dir, pick_r * 1.4, max_t)
+            && let Some(support) = self.doc.supports.iter().find(|s| s.id == id)
+            && let Some(base) = self.doc.support_base_world(support)
+        {
+            let r = (style_of(support.object_id).trunk_mm * 1.1).clamp(0.9, 2.0);
+            let ball = crate::shapes::uv_sphere(base.to_array(), r, 10, 20);
+            return viewport::colored_tris(&ball, [0.40, 0.96, 1.0]);
+        }
+        if let Some(id) = self.doc.support_near_ray(origin, dir, pick_r, max_t)
             && let Some(support) = self.doc.supports.iter().find(|s| s.id == id)
         {
             let (at, normal) = self.doc.support_world(support);
@@ -10097,7 +10313,7 @@ impl AmberApp {
             let mesh = crate::supports::tip_preview(at, normal, support.tip, &big);
             return viewport::colored_tris(&mesh, [1.0, 0.92, 0.62]);
         }
-        if let Some(point) = self.island_near(origin, dir) {
+        if let Some(point) = self.island_near(origin, dir, pick_r, max_t) {
             let style = self
                 .model_under(point)
                 .map(style_of)
@@ -10105,11 +10321,11 @@ impl AmberApp {
             let mesh = crate::supports::tip_preview(point, -Vec3::Z, self.doc.tip_size, &style);
             return viewport::colored_tris(&mesh, [0.98, 0.55, 0.30]);
         }
-        let Some((id, point, normal)) = self.visible_hit(origin, dir) else {
+        let Some((id, point, normal)) = hit else {
             return Vec::new();
         };
         if normal.z >= crate::scene::UP_FACING {
-            let r = (self.tip_pick_mm() * 0.25).clamp(0.3, 1.2);
+            let r = (pick_r * 0.35).clamp(0.3, 1.0);
             let dot = crate::shapes::uv_sphere(point.to_array(), r, 6, 12);
             return viewport::colored_tris(&dot, [0.85, 0.25, 0.22]);
         }
@@ -10741,28 +10957,94 @@ impl AmberApp {
         match self.tool {
             Tool::Support => {
                 if self.erase_supports {
-                    self.erase_at(origin, dir, true);
+                    self.erase_at(response.rect, origin, dir, true);
                 } else if self.support_draw != SupportDraw::Single {
                     self.draw_supports([rel_x, rel_y], aspect);
-                } else if let Some(id) = self.doc.support_near_ray(origin, dir, self.tip_pick_mm())
-                {
-                    self.doc.selection = Selection::Support(id);
-                    self.doc.touch_xform();
-                    self.status = "Tip selected".into();
-                } else if let Some(point) = self.island_near(origin, dir) {
-                    self.plant_mark(point);
-                } else if let Some((id, point, _)) = self.visible_hit(origin, dir) {
-                    let result = self.doc.add_support_at(point, id);
-                    self.report_tip(result);
-                } else if let Selection::Support(sid) = self.doc.selection {
-                    let owner = self
+                } else {
+                    let hit = self.visible_hit(origin, dir);
+                    let (pick_r, max_t) = self.tip_pick_bounds(response.rect, origin, dir, hit);
+                    let shift = response.ctx.input(|i| i.modifiers.shift);
+                    let sel_set = self.selected_support_set();
+                    let picked_tip = self
                         .doc
-                        .supports
-                        .iter()
-                        .find(|s| s.id == sid)
-                        .map(|s| s.object_id);
-                    self.doc.selection = owner.map_or(Selection::None, Selection::Object);
-                    self.doc.touch_xform();
+                        .support_near_ray(origin, dir, pick_r, max_t)
+                        .or_else(|| {
+                            self.doc.support_base_near_ray(
+                                &sel_set,
+                                origin,
+                                dir,
+                                pick_r * 1.4,
+                                max_t,
+                            )
+                        });
+                    if let Some(id) = picked_tip {
+                        if shift {
+                            if let Selection::Support(prev) = self.doc.selection {
+                                self.selected_supports.insert(prev);
+                            }
+                            if !self.selected_supports.remove(&id) {
+                                self.selected_supports.insert(id);
+                                self.doc.selection = Selection::Support(id);
+                            } else if let Some(&other) = self.selected_supports.iter().min() {
+                                self.doc.selection = Selection::Support(other);
+                            } else {
+                                let owner = self
+                                    .doc
+                                    .supports
+                                    .iter()
+                                    .find(|s| s.id == id)
+                                    .map(|s| s.object_id);
+                                self.doc.selection =
+                                    owner.map_or(Selection::None, Selection::Object);
+                            }
+                            let n = self.selected_supports.len();
+                            self.status = if n == 0 {
+                                "Selection cleared".into()
+                            } else {
+                                format!("{} selected", plural(n, "tip", "tips"))
+                            };
+                        } else {
+                            self.selected_supports.clear();
+                            self.selected_supports.insert(id);
+                            self.doc.selection = Selection::Support(id);
+                            self.status = "Tip selected".into();
+                        }
+                        self.doc.touch_xform();
+                    } else if let Some(point) = self.island_near(origin, dir, pick_r, max_t) {
+                        self.plant_mark(point);
+                        if let Selection::Support(new_id) = self.doc.selection {
+                            self.selected_supports.clear();
+                            self.selected_supports.insert(new_id);
+                        }
+                    } else if let Some((id, point, normal)) = hit {
+                        let result = self.doc.add_support_at_hit(id, point, normal);
+                        if let crate::scene::AddTip::Added(new_id) = result {
+                            self.selected_supports.clear();
+                            self.selected_supports.insert(new_id);
+                        }
+                        self.report_tip(result);
+                    } else if matches!(self.doc.selection, Selection::Support(_))
+                        || !self.selected_supports.is_empty()
+                    {
+                        let owner = match self.doc.selection {
+                            Selection::Support(sid) => self
+                                .doc
+                                .supports
+                                .iter()
+                                .find(|s| s.id == sid)
+                                .map(|s| s.object_id),
+                            _ => self.selected_support_ids().first().and_then(|&sid| {
+                                self.doc
+                                    .supports
+                                    .iter()
+                                    .find(|s| s.id == sid)
+                                    .map(|s| s.object_id)
+                            }),
+                        };
+                        self.selected_supports.clear();
+                        self.doc.selection = owner.map_or(Selection::None, Selection::Object);
+                        self.doc.touch_xform();
+                    }
                 }
             }
             Tool::Drain => {

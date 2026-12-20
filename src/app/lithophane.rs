@@ -72,6 +72,8 @@ impl<T: Send + 'static> Job<T> {
 struct Chosen {
     /// The file's name without its suffix.
     name: String,
+    /// Original file path on disk, for copying into an exported folder.
+    path: Option<PathBuf>,
     picture: Arc<Picture>,
     /// Tells this picture from every other, so a change of picture is a
     /// change of lithophane.
@@ -130,6 +132,7 @@ pub(super) struct Lithophane {
     /// Why the last preview could not be made.
     trouble: Option<String>,
     making: Option<Making>,
+    exporting: Option<(Job<litho::ExportedFolder>, Instant)>,
     on_plate: Option<OnPlate>,
     /// Make the plate's lithophane again as the settings change.
     follow: bool,
@@ -159,6 +162,7 @@ impl Lithophane {
             looking: None,
             trouble: None,
             making: None,
+            exporting: None,
             on_plate: None,
             follow: true,
             seen: 0,
@@ -222,12 +226,29 @@ impl Lithophane {
         }
     }
 
+    /// Source image paths chosen for the sides and lid, in order.
+    fn source_paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        for c in self.sides.iter().flatten() {
+            if let Some(p) = &c.path {
+                paths.push(p.clone());
+            }
+        }
+        if self.settings.has_lid()
+            && let Some(p) = self.lid.as_ref().and_then(|c| c.path.as_ref())
+        {
+            paths.push(p.clone());
+        }
+        paths
+    }
+
     /// Puts `picture` in `slot`.
-    fn put(&mut self, slot: Slot, name: String, picture: Picture) {
+    fn put(&mut self, slot: Slot, name: String, path: Option<PathBuf>, picture: Picture) {
         let serial = self.next_serial;
         self.next_serial += 1;
         *self.slot_mut(slot) = Some(Chosen {
             name,
+            path,
             picture: Arc::new(picture),
             serial,
             thumb: None,
@@ -585,7 +606,8 @@ impl AmberApp {
                     |n| n.to_string_lossy().into_owned(),
                 );
                 self.status = format!("Loaded {name}");
-                self.litho.put(slot, name, picture);
+                self.litho
+                    .put(slot, name, Some(path.to_path_buf()), picture);
             }
             Err(err) => self.status = format!("Could not read the picture: {err:#}"),
         }
@@ -852,6 +874,25 @@ impl AmberApp {
                 self.litho_make(ui.ctx(), update.filter(|_| !add), key, pictures, lid);
             }
         }
+        if let Some((_, started)) = &self.litho.exporting {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                let seconds = started.elapsed().as_secs();
+                if seconds >= 2 {
+                    ui.label(format!("Exporting folder… {seconds} s"));
+                } else {
+                    ui.label("Exporting folder…");
+                }
+            });
+        } else if ui
+            .button(format!("{}  Export folder…", icon::EXPORT))
+            .on_hover_text(
+                "Save STLs, settings and copies of the source pictures into a folder named after the first picture",
+            )
+            .clicked()
+        {
+            self.litho_export_folder(ui.ctx(), key, pictures, lid);
+        }
         ui.checkbox(
             &mut self.litho.follow,
             "Live update on the plate",
@@ -859,6 +900,51 @@ impl AmberApp {
         .on_hover_text(
             "Rebuild the last lithophane in place on each change · hand-edited models are left alone",
         );
+    }
+
+    /// Picks a project folder and writes the lithophane STLs, settings and
+    /// copies of the source pictures into a subfolder named after the first
+    /// picture.
+    fn litho_export_folder(
+        &mut self,
+        ctx: &egui::Context,
+        key: u64,
+        pictures: &Pictures,
+        lid: Option<&(u64, Arc<Picture>)>,
+    ) {
+        let mut dialog = rfd::FileDialog::new().set_title("Project folder for lithophane export");
+        let start_dir = self
+            .plate_path
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .map(PathBuf::from)
+            .or_else(|| {
+                self.litho
+                    .source_paths()
+                    .into_iter()
+                    .next()
+                    .and_then(|p| p.parent().map(PathBuf::from))
+            });
+        if let Some(dir) = start_dir {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(parent) = dialog.pick_folder() else {
+            return;
+        };
+        let sides: Vec<Arc<Picture>> = pictures.iter().map(|(_, p)| Arc::clone(p)).collect();
+        let lid = lid.map(|(_, p)| Arc::clone(p));
+        let settings = self.litho.settings.clone();
+        let name = self
+            .litho
+            .picture_name()
+            .unwrap_or("lithophane")
+            .to_string();
+        let sources = self.litho.source_paths();
+        let job = Job::start(key, ctx, move || {
+            let made = litho::make(&sides, lid.as_deref(), &settings)?;
+            litho::export_folder(&made, &settings, &name, &parent, &sources)
+        });
+        self.litho.exporting = Some((job, Instant::now()));
     }
 
     /// Starts making the lithophane: new models, or new meshes for `replace`.
@@ -888,8 +974,26 @@ impl AmberApp {
         });
     }
 
-    /// Puts a finished lithophane on the plate.
+    /// Puts a finished lithophane on the plate, or reports a finished folder export.
     pub(super) fn poll_lithophane(&mut self, ctx: &egui::Context) {
+        if let Some((job, _)) = &self.litho.exporting {
+            if let Some(answer) = job.take() {
+                self.litho.exporting = None;
+                match answer {
+                    Ok(exported) => {
+                        self.status = format!(
+                            "Exported {} ({} files)",
+                            exported.dir.display(),
+                            exported.files.len()
+                        );
+                    }
+                    Err(err) => self.status = format!("Lithophane export failed: {err}"),
+                }
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+        }
         let Some(making) = &self.litho.making else {
             return;
         };
@@ -917,16 +1021,68 @@ impl AmberApp {
         let mut whole = true;
         let mut triangles = 0;
         let mut first_size = [0.0; 3];
-        for (i, piece) in made.pieces.into_iter().enumerate() {
+        let mut group_lo = [f32::INFINITY; 3];
+        let mut group_hi = [f32::NEG_INFINITY; 3];
+        let mut piece_bounds = Vec::with_capacity(count);
+        for piece in &made.pieces {
+            let b = piece.mesh.bounds();
+            if let Some((lo, hi)) = b {
+                for axis in 0..3 {
+                    group_lo[axis] = group_lo[axis].min(lo[axis]);
+                    group_hi[axis] = group_hi[axis].max(hi[axis]);
+                }
+            }
+            piece_bounds.push(b);
+        }
+        let group_size = if group_lo[0].is_finite() {
+            [
+                group_hi[0] - group_lo[0],
+                group_hi[1] - group_lo[1],
+                group_hi[2] - group_lo[2],
+            ]
+        } else {
+            [0.0; 3]
+        };
+        let group_center = if group_lo[0].is_finite() {
+            [
+                (group_lo[0] + group_hi[0]) * 0.5,
+                (group_lo[1] + group_hi[1]) * 0.5,
+            ]
+        } else {
+            [0.0; 2]
+        };
+        let mut group_origin = None;
+        for (i, (mut piece, bounds)) in made.pieces.into_iter().zip(piece_bounds).enumerate() {
             triangles += piece.mesh.triangle_count();
-            let size = piece.mesh.bounds().map_or([0.0; 3], |(lo, hi)| {
-                [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]]
+            let (size, offset) = bounds.map_or(([0.0; 3], [0.0; 2]), |(lo, hi)| {
+                let cx = (lo[0] + hi[0]) * 0.5;
+                let cy = (lo[1] + hi[1]) * 0.5;
+                (
+                    [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]],
+                    [cx - group_center[0], cy - group_center[1]],
+                )
             });
+            // Keep each scene object's local mesh centred on XY so its pivot
+            // stays centred, while preserving the side-by-side layout in `at`.
+            if let Some((lo, hi)) = bounds {
+                piece
+                    .mesh
+                    .translate([-(lo[0] + hi[0]) * 0.5, -(lo[1] + hi[1]) * 0.5, 0.0]);
+            }
             if i == 0 {
                 first_size = size;
             }
             match old.get(i) {
                 Some(&id) if self.doc.object(id).is_some() => {
+                    if i == 0
+                        && let Some(obj) = self.doc.object(id)
+                    {
+                        group_origin = Some(Vec3::new(
+                            obj.position.x - offset[0],
+                            obj.position.y - offset[1],
+                            0.0,
+                        ));
+                    }
                     self.doc.replace_mesh(id, piece.mesh);
                     ids.push(id);
                 }
@@ -938,7 +1094,9 @@ impl AmberApp {
                     } else {
                         format!("{} {}", making.name, piece.name.to_lowercase())
                     };
-                    let at = self.free_spot(Vec3::from_array(size), plate);
+                    let origin = *group_origin
+                        .get_or_insert_with(|| self.free_spot(Vec3::from_array(group_size), plate));
+                    let at = Vec3::new(origin.x + offset[0], origin.y + offset[1], 0.0);
                     ids.push(self.doc.add_solid(name, piece.mesh, at, None));
                 }
             }

@@ -24,9 +24,11 @@ pub use outline::Outline;
 pub use picture::{Picture, Tone};
 
 use crate::mesh::Mesh;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::borrow::Borrow;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 /// An enum of choices with a name for the command line and a label for the
 /// window.
@@ -947,6 +949,9 @@ pub fn make<P: Borrow<Picture>>(
             mesh: settle(mesh),
         });
     }
+    if pieces.len() > 1 {
+        layout_side_by_side(&mut pieces, PIECE_GAP_MM);
+    }
     Ok(Made {
         pieces,
         notes: built.notes,
@@ -1173,12 +1178,160 @@ impl Tile {
     }
 }
 
+/// Gap between pieces laid out side by side on the bed.
+const PIECE_GAP_MM: f32 = 8.0;
+
 /// The mesh centred across the bed and standing on it.
 fn settle(mut mesh: Mesh) -> Mesh {
     if let Some((lo, hi)) = mesh.bounds() {
         mesh.translate([-(lo[0] + hi[0]) * 0.5, -(lo[1] + hi[1]) * 0.5, -lo[2]]);
     }
     mesh
+}
+
+/// Arranges multiple pieces left to right along X with `gap` mm between them,
+/// centred as a group on X = 0, each centred in Y and standing on Z = 0.
+fn layout_side_by_side(pieces: &mut [Piece], gap: f32) {
+    let bounds: Vec<Option<([f32; 3], [f32; 3])>> =
+        pieces.iter().map(|p| p.mesh.bounds()).collect();
+    let mut widths = Vec::with_capacity(pieces.len());
+    let mut total = 0.0_f32;
+    let mut non_empty = 0usize;
+    for b in &bounds {
+        let w = b.map_or(0.0, |(lo, hi)| (hi[0] - lo[0]).max(0.0));
+        widths.push(w);
+        if b.is_some() {
+            if non_empty > 0 {
+                total += gap;
+            }
+            total += w;
+            non_empty += 1;
+        }
+    }
+    let mut cursor = -total * 0.5;
+    for ((piece, b), w) in pieces.iter_mut().zip(bounds).zip(widths) {
+        let Some((lo, hi)) = b else {
+            continue;
+        };
+        let dx = cursor - lo[0];
+        let dy = -(lo[1] + hi[1]) * 0.5;
+        let dz = -lo[2];
+        piece.mesh.translate([dx, dy, dz]);
+        cursor += w + gap;
+    }
+}
+
+/// What [`export_folder`] wrote into a project folder.
+pub struct ExportedFolder {
+    pub dir: PathBuf,
+    pub files: Vec<PathBuf>,
+}
+
+/// Cleans a user-facing folder or file stem so it is safe on every platform.
+fn clean_stem(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        "lithophane".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Exports a lithophane into a folder named after `name` inside `parent`:
+/// - `"<name> box.stl"` for a cube's main piece (or `"<name>.stl"` for other shapes)
+/// - `"<name> top.stl"` for the lid, and `"<name> <part>.stl"` for any other separate part
+/// - `"<name>.json"` with Amber's sanitized settings
+/// - copies of each unique source image file in `source_images`
+pub fn export_folder(
+    made: &Made,
+    settings: &Litho,
+    name: &str,
+    parent: &Path,
+    source_images: &[PathBuf],
+) -> Result<ExportedFolder> {
+    if made.pieces.is_empty() {
+        bail!("nothing to export");
+    }
+    let stem = clean_stem(name);
+    let dir = parent.join(&stem);
+    std::fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
+    let mut files = Vec::new();
+    for (i, piece) in made.pieces.iter().enumerate() {
+        let filename = if i == 0 {
+            if settings.shape == Shape::Cube {
+                format!("{stem} box.stl")
+            } else {
+                format!("{stem}.stl")
+            }
+        } else if piece.name.eq_ignore_ascii_case("lid") {
+            format!("{stem} top.stl")
+        } else {
+            format!("{stem} {}.stl", piece.name.to_lowercase())
+        };
+        let path = dir.join(filename);
+        crate::mesh::save_mesh(&piece.mesh, &path)
+            .with_context(|| format!("could not write {}", path.display()))?;
+        files.push(path);
+    }
+    let settings_path = dir.join(format!("{stem}.json"));
+    let json = serde_json::to_string_pretty(&settings.sanitized())
+        .context("could not serialize lithophane settings")?;
+    std::fs::write(&settings_path, json)
+        .with_context(|| format!("could not write {}", settings_path.display()))?;
+    files.push(settings_path);
+    let mut seen_src = HashSet::new();
+    let mut used_names = HashSet::new();
+    for src in source_images {
+        if !src.is_file() {
+            continue;
+        }
+        let key = std::fs::canonicalize(src).unwrap_or_else(|_| src.clone());
+        if !seen_src.insert(key.clone()) {
+            continue;
+        }
+        let Some(orig_name) = src.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        let mut target_name = orig_name;
+        if !used_names.insert(target_name.to_ascii_lowercase()) {
+            let base = src
+                .file_stem()
+                .map_or_else(|| "image".to_string(), |s| s.to_string_lossy().into_owned());
+            let ext = src
+                .extension()
+                .map(|e| format!(".{}", e.to_string_lossy()))
+                .unwrap_or_default();
+            let mut n = 2u32;
+            loop {
+                let candidate = format!("{base}_{n}{ext}");
+                if used_names.insert(candidate.to_ascii_lowercase()) {
+                    target_name = candidate;
+                    break;
+                }
+                n += 1;
+            }
+        }
+        let dst = dir.join(&target_name);
+        let dst_key = std::fs::canonicalize(&dst).ok();
+        if dst_key.as_ref() != Some(&key) {
+            std::fs::copy(src, &dst).with_context(|| {
+                format!("could not copy {} to {}", src.display(), dst.display())
+            })?;
+        }
+        files.push(dst);
+    }
+    Ok(ExportedFolder { dir, files })
 }
 
 #[cfg(test)]

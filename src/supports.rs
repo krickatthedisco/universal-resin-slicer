@@ -20,7 +20,7 @@ mod raft;
 pub mod route;
 
 pub use raft::{RaftKind, raft, support_raft};
-pub use route::{Forest, Part, RouteParams, TipIn};
+pub use route::{Forest, ManualTipIn, Part, PillarInfo, RouteParams, TipIn};
 
 use crate::mesh::Mesh;
 use geom::{ball, section_ring, shaft, sphere, tapered};
@@ -100,6 +100,47 @@ impl TipSize {
             TipSize::Fine => "Fine",
             TipSize::Normal => "Normal",
             TipSize::Strong => "Strong",
+        }
+    }
+}
+
+/// How a manual support routes from its tip to the plate or model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SupportKind {
+    /// Follow the model's support mode (tree or pillars).
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    /// Direct column from the knee to the plate or pinned base.
+    #[serde(rename = "straight")]
+    Straight,
+    /// Branch into a nearby existing pillar, or drop its own column.
+    #[serde(rename = "tree")]
+    Tree,
+    /// Short strut onto the model below.
+    #[serde(rename = "mini")]
+    Mini,
+    /// Diagonal brace to a nearby pillar or pinned base.
+    #[serde(rename = "brace")]
+    Brace,
+}
+
+impl SupportKind {
+    pub const ALL: [SupportKind; 5] = [
+        SupportKind::Auto,
+        SupportKind::Straight,
+        SupportKind::Tree,
+        SupportKind::Mini,
+        SupportKind::Brace,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SupportKind::Auto => "Auto",
+            SupportKind::Straight => "Straight",
+            SupportKind::Tree => "Tree",
+            SupportKind::Mini => "Mini",
+            SupportKind::Brace => "Brace",
         }
     }
 }
@@ -520,6 +561,16 @@ pub struct Support {
     /// stand on the model however short it is.
     #[serde(default)]
     pub island: bool,
+    /// How a manual support routes from its tip to the plate or model.
+    #[serde(default)]
+    pub kind: SupportKind,
+    /// Pinned base position (same space as the tip) when dragged by hand.
+    #[serde(default)]
+    pub base: Option<[f32; 3]>,
+    /// Shared group id for tips placed together (Line, Area, Continuous);
+    /// 0 means this tip is in a group of its own.
+    #[serde(default)]
+    pub group: u64,
 }
 
 impl Support {
@@ -543,7 +594,20 @@ impl Support {
             manual,
             local: true,
             island: false,
+            kind: SupportKind::Auto,
+            base: None,
+            group: 0,
         }
+    }
+
+    pub fn with_kind(mut self, kind: SupportKind) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    pub fn with_group(mut self, group: u64) -> Self {
+        self.group = group;
+        self
     }
 
     pub fn point(&self) -> Vec3 {

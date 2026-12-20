@@ -11,7 +11,7 @@ use crate::mesh::{BooleanOp, Mesh, face_normal, load_meshes};
 use crate::paint::{self, Paint};
 pub use crate::slice::InfillPattern;
 use crate::slice::{Drain, Hollow, Solid};
-use crate::supports::{self, RaftKind, Support, SupportStyle, TipSize};
+use crate::supports::{self, RaftKind, Support, SupportKind, SupportStyle, TipSize};
 use crate::texture::{self, Texture};
 use anyhow::Result;
 use glam::{EulerRot, Mat3, Mat4, Quat, Vec3};
@@ -96,12 +96,43 @@ impl IslandsWork {
     }
 }
 
+/// Cached automatic layer for one model: never recomputed when only manual
+/// supports change.
+struct AutoRouted {
+    key: u64,
+    forest: supports::Forest,
+    pillars: Vec<supports::PillarInfo>,
+    parts: supports::SupportParts,
+    fin_mesh: Mesh,
+    fin_bed: Vec<(f32, f32)>,
+}
+
+/// Cached routed piece for one manual support.
+struct ManualPiece {
+    forest: supports::Forest,
+    parts: supports::SupportParts,
+}
+
+/// Full output of a route pass, carrying the reusable auto and manual pieces.
+struct RouteOutput {
+    routed: Arc<Routed>,
+    auto: Arc<AutoRouted>,
+    manual: Vec<(u64, u64, Arc<ManualPiece>)>,
+    manual_groups: Vec<(u64, u64, Arc<ManualPiece>)>,
+}
+
 /// Everything routing one model's forest needs.
 struct RouteWork {
     key: u64,
     tips_key: u64,
+    auto_key: u64,
     matrix: Mat4,
-    tips: Vec<supports::TipIn>,
+    auto_tips: Vec<supports::TipIn>,
+    manual_tips: Vec<(u64, supports::ManualTipIn)>,
+    manual_groups: Vec<(u64, u64, Vec<supports::TipIn>)>,
+    cached_auto: Option<Arc<AutoRouted>>,
+    cached_manual: HashMap<u64, (u64, Arc<ManualPiece>)>,
+    cached_groups: HashMap<u64, (u64, Arc<ManualPiece>)>,
     bvh: Arc<Bvh>,
     profile: ModelSupport,
     /// The model's edges, when it has edge fins.
@@ -109,27 +140,86 @@ struct RouteWork {
 }
 
 impl RouteWork {
-    fn run(self) -> Routed {
+    fn run(self) -> RouteOutput {
         let profile = self.profile;
         let style = profile.style.sanitized();
-        let mut forest = supports::route::route(&self.tips, &self.bvh, &route_params(&profile));
-        let mut parts = forest.parts(&style);
-        if let Some(topo) = &self.topo {
-            let (fin_mesh, fin_bed) = supports::detect::build_edge_fins(
-                topo,
-                &self.bvh,
-                &style,
-                &profile.edge_fin,
-                profile.platform_only,
-                0.0,
-            );
-            if !fin_mesh.indices.is_empty() {
-                parts.trunks.append(&fin_mesh);
-                forest
-                    .bed_points
-                    .extend(fin_bed.into_iter().map(|p| (p.x, p.y)));
-            }
+        let params = route_params(&profile);
+
+        let auto = if let Some(cached) = self.cached_auto {
+            cached
+        } else {
+            let (forest, pillars) =
+                supports::route::route_with_pillars(&self.auto_tips, &self.bvh, &params);
+            let parts = forest.parts(&style);
+            let (fin_mesh, fin_bed) = if let Some(topo) = &self.topo {
+                let (m, bed) = supports::detect::build_edge_fins(
+                    topo,
+                    &self.bvh,
+                    &style,
+                    &profile.edge_fin,
+                    profile.platform_only,
+                    0.0,
+                );
+                (m, bed.into_iter().map(|p| (p.x, p.y)).collect())
+            } else {
+                (Mesh::empty(), Vec::new())
+            };
+            Arc::new(AutoRouted {
+                key: self.auto_key,
+                forest,
+                pillars,
+                parts,
+                fin_mesh,
+                fin_bed,
+            })
+        };
+
+        let mut forest = auto.forest.clone();
+        let mut parts = auto.parts.clone();
+        let mut groups_out = Vec::with_capacity(self.manual_groups.len());
+        for (gid, gkey, gtips) in &self.manual_groups {
+            let piece = if let Some((ckey, cached)) = self.cached_groups.get(gid)
+                && *ckey == *gkey
+            {
+                Arc::clone(cached)
+            } else {
+                let gf =
+                    supports::route::route_manual_group(gtips, &auto.pillars, &self.bvh, &params);
+                let gp = gf.parts(&style);
+                Arc::new(ManualPiece {
+                    forest: gf,
+                    parts: gp,
+                })
+            };
+            forest.append(&piece.forest);
+            parts.append(&piece.parts);
+            groups_out.push((*gid, *gkey, piece));
         }
+        let mut manual_out = Vec::with_capacity(self.manual_tips.len());
+        for (mkey, input) in &self.manual_tips {
+            let piece = if let Some((ckey, cached)) = self.cached_manual.get(&input.tip.id)
+                && *ckey == *mkey
+            {
+                Arc::clone(cached)
+            } else {
+                let mf =
+                    supports::route::route_manual_one(input, &auto.pillars, &self.bvh, &params);
+                let mp = mf.parts(&style);
+                Arc::new(ManualPiece {
+                    forest: mf,
+                    parts: mp,
+                })
+            };
+            forest.append(&piece.forest);
+            parts.append(&piece.parts);
+            manual_out.push((input.tip.id, *mkey, piece));
+        }
+
+        if !auto.fin_mesh.indices.is_empty() {
+            parts.trunks.append(&auto.fin_mesh);
+            forest.bed_points.extend_from_slice(&auto.fin_bed);
+        }
+
         let raft = if profile.raft && !forest.bed_points.is_empty() {
             let foot = if style.foot_diam_mm > 0.05 {
                 style.foot_diam_mm
@@ -147,13 +237,19 @@ impl RouteWork {
         } else {
             None
         };
-        Routed {
+        let routed = Arc::new(Routed {
             key: self.key,
             tips_key: self.tips_key,
             matrix: self.matrix,
             forest,
             parts,
             raft,
+        });
+        RouteOutput {
+            routed,
+            auto,
+            manual: manual_out,
+            manual_groups: groups_out,
         }
     }
 }
@@ -250,7 +346,7 @@ pub struct SupportStats {
 type TextureJob = Arc<std::sync::Mutex<Option<Option<Arc<texture::Textured>>>>>;
 
 /// Where a forest routed away from the window lands: empty until done.
-type RouteJob = Arc<std::sync::Mutex<Option<Arc<Routed>>>>;
+type RouteJob = Arc<std::sync::Mutex<Option<RouteOutput>>>;
 
 /// Forests with at most this many tips are routed on the window's own
 /// thread: they take less than a frame. Bigger ones go to another thread.
@@ -260,6 +356,9 @@ const QUICK_TIPS: usize = 32;
 struct Caches {
     shapes: HashMap<u64, Shape>,
     routes: HashMap<u64, Arc<Routed>>,
+    auto_routes: HashMap<u64, Arc<AutoRouted>>,
+    manual_routes: HashMap<u64, (u64, Arc<ManualPiece>)>,
+    manual_group_routes: HashMap<(u64, u64), (u64, Arc<ManualPiece>)>,
     /// Forests being routed away from the window for the view, one a
     /// model: the key each is for, and where it lands when done.
     routing: HashMap<u64, (u64, RouteJob)>,
@@ -797,6 +896,8 @@ pub struct Document {
     pub structure: u64,
     /// Size of the next tip placed by hand.
     pub tip_size: TipSize,
+    /// Kind of the next support placed by hand.
+    pub support_kind: SupportKind,
     /// The paint stroke under way, which undoes as one step.
     stroke: Option<PaintStroke>,
     cache: RefCell<Caches>,
@@ -844,6 +945,7 @@ impl Document {
             changed: fresh_count(),
             structure: fresh_count(),
             tip_size: TipSize::Normal,
+            support_kind: SupportKind::Auto,
             stroke: None,
             cache: RefCell::new(Caches::default()),
         }
@@ -856,7 +958,21 @@ impl Document {
         let live: HashSet<u64> = self.objects.iter().map(|o| o.id).collect();
         let mut cache = self.cache.borrow_mut();
         cache.shapes.retain(|id, _| live.contains(id));
+        let live_supports: HashSet<u64> = self.supports.iter().map(|s| s.id).collect();
+        let live_groups: HashSet<(u64, u64)> = self
+            .supports
+            .iter()
+            .filter(|s| s.group != 0)
+            .map(|s| (s.object_id, s.group))
+            .collect();
         cache.routes.retain(|id, _| live.contains(id));
+        cache.auto_routes.retain(|id, _| live.contains(id));
+        cache
+            .manual_routes
+            .retain(|id, _| live_supports.contains(id));
+        cache
+            .manual_group_routes
+            .retain(|k, _| live_groups.contains(k));
         cache.routing.retain(|id, _| live.contains(id));
         cache.spots.retain(|id, _| live.contains(id));
         cache.closed.retain(|id, _| live.contains(id));
@@ -2666,6 +2782,7 @@ impl Document {
         self.layer_mm = from.layer_mm;
         self.print = from.print.clone();
         self.tip_size = from.tip_size;
+        self.support_kind = from.support_kind;
         self.touch();
     }
 
@@ -3963,14 +4080,21 @@ impl Document {
         }
     }
 
-    /// The support tip closest to the ray, when it is within `radius` millimetres.
-    pub fn support_near_ray(&self, origin: Vec3, dir: Vec3, radius: f32) -> Option<u64> {
+    /// The support tip closest to the ray, within `radius` millimetres and
+    /// no farther along the ray than `max_t`.
+    pub fn support_near_ray(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        radius: f32,
+        max_t: f32,
+    ) -> Option<u64> {
         let mut best: Option<(f32, u64)> = None;
         let limit = radius.max(0.0) * radius.max(0.0);
         for support in &self.supports {
             let (tip, _) = self.support_world(support);
             let along = (tip - origin).dot(dir);
-            if along < 0.0 {
+            if along < 0.0 || along > max_t {
                 continue;
             }
             let closest = origin + dir * along;
@@ -4030,7 +4154,11 @@ impl Document {
         };
         let (lp, ln) = to_local(Self::matrix(obj), p, n);
         if let Some(slot) = self.supports.iter_mut().find(|s| s.id == id) {
-            *slot = Support::new_local(id, current.object_id, lp, ln, current.tip, true);
+            let mut next = Support::new_local(id, current.object_id, lp, ln, current.tip, true)
+                .with_kind(current.kind)
+                .with_group(current.group);
+            next.base = current.base;
+            *slot = next;
         }
         self.selection = Selection::Support(id);
         self.touch();
@@ -4044,6 +4172,16 @@ impl Document {
         let (_, bvh) = self.shape(obj);
         let (_, q, _, n) = bvh.closest_point(point, 2.0)?;
         Some((q, n))
+    }
+
+    /// Move one tip onto an exact ray hit point and its camera-facing normal.
+    /// The caller records undo. Returns false when the surface faces up.
+    pub fn relocate_support_hit(&mut self, id: u64, point: Vec3, normal: Vec3) -> bool {
+        let n = normal.normalize_or_zero();
+        if n.length_squared() < 1e-6 || n.z >= UP_FACING {
+            return false;
+        }
+        self.place_existing(id, point, n)
     }
 
     /// Move one tip onto a new point on its own model. The caller records undo.
@@ -4060,10 +4198,7 @@ impl Document {
         let Some((p, n)) = self.surface_at(object_id, point) else {
             return false;
         };
-        if n.z >= UP_FACING {
-            return false;
-        }
-        self.place_existing(id, p, n)
+        self.relocate_support_hit(id, p, n)
     }
 
     /// Remove tips on one model that sit within `radius` of `point`.
@@ -4090,35 +4225,40 @@ impl Document {
         doomed.len()
     }
 
-    /// Place a tip by hand where the pointer hit the model.
-    pub fn add_support_at(&mut self, point: Vec3, object_id: u64) -> AddTip {
-        let Some((p, n)) = self.surface_at(object_id, point) else {
+    /// Place a tip by hand at an exact ray hit point and its camera-facing normal.
+    pub fn add_support_at_hit(&mut self, object_id: u64, point: Vec3, normal: Vec3) -> AddTip {
+        let n = normal.normalize_or_zero();
+        if n.length_squared() < 1e-6 {
             return AddTip::Missed;
-        };
+        }
         if n.z >= UP_FACING {
             return AddTip::FacesUp;
         }
         let Some(obj) = self.object(object_id) else {
             return AddTip::Missed;
         };
-        let (lp, ln) = to_local(Self::matrix(obj), p, n);
+        let (lp, ln) = to_local(Self::matrix(obj), point, n);
         self.push_undo(Undo::Supports {
             list: self.supports.clone(),
             lifted: Vec::new(),
             fins: Vec::new(),
         });
         let id = self.alloc();
-        self.supports.push(Support::new_local(
-            id,
-            object_id,
-            lp,
-            ln,
-            self.tip_size,
-            true,
-        ));
+        self.supports.push(
+            Support::new_local(id, object_id, lp, ln, self.tip_size, true)
+                .with_kind(self.support_kind),
+        );
         self.selection = Selection::Support(id);
         self.touch();
         AddTip::Added(id)
+    }
+
+    /// Place a tip by hand where the pointer hit the model.
+    pub fn add_support_at(&mut self, point: Vec3, object_id: u64) -> AddTip {
+        let Some((p, n)) = self.surface_at(object_id, point) else {
+            return AddTip::Missed;
+        };
+        self.add_support_at_hit(object_id, p, n)
     }
 
     /// Tips at many spots at once, as one step to undo. Spots on surfaces
@@ -4149,16 +4289,24 @@ impl Document {
             fins: Vec::new(),
         });
         let count = placed.len();
+        let mut counts_by_obj: HashMap<u64, usize> = HashMap::new();
+        for &(object_id, _, _) in &placed {
+            *counts_by_obj.entry(object_id).or_insert(0) += 1;
+        }
+        let mut group_by_obj: HashMap<u64, u64> = HashMap::new();
+        for (&object_id, &n) in &counts_by_obj {
+            if n > 1 {
+                group_by_obj.insert(object_id, self.alloc());
+            }
+        }
         for (object_id, lp, ln) in placed {
             let id = self.alloc();
-            self.supports.push(Support::new_local(
-                id,
-                object_id,
-                lp,
-                ln,
-                self.tip_size,
-                true,
-            ));
+            let group = group_by_obj.get(&object_id).copied().unwrap_or(0);
+            self.supports.push(
+                Support::new_local(id, object_id, lp, ln, self.tip_size, true)
+                    .with_kind(self.support_kind)
+                    .with_group(group),
+            );
         }
         self.touch();
         (count, skipped)
@@ -4199,14 +4347,10 @@ impl Document {
         for (p, n) in &placed {
             let (lp, ln) = to_local(mat, *p, *n);
             let id = self.alloc();
-            self.supports.push(Support::new_local(
-                id,
-                object_id,
-                lp,
-                ln,
-                self.tip_size,
-                true,
-            ));
+            self.supports.push(
+                Support::new_local(id, object_id, lp, ln, self.tip_size, true)
+                    .with_kind(self.support_kind),
+            );
         }
         self.touch();
         placed.len()
@@ -4223,6 +4367,159 @@ impl Document {
         slot.tip = size;
         self.touch();
         true
+    }
+
+    /// Change the tip size on all listed supports as one undo step.
+    pub fn set_supports_tip_size(&mut self, ids: &[u64], size: TipSize) -> bool {
+        let wanted: HashSet<u64> = ids.iter().copied().collect();
+        let differs = self
+            .supports
+            .iter()
+            .any(|s| wanted.contains(&s.id) && s.tip != size);
+        if !differs {
+            return false;
+        }
+        self.remember_supports();
+        for s in &mut self.supports {
+            if wanted.contains(&s.id) {
+                s.tip = size;
+            }
+        }
+        self.touch();
+        true
+    }
+
+    /// Change the routing kind on all listed supports as one undo step.
+    pub fn set_supports_kind(&mut self, ids: &[u64], kind: SupportKind) -> bool {
+        let wanted: HashSet<u64> = ids.iter().copied().collect();
+        let differs = self
+            .supports
+            .iter()
+            .any(|s| wanted.contains(&s.id) && s.kind != kind);
+        if !differs {
+            return false;
+        }
+        self.remember_supports();
+        for s in &mut self.supports {
+            if wanted.contains(&s.id) {
+                s.kind = kind;
+                s.manual = true;
+            }
+        }
+        self.touch();
+        true
+    }
+
+    /// Move one support's base to `point` in plate coordinates, keeping its tip
+    /// fixed. The caller records undo.
+    pub fn relocate_support_base(&mut self, id: u64, point: Vec3) -> bool {
+        let Some(index) = self.supports.iter().position(|s| s.id == id) else {
+            return false;
+        };
+        let object_id = self.supports[index].object_id;
+        let local = self.supports[index].local;
+        let stored = if local {
+            let Some(obj) = self.object(object_id) else {
+                return false;
+            };
+            Self::matrix(obj).inverse().transform_point3(point)
+        } else {
+            point
+        };
+        let slot = &mut self.supports[index];
+        slot.base = Some(stored.to_array());
+        slot.manual = true;
+        self.touch();
+        true
+    }
+
+    /// World-space base position for one support: its pinned base if set, else
+    /// where its routed support lands on the plate or model.
+    pub fn support_base_world(&self, support: &Support) -> Option<Vec3> {
+        let obj = self.object(support.object_id)?;
+        if let Some(b) = support.base {
+            let pt = Vec3::from_array(b);
+            return Some(if support.local {
+                Self::matrix(obj).transform_point3(pt)
+            } else {
+                pt
+            });
+        }
+        if let Some(entry) = self.cache.borrow().routes.get(&support.object_id)
+            && let Some(&base) = entry.forest.bases.get(&support.id)
+        {
+            return Some(base);
+        }
+        let (tip, _) = self.support_world(support);
+        let bed_z = if obj.support.raft {
+            obj.support.raft_mm
+        } else {
+            0.0
+        };
+        Some(Vec3::new(tip.x, tip.y, bed_z))
+    }
+
+    /// Closest selected support base within `radius` of the ray and no further
+    /// than `max_t` along it.
+    pub fn support_base_near_ray(
+        &self,
+        ids: &HashSet<u64>,
+        origin: Vec3,
+        dir: Vec3,
+        radius: f32,
+        max_t: f32,
+    ) -> Option<u64> {
+        let limit = radius.max(0.0);
+        let mut best: Option<(f32, u64)> = None;
+        for s in &self.supports {
+            if !ids.contains(&s.id) {
+                continue;
+            }
+            let Some(base) = self.support_base_world(s) else {
+                continue;
+            };
+            let along = (base - origin).dot(dir);
+            if along < 0.0 || along > max_t {
+                continue;
+            }
+            let dist = (base - (origin + dir * along)).length();
+            if dist <= limit && best.map(|(old, _)| dist < old).unwrap_or(true) {
+                best = Some((dist, s.id));
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+
+    /// Remove all listed supports as one undo step. Returns how many were removed.
+    pub fn delete_supports(&mut self, ids: &[u64]) -> usize {
+        let doomed: HashSet<u64> = ids.iter().copied().collect();
+        let owner = self
+            .supports
+            .iter()
+            .find(|s| doomed.contains(&s.id))
+            .map(|s| s.object_id);
+        let count = self
+            .supports
+            .iter()
+            .filter(|s| doomed.contains(&s.id))
+            .count();
+        if count == 0 {
+            return 0;
+        }
+        self.push_undo(Undo::Supports {
+            list: self.supports.clone(),
+            lifted: Vec::new(),
+            fins: Vec::new(),
+        });
+        self.supports.retain(|s| !doomed.contains(&s.id));
+        if let Selection::Support(sid) = self.selection
+            && doomed.contains(&sid)
+            && let Some(oid) = owner
+        {
+            self.selection = Selection::Object(oid);
+        }
+        self.touch();
+        count
     }
 
     /// Enable or update continuous thin-fin edge supports on `id`, lifting the
@@ -4506,8 +4803,75 @@ impl Document {
             h.f32(s.z_top);
             h.vec3(s.normal());
             h.u64(s.tip as u64);
+            h.u64(s.manual as u64);
             h.u64(s.local as u64);
             h.u64(s.island as u64);
+            h.u64(s.kind as u64);
+            h.u64(s.group);
+            if let Some(b) = s.base {
+                h.u64(1);
+                h.f32(b[0]);
+                h.f32(b[1]);
+                h.f32(b[2]);
+            } else {
+                h.u64(0);
+            }
+        }
+        h.finish()
+    }
+
+    fn auto_route_key(&self, obj: &Object) -> u64 {
+        let auto: Vec<&Support> = self
+            .supports
+            .iter()
+            .filter(|s| s.object_id == obj.id && !s.manual)
+            .collect();
+        let mut h = supports::Fnv::new();
+        h.u64(shape_key(obj));
+        h.u64(self.tips_key(obj, &auto));
+        h.finish()
+    }
+
+    fn manual_tip_key(&self, auto_key: u64, s: &Support) -> u64 {
+        let mut h = supports::Fnv::new();
+        h.u64(auto_key);
+        h.u64(s.id);
+        h.f32(s.x);
+        h.f32(s.y);
+        h.f32(s.z_top);
+        h.vec3(s.normal());
+        h.u64(s.tip as u64);
+        h.u64(s.local as u64);
+        h.u64(s.island as u64);
+        h.u64(s.kind as u64);
+        h.u64(s.group);
+        if let Some(b) = s.base {
+            h.u64(1);
+            h.f32(b[0]);
+            h.f32(b[1]);
+            h.f32(b[2]);
+        } else {
+            h.u64(0);
+        }
+        h.finish()
+    }
+
+    fn manual_group_key(&self, auto_key: u64, group: u64, tips: &[&Support]) -> u64 {
+        let mut h = supports::Fnv::new();
+        h.u64(auto_key);
+        h.u64(group);
+        h.u64(tips.len() as u64);
+        for s in tips {
+            h.u64(s.id);
+            h.f32(s.x);
+            h.f32(s.y);
+            h.f32(s.z_top);
+            h.vec3(s.normal());
+            h.u64(s.tip as u64);
+            h.u64(s.local as u64);
+            h.u64(s.island as u64);
+            h.u64(s.kind as u64);
+            h.u64(s.group);
         }
         h.finish()
     }
@@ -4581,18 +4945,42 @@ impl Document {
             return last;
         }
         let work = self.route_work(obj, key, tips_key);
-        if work.tips.len() <= QUICK_TIPS {
-            let entry = Arc::new(work.run());
-            self.cache
-                .borrow_mut()
-                .routes
-                .insert(obj.id, Arc::clone(&entry));
+        let uncached_tips = if work.cached_auto.is_none() {
+            work.auto_tips.len()
+        } else {
+            0
+        } + work
+            .manual_tips
+            .iter()
+            .filter(|(mkey, input)| {
+                !work
+                    .cached_manual
+                    .get(&input.tip.id)
+                    .is_some_and(|(ckey, _)| *ckey == *mkey)
+            })
+            .count()
+            + work
+                .manual_groups
+                .iter()
+                .filter(|(gid, gkey, _)| {
+                    !work
+                        .cached_groups
+                        .get(gid)
+                        .is_some_and(|(ckey, _)| *ckey == *gkey)
+                })
+                .map(|(_, _, tips)| tips.len())
+                .sum::<usize>();
+        let quick = uncached_tips <= QUICK_TIPS;
+        if quick {
+            let out = work.run();
+            let entry = Arc::clone(&out.routed);
+            self.store_route_output(obj.id, out);
             return Some(entry);
         }
         let job: RouteJob = Arc::new(std::sync::Mutex::new(None));
         let done = Arc::clone(&job);
         std::thread::spawn(move || {
-            let made = Arc::new(crate::in_work_pool(move || work.run()));
+            let made = crate::in_work_pool(move || work.run());
             if let Ok(mut slot) = done.lock() {
                 *slot = Some(made);
             }
@@ -4617,16 +5005,38 @@ impl Document {
 
     /// Takes in the forests routed away from the window. Returns a count
     /// that rises each time one arrives, for the view to draw it.
-    pub fn collect_routes(&self) -> u64 {
+    fn store_route_output(&self, id: u64, out: RouteOutput) {
         let mut cache = self.cache.borrow_mut();
-        let done: Vec<(u64, Arc<Routed>)> = cache
-            .routing
-            .iter()
-            .filter_map(|(&id, (_, job))| Some((id, job.lock().ok()?.take()?)))
-            .collect();
-        for (id, made) in done {
+        cache.routes.insert(id, out.routed);
+        cache.auto_routes.insert(id, out.auto);
+        for (sid, mkey, piece) in out.manual {
+            cache.manual_routes.insert(sid, (mkey, piece));
+        }
+        for (gid, gkey, piece) in out.manual_groups {
+            cache.manual_group_routes.insert((id, gid), (gkey, piece));
+        }
+    }
+
+    pub fn collect_routes(&self) -> u64 {
+        let done: Vec<(u64, RouteOutput)> = {
+            let cache = self.cache.borrow();
+            cache
+                .routing
+                .iter()
+                .filter_map(|(&id, (_, job))| Some((id, job.lock().ok()?.take()?)))
+                .collect()
+        };
+        let mut cache = self.cache.borrow_mut();
+        for (id, out) in done {
             cache.routing.remove(&id);
-            cache.routes.insert(id, made);
+            cache.routes.insert(id, out.routed);
+            cache.auto_routes.insert(id, out.auto);
+            for (sid, mkey, piece) in out.manual {
+                cache.manual_routes.insert(sid, (mkey, piece));
+            }
+            for (gid, gkey, piece) in out.manual_groups {
+                cache.manual_group_routes.insert((id, gid), (gkey, piece));
+            }
             cache.routes_in = cache.routes_in.wrapping_add(1);
         }
         cache.routes_in
@@ -4641,28 +5051,108 @@ impl Document {
     /// itself can run on any thread.
     fn route_work(&self, obj: &Object, key: u64, tips_key: u64) -> RouteWork {
         let (_, bvh) = self.shape(obj);
-        let tips: Vec<supports::TipIn> = self
-            .supports
-            .iter()
-            .filter(|s| s.object_id == obj.id)
-            .map(|s| {
-                let (pos, normal) = self.support_world(s);
-                supports::TipIn {
-                    id: s.id,
-                    pos,
-                    normal,
-                    size: s.tip,
-                    island: s.island,
+        let auto_key = self.auto_route_key(obj);
+        let mat = Self::matrix(obj);
+        let mut auto_tips = Vec::new();
+        let mut manual_tips = Vec::new();
+        let mut group_counts: HashMap<u64, usize> = HashMap::new();
+        for s in self.supports.iter().filter(|s| s.object_id == obj.id) {
+            if s.manual && s.group != 0 && s.kind == SupportKind::Auto && s.base.is_none() {
+                *group_counts.entry(s.group).or_insert(0) += 1;
+            }
+        }
+        let mut grouped_supports: HashMap<u64, (Vec<&Support>, Vec<supports::TipIn>)> =
+            HashMap::new();
+        for s in self.supports.iter().filter(|s| s.object_id == obj.id) {
+            let (pos, normal) = self.support_world(s);
+            let tip = supports::TipIn {
+                id: s.id,
+                pos,
+                normal,
+                size: s.tip,
+                island: s.island,
+            };
+            if s.manual {
+                if s.group != 0
+                    && s.kind == SupportKind::Auto
+                    && s.base.is_none()
+                    && group_counts.get(&s.group).copied().unwrap_or(0) >= 2
+                {
+                    let entry = grouped_supports.entry(s.group).or_default();
+                    entry.0.push(s);
+                    entry.1.push(tip);
+                } else {
+                    let base = s.base.map(|b| {
+                        let pt = Vec3::from_array(b);
+                        if s.local {
+                            mat.transform_point3(pt)
+                        } else {
+                            pt
+                        }
+                    });
+                    let mkey = self.manual_tip_key(auto_key, s);
+                    manual_tips.push((
+                        mkey,
+                        supports::ManualTipIn {
+                            tip,
+                            kind: s.kind,
+                            base,
+                        },
+                    ));
                 }
-            })
-            .collect();
+            } else {
+                auto_tips.push(tip);
+            }
+        }
+        let mut group_ids: Vec<u64> = grouped_supports.keys().copied().collect();
+        group_ids.sort_unstable();
+        let mut manual_groups = Vec::with_capacity(group_ids.len());
+        for gid in group_ids {
+            if let Some((sups, tips)) = grouped_supports.remove(&gid) {
+                let gkey = self.manual_group_key(auto_key, gid, &sups);
+                manual_groups.push((gid, gkey, tips));
+            }
+        }
+        let (cached_auto, cached_manual, cached_groups) = {
+            let cache = self.cache.borrow();
+            let auto = cache
+                .auto_routes
+                .get(&obj.id)
+                .filter(|a| a.key == auto_key)
+                .cloned();
+            let mut manual = HashMap::new();
+            let mut groups = HashMap::new();
+            if auto.is_some() {
+                for (mkey, input) in &manual_tips {
+                    if let Some((ckey, piece)) = cache.manual_routes.get(&input.tip.id)
+                        && *ckey == *mkey
+                    {
+                        manual.insert(input.tip.id, (*ckey, Arc::clone(piece)));
+                    }
+                }
+                for (gid, gkey, _) in &manual_groups {
+                    if let Some((ckey, piece)) = cache.manual_group_routes.get(&(obj.id, *gid))
+                        && *ckey == *gkey
+                    {
+                        groups.insert(*gid, (*ckey, Arc::clone(piece)));
+                    }
+                }
+            }
+            (auto, manual, groups)
+        };
         let profile = obj.support;
-        let topo = profile.edge_fin.enabled.then(|| self.topology(obj));
+        let topo = (cached_auto.is_none() && profile.edge_fin.enabled).then(|| self.topology(obj));
         RouteWork {
             key,
             tips_key,
-            matrix: Self::matrix(obj),
-            tips,
+            auto_key,
+            matrix: mat,
+            auto_tips,
+            manual_tips,
+            manual_groups,
+            cached_auto,
+            cached_manual,
+            cached_groups,
             bvh,
             profile,
             topo,
@@ -4676,11 +5166,9 @@ impl Document {
         {
             return Arc::clone(entry);
         }
-        let entry = Arc::new(self.route_work(obj, key, tips_key).run());
-        self.cache
-            .borrow_mut()
-            .routes
-            .insert(obj.id, Arc::clone(&entry));
+        let out = self.route_work(obj, key, tips_key).run();
+        let entry = Arc::clone(&out.routed);
+        self.store_route_output(obj.id, out);
         entry
     }
 
@@ -6283,7 +6771,10 @@ mod tests {
         let first = doc.supports[0].id;
         let origin = Vec3::new(4.0, 4.0, -30.0);
         let dir = Vec3::new(0.0, 0.0, 1.0);
-        assert_eq!(doc.support_near_ray(origin, dir, 2.0), Some(first));
+        assert_eq!(
+            doc.support_near_ray(origin, dir, 2.0, f32::MAX),
+            Some(first)
+        );
         assert!(doc.relocate_support(first, Vec3::new(6.0, 5.0, 5.0)));
         let moved = doc.supports.iter().find(|s| s.id == first).unwrap();
         let (world, normal) = doc.support_world(moved);
@@ -6305,6 +6796,289 @@ mod tests {
         assert!(doc.supports.iter().all(|s| s.object_id == id));
         doc.undo();
         assert_eq!(doc.supports.len(), 2);
+    }
+
+    #[test]
+    fn exact_hit_places_and_relocates_at_the_clicked_underside() {
+        // A thin 0.6 mm slab: near an edge, closest_point can jump to a
+        // side or upper face, while add_support_at_hit keeps the exact hit.
+        let mut doc = Document::new();
+        let id = doc.add_mesh("thin".into(), box_mesh([0.0, 0.0, 0.0], [20.0, 20.0, 0.6]));
+        doc.object_mut(id).unwrap().position.z = 8.0;
+        let origin = Vec3::new(0.05, 10.0, -20.0);
+        let dir = Vec3::Z;
+        let hidden = HashSet::new();
+        let (hit_id, point, normal) = doc
+            .raycast_visible(origin, dir, &hidden, None)
+            .expect("ray hits the underside");
+        assert_eq!(hit_id, id);
+        let AddTip::Added(sid) = doc.add_support_at_hit(hit_id, point, normal) else {
+            panic!("underside hit places a tip");
+        };
+        let tip = doc.supports.iter().find(|s| s.id == sid).unwrap();
+        let (world, saved_n) = doc.support_world(tip);
+        assert!(world.distance(point) < 1e-4, "{world} != {point}");
+        assert!(saved_n.z < -0.99, "{saved_n}");
+        // Relocating by ray hit keeps the new point exact too.
+        let origin2 = Vec3::new(19.95, 10.0, -20.0);
+        let (_, point2, normal2) = doc
+            .raycast_visible(origin2, dir, &hidden, None)
+            .expect("second ray hits the underside");
+        assert!(doc.relocate_support_hit(sid, point2, normal2));
+        let moved = doc.supports.iter().find(|s| s.id == sid).unwrap();
+        let (world2, saved_n2) = doc.support_world(moved);
+        assert!(world2.distance(point2) < 1e-4, "{world2} != {point2}");
+        assert!(saved_n2.z < -0.99, "{saved_n2}");
+        // Upward-facing hits are still refused.
+        assert_eq!(
+            doc.add_support_at_hit(id, Vec3::new(10.0, 10.0, 8.6), Vec3::Z),
+            AddTip::FacesUp
+        );
+        assert!(!doc.relocate_support_hit(sid, Vec3::new(10.0, 10.0, 8.6), Vec3::Z));
+    }
+
+    #[test]
+    fn support_near_ray_ignores_tips_occluded_behind_the_model() {
+        // Two stacked undersides along the same ray: a tip on the far one
+        // must not hijack a click aimed at the near one.
+        let mut doc = Document::new();
+        let mut mesh = box_mesh([0.0, 0.0, 0.0], [20.0, 20.0, 2.0]);
+        mesh.append(&box_mesh([0.0, 0.0, 12.0], [20.0, 20.0, 14.0]));
+        let id = doc.add_mesh("stack".into(), mesh);
+        doc.object_mut(id).unwrap().position.z = 5.0;
+        let far_tip = Vec3::new(10.0, 10.0, 17.0);
+        let AddTip::Added(far_id) = doc.add_support_at_hit(id, far_tip, -Vec3::Z) else {
+            panic!("far underside takes a tip");
+        };
+        let origin = Vec3::new(10.0, 10.0, -20.0);
+        let dir = Vec3::Z;
+        let hidden = HashSet::new();
+        let (_, near_hit, _) = doc
+            .raycast_visible(origin, dir, &hidden, None)
+            .expect("ray hits the near underside first");
+        let max_t = (near_hit - origin).dot(dir) + 0.5;
+        assert_eq!(doc.support_near_ray(origin, dir, 2.0, max_t), None);
+        assert_eq!(
+            doc.support_near_ray(origin, dir, 2.0, f32::MAX),
+            Some(far_id)
+        );
+    }
+
+    #[test]
+    fn manual_edits_leave_every_automatic_segment_identical() {
+        let mut doc = Document::new();
+        let id = doc.add_mesh("box".into(), box_mesh([0.0, 0.0, 0.0], [20.0, 20.0, 10.0]));
+        doc.object_mut(id).unwrap().position.z = 8.0;
+        doc.selection = Selection::Object(id);
+        assert!(doc.add_auto_supports());
+
+        let seg_bits = |s: &supports::route::Seg| {
+            (
+                s.a.x.to_bits(),
+                s.a.y.to_bits(),
+                s.a.z.to_bits(),
+                s.ra.to_bits(),
+                s.b.x.to_bits(),
+                s.b.y.to_bits(),
+                s.b.z.to_bits(),
+                s.rb.to_bits(),
+                s.part,
+            )
+        };
+        let obj = doc.object(id).unwrap();
+        let baseline: Vec<_> = doc.routed(obj).forest.segs.iter().map(seg_bits).collect();
+        assert!(!baseline.is_empty());
+
+        let assert_auto_unchanged = |doc: &Document, step: &str| {
+            let obj = doc.object(id).unwrap();
+            let now: Vec<_> = doc.routed(obj).forest.segs.iter().map(seg_bits).collect();
+            assert!(
+                now.len() >= baseline.len(),
+                "{step}: fewer segments than baseline"
+            );
+            assert_eq!(
+                &now[..baseline.len()],
+                &baseline[..],
+                "{step}: automatic segments changed"
+            );
+        };
+
+        // 1. Add a manual Straight support.
+        doc.support_kind = SupportKind::Straight;
+        let AddTip::Added(mid) = doc.add_support_at_hit(id, Vec3::new(10.0, 10.0, 8.0), -Vec3::Z)
+        else {
+            panic!("manual tip should place on the underside");
+        };
+        assert_auto_unchanged(&doc, "after add");
+
+        // 2. Move its tip.
+        doc.remember_supports();
+        assert!(doc.relocate_support_hit(mid, Vec3::new(12.0, 10.0, 8.0), -Vec3::Z));
+        assert_auto_unchanged(&doc, "after tip move");
+
+        // 3. Move its base.
+        doc.remember_supports();
+        assert!(doc.relocate_support_base(mid, Vec3::new(14.0, 12.0, 0.0)));
+        assert_auto_unchanged(&doc, "after base move");
+
+        // 4. Change its tip size and kind.
+        assert!(doc.set_supports_tip_size(&[mid], TipSize::Strong));
+        assert_auto_unchanged(&doc, "after size change");
+        assert!(doc.set_supports_kind(&[mid], SupportKind::Tree));
+        assert_auto_unchanged(&doc, "after kind change");
+
+        // 5. Delete it.
+        assert_eq!(doc.delete_supports(&[mid]), 1);
+        let obj = doc.object(id).unwrap();
+        let after_del: Vec<_> = doc.routed(obj).forest.segs.iter().map(seg_bits).collect();
+        assert_eq!(after_del, baseline);
+    }
+
+    #[test]
+    fn moving_a_base_keeps_the_tip_in_place_with_one_undo_step() {
+        let mut doc = Document::new();
+        let id = doc.add_mesh("box".into(), box_mesh([0.0, 0.0, 0.0], [20.0, 20.0, 10.0]));
+        doc.object_mut(id).unwrap().position.z = 10.0;
+        doc.support_kind = SupportKind::Straight;
+        let AddTip::Added(sid) = doc.add_support_at_hit(id, Vec3::new(10.0, 10.0, 10.0), -Vec3::Z)
+        else {
+            panic!("manual tip should place on the underside");
+        };
+        let tip_before = doc.support_world(&doc.supports[0]).0;
+        let undo_before = doc.undo.len();
+
+        // Selection changes must not add undo steps.
+        doc.selection = Selection::Object(id);
+        doc.selection = Selection::Support(sid);
+        assert_eq!(doc.undo.len(), undo_before);
+
+        // Move the base on the plate as one undo step.
+        let new_base = Vec3::new(13.0, 11.0, 0.0);
+        doc.remember_supports();
+        assert!(doc.relocate_support_base(sid, new_base));
+        assert_eq!(doc.undo.len(), undo_before + 1);
+
+        let tip_after = doc.support_world(&doc.supports[0]).0;
+        assert!((tip_after - tip_before).length() < 1e-4);
+        let obj = doc.object(id).unwrap();
+        let routed = doc.routed(obj);
+        assert!(routed.forest.failed.is_empty());
+        let foot = routed.forest.feet.first().expect("moved base has a foot");
+        assert!((foot.base - new_base).length() < 1e-3);
+
+        // One undo restores the original base and foot.
+        assert!(doc.undo());
+        assert_eq!(doc.supports[0].base, None);
+        let tip_undone = doc.support_world(&doc.supports[0]).0;
+        assert!((tip_undone - tip_before).length() < 1e-4);
+        let obj = doc.object(id).unwrap();
+        let routed_undone = doc.routed(obj);
+        let foot_undone = routed_undone.forest.feet.first().expect("foot restored");
+        assert!((foot_undone.base.x - 10.0).abs() < 0.25);
+        assert!((foot_undone.base.y - 10.0).abs() < 0.25);
+    }
+
+    #[test]
+    fn line_of_manual_tips_shares_trunks_with_no_lone_tall_pillars_or_auto_changes() {
+        let mut doc = Document::new();
+        let id = doc.add_mesh("slab".into(), box_mesh([0.0, 0.0, 0.0], [40.0, 20.0, 10.0]));
+        doc.object_mut(id).unwrap().position.z = 26.0;
+        doc.selection = Selection::Object(id);
+        assert!(doc.add_auto_supports());
+
+        let seg_bits = |s: &supports::route::Seg| {
+            (
+                s.a.x.to_bits(),
+                s.a.y.to_bits(),
+                s.a.z.to_bits(),
+                s.ra.to_bits(),
+                s.b.x.to_bits(),
+                s.b.y.to_bits(),
+                s.b.z.to_bits(),
+                s.rb.to_bits(),
+                s.part,
+            )
+        };
+        let obj = doc.object(id).unwrap();
+        let base_routed = doc.routed(obj);
+        let baseline: Vec<_> = base_routed.forest.segs.iter().map(seg_bits).collect();
+        let baseline_feet = base_routed.forest.feet.len();
+        assert!(!baseline.is_empty());
+
+        // Place a Line of 20 Auto-kind manual tips across the underside.
+        doc.support_kind = SupportKind::Auto;
+        let spots: Vec<(Vec3, u64)> = (0..20)
+            .map(|i| (Vec3::new(3.0 + i as f32 * 1.75, 10.0, 26.0), id))
+            .collect();
+        let (placed, skipped) = doc.add_supports_at(&spots);
+        assert_eq!(placed, 20);
+        assert_eq!(skipped, 0);
+
+        let manual: Vec<&Support> = doc.supports.iter().filter(|s| s.manual).collect();
+        assert_eq!(manual.len(), 20);
+        let group = manual[0].group;
+        assert_ne!(group, 0, "line tips should share a non-zero group id");
+        assert!(manual.iter().all(|s| s.group == group));
+
+        let obj = doc.object(id).unwrap();
+        let lone_mm = obj.support.style.sanitized().lone_pillar_mm;
+        let routed = doc.routed(obj);
+        assert!(routed.forest.failed.is_empty());
+
+        // Automatic segments stay bit-for-bit identical.
+        let now: Vec<_> = routed.forest.segs.iter().map(seg_bits).collect();
+        assert!(now.len() >= baseline.len());
+        assert_eq!(&now[..baseline.len()], &baseline[..]);
+
+        // The 20 tips merge into shared trunks: far fewer plate columns than tips.
+        let added_feet = routed.forest.feet.len() - baseline_feet;
+        assert!(
+            added_feet > 0 && added_feet < 10,
+            "expected 20 grouped tips to share trunks (< 10 plate columns), got {added_feet}"
+        );
+
+        // No lone tall pillars in the manual group: every tall trunk added by
+        // the group has at least one brace segment meeting its column.
+        let group_segs = &routed.forest.segs[baseline.len()..];
+        let braces: Vec<&supports::route::Seg> = group_segs
+            .iter()
+            .filter(|s| s.part == supports::Part::Brace)
+            .collect();
+        for seg in group_segs
+            .iter()
+            .filter(|s| s.part == supports::Part::Trunk)
+        {
+            let dh = (seg.a.x - seg.b.x).hypot(seg.a.y - seg.b.y);
+            let h = (seg.a.z - seg.b.z).abs();
+            if dh < 0.05 && h > lone_mm {
+                let col = glam::Vec2::new(seg.a.x, seg.a.y);
+                let braced = braces.iter().any(|b| {
+                    glam::Vec2::new(b.a.x, b.a.y).distance(col) < 0.2
+                        || glam::Vec2::new(b.b.x, b.b.y).distance(col) < 0.2
+                });
+                assert!(
+                    braced,
+                    "tall manual trunk at ({:.1}, {:.1}) h={:.1} has no brace",
+                    col.x, col.y, h
+                );
+            }
+        }
+
+        // Editing one tip in the group (move, resize, delete) still leaves every
+        // automatic segment identical.
+        let edit_id = manual[0].id;
+        doc.remember_supports();
+        assert!(doc.relocate_support_hit(edit_id, Vec3::new(3.5, 11.0, 26.0), -Vec3::Z));
+        assert_eq!(
+            doc.supports.iter().find(|s| s.id == edit_id).unwrap().group,
+            group,
+            "moving a tip keeps it in its group"
+        );
+        assert!(doc.set_supports_tip_size(&[edit_id], TipSize::Strong));
+        assert_eq!(doc.delete_supports(&[edit_id]), 1);
+        let obj = doc.object(id).unwrap();
+        let after_edit: Vec<_> = doc.routed(obj).forest.segs.iter().map(seg_bits).collect();
+        assert_eq!(&after_edit[..baseline.len()], &baseline[..]);
     }
 
     #[test]
@@ -7064,6 +7838,9 @@ mod tests {
             manual: true,
             local: true,
             island: false,
+            kind: SupportKind::Auto,
+            base: None,
+            group: 0,
         });
         let mut b = a.empty_like();
         assert_eq!((b.raft, b.plate_mm), (a.raft, a.plate_mm));

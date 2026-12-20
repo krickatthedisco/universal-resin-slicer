@@ -29,35 +29,42 @@ pub(super) fn slab(
     sheet::mesh(&grid, &samples, |u, v, d| [u, v, z1 - d])
 }
 
-/// A straight bar: the convex outline `section`, in (across, up) millimetres
-/// of the plane through `origin` spanned by `across` and `up`, carried
-/// along `along` for `length` millimetres.
-pub(super) fn prism(
-    section: &[[f32; 2]],
-    origin: [f32; 3],
-    across: [f32; 3],
-    up: [f32; 3],
-    along: [f32; 3],
-    length: f32,
-) -> Mesh {
+/// A U-shaped rail mitred at 45° round the inside of a rectangle's left,
+/// front and right walls (`x0..x1`, `y0..y1`), ending on the 45° back-corner
+/// mitres. `section` is convex and counterclockwise in `(inward, z)`.
+pub(super) fn miter_u(section: &[[f32; 2]], x0: f32, x1: f32, y0: f32, y1: f32) -> Mesh {
     let n = section.len();
     let mut mesh = Mesh::empty();
-    for end in [0.0, length] {
-        for &[a, b] in section {
-            mesh.vertices.push(std::array::from_fn(|k| {
-                origin[k] + across[k] * a + up[k] * b + along[k] * end
-            }));
-        }
+    if n < 3 {
+        return mesh;
+    }
+    for &[t, z] in section {
+        mesh.vertices.push([x0 + t, y1 - t, z]);
+    }
+    for &[t, z] in section {
+        mesh.vertices.push([x0 + t, y0 + t, z]);
+    }
+    for &[t, z] in section {
+        mesh.vertices.push([x1 - t, y0 + t, z]);
+    }
+    for &[t, z] in section {
+        mesh.vertices.push([x1 - t, y1 - t, z]);
     }
     let n32 = n as u32;
-    for j in 1..n as u32 - 1 {
+    let last = 3 * n32;
+    for j in 1..n32 - 1 {
         mesh.indices.extend_from_slice(&[0, j + 1, j]);
-        mesh.indices.extend_from_slice(&[n32, n32 + j, n32 + j + 1]);
-    }
-    for j in 0..n as u32 {
-        let k = (j + 1) % n32;
         mesh.indices
-            .extend_from_slice(&[j, k, n32 + k, j, n32 + k, n32 + j]);
+            .extend_from_slice(&[last, last + j, last + j + 1]);
+    }
+    for seg in 0..3u32 {
+        let a0 = seg * n32;
+        let b0 = (seg + 1) * n32;
+        for j in 0..n32 {
+            let k = (j + 1) % n32;
+            mesh.indices
+                .extend_from_slice(&[a0 + j, a0 + k, b0 + k, a0 + j, b0 + k, b0 + j]);
+        }
     }
     if mesh.signed_volume_mm3() < 0.0 {
         mesh.flip_winding();
@@ -121,17 +128,16 @@ mod tests {
         let full = PI * (100.0 - 25.0) * 3.0;
         let v = washer.signed_volume_mm3();
         assert!(v > 0.85 * full && v < full, "{v} of {full}");
-        let bar = prism(
-            &[[0.0, 0.0], [2.0, 0.0], [2.0, 1.0], [0.0, 3.0]],
-            [1.0, 2.0, 3.0],
-            [1.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0],
-            [0.0, 1.0, 0.0],
-            10.0,
+        let rail = miter_u(
+            &[[3.0, 90.0], [6.0, 93.0], [3.0, 93.0]],
+            -50.0,
+            50.0,
+            -50.0,
+            50.0,
         );
-        let health = bar.health();
+        let health = rail.health();
         assert!(health.closed() && health.flipped == 0, "{health:?}");
-        assert!((bar.signed_volume_mm3() - 40.0).abs() < 1e-3);
+        assert!(rail.signed_volume_mm3() > 0.0);
         let ring = torus([0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 6.0, 1.5);
         let health = ring.health();
         assert!(health.closed() && health.flipped == 0, "{health:?}");

@@ -32,6 +32,9 @@ fn spot(width: u32, height: u32) -> Picture {
 /// Every piece closed, wound one way and outside out, standing on the bed.
 fn check(made: &Made, what: &str) {
     assert!(!made.pieces.is_empty(), "{what}: nothing made");
+    let mut group_lo_x = f32::INFINITY;
+    let mut group_hi_x = f32::NEG_INFINITY;
+    let mut prev_hi_x: Option<f32> = None;
     for piece in &made.pieces {
         let m = &piece.mesh;
         assert!(m.triangle_count() > 0, "{what}: {} is empty", piece.name);
@@ -51,11 +54,26 @@ fn check(made: &Made, what: &str) {
             lo[2]
         );
         assert!(
-            (lo[0] + hi[0]).abs() < 1e-3 && (lo[1] + hi[1]).abs() < 1e-3,
-            "{what}: {} is off centre",
+            (lo[1] + hi[1]).abs() < 1e-3,
+            "{what}: {} is off centre in Y",
             piece.name
         );
+        if let Some(prev) = prev_hi_x {
+            assert!(
+                prev < lo[0],
+                "{what}: {} overlaps previous piece ({prev} >= {})",
+                piece.name,
+                lo[0]
+            );
+        }
+        prev_hi_x = Some(hi[0]);
+        group_lo_x = group_lo_x.min(lo[0]);
+        group_hi_x = group_hi_x.max(hi[0]);
     }
+    assert!(
+        (group_lo_x + group_hi_x).abs() < 1e-3,
+        "{what}: pieces are off centre in X ({group_lo_x}..{group_hi_x})"
+    );
 }
 
 fn size(m: &Mesh) -> [f32; 3] {
@@ -424,19 +442,20 @@ fn cubes_and_prisms_take_a_picture_a_side_and_a_lid() {
     let made = make(&pics, None, &s).unwrap();
     check(&made, "cube with lid");
     assert_eq!(made.pieces.len(), 2);
-    // The lid is a plate that slides into the groove round the top: in
-    // from the walls by their thickness and a millimetre's play each side,
-    // and over the back wall to its outside. It prints standing up.
+    // The lid slides into the groove round the top with 45° wedge corners
+    // that fill the cube's top back corners and sit flush with its top rim.
+    // It prints standing upside down with its widest back edge on the bed.
     let lid = &made.pieces[1].mesh;
     let [x, y, z] = size(lid);
     let wall = s.frame_thick_mm.max(s.thickest_mm);
-    let want_x = s.cube_mm[0] - 2.0 * (wall + 1.0);
+    let want_x = s.cube_mm[0];
+    let want_y = 2.0 + wall + 2.0 * s.lid_fit_mm;
     let want_z = s.cube_mm[1] - (wall + 1.0);
     assert!(
         (x - want_x).abs() < 0.05 && (z - want_z).abs() < 0.05,
         "{x} {z} vs {want_x} {want_z}"
     );
-    assert!((y - wall).abs() < 0.05, "{y}");
+    assert!((y - want_y).abs() < 0.05, "{y} vs {want_y}");
     let with_picture = make(&pics, Some(&spot(50, 40)), &s).unwrap();
     check(&with_picture, "cube with a picture on its lid");
     let panorama = Litho {
@@ -1266,14 +1285,22 @@ fn a_light_box_lid_slides_into_a_groove_over_the_back_wall() {
         !at(-w * 0.25, back, (floor + ceiling) * 0.5),
         "back open above it"
     );
-    // The lid is as thick as the groove less its play, and reaches under
-    // the rails at the sides, 2.5 mm in from the walls, without touching
-    // the walls.
-    let [lx, ly, _] = size(&made.pieces[1].mesh);
-    assert!((ly + 2.0 * s.lid_fit_mm - gap).abs() < 0.05, "{ly}");
-    let reach = lx * 0.5;
+    // The lid's raised crown fills from the groove floor up to the box's
+    // top rim, and its upper flange (above the back wedge corners) reaches
+    // under the rails at the sides without touching the walls.
+    let lid_mesh = &made.pieces[1].mesh;
+    let [_, ly, _] = size(lid_mesh);
+    assert!((ly - (2.0 + gap)).abs() < 0.05, "{ly}");
+    let (mut u_lo, mut u_hi) = (f32::INFINITY, f32::NEG_INFINITY);
+    for v in &lid_mesh.vertices {
+        if v[2] > face + 2.0 {
+            u_lo = u_lo.min(v[0]);
+            u_hi = u_hi.max(v[0]);
+        }
+    }
+    let reach = (u_hi - u_lo) * 0.5;
     let wall = w * 0.5 - face;
-    assert!(reach > wall - 2.5 && reach < wall, "{lx}");
+    assert!(reach > wall - 2.5 && reach < wall, "{}", u_hi - u_lo);
 }
 
 #[test]
@@ -1475,4 +1502,262 @@ fn cube_independent_floor_and_back_wall_thickness() {
     let made = make(&[pic], None, &s).unwrap();
     assert_eq!(made.pieces.len(), 2);
     assert!(made.pieces[0].mesh.triangle_count() > 100);
+}
+
+/// Ray test along +z to check whether `p` lies inside closed mesh `m`.
+fn mesh_contains(m: &Mesh, p: [f32; 3]) -> bool {
+    let mut crossings = 0;
+    for t in 0..m.triangle_count() {
+        let [a, b, c] = corners(m, t);
+        let det = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        if det.abs() < 1e-9 {
+            continue;
+        }
+        let w1 = ((p[0] - a[0]) * (c[1] - a[1]) - (p[1] - a[1]) * (c[0] - a[0])) / det;
+        let w2 = ((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])) / det;
+        if w1 >= 0.0 && w2 >= 0.0 && w1 + w2 <= 1.0 {
+            let z = a[2] + w1 * (b[2] - a[2]) + w2 * (c[2] - a[2]);
+            if z > p[2] {
+                crossings += 1;
+            }
+        }
+    }
+    crossings % 2 == 1
+}
+
+#[test]
+fn cube_frame_corners_meet_cleanly_with_no_stray_blocks() {
+    for angle in [45.0_f32, 60.0] {
+        let s = Litho {
+            step_mm: 0.6,
+            bevel_angle_deg: angle,
+            ..Litho::for_shape(Shape::Cube, &Litho::default())
+        };
+        let made = make(&[spot(40, 40)], Some(&ramp(40, 40)), &s).unwrap();
+        check(&made, &format!("cube frame {angle}°"));
+        let m = &made.pieces[0].mesh;
+        let [w, d] = s.cube_mm;
+        let top = s.height_mm;
+        let face = s.frame_thick_mm.max(s.thickest_mm);
+        let (lo, hi) = m.bounds().unwrap();
+        let (cx, cy) = ((lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5);
+        // Nothing sticks out past the cube's outer faces.
+        for v in &m.vertices {
+            assert!(
+                (v[0] - cx).abs() <= w * 0.5 + 0.02
+                    && (v[1] - cy).abs() <= d * 0.5 + 0.02
+                    && v[2] >= -0.02
+                    && v[2] <= top + 0.02,
+                "{angle}°: vertex outside cube bounds: {v:?}"
+            );
+        }
+        // Above the slot floor, the back-corner cuts follow the 45° mitre with
+        // no stray back-wall stubs while keeping the side walls solid to the top.
+        let ceiling = top - 2.0;
+        let floor = ceiling - (face + 2.0 * s.lid_fit_mm);
+        let mid_z = (floor + ceiling) * 0.5;
+        for sign in [-1.0_f32, 1.0] {
+            let back_side = [
+                cx + sign * (w * 0.5 - face * 0.5) + 0.0131,
+                cy + d * 0.5 - 0.5 + 0.0173,
+                mid_z,
+            ];
+            assert!(
+                !mesh_contains(m, back_side),
+                "{angle}°: stray back-corner stub at {back_side:?}"
+            );
+            let wall_side = [
+                cx + sign * (w * 0.5 - 0.5) + 0.0131,
+                cy + d * 0.5 - face * 0.5 + 0.0173,
+                mid_z,
+            ];
+            assert!(
+                mesh_contains(m, wall_side),
+                "{angle}°: side wall missing near back corner at {wall_side:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cube_lid_fits_slot_with_set_clearance() {
+    for fit in [0.38_f32, 0.8] {
+        let s = Litho {
+            step_mm: 0.6,
+            lid_fit_mm: fit,
+            ..Litho::for_shape(Shape::Cube, &Litho::default())
+        };
+        let made = make(&[spot(40, 40)], Some(&ramp(40, 40)), &s).unwrap();
+        check(&made, &format!("cube lid fit {fit}"));
+        assert_eq!(made.pieces.len(), 2);
+        let box_mesh = &made.pieces[0].mesh;
+        let lid_mesh = &made.pieces[1].mesh;
+        let [w, d] = s.cube_mm;
+        let face = s.frame_thick_mm.max(s.thickest_mm);
+        let ceiling = s.height_mm - 2.0;
+        let floor = ceiling - (face + 2.0 * fit);
+        let (lo, hi) = box_mesh.bounds().unwrap();
+        let (cx, cy) = ((lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5);
+        // Slot stays open for the lid's thickness plus clearance above and below,
+        // and closes immediately below floor and above ceiling.
+        let probe_y = cy - d * 0.5 + face + 1.0 + 0.0173;
+        let probe_x = cx + 0.0131;
+        assert!(mesh_contains(box_mesh, [probe_x, probe_y, floor - 0.2]));
+        assert!(!mesh_contains(box_mesh, [probe_x, probe_y, floor + 0.2]));
+        assert!(!mesh_contains(box_mesh, [probe_x, probe_y, ceiling - 0.2]));
+        assert!(mesh_contains(box_mesh, [probe_x, probe_y, ceiling + 0.2]));
+        // Lid height from slot floor to crown top is flush with the box top;
+        // upper flange width and depth engage the grooves without touching the
+        // outer walls.
+        let [_, ly, lz] = size(lid_mesh);
+        assert!(
+            (floor + ly - s.height_mm).abs() < 0.05,
+            "slot floor {floor} + lid {ly} vs box top {}",
+            s.height_mm
+        );
+        let (mut u_lo, mut u_hi) = (f32::INFINITY, f32::NEG_INFINITY);
+        for v in &lid_mesh.vertices {
+            if v[2] > face + 2.0 {
+                u_lo = u_lo.min(v[0]);
+                u_hi = u_hi.max(v[0]);
+            }
+        }
+        let upper_w = u_hi - u_lo;
+        assert!(
+            upper_w < w - 2.0 * face && upper_w > w - 2.0 * (face + s.lid_groove_mm),
+            "lid flange width {upper_w} must engage side grooves"
+        );
+        assert!(
+            lz < d - face && lz > d - (face + s.lid_groove_mm),
+            "lid depth {lz} must engage front groove"
+        );
+    }
+}
+
+#[test]
+fn light_box_export_folder_writes_expected_files() {
+    let s = Litho {
+        step_mm: 0.8,
+        ..Litho::for_shape(Shape::Cube, &Litho::default())
+    };
+    let made = make(&[spot(24, 24)], Some(&ramp(24, 24)), &s).unwrap();
+    let root = std::env::temp_dir().join(format!("amber-litho-export-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let src_dir = root.join("sources");
+    let out_parent = root.join("project");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&out_parent).unwrap();
+    let names = ["sunset.png", "side2.png", "side3.png", "lid.png"];
+    let mut sources = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        let file = src_dir.join(name);
+        std::fs::write(&file, format!("dummy-image-{i}")).unwrap();
+        sources.push(file);
+    }
+    let exported = export_folder(&made, &s, "sunset", &out_parent, &sources).unwrap();
+    assert_eq!(exported.dir, out_parent.join("sunset"));
+    for expected in [
+        "sunset box.stl",
+        "sunset top.stl",
+        "sunset.json",
+        "sunset.png",
+        "side2.png",
+        "side3.png",
+        "lid.png",
+    ] {
+        let path = exported.dir.join(expected);
+        assert!(path.is_file(), "missing exported file: {}", path.display());
+        assert!(
+            std::fs::metadata(&path).unwrap().len() > 0,
+            "empty exported file: {}",
+            path.display()
+        );
+    }
+    let saved_json = std::fs::read_to_string(exported.dir.join("sunset.json")).unwrap();
+    let loaded: Litho = serde_json::from_str(&saved_json).unwrap();
+    assert_eq!(loaded, s.sanitized());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn light_box_layout_and_wedged_lid_flush_on_bed() {
+    let s = Litho {
+        step_mm: 0.6,
+        ..Litho::for_shape(Shape::Cube, &Litho::default())
+    };
+    let made = make(&[spot(40, 40)], Some(&ramp(40, 40)), &s).unwrap();
+    check(&made, "light box layout and wedged lid");
+    assert_eq!(made.pieces.len(), 2);
+
+    let box_mesh = &made.pieces[0].mesh;
+    let lid_mesh = &made.pieces[1].mesh;
+    assert_eq!(
+        crate::mesh::connected_shells(lid_mesh).len(),
+        1,
+        "lid must be one closed shell"
+    );
+
+    let (b_lo, b_hi) = box_mesh.bounds().unwrap();
+    let (l_lo, l_hi) = lid_mesh.bounds().unwrap();
+    // Box stands on the left, lid stands upright to its right with a clear gap
+    // and its face parallel to the box's front (thin in Y, tall in Z).
+    assert!(
+        b_hi[0] + 1.0 < l_lo[0],
+        "box ({}..{}) and lid ({}..{}) must not overlap on the plate",
+        b_lo[0],
+        b_hi[0],
+        l_lo[0],
+        l_hi[0]
+    );
+    let [lx, ly, lz] = size(lid_mesh);
+    assert!(
+        ly < lx * 0.25 && lz > ly,
+        "lid should stand upright parallel to the box front: {lx} x {ly} x {lz}"
+    );
+
+    // The lid is flipped upside down so its lowest layer on the bed is its
+    // widest (the back wedge corners), with every higher layer narrower or equal.
+    let band_width = |z0: f32, z1: f32| {
+        let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+        for v in &lid_mesh.vertices {
+            if v[2] >= z0 && v[2] <= z1 {
+                lo = lo.min(v[0]);
+                hi = hi.max(v[0]);
+            }
+        }
+        hi - lo
+    };
+    let bottom_w = band_width(-0.05, 0.5);
+    assert!(
+        (bottom_w - s.cube_mm[0]).abs() < 0.1,
+        "lowest layer width {bottom_w} vs cube width {}",
+        s.cube_mm[0]
+    );
+    let step = 4.0_f32;
+    let mut z = 1.0_f32;
+    while z < l_hi[2] - 1.0 {
+        let w = band_width(z, (z + step).min(l_hi[2]));
+        assert!(
+            w <= bottom_w + 0.05,
+            "layer at z={z} ({w} mm) is wider than lowest layer ({bottom_w} mm)"
+        );
+        z += step;
+    }
+    let face = s.frame_thick_mm.max(s.thickest_mm);
+    let upper_w = band_width(face + 2.0, l_hi[2]);
+    assert!(
+        upper_w < bottom_w - 2.0 * face,
+        "upper flange ({upper_w} mm) should taper inward from wedge base ({bottom_w} mm)"
+    );
+
+    // Placed in its slot (resting on the groove floor), the lid's top sits
+    // flush with the box's top rim within 0.05 mm.
+    let ceiling = s.height_mm - 2.0;
+    let floor = ceiling - (face + 2.0 * s.lid_fit_mm);
+    let lid_top_in_slot = floor + ly;
+    assert!(
+        (lid_top_in_slot - b_hi[2]).abs() < 0.05,
+        "lid top in slot ({lid_top_in_slot}) vs box top ({})",
+        b_hi[2]
+    );
 }

@@ -123,10 +123,13 @@ Help → How to print (F1) repeats the steps.
   printer's own pixels; every one gets a tip. Pockets and creases in upper
   surfaces get none, so no tiny supports scar them. See
   [docs/supports.md](docs/supports.md).
-- **Supports by hand:** click to place a tip (a ghost shows it first, red
-  where the face points up), drag a tip, type its position, nudge it, erase
-  tips in a radius, draw a **line** of tips, or fill an **area**. Tip size
-  presets, contact shape and every diameter are adjustable.
+- **Supports by hand:** click to place a tip exactly where you point (a
+  ghost shows it first, red where the face points up), pick its kind
+  (straight, tree, mini strut or brace), Shift+click to select several,
+  drag a tip or its base, type its position, nudge it, erase tips in a
+  radius, draw a **line** of tips, or fill an **area**. Edits by hand leave
+  the automatic supports where they are. Tip size presets, contact shape
+  and every diameter are adjustable.
 - **Paint** support enforcers (blue) and blockers (red) on the model;
   automatic supports follow the paint.
 - Tall pillars never stand alone: each is braced into a group of three or
@@ -185,7 +188,8 @@ Amber shows this warning wherever they can be turned on.
   rings for E12, E14, E26, E27, B22 and harp fittings, pendants and cord
   notches. It shows lit from behind as you tune it, and prints standing up
   without supports, with vents so nothing hollow pulls like a suction cup.
-  See [docs/lithophanes.md](docs/lithophanes.md).
+  Export folder saves every part, the settings and copies of the pictures
+  together. See [docs/lithophanes.md](docs/lithophanes.md).
 - **Case:** a carrying case to print in soft TPU, with a pocket shaped to
   each mini on the plate, like the tray in an action figure's box. Pockets
   open straight up so nothing catches, the fit goes from a tight shrink-wrap

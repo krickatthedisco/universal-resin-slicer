@@ -1,4 +1,14 @@
 //! Orbit camera and the OpenGL plate view.
+//!
+//! Every OpenGL call in this file is `unsafe`, because Rust cannot see what
+//! the graphics driver does with it. Two rules make them sound, and every
+//! function here that takes a `glow::Context` relies on both:
+//!
+//! 1. The context is current on this thread. Amber hands it over only in
+//!    egui's paint callback, and when the app starts and closes.
+//! 2. A draw never asks for more vertices than its buffer holds. Each count
+//!    is worked out from the data uploaded, and each vertex attribute fits
+//!    inside its vertex.
 
 use crate::mesh::Mesh;
 use crate::paint;
@@ -321,19 +331,22 @@ impl ViewCache {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn frame(
         &mut self,
         doc: &Document,
         plate: Vec3,
         selection: Selection,
         picked: &HashSet<u64>,
+        selected_supports: &HashSet<u64>,
         view: &PlateView,
         hidden: &HashSet<u64>,
         live: bool,
     ) -> PlateFrame {
-        // Holes in models and the chosen tip move with their model.
+        // Holes in models and chosen tips move with their model.
         let moving = doc.drains.iter().any(|d| d.object_id.is_some())
-            || matches!(selection, Selection::Support(_));
+            || matches!(selection, Selection::Support(_))
+            || !selected_supports.is_empty();
         let stamp = if moving {
             doc.structure ^ doc.changed.rotate_left(32)
         } else {
@@ -343,6 +356,11 @@ impl ViewCache {
         let stamp = hidden.iter().fold(stamp, |h, id| {
             h ^ id.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
         });
+        let stamp = selected_supports.iter().fold(stamp, |h, id| {
+            h ^ id
+                .wrapping_add(0x517C_C1B7)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        });
         let world_gen = world_stamp(stamp, plate, selection, view);
         if world_gen != self.world_gen {
             let mut tris = Vec::new();
@@ -350,9 +368,12 @@ impl ViewCache {
             let mut bed = Vec::new();
             push_bed(&mut bed, plate);
             push_plate_lines(&mut lines, plate);
-            if let Selection::Support(id) = selection
-                && let Some(support) = doc.supports.iter().find(|s| s.id == id)
-            {
+            for support in &doc.supports {
+                let is_sel = selected_supports.contains(&support.id)
+                    || selection == Selection::Support(support.id);
+                if !is_sel || hidden.contains(&support.object_id) {
+                    continue;
+                }
                 let style = doc
                     .object(support.object_id)
                     .map(|obj| obj.support.style)
@@ -367,6 +388,11 @@ impl ViewCache {
                     &supports::tip_preview(pos, normal, support.tip, &big),
                     [0.98, 0.80, 0.30],
                 );
+                if let Some(base) = doc.support_base_world(support) {
+                    let handle_r = (style.trunk_mm * 0.9).clamp(0.7, 1.6);
+                    let ball = crate::shapes::uv_sphere(base.to_array(), handle_r, 8, 16);
+                    push_mesh_flat(&mut tris, &ball, [0.25, 0.88, 0.95]);
+                }
             }
             for drain in &doc.drains {
                 if drain.object_id.is_some_and(|id| hidden.contains(&id)) {
@@ -1185,42 +1211,6 @@ void main() {
 }
 "#;
 
-const SHEET_VERT: &str = r#"
-layout(location = 0) in vec3 a_pos;
-layout(location = 1) in vec2 a_uv;
-uniform mat4 u_mvp;
-out vec2 v_uv;
-void main() {
-    v_uv = a_uv;
-    gl_Position = u_mvp * vec4(a_pos, 1.0);
-}
-"#;
-
-const SHEET_FRAG: &str = r#"
-in vec2 v_uv;
-out vec4 out_color;
-uniform sampler2D u_tex;
-void main() {
-    vec4 c = texture(u_tex, v_uv);
-    if (c.a < 0.04) {
-        discard;
-    }
-    out_color = vec4(c.rgb, c.a * 0.92);
-}
-"#;
-
-/// One sliced layer, laid on the plate in millimetres.
-#[derive(Clone)]
-pub struct LayerSheet {
-    pub key: u64,
-    pub w: i32,
-    pub h: i32,
-    pub rgba: Arc<Vec<u8>>,
-    pub z: f32,
-    pub size_x: f32,
-    pub size_y: f32,
-}
-
 struct Batch {
     vao: glow::VertexArray,
     vbo: glow::Buffer,
@@ -1275,7 +1265,6 @@ struct SolidLocs {
 pub struct Renderer {
     program: glow::Program,
     line_program: glow::Program,
-    sheet_program: glow::Program,
     locs: SolidLocs,
     line_mvp: Option<glow::UniformLocation>,
     line_bias: Option<glow::UniformLocation>,
@@ -1284,7 +1273,6 @@ pub struct Renderer {
     wide_bias: Option<glow::UniformLocation>,
     wide_px: Option<glow::UniformLocation>,
     wide_width: Option<glow::UniformLocation>,
-    sheet_mvp: Option<glow::UniformLocation>,
     world: MeshGpu,
     bed: MeshGpu,
     world_gen: u64,
@@ -1300,10 +1288,6 @@ pub struct Renderer {
     pin_verts: i32,
     /// How wide pins are drawn, in screen pixels.
     pub pin_px: f32,
-    sheet_vao: glow::VertexArray,
-    sheet_vbo: glow::Buffer,
-    sheet_tex: glow::Texture,
-    sheet_key: u64,
     ghost: MeshGpu,
     /// The mesh check's marks: faces, their lines, and the key uploaded.
     marks: MeshGpu,
@@ -1318,11 +1302,12 @@ pub struct Renderer {
 
 impl Renderer {
     pub fn new(gl: &glow::Context) -> Result<Self, String> {
+        // SAFETY: called with egui's context as the app starts (rule 1). It
+        // only compiles shaders and creates objects.
         unsafe {
             let program = link(gl, VERT, FRAG)?;
             let line_program = link(gl, LINE_VERT, LINE_FRAG)?;
             let wide_program = link(gl, WIDE_LINE_VERT, LINE_FRAG)?;
-            let sheet_program = link(gl, SHEET_VERT, SHEET_FRAG)?;
             let locs = SolidLocs {
                 mvp: gl.get_uniform_location(program, "u_mvp"),
                 model: gl.get_uniform_location(program, "u_model"),
@@ -1348,14 +1333,10 @@ impl Renderer {
             let wide_width = gl.get_uniform_location(wide_program, "u_width");
             let mark_vao = gl.create_vertex_array().map_err(|e| e.to_string())?;
             let mark_vbo = gl.create_buffer().map_err(|e| e.to_string())?;
-            let sheet_mvp = gl.get_uniform_location(sheet_program, "u_mvp");
             let line_vao = gl.create_vertex_array().map_err(|e| e.to_string())?;
             let line_vbo = gl.create_buffer().map_err(|e| e.to_string())?;
             let pin_vao = gl.create_vertex_array().map_err(|e| e.to_string())?;
             let pin_vbo = gl.create_buffer().map_err(|e| e.to_string())?;
-            let sheet_vao = gl.create_vertex_array().map_err(|e| e.to_string())?;
-            let sheet_vbo = gl.create_buffer().map_err(|e| e.to_string())?;
-            let sheet_tex = gl.create_texture().map_err(|e| e.to_string())?;
             let mut cap_quad = MeshGpu {
                 batches: Vec::new(),
             };
@@ -1363,7 +1344,6 @@ impl Renderer {
             Ok(Self {
                 program,
                 line_program,
-                sheet_program,
                 locs,
                 line_mvp,
                 line_bias,
@@ -1372,7 +1352,6 @@ impl Renderer {
                 wide_bias,
                 wide_px,
                 wide_width,
-                sheet_mvp,
                 world: MeshGpu {
                     batches: Vec::new(),
                 },
@@ -1390,10 +1369,6 @@ impl Renderer {
                 pin_vbo,
                 pin_verts: 0,
                 pin_px: 2.5,
-                sheet_vao,
-                sheet_vbo,
-                sheet_tex,
-                sheet_key: u64::MAX,
                 ghost: MeshGpu {
                     batches: Vec::new(),
                 },
@@ -1416,28 +1391,24 @@ impl Renderer {
             self.world_gen = frame.world_gen;
         }
         if frame.line_gen != self.line_gen {
-            unsafe {
-                upload_attrib(
-                    gl,
-                    self.line_vao,
-                    self.line_vbo,
-                    &frame.lines,
-                    6,
-                    &[(0, 3, 0), (1, 3, 3)],
-                );
-            }
+            upload_attrib(
+                gl,
+                self.line_vao,
+                self.line_vbo,
+                &frame.lines,
+                6,
+                &[(0, 3, 0), (1, 3, 3)],
+            );
             self.line_verts = (frame.lines.len() / 6) as i32;
             let strips = wide_lines(&frame.pins);
-            unsafe {
-                upload_attrib(
-                    gl,
-                    self.pin_vao,
-                    self.pin_vbo,
-                    &strips,
-                    WIDE_FLOATS,
-                    &[(0, 3, 0), (1, 3, 3), (2, 2, 6), (3, 3, 8)],
-                );
-            }
+            upload_attrib(
+                gl,
+                self.pin_vao,
+                self.pin_vbo,
+                &strips,
+                WIDE_FLOATS,
+                &[(0, 3, 0), (1, 3, 3), (2, 2, 6), (3, 3, 8)],
+            );
             self.pin_verts = (strips.len() / WIDE_FLOATS as usize) as i32;
             self.line_gen = frame.line_gen;
         }
@@ -1533,11 +1504,12 @@ impl Renderer {
         aspect: f32,
         show_overhangs: bool,
         clip: Option<(f32, f32)>,
-        sheet: Option<&LayerSheet>,
         ghost: &[f32],
         marks: Option<&MarkFrame>,
     ) {
         self.sync_marks(gl, marks);
+        // SAFETY: runs in egui's paint callback (rule 1), and each draw count
+        // here was set from its upload (rule 2).
         unsafe {
             let vp = camera.view_proj(aspect);
             let eye = camera.eye();
@@ -1726,11 +1698,6 @@ impl Renderer {
                 gl.depth_mask(true);
                 gl.disable(glow::BLEND);
             }
-
-            if let Some(sheet) = sheet {
-                self.draw_sheet(gl, vp, sheet);
-            }
-
             gl.use_program(Some(self.line_program));
             gl.uniform_matrix_4_f32_slice(self.line_mvp.as_ref(), false, vp.as_ref());
             gl.uniform_1_f32(self.line_bias.as_ref(), 0.0);
@@ -1812,6 +1779,8 @@ impl Renderer {
         eye_z: f32,
         vp: Mat4,
     ) {
+        // SAFETY: called from `paint` (rule 1). It draws only through
+        // `draw_solid` (rule 2).
         unsafe {
             let planes = [
                 (-1.0e6, clip_hi, clip_hi, eye_z >= clip_hi),
@@ -1947,93 +1916,20 @@ impl Renderer {
         }
     }
 
-    fn draw_sheet(&mut self, gl: &glow::Context, vp: Mat4, sheet: &LayerSheet) {
-        unsafe {
-            if self.sheet_key != sheet.key
-                && sheet.w > 0
-                && sheet.h > 0
-                && sheet.rgba.len() >= (sheet.w * sheet.h * 4) as usize
-            {
-                gl.bind_texture(glow::TEXTURE_2D, Some(self.sheet_tex));
-                gl.tex_parameter_i32(
-                    glow::TEXTURE_2D,
-                    glow::TEXTURE_MIN_FILTER,
-                    glow::LINEAR as i32,
-                );
-                gl.tex_parameter_i32(
-                    glow::TEXTURE_2D,
-                    glow::TEXTURE_MAG_FILTER,
-                    glow::LINEAR as i32,
-                );
-                gl.tex_parameter_i32(
-                    glow::TEXTURE_2D,
-                    glow::TEXTURE_WRAP_S,
-                    glow::CLAMP_TO_EDGE as i32,
-                );
-                gl.tex_parameter_i32(
-                    glow::TEXTURE_2D,
-                    glow::TEXTURE_WRAP_T,
-                    glow::CLAMP_TO_EDGE as i32,
-                );
-                gl.tex_image_2d(
-                    glow::TEXTURE_2D,
-                    0,
-                    glow::RGBA as i32,
-                    sheet.w,
-                    sheet.h,
-                    0,
-                    glow::RGBA,
-                    glow::UNSIGNED_BYTE,
-                    glow::PixelUnpackData::Slice(Some(sheet.rgba.as_slice())),
-                );
-                self.sheet_key = sheet.key;
-            }
-            let z = sheet.z + 0.04;
-            let sx = sheet.size_x;
-            let sy = sheet.size_y;
-            let quad = [
-                0.0, 0.0, z, 0.0, 0.0, sx, 0.0, z, 1.0, 0.0, sx, sy, z, 1.0, 1.0, 0.0, 0.0, z, 0.0,
-                0.0, sx, sy, z, 1.0, 1.0, 0.0, sy, z, 0.0, 1.0,
-            ];
-            upload_attrib(
-                gl,
-                self.sheet_vao,
-                self.sheet_vbo,
-                &quad,
-                5,
-                &[(0, 3, 0), (1, 2, 3)],
-            );
-            gl.enable(glow::BLEND);
-            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
-            gl.depth_mask(false);
-            gl.use_program(Some(self.sheet_program));
-            gl.uniform_matrix_4_f32_slice(self.sheet_mvp.as_ref(), false, vp.as_ref());
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.sheet_tex));
-            gl.bind_vertex_array(Some(self.sheet_vao));
-            gl.draw_arrays(glow::TRIANGLES, 0, 6);
-            gl.bind_vertex_array(None);
-            gl.depth_mask(true);
-            gl.disable(glow::BLEND);
-        }
-    }
-
     /// Uploads the marks when they change, and lets them go when gone.
     fn sync_marks(&mut self, gl: &glow::Context, marks: Option<&MarkFrame>) {
         match marks {
             Some(marks) if marks.key != self.marks_key => {
                 upload_mesh(gl, &mut self.marks.batches, &marks.tris);
                 let strips = wide_lines(&marks.lines);
-                unsafe {
-                    upload_attrib(
-                        gl,
-                        self.mark_vao,
-                        self.mark_vbo,
-                        &strips,
-                        WIDE_FLOATS,
-                        &[(0, 3, 0), (1, 3, 3), (2, 2, 6), (3, 3, 8)],
-                    );
-                }
+                upload_attrib(
+                    gl,
+                    self.mark_vao,
+                    self.mark_vbo,
+                    &strips,
+                    WIDE_FLOATS,
+                    &[(0, 3, 0), (1, 3, 3), (2, 2, 6), (3, 3, 8)],
+                );
                 self.mark_verts = (strips.len() / WIDE_FLOATS as usize) as i32;
                 self.marks_key = marks.key;
             }
@@ -2059,6 +1955,8 @@ impl Renderer {
         alpha: f32,
         vp: Mat4,
     ) {
+        // SAFETY: called from `paint` (rule 1). Each batch's count is the
+        // number of vertices `upload_mesh` sent it (rule 2).
         unsafe {
             let mvp = vp * model;
             let normal = normal_matrix(model);
@@ -2076,14 +1974,12 @@ impl Renderer {
     }
 
     pub fn destroy(&self, gl: &glow::Context) {
+        // SAFETY: called with egui's context as the app closes (rule 1),
+        // after the last frame is drawn.
         unsafe {
             gl.delete_program(self.program);
             gl.delete_program(self.line_program);
             gl.delete_program(self.wide_program);
-            gl.delete_program(self.sheet_program);
-            gl.delete_texture(self.sheet_tex);
-            gl.delete_vertex_array(self.sheet_vao);
-            gl.delete_buffer(self.sheet_vbo);
             gl.delete_vertex_array(self.mark_vao);
             gl.delete_buffer(self.mark_vbo);
             gl.delete_vertex_array(self.pin_vao);
@@ -2139,6 +2035,8 @@ fn upload_mesh(gl: &glow::Context, batches: &mut Vec<Batch>, data: &[f32]) {
     } else {
         vert_count.div_ceil(CHUNK_VERTS)
     };
+    // SAFETY: rule 1 holds for every caller. Each batch's count is set from
+    // the vertices it is sent (rule 2).
     unsafe {
         while batches.len() > chunks {
             if let Some(batch) = batches.pop() {
@@ -2174,6 +2072,7 @@ fn upload_mesh(gl: &glow::Context, batches: &mut Vec<Batch>, data: &[f32]) {
 }
 
 fn drop_batches(gl: &glow::Context, batches: &[Batch]) {
+    // SAFETY: rule 1 holds for every caller.
     unsafe {
         for batch in batches {
             gl.delete_vertex_array(batch.vao);
@@ -2182,7 +2081,8 @@ fn drop_batches(gl: &glow::Context, batches: &[Batch]) {
     }
 }
 
-unsafe fn upload_attrib(
+/// Sends vertices that change often: lines, pins and marks.
+fn upload_attrib(
     gl: &glow::Context,
     vao: glow::VertexArray,
     vbo: glow::Buffer,
@@ -2190,12 +2090,14 @@ unsafe fn upload_attrib(
     stride_floats: i32,
     attrs: &[(u32, i32, i32)],
 ) {
-    unsafe {
-        upload_attrib_usage(gl, vao, vbo, data, stride_floats, attrs, glow::DYNAMIC_DRAW);
-    }
+    upload_attrib_usage(gl, vao, vbo, data, stride_floats, attrs, glow::DYNAMIC_DRAW);
 }
 
-unsafe fn upload_attrib_usage(
+/// Sends `data` to `vbo` and describes its vertices to `vao`. Each vertex is
+/// `stride_floats` long, and `attrs` gives (location, floats, offset in
+/// floats) for each of its attributes. The caller sets its draw count from
+/// `data`.
+fn upload_attrib_usage(
     gl: &glow::Context,
     vao: glow::VertexArray,
     vbo: glow::Buffer,
@@ -2204,16 +2106,18 @@ unsafe fn upload_attrib_usage(
     attrs: &[(u32, i32, i32)],
     usage: u32,
 ) {
-    // SAFETY: the caller holds a current GL context that owns `vao` and
-    // `vbo`; the byte view covers exactly the f32 slice it is made from.
+    debug_assert!(
+        attrs
+            .iter()
+            .all(|&(_, floats, offset)| offset + floats <= stride_floats),
+        "a vertex attribute runs past the end of its vertex"
+    );
+    // SAFETY: rule 1 holds for every caller, and `vao` and `vbo` belong to
+    // this context. Each caller sets its draw count from `data` (rule 2).
     unsafe {
         gl.bind_vertex_array(Some(vao));
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-        gl.buffer_data_u8_slice(
-            glow::ARRAY_BUFFER,
-            std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4),
-            usage,
-        );
+        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck::cast_slice(data), usage);
         let stride = stride_floats * 4;
         for &(index, size, offset_floats) in attrs {
             gl.enable_vertex_attrib_array(index);
@@ -2237,6 +2141,8 @@ fn link(gl: &glow::Context, vert: &str, frag: &str) -> Result<glow::Program, Str
 }
 
 fn link_stages(gl: &glow::Context, stages: &[(u32, &str)]) -> Result<glow::Program, String> {
+    // SAFETY: called from `Renderer::new` (rule 1). It only compiles and
+    // links shaders.
     unsafe {
         let program = gl.create_program().map_err(|e| e.to_string())?;
         let header = "#version 330\n";
@@ -2295,6 +2201,7 @@ mod tests {
             plate,
             Selection::Object(a),
             &HashSet::new(),
+            &HashSet::new(),
             &view,
             &hidden,
             false,
@@ -2308,6 +2215,7 @@ mod tests {
             plate,
             Selection::Object(a),
             &picked,
+            &HashSet::new(),
             &view,
             &hidden,
             false,

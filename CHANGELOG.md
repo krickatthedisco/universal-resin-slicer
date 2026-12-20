@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased
+
+### Supports
+
+- **Easier supports by hand.** Each tip can now be a straight column, a
+  branch into a nearby support, a short strut onto the model, or a brace,
+  chosen from a new Kind row. Click a tip to select it, Shift+click to
+  select several, drag a tip or its base to move it, and change the size
+  or kind of the whole selection at once. Every edit is one step to undo.
+- **Edits stay where you make them.** Adding, moving or deleting a support
+  by hand no longer rearranges the automatic supports around it, and tips
+  drawn as a line or an area share trunks with each other.
+- **Tips land where you click.** A click places the tip exactly under the
+  pointer, and tips hidden behind the model no longer catch clicks meant
+  for the surface in front.
+- **Stronger tall columns.** The extra posts that steady tall pillars now
+  tie into their pillar at the top instead of ending alone, and tall
+  pillars that stand on the model are braced to nearby supports too.
+
+### Lithophanes
+
+- **Cleaner light box.** The cube light box's frame corners meet cleanly,
+  its lid slot follows the overhang angle so it prints without supports,
+  and the lid has corner wedges that finish the top flush with the box.
+- **Laid out to print.** The box and its lid sit side by side on the
+  plate, with the lid standing on its widest edge.
+- **Export to a folder.** A new Export folder button saves every part, the
+  settings and copies of the pictures into one folder named after the
+  first picture.
+
 ## 0.5.9
 
 ### Slicing

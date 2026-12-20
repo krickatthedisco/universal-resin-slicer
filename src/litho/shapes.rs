@@ -1208,6 +1208,8 @@ struct Slide {
     floor: f32,
     ceiling: f32,
     groove: f32,
+    /// Vertical rise per millimetre of inward overhang (cotangent of overhang angle).
+    slope: f32,
 }
 
 /// How far the lid's edge keeps from the wall in its groove.
@@ -1216,51 +1218,49 @@ const LID_PLAY_MM: f32 = 1.0;
 const LIP_MM: f32 = 2.0;
 
 impl Slide {
-    fn new(s: &Litho, top: f32) -> Slide {
+    fn new(s: &Litho, top: f32, span: f32) -> Slide {
         let face = s.frame_thick_mm.max(s.thickest_mm);
         let ceiling = top - LIP_MM;
+        let max_groove = (span * 0.5 - face - 1.0).max(0.5);
+        let groove = s.lid_groove_mm.clamp(0.5, 8.0).min(max_groove);
+        let slope = 1.0 / s.bevel_angle_deg.clamp(15.0, 80.0).to_radians().tan();
         Slide {
             face,
             floor: ceiling - (lid_thick(s) + 2.0 * s.lid_fit_mm),
             ceiling,
-            groove: s.lid_groove_mm.clamp(0.5, 8.0),
+            groove,
+            slope,
         }
     }
 
-    /// Bars along the inside of a wall that make the groove: one under it
-    /// with a 45° slope beneath, and the lip over it. `origin` is the wall's
-    /// outside at the bed where the bars start, `along` its direction and
-    /// `inward` the way in, both unit; `length` how far they run.
-    fn bars(&self, origin: [f32; 3], along: [f32; 3], inward: [f32; 3], length: f32) -> Mesh {
-        // Across is in from the outside, up is up: into the wall a little,
-        // so the bars and the wall are one.
-        let (f, g, top) = (
-            self.face - 0.3,
-            self.face + self.groove,
-            self.ceiling + LIP_MM,
-        );
-        let under = [
-            [f, self.floor - self.groove - 0.3],
-            [g, self.floor],
-            [f, self.floor],
-        ];
+    /// Mitred U-shaped rails round the inside of the left, front and right
+    /// walls: one under the groove bevelled at the overhang angle so it prints
+    /// without supports, and the lip over it flush with the cube's top.
+    fn rails(&self, x0: f32, x1: f32, y0: f32, y1: f32) -> Mesh {
+        let f = (self.face - 0.3).max(0.05);
+        let g = self.face + self.groove;
+        let top = self.ceiling + LIP_MM;
+        let z_bot = (self.floor - (g - f) * self.slope).max(0.0);
+        let mut mesh = Mesh::empty();
+        if self.floor > z_bot + 0.05 {
+            let under = [[f, z_bot], [g, self.floor], [f, self.floor]];
+            mesh.append(&parts::miter_u(&under, x0, x1, y0, y1));
+        }
         let flat = self.face + (self.groove * 0.6).min((self.groove - 0.25).max(0.2));
-        let lip = [
-            [f, self.ceiling],
-            [flat, self.ceiling],
-            [g, self.ceiling + (g - flat)],
-            [g, top],
-            [f, top],
-        ];
-        let mut mesh = parts::prism(&under, origin, inward, [0.0, 0.0, 1.0], along, length);
-        mesh.append(&parts::prism(
-            &lip,
-            origin,
-            inward,
-            [0.0, 0.0, 1.0],
-            along,
-            length,
-        ));
+        let knee = (self.ceiling + (g - flat) * self.slope).min(top - 0.1);
+        if knee > self.ceiling + 0.02 {
+            let lip = [
+                [f, self.ceiling],
+                [flat, self.ceiling],
+                [g, knee],
+                [g, top],
+                [f, top],
+            ];
+            mesh.append(&parts::miter_u(&lip, x0, x1, y0, y1));
+        } else {
+            let lip = [[f, self.ceiling], [g, self.ceiling], [g, top], [f, top]];
+            mesh.append(&parts::miter_u(&lip, x0, x1, y0, y1));
+        }
         mesh
     }
 }
@@ -1296,6 +1296,152 @@ pub(super) fn lid_plate(s: &Litho) -> Litho {
         crops: vec![s.lid_crop],
         ..s.clone()
     }
+}
+
+/// Builds a cube's sliding lid as one closed shell, printed upright and upside
+/// down so its widest back edge sits on the bed (`z = 0`) with no overhangs.
+/// The lower flange slides inside the box's groove while the raised crown and
+/// 45° back wedge corners sit flush with the box's top rim.
+fn lid_mesh(s: &Litho, sl: &Slide, pic: &Picture, detail: Detail) -> Mesh {
+    let [w, d] = s.cube_mm;
+    let face = sl.face;
+    let top = sl.ceiling + LIP_MM;
+    let slot_h = (top - sl.floor).max(face);
+    let crown = (slot_h - face).max(0.0);
+    let wing = (face + LID_PLAY_MM).min(w * 0.35);
+    let d_lid = (d - wing).max(10.0);
+    let wing = wing.min(d_lid * 0.45);
+    let lip_play = s.lid_fit_mm.clamp(0.25, 1.0);
+    let cap_inset = (face + sl.groove + lip_play).min(w * 0.45).min(d * 0.45);
+    let front_cap = (d - cap_inset).clamp(wing.min(d_lid * 0.5), d_lid);
+
+    // Widest at v = 0 (back edge on the bed), tapering inward at 45° over the
+    // bottom `wing` mm to the sliding flange width.
+    let poly = [
+        [0.0, 0.0],
+        [w, 0.0],
+        [w - wing, wing],
+        [w - wing, d_lid],
+        [wing, d_lid],
+        [wing, wing],
+    ];
+    let plate_s = lid_plate(s);
+    let look = Look::of(&plate_s);
+    let fw = s.frame_mm.min(w * 0.3).min(d_lid * 0.3);
+    let u0 = fw.max(cap_inset + 0.5).min(w * 0.4);
+    let u1 = (w - u0).max(u0 + 1.0);
+    let v0 = fw.min(d_lid * 0.4);
+    let v1 = (d_lid - fw).min(front_cap - 0.5).max(v0 + 1.0);
+
+    let step = step_for(&plate_s, detail, w, d_lid, MOST_CORNERS);
+    let m = 2.5 * step;
+    // Pin rows and columns right inside the 45° bottom wedge tips so marching
+    // squares preserves the full cube width at z = 0 regardless of `step`.
+    let with_lines = |lines: Vec<f32>, extra: &[f32]| -> Vec<f32> {
+        let mut out: Vec<f32> = lines
+            .into_iter()
+            .filter(|&x| extra.iter().all(|&e| (x - e).abs() > 0.004))
+            .collect();
+        out.extend_from_slice(extra);
+        out.sort_by(f32::total_cmp);
+        out
+    };
+    let grid = Grid {
+        us: with_lines(Grid::even(-m, w + m, step), &[0.0, 0.02, w - 0.02, w]),
+        vs: with_lines(Grid::even(-m, d_lid + m, step), &[0.0, 0.01]),
+        period: None,
+        poles: [false; 2],
+        straight: true,
+    };
+    let canvas = Canvas::new(
+        pic,
+        [u0, u1, v0, v1],
+        1,
+        s.fit,
+        s.lid_crop,
+        None,
+        step,
+        s.zoom,
+    );
+    let nu = grid.nu();
+    let nv = grid.nv();
+    let mut samples: Vec<[f32; 3]> = grid.map(|u, v| {
+        let sdf = outline::polygon([u, v], &poly);
+        if sdf >= 0.0 {
+            return [sdf, crown, slot_h];
+        }
+        let left_edge = v.min(cap_inset);
+        let in_crown = u >= left_edge && (w - u) >= left_edge && v <= front_cap;
+        if !in_crown {
+            return [sdf, crown, slot_h];
+        }
+        let in_pic = (u - u0).min(u1 - u).min(v - v0).min(v1 - v);
+        let [front, back] = if in_pic >= 0.0
+            && let Some(gray) = canvas.gray(u0 + u1 - u, v0 + v1 - v)
+        {
+            let [rf, rb] = look.relief(gray);
+            let depth = (rb - rf).clamp(0.1, (slot_h - 0.1).max(0.1));
+            if look.double_sided {
+                let mid = slot_h - face * 0.5;
+                let mut f = (mid - depth * 0.5).max(0.0);
+                let mut b = (mid + depth * 0.5).min(slot_h);
+                if look.taper > 0.0 {
+                    f = f.min(in_pic * look.taper);
+                    b = b.max(slot_h - in_pic * look.taper);
+                }
+                [f, b]
+            } else if look.outside {
+                let mut f = (slot_h - depth).max(0.0);
+                if look.taper > 0.0 {
+                    f = f.min(in_pic * look.taper);
+                }
+                [f, slot_h]
+            } else {
+                let mut b = depth;
+                if look.taper > 0.0 {
+                    b = b.max(slot_h - in_pic * look.taper);
+                }
+                [0.0, b]
+            }
+        } else {
+            [0.0, slot_h]
+        };
+        [sdf, front, back]
+    });
+    // Carry inner depths across the boundary so cut cells interpolate cleanly.
+    let carried: Vec<(usize, [f32; 2])> = (0..nu * nv)
+        .filter_map(|n| {
+            if samples[n][0] < 0.0 {
+                return None;
+            }
+            let (i, k) = ((n % nu) as isize, (n / nu) as isize);
+            let (mut sum, mut count) = ([0.0f32; 2], 0u32);
+            for dk in -1..=1 {
+                let nk = k + dk;
+                if nk < 0 || nk >= nv as isize {
+                    continue;
+                }
+                for di in -1..=1 {
+                    let ni = i + di;
+                    if ni < 0 || ni >= nu as isize {
+                        continue;
+                    }
+                    let s = samples[nk as usize * nu + ni as usize];
+                    if s[0] < 0.0 {
+                        sum[0] += s[1];
+                        sum[1] += s[2];
+                        count += 1;
+                    }
+                }
+            }
+            (count > 0).then(|| (n, [sum[0] / count as f32, sum[1] / count as f32]))
+        })
+        .collect();
+    for (n, [front, back]) in carried {
+        samples[n][1] = front;
+        samples[n][2] = back;
+    }
+    sheet::mesh(&grid, &samples, |u, v, t| [u - w * 0.5, t, v])
 }
 
 fn tube(s: &Litho, pics: &[Picture], lid_pic: Option<&Picture>, detail: Detail) -> Result<Built> {
@@ -1465,20 +1611,19 @@ fn tube(s: &Litho, pics: &[Picture], lid_pic: Option<&Picture>, detail: Detail) 
     // A lid slides in along a groove round the top: the back stops at the
     // groove's floor.
     let slide = match &wall {
-        Wall::Panels { pts, .. } if s.has_lid() && pts.len() == 4 => Some(Slide::new(s, length)),
+        Wall::Panels { pts, .. } if s.has_lid() && pts.len() == 4 => {
+            let span = (pts[1][0] - pts[0][0]).min(pts[2][1] - pts[1][1]);
+            Some(Slide::new(s, length, span))
+        }
         _ => None,
     };
     let back_cut = |u: f32, v: f32| match (&slide, &wall) {
         (Some(sl), Wall::Panels { at, .. }) => {
-            // Leave the left and right side walls intact all the way to the top
-            // at the back corners, cutting a clean slide-in slot between them.
-            let slot_lo = at[2] + sl.face;
-            let slot_hi = at[3] - sl.face;
-            if slot_hi > slot_lo + 1.0 {
-                (sl.floor - v).max(slot_lo - u).max(u - slot_hi)
-            } else {
-                (sl.floor - v).max(at[2] - u).max(u - at[3])
-            }
+            // Cut the back wall above the slot floor and offset the back-corner
+            // cuts forward by `lid_fit_mm` so a full-width wedged lid slides in
+            // freely with its outer faces flush with the box.
+            let cut = s.lid_fit_mm.max(1e-4);
+            (sl.floor - v).max(at[2] - cut - u).max(u - (at[3] + cut))
         }
         _ => f32::MAX,
     };
@@ -1779,47 +1924,16 @@ fn tube(s: &Litho, pics: &[Picture], lid_pic: Option<&Picture>, detail: Detail) 
         && let Some(sl) = &slide
         && let Wall::Panels { pts, .. } = &wall
     {
-        // The groove's bars along the front and both sides, inside. Each
-        // runs on into the wall it meets, so the bars overlap at the front
-        // corners instead of touching along an edge; the sides' stop at the
-        // back wall's inside.
-        let [w, d] = [pts[1][0] - pts[0][0], pts[2][1] - pts[1][1]];
-        let (x0, y0) = (pts[0][0], pts[0][1]);
-        let face = sl.face;
-        parts.push(sl.bars(
-            [x0 + 0.5, y0, 0.0],
-            [1.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            w - 1.0,
-        ));
-        parts.push(sl.bars(
-            [x0 + w, y0 + 0.7, 0.0],
-            [0.0, 1.0, 0.0],
-            [-1.0, 0.0, 0.0],
-            d - face - 0.7,
-        ));
-        parts.push(sl.bars(
-            [x0, y0 + 0.7, 0.0],
-            [0.0, 1.0, 0.0],
-            [1.0, 0.0, 0.0],
-            d - face - 0.7,
-        ));
-        // The lid: a flat lithophane that slides in over the back wall,
-        // and prints standing up like any plate. Without a picture of its
-        // own it is plain and solid.
+        // Mitred U-shaped rails along the inside of the left, front and right
+        // walls, meeting cleanly at 45° front corners and ending on the 45°
+        // back-corner mitres.
+        parts.push(sl.rails(pts[0][0], pts[1][0], pts[0][1], pts[2][1] - s.lid_fit_mm));
+        // The lid: slides in over the back wall with 45° wedge corners that
+        // complete the cube's top rim, printed upside down so its widest back
+        // edge sits on the bed with no overhangs.
         let plain = Picture::from_gray(2, 2, vec![0.0; 4])?;
-        let plate_s = lid_plate(s);
-        let made = plate(
-            &plate_s,
-            std::slice::from_ref(lid_pic.unwrap_or(&plain)),
-            detail,
-        )?;
-        let mut mesh = made.body.mesh();
-        for part in &made.parts {
-            mesh.append(part);
-        }
+        let mesh = lid_mesh(s, sl, lid_pic.unwrap_or(&plain), detail);
         pieces.push(("Lid", mesh));
-        notes.extend(made.notes);
     }
     // The sides that show a picture, for a preview of each.
     let panels = match &wall {

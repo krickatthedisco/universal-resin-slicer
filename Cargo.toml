@@ -15,6 +15,9 @@ egui-phosphor = { version = "0.15", features = ["regular"] }
 glam = { version = "0.34", features = ["serde"] }
 # egui_glow 0.38 hands out a glow 0.17 context, so this must match it.
 glow = "0.17"
+# Views vertex data as the bytes OpenGL takes, without unsafe code. Already in
+# the build through egui, so it adds nothing.
+bytemuck = "1"
 png = "0.18"
 # Reads pictures people add as their own textures. Already in the build through eframe.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp", "tga", "tiff", "gif"] }
