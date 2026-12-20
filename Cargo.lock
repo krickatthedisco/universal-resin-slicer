@@ -52,7 +52,7 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "amber"
-version = "0.5.9"
+version = "0.6.0"
 dependencies = [
  "aes",
  "anyhow",
