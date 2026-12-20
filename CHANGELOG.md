@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Supports
+
+- **Fins close on rounded-corner dice.** Continuous thin fins now wrap all
+  the way around dice with truncated or chamfered corners, such as a
+  truncated d12, instead of stopping at every corner.
+- **Easier selecting and moving.** Shift+click reliably adds tips to the
+  selection, and a support's base is easier to grab and drag.
+- **Tips on textured models.** On a model with a surface texture, a tip
+  now lands on the texture itself, right where you click.
+
+### Lithophanes
+
+- **Printable colour pages.** Exporting a light box to a folder also
+  writes colour pages at 300 DPI: each side's picture at its window's
+  exact size, mirrored to sit behind the lithophane.
+
 ## 0.6.0
 
 ### Supports

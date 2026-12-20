@@ -1640,7 +1640,22 @@ fn light_box_export_folder_writes_expected_files() {
         step_mm: 0.8,
         ..Litho::for_shape(Shape::Cube, &Litho::default())
     };
-    let made = make(&[spot(24, 24)], Some(&ramp(24, 24)), &s).unwrap();
+    // Red on the left, blue on the right, so mirroring and colour retention
+    // can be verified on the exported colour pages.
+    let mut rgba = Vec::with_capacity(24 * 24 * 4);
+    for _y in 0..24 {
+        for x in 0..24 {
+            if x < 12 {
+                rgba.extend_from_slice(&[230, 30, 30, 255]);
+            } else {
+                rgba.extend_from_slice(&[30, 50, 230, 255]);
+            }
+        }
+    }
+    let color_pic = Picture::from_rgba(24, 24, rgba).unwrap();
+    let lid_pic = ramp(24, 24);
+    let sides = [color_pic];
+    let made = make(&sides, Some(&lid_pic), &s).unwrap();
     let root = std::env::temp_dir().join(format!("amber-litho-export-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let src_dir = root.join("sources");
@@ -1654,7 +1669,16 @@ fn light_box_export_folder_writes_expected_files() {
         std::fs::write(&file, format!("dummy-image-{i}")).unwrap();
         sources.push(file);
     }
-    let exported = export_folder(&made, &s, "sunset", &out_parent, &sources).unwrap();
+    let exported = export_folder(
+        &made,
+        &sides,
+        Some(&lid_pic),
+        &s,
+        "sunset",
+        &out_parent,
+        &sources,
+    )
+    .unwrap();
     assert_eq!(exported.dir, out_parent.join("sunset"));
     for expected in [
         "sunset box.stl",
@@ -1664,6 +1688,7 @@ fn light_box_export_folder_writes_expected_files() {
         "side2.png",
         "side3.png",
         "lid.png",
+        "Color Images Page 1.png",
     ] {
         let path = exported.dir.join(expected);
         assert!(path.is_file(), "missing exported file: {}", path.display());
@@ -1676,6 +1701,36 @@ fn light_box_export_folder_writes_expected_files() {
     let saved_json = std::fs::read_to_string(exported.dir.join("sunset.json")).unwrap();
     let loaded: Litho = serde_json::from_str(&saved_json).unwrap();
     assert_eq!(loaded, s.sanitized());
+    // Verify PNG pHYs metadata (300 DPI) and horizontal mirroring + colour
+    // retention on the first tile of Color Images Page 1.png.
+    let page1_path = exported.dir.join("Color Images Page 1.png");
+    let dec = png::Decoder::new(std::io::BufReader::new(
+        std::fs::File::open(&page1_path).unwrap(),
+    ));
+    let reader = dec.read_info().unwrap();
+    let info = reader.info();
+    assert_eq!(info.width, COLOR_PAGE_W_PX);
+    assert_eq!(info.height, COLOR_PAGE_H_PX);
+    let dims = info.pixel_dims.expect("PNG must carry pHYs DPI metadata");
+    assert_eq!(dims.unit, png::Unit::Meter);
+    let expected_dpm = (300.0_f64 / 0.0254).round() as u32;
+    assert_eq!(dims.xppu, expected_dpm);
+    assert_eq!(dims.yppu, expected_dpm);
+    let decoded = image::open(&page1_path).unwrap().to_rgba8();
+    let margin = mm_to_px(COLOR_PAGE_MARGIN_MM);
+    let win_px = mm_to_px(s.cube_mm[0] - 2.0 * s.frame_mm);
+    // Original had red on left, blue on right; mirrored backing sheet has blue
+    // on left and red on right.
+    let left_px = decoded
+        .get_pixel(margin + win_px / 4, margin + win_px / 2)
+        .0;
+    let right_px = decoded
+        .get_pixel(margin + (win_px * 3) / 4, margin + win_px / 2)
+        .0;
+    assert!(
+        left_px[2] > left_px[0] + 100 && right_px[0] > right_px[2] + 100,
+        "expected mirrored colour tile (blue left, red right), got left={left_px:?} right={right_px:?}"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 

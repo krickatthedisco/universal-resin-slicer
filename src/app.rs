@@ -583,6 +583,8 @@ pub struct AmberApp {
     dragging_base: Option<u64>,
     /// Whether the active tip/base drag has already pushed its one undo step.
     drag_undo_armed: bool,
+    /// Whether Shift was held when the primary button went down on the plate.
+    press_shift: bool,
     /// Where a Ctrl-drag box that picks models started, in the view.
     marquee: Option<egui::Pos2>,
     /// The last plate frame moved a dragged model's old supports along.
@@ -887,6 +889,7 @@ impl AmberApp {
             selected_supports: HashSet::new(),
             dragging_base: None,
             drag_undo_armed: false,
+            press_shift: false,
             marquee: None,
             frame_live: false,
             support_cache: None,
@@ -9226,6 +9229,21 @@ impl AmberApp {
             }
         }
         let shift = ui.input(|i| i.modifiers.shift);
+        if ui.input(|i| i.pointer.primary_pressed()) {
+            self.press_shift = shift
+                || ui.input(|i| {
+                    i.events.iter().any(|e| {
+                        matches!(
+                            e,
+                            egui::Event::PointerButton {
+                                button: egui::PointerButton::Primary,
+                                modifiers,
+                                ..
+                            } if modifiers.shift
+                        )
+                    })
+                });
+        }
         // Combine moves models the way Select does, to set them into each other.
         let selecting = matches!(self.tool, Tool::Select | Tool::Combine);
         // Ctrl-drag draws a box: the models whose middle is in it are picked,
@@ -9927,15 +9945,22 @@ impl AmberApp {
             return;
         }
         if response.drag_started() && !self.gesture && !self.support_orbit {
+            self.press_shift = false;
             // Pick with the point where the button went down, not where the
             // drag threshold was crossed.
             let (o, d) = self.press_ray(response).unwrap_or((origin, dir));
             let hit = self.visible_hit(o, d);
             let (pick_r, max_t) = self.tip_pick_bounds(response.rect, o, d, hit);
+            let base_pick_r = (pick_r * 1.4).max(1.8);
+            let base_max_t = if max_t.is_finite() {
+                max_t + 1.8
+            } else {
+                f32::MAX
+            };
             let sel_set = self.selected_support_set();
-            if let Some(id) = self
-                .doc
-                .support_base_near_ray(&sel_set, o, d, pick_r * 1.4, max_t)
+            if let Some(id) =
+                self.doc
+                    .support_base_near_ray(&sel_set, o, d, base_pick_r, base_max_t)
             {
                 self.doc.selection = Selection::Support(id);
                 self.selected_supports.insert(id);
@@ -10946,6 +10971,25 @@ impl AmberApp {
         close
     }
 
+    fn click_shift(&mut self, response: &egui::Response) -> bool {
+        let shift = self.press_shift
+            || response.ctx.input(|i| {
+                i.modifiers.shift
+                    || i.events.iter().any(|e| {
+                        matches!(
+                            e,
+                            egui::Event::PointerButton {
+                                button: egui::PointerButton::Primary,
+                                modifiers,
+                                ..
+                            } if modifiers.shift
+                        )
+                    })
+            });
+        self.press_shift = false;
+        shift
+    }
+
     fn click_plate(&mut self, response: &egui::Response) {
         let Some(pointer) = response.interact_pointer_pos() else {
             return;
@@ -10963,7 +11007,13 @@ impl AmberApp {
                 } else {
                     let hit = self.visible_hit(origin, dir);
                     let (pick_r, max_t) = self.tip_pick_bounds(response.rect, origin, dir, hit);
-                    let shift = response.ctx.input(|i| i.modifiers.shift);
+                    let base_pick_r = (pick_r * 1.4).max(1.8);
+                    let base_max_t = if max_t.is_finite() {
+                        max_t + 1.8
+                    } else {
+                        f32::MAX
+                    };
+                    let shift = self.click_shift(response);
                     let sel_set = self.selected_support_set();
                     let picked_tip = self
                         .doc
@@ -10973,30 +11023,25 @@ impl AmberApp {
                                 &sel_set,
                                 origin,
                                 dir,
-                                pick_r * 1.4,
-                                max_t,
+                                base_pick_r,
+                                base_max_t,
                             )
                         });
                     if let Some(id) = picked_tip {
+                        let owner = self
+                            .doc
+                            .supports
+                            .iter()
+                            .find(|s| s.id == id)
+                            .map(|s| s.object_id);
+                        self.doc.selection = toggle_support_selection(
+                            &mut self.selected_supports,
+                            self.doc.selection,
+                            id,
+                            owner,
+                            shift,
+                        );
                         if shift {
-                            if let Selection::Support(prev) = self.doc.selection {
-                                self.selected_supports.insert(prev);
-                            }
-                            if !self.selected_supports.remove(&id) {
-                                self.selected_supports.insert(id);
-                                self.doc.selection = Selection::Support(id);
-                            } else if let Some(&other) = self.selected_supports.iter().min() {
-                                self.doc.selection = Selection::Support(other);
-                            } else {
-                                let owner = self
-                                    .doc
-                                    .supports
-                                    .iter()
-                                    .find(|s| s.id == id)
-                                    .map(|s| s.object_id);
-                                self.doc.selection =
-                                    owner.map_or(Selection::None, Selection::Object);
-                            }
                             let n = self.selected_supports.len();
                             self.status = if n == 0 {
                                 "Selection cleared".into()
@@ -11004,9 +11049,6 @@ impl AmberApp {
                                 format!("{} selected", plural(n, "tip", "tips"))
                             };
                         } else {
-                            self.selected_supports.clear();
-                            self.selected_supports.insert(id);
-                            self.doc.selection = Selection::Support(id);
                             self.status = "Tip selected".into();
                         }
                         self.doc.touch_xform();
@@ -11023,8 +11065,9 @@ impl AmberApp {
                             self.selected_supports.insert(new_id);
                         }
                         self.report_tip(result);
-                    } else if matches!(self.doc.selection, Selection::Support(_))
-                        || !self.selected_supports.is_empty()
+                    } else if !shift
+                        && (matches!(self.doc.selection, Selection::Support(_))
+                            || !self.selected_supports.is_empty())
                     {
                         let owner = match self.doc.selection {
                             Selection::Support(sid) => self
@@ -12359,9 +12402,72 @@ pub fn run(files: Vec<PathBuf>) -> eframe::Result {
     )
 }
 
+/// Applies a plain click or Shift+click on support `id` to the multi-selection
+/// set and active `Selection`, returning the updated `Selection`.
+fn toggle_support_selection(
+    selected: &mut HashSet<u64>,
+    current: Selection,
+    id: u64,
+    owner: Option<u64>,
+    shift: bool,
+) -> Selection {
+    if shift {
+        if let Selection::Support(prev) = current {
+            selected.insert(prev);
+        }
+        if !selected.remove(&id) {
+            selected.insert(id);
+            Selection::Support(id)
+        } else if let Some(&other) = selected.iter().min() {
+            Selection::Support(other)
+        } else {
+            owner.map_or(Selection::None, Selection::Object)
+        }
+    } else {
+        selected.clear();
+        selected.insert(id);
+        Selection::Support(id)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{keys, mac_keys, read_number, sanitize_filename};
+    use super::{
+        HashSet, Selection, keys, mac_keys, read_number, sanitize_filename,
+        toggle_support_selection,
+    };
+
+    #[test]
+    fn shift_click_toggles_support_selection() {
+        let mut set = HashSet::new();
+        // Plain click selects one tip.
+        let sel = toggle_support_selection(&mut set, Selection::None, 10, Some(1), false);
+        assert_eq!(sel, Selection::Support(10));
+        assert_eq!(set, HashSet::from([10]));
+
+        // Shift+click adds a second tip (even if the first lived only in `current`).
+        set.clear();
+        let sel = toggle_support_selection(&mut set, Selection::Support(10), 20, Some(1), true);
+        assert_eq!(sel, Selection::Support(20));
+        assert_eq!(set, HashSet::from([10, 20]));
+
+        // Shift+click on an already selected tip removes it and falls back to the remaining tip.
+        let sel = toggle_support_selection(&mut set, sel, 20, Some(1), true);
+        assert_eq!(sel, Selection::Support(10));
+        assert_eq!(set, HashSet::from([10]));
+
+        // Shift+click on the last tip clears the selection and returns to its owner model.
+        let sel = toggle_support_selection(&mut set, sel, 10, Some(1), true);
+        assert_eq!(sel, Selection::Object(1));
+        assert!(set.is_empty());
+
+        // Plain click replaces an existing multi-selection with just the clicked tip.
+        set.insert(10);
+        set.insert(20);
+        let sel = toggle_support_selection(&mut set, Selection::Support(20), 30, Some(1), false);
+        assert_eq!(sel, Selection::Support(30));
+        assert_eq!(set, HashSet::from([30]));
+    }
 
     #[test]
     fn print_file_names_are_plain_ascii() {

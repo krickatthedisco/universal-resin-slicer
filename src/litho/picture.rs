@@ -15,6 +15,9 @@ pub struct Picture {
     pub width: u32,
     pub height: u32,
     gray: Vec<f32>,
+    /// Original sRGB colour pixels (RGBA8 composited over white), kept when
+    /// loaded from a colour image so printable colour backing pages can be built.
+    rgba: Option<Vec<u8>>,
 }
 
 impl Picture {
@@ -33,6 +36,7 @@ impl Picture {
         } else {
             image
         };
+        let rgba8 = image.to_rgba8();
         let rgba = image.to_rgba32f();
         let (width, height) = rgba.dimensions();
         if width < 2 || height < 2 {
@@ -46,10 +50,18 @@ impl Picture {
                 (luma * a + (1.0 - a)).clamp(0.0, 1.0)
             })
             .collect();
+        let mut color = Vec::with_capacity(width as usize * height as usize * 4);
+        for px in rgba8.pixels() {
+            let [r, g, b, a] = px.0;
+            let alpha = f32::from(a) / 255.0;
+            let blend = |c: u8| (f32::from(c) * alpha + 255.0 * (1.0 - alpha)).round() as u8;
+            color.extend_from_slice(&[blend(r), blend(g), blend(b), 255]);
+        }
         Ok(Picture {
             width,
             height,
             gray,
+            rgba: Some(color),
         })
     }
 
@@ -70,7 +82,49 @@ impl Picture {
             width,
             height,
             gray: gray.into_iter().map(|g| g.clamp(0.0, 1.0)).collect(),
+            rgba: None,
         })
+    }
+
+    /// A colour picture from RGBA8 bytes, row by row from the top.
+    pub fn from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Result<Picture> {
+        let pixels = width as usize * height as usize;
+        if width < 2 || height < 2 || rgba.len() != pixels * 4 {
+            bail!("a colour picture needs at least 2 × 2 RGBA pixels");
+        }
+        let mut gray = Vec::with_capacity(pixels);
+        let mut color = Vec::with_capacity(pixels * 4);
+        for chunk in rgba.as_chunks::<4>().0 {
+            let (r, g, b, a) = (
+                f32::from(chunk[0]) / 255.0,
+                f32::from(chunk[1]) / 255.0,
+                f32::from(chunk[2]) / 255.0,
+                f32::from(chunk[3]) / 255.0,
+            );
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            gray.push((luma * a + (1.0 - a)).clamp(0.0, 1.0));
+            let blend = |c: f32| ((c * a + (1.0 - a)) * 255.0).round().clamp(0.0, 255.0) as u8;
+            color.extend_from_slice(&[blend(r), blend(g), blend(b), 255]);
+        }
+        Ok(Picture {
+            width,
+            height,
+            gray,
+            rgba: Some(color),
+        })
+    }
+
+    /// The picture's RGBA8 pixels (original colour when available, else gray).
+    pub fn color_rgba(&self) -> Vec<u8> {
+        if let Some(rgba) = &self.rgba {
+            return rgba.clone();
+        }
+        let mut out = Vec::with_capacity(self.gray.len() * 4);
+        for &g in &self.gray {
+            let v = (g * 255.0).round().clamp(0.0, 255.0) as u8;
+            out.extend_from_slice(&[v, v, v, 255]);
+        }
+        out
     }
 
     /// Width over height.
@@ -137,6 +191,7 @@ impl Picture {
             width: w,
             height: h,
             gray,
+            rgba: None,
         })
     }
 
@@ -219,6 +274,7 @@ impl Picture {
             width: nw as u32,
             height: nh as u32,
             gray,
+            rgba: None,
         }
     }
 }

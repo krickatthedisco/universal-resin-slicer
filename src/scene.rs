@@ -372,6 +372,8 @@ struct Caches {
     /// Each model with its painted texture pressed in, keyed by
     /// [`texture_stamp`].
     textured: HashMap<u64, (u64, Option<Arc<texture::Textured>>)>,
+    /// Plate-space picking BVHs for textured models, keyed by [`pick_key`].
+    pick_bvhs: HashMap<u64, (u64, Arc<Bvh>)>,
     /// Textures being pressed in away from the window for the view, one a
     /// model: the stamp each is for, and where it lands when done.
     texturing: HashMap<u64, (u64, TextureJob)>,
@@ -409,6 +411,13 @@ pub fn texture_stamp(obj: &Object) -> u64 {
     h.u64(obj.paint_rev);
     h.u64(obj.texture.key());
     h.vec3(obj.scale);
+    h.finish()
+}
+
+fn pick_key(obj: &Object) -> u64 {
+    let mut h = supports::Fnv::new();
+    h.u64(shape_key(obj));
+    h.u64(texture_stamp(obj));
     h.finish()
 }
 
@@ -977,6 +986,7 @@ impl Document {
         cache.spots.retain(|id, _| live.contains(id));
         cache.closed.retain(|id, _| live.contains(id));
         cache.textured.retain(|id, _| live.contains(id));
+        cache.pick_bvhs.retain(|id, _| live.contains(id));
         cache.links.retain(|id, _| live.contains(id));
     }
 
@@ -4723,6 +4733,27 @@ impl Document {
         out
     }
 
+    /// Plate-space BVH for surface picking: uses the textured surface when a
+    /// texture is active, and falls back to the untextured [`Document::shape`].
+    pub fn pick_bvh(&self, obj: &Object) -> Arc<Bvh> {
+        let Some(textured) = self.textured(obj) else {
+            return self.shape(obj).1;
+        };
+        let key = pick_key(obj);
+        if let Some((made_for, bvh)) = self.cache.borrow().pick_bvhs.get(&obj.id)
+            && *made_for == key
+        {
+            return Arc::clone(bvh);
+        }
+        let mesh = Self::placed(obj, &textured.mesh);
+        let bvh = Arc::new(Bvh::build(&mesh.vertices, &mesh.indices));
+        self.cache
+            .borrow_mut()
+            .pick_bvhs
+            .insert(obj.id, (key, Arc::clone(&bvh)));
+        bvh
+    }
+
     /// What the places a model wants tips depend on: its shape where it
     /// stands, the settings that find them, and the layer height.
     fn spots_key(&self, obj: &Object) -> u64 {
@@ -5980,11 +6011,12 @@ impl Document {
         hidden: &HashSet<u64>,
         clip: Option<(f32, f32)>,
     ) -> Option<(u64, Vec3, Vec3)> {
-        self.raycast_face(origin, dir, hidden, clip)
+        self.raycast_with(origin, dir, hidden, clip, |obj| self.pick_bvh(obj))
             .map(|(id, p, n, _)| (id, p, n))
     }
 
-    /// [`Document::raycast_visible`], with the face of the model that was hit.
+    /// [`Document::raycast_visible`] on the untextured mesh, with the face
+    /// index that was hit (used by painting, whose flags live on untextured faces).
     pub fn raycast_face(
         &self,
         origin: Vec3,
@@ -5992,13 +6024,24 @@ impl Document {
         hidden: &HashSet<u64>,
         clip: Option<(f32, f32)>,
     ) -> Option<(u64, Vec3, Vec3, u32)> {
+        self.raycast_with(origin, dir, hidden, clip, |obj| self.shape(obj).1)
+    }
+
+    fn raycast_with(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        hidden: &HashSet<u64>,
+        clip: Option<(f32, f32)>,
+        bvh_of: impl Fn(&Object) -> Arc<Bvh>,
+    ) -> Option<(u64, Vec3, Vec3, u32)> {
         let mut best: Option<(f32, u64, Vec3, Vec3, u32)> = None;
         let mut hits = Vec::new();
         for obj in &self.objects {
             if hidden.contains(&obj.id) {
                 continue;
             }
-            let (_, bvh) = self.shape(obj);
+            let bvh = bvh_of(obj);
             let limit = best.map(|(t, ..)| t).unwrap_or(f32::MAX);
             let found = match clip {
                 None => bvh.raycast(origin, dir, limit),
@@ -8548,6 +8591,56 @@ mod tests {
         assert!(top.paint.is_none());
         let (_, tmax) = Document::world_bounds(top).unwrap();
         assert!(tmax.x > max.x + 0.7, "{}", tmax.x);
+    }
+
+    #[test]
+    fn picking_hits_textured_surface_while_shape_stays_untextured() {
+        let mut doc = Document::new();
+        let id = doc.add_mesh("block".into(), box_mesh([0.0; 3], [12.0, 12.0, 12.0]));
+        let (min, max) = Document::world_bounds(doc.object(id).unwrap()).unwrap();
+        let mid_y = (min.y + max.y) * 0.5;
+        let mid_z = (min.z + max.z) * 0.5;
+        let face = {
+            let obj = doc.object(id).unwrap();
+            let (_, bvh) = doc.shape(obj);
+            bvh.raycast(Vec3::new(max.x + 10.0, mid_y, mid_z), Vec3::NEG_X, 50.0)
+                .unwrap()
+                .tri
+        };
+        assert!(doc.paint_fill(id, face, 10.0, paint::TEXTURE, paint::TEXTURE));
+        let texture = Texture {
+            pattern: texture::Pattern::Ribs,
+            depth_mm: 0.8,
+            size_mm: 2.0,
+            ..Texture::default()
+        };
+        assert!(doc.set_texture(id, texture));
+
+        // Sweep across one rib period on the +X face: picking must hit the
+        // displaced rib peaks while Document::shape stays on the untextured box.
+        let hidden = HashSet::new();
+        let mut max_pick_x = f32::NEG_INFINITY;
+        for step in 0..=20 {
+            let z = mid_z - 1.0 + step as f32 * 0.1;
+            let origin = Vec3::new(max.x + 10.0, mid_y, z);
+            let (hit_id, point, _) = doc
+                .raycast_visible(origin, Vec3::NEG_X, &hidden, None)
+                .unwrap();
+            assert_eq!(hit_id, id);
+            max_pick_x = max_pick_x.max(point.x);
+            let (_, plain_bvh) = doc.shape(doc.object(id).unwrap());
+            let plain_hit = plain_bvh.raycast(origin, Vec3::NEG_X, 50.0).unwrap();
+            assert!(
+                (plain_hit.point.x - max.x).abs() < 1e-3,
+                "shape() must stay untextured: {}",
+                plain_hit.point.x
+            );
+        }
+        assert!(
+            max_pick_x > max.x + 0.5,
+            "picking should hit raised texture ribs (got {max_pick_x} vs plain {})",
+            max.x
+        );
     }
 }
 

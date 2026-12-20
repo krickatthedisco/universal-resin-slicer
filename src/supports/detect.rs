@@ -1141,6 +1141,100 @@ fn build_facet_map(topo: &Topology, max_fillet_mm: f32) -> FacetMap {
         }
     }
 
+    // Also promote compact outer convex corner facets (truncation or chamfer
+    // triangles/polygons sitting between 3+ macro facets) so Voronoi flooding
+    // does not absorb them into adjacent faces and distort or break corner fins.
+    if macro_count >= 3 {
+        let mut patch_tris: Vec<Vec<usize>> = vec![Vec::new(); n_merged];
+        for (f, &p) in patch_of.iter().enumerate() {
+            if p != NONE {
+                patch_tris[p as usize].push(f);
+            }
+        }
+        let primary_macro = is_macro.clone();
+        let mut visited = vec![0u32; n_tris];
+        let mut stamp = 0u32;
+        for p in 0..n_merged {
+            if primary_macro[p] || patch_area[p] < 0.8 || patch_normal[p].length_squared() < 0.5 {
+                continue;
+            }
+            let span_u = (u_max[p] - u_min[p]).max(1e-3);
+            let span_v = (v_max[p] - v_min[p]).max(1e-3);
+            let (major, minor) = if span_u >= span_v {
+                (span_u, span_v)
+            } else {
+                (span_v, span_u)
+            };
+            if minor < 0.8 || major / minor > 3.0 {
+                continue;
+            }
+            let n = patch_normal[p];
+            let c = patch_center[p];
+            let recessed_pocket = patch_area.iter().enumerate().any(|(q, &aq)| {
+                q != p
+                    && aq > patch_area[p] * 1.15
+                    && patch_normal[q].dot(n) >= cos_parallel
+                    && (c - patch_center[q]).dot(patch_normal[q]) < -0.20
+            });
+            if recessed_pocket {
+                continue;
+            }
+            // Walk up to 1.5 mm through non-macro triangles to find neighboring
+            // primary macro facets (handles both sharp and filleted corners).
+            stamp += 1;
+            let mut queue: std::collections::VecDeque<(usize, f32)> =
+                std::collections::VecDeque::new();
+            for &f in &patch_tris[p] {
+                visited[f] = stamp;
+                queue.push_back((f, 0.0));
+            }
+            let mut adj_macros: Vec<usize> = Vec::new();
+            while let Some((f, d)) = queue.pop_front() {
+                for k in 0..3 {
+                    let g = topo.adj[f][k];
+                    if g == NONE {
+                        continue;
+                    }
+                    let gi = g as usize;
+                    if visited[gi] == stamp {
+                        continue;
+                    }
+                    let qp = patch_of[gi];
+                    if qp != NONE && primary_macro[qp as usize] {
+                        let qi = qp as usize;
+                        if !adj_macros.contains(&qi) {
+                            adj_macros.push(qi);
+                        }
+                        continue;
+                    }
+                    let step = if d == 0.0 {
+                        let tf = topo.tris[f];
+                        let u = topo.verts[tf[k] as usize];
+                        let v = topo.verts[tf[(k + 1) % 3] as usize];
+                        ((u + v) * 0.5).distance(tri_center[gi])
+                    } else {
+                        tri_center[f].distance(tri_center[gi])
+                    };
+                    if d + step <= 1.5 {
+                        visited[gi] = stamp;
+                        queue.push_back((gi, d + step));
+                    }
+                }
+            }
+            if adj_macros.len() < 3 {
+                continue;
+            }
+            let all_convex = adj_macros.iter().all(|&q| {
+                (patch_center[q] - c).dot(n) < -0.10
+                    && (c - patch_center[q]).dot(patch_normal[q]) < -0.10
+            });
+            if all_convex {
+                is_macro[p] = true;
+                macro_count += 1;
+            }
+        }
+    }
+
     let mut owner = vec![NONE; n_tris];
     if macro_count >= 2 {
         let mut dist = vec![f32::MAX; n_tris];
@@ -1756,6 +1850,224 @@ fn weld_and_trim_edge_segments(segs: &mut Vec<EdgeSegment>, bvh: &Bvh) {
     *segs = kept;
 }
 
+/// Carry macro-facet edge fins across small corner truncation or rounding
+/// facets where adjacent edges stop short of the corner weld radius.
+/// Only bridges open endpoints across a real downward/side-facing surface
+/// facet, choosing a straight chord along the facet's lower boundary or a
+/// surface-following midpoint path, whichever stays clear of the model.
+fn bridge_corner_facet_gaps(
+    segs: &mut Vec<EdgeSegment>,
+    bvh: &Bvh,
+    platform_only: bool,
+    bed_z: f32,
+) {
+    use std::collections::HashSet;
+
+    if segs.len() < 2 {
+        return;
+    }
+
+    const MIN_BRIDGE_MM: f32 = 0.35;
+    const MAX_BRIDGE_MM: f32 = 6.0;
+
+    let mut vmap: HashMap<[i32; 3], usize> = HashMap::new();
+    let mut vpos: Vec<Vec3> = Vec::new();
+    let mut vdeg: Vec<usize> = Vec::new();
+    let mut vdir: Vec<Vec3> = Vec::new();
+    let mut vnrm: Vec<Vec3> = Vec::new();
+    let mut vsegs: Vec<HashSet<usize>> = Vec::new();
+    let mut connected: HashSet<(usize, usize)> = HashSet::new();
+
+    for (si, s) in segs.iter().enumerate() {
+        let ka = quantize_v3(s.a);
+        let ia = *vmap.entry(ka).or_insert_with(|| {
+            let idx = vpos.len();
+            vpos.push(s.a);
+            vdeg.push(0);
+            vdir.push(Vec3::ZERO);
+            vnrm.push(Vec3::ZERO);
+            vsegs.push(HashSet::new());
+            idx
+        });
+        let kb = quantize_v3(s.b);
+        let ib = *vmap.entry(kb).or_insert_with(|| {
+            let idx = vpos.len();
+            vpos.push(s.b);
+            vdeg.push(0);
+            vdir.push(Vec3::ZERO);
+            vnrm.push(Vec3::ZERO);
+            vsegs.push(HashSet::new());
+            idx
+        });
+        if ia == ib {
+            continue;
+        }
+        vdeg[ia] += 1;
+        vdeg[ib] += 1;
+        vdir[ia] = (s.a - s.b).normalize_or_zero();
+        vdir[ib] = (s.b - s.a).normalize_or_zero();
+        vnrm[ia] += s.normal;
+        vnrm[ib] += s.normal;
+        vsegs[ia].insert(si);
+        vsegs[ib].insert(si);
+        connected.insert((ia.min(ib), ia.max(ib)));
+    }
+
+    if !vdeg.contains(&1) {
+        return;
+    }
+
+    struct Candidate {
+        tier: u8,
+        score: f32,
+        i: usize,
+        j: usize,
+        mid: Option<Vec3>,
+        normal: Vec3,
+    }
+
+    let n_verts = vpos.len();
+    let mut cands: Vec<Candidate> = Vec::new();
+    for i in 0..n_verts {
+        for j in (i + 1)..n_verts {
+            let open_i = vdeg[i] == 1;
+            let open_j = vdeg[j] == 1;
+            if !open_i && !open_j {
+                continue;
+            }
+            if connected.contains(&(i, j)) || !vsegs[i].is_disjoint(&vsegs[j]) {
+                continue;
+            }
+            let p = vpos[i];
+            let q = vpos[j];
+            let delta = q - p;
+            let d = delta.length();
+            if !(MIN_BRIDGE_MM..=MAX_BRIDGE_MM).contains(&d) {
+                continue;
+            }
+            let dxy = Vec2::new(delta.x, delta.y).length();
+            if dxy < 0.20 || (delta.z / d).abs() > 0.94 {
+                continue;
+            }
+            let bdir = delta / d;
+            if open_i && vdir[i].dot(bdir) < -0.05 {
+                continue;
+            }
+            if open_j && vdir[j].dot(-bdir) < -0.05 {
+                continue;
+            }
+
+            // Confirm the bridge hugs a real downward/side-facing corner facet
+            // rather than jumping across empty air or over an upper surface.
+            let max_surf_dist = (d * 0.25).clamp(0.85, 1.5);
+            let mut on_facet = true;
+            let mut mid_snap: Option<(f32, Vec3)> = None;
+            for t in [0.25_f32, 0.50, 0.75] {
+                let s = p.lerp(q, t);
+                let Some((dist, cp, _, cn)) = bvh.closest_point(s, max_surf_dist) else {
+                    on_facet = false;
+                    break;
+                };
+                if cn.z > 0.55 {
+                    on_facet = false;
+                    break;
+                }
+                if (t - 0.50).abs() < 0.01 {
+                    mid_snap = Some((dist, cp));
+                }
+            }
+            if !on_facet {
+                continue;
+            }
+
+            let mut n_bridge =
+                (vnrm[i].normalize_or_zero() + vnrm[j].normalize_or_zero()).normalize_or_zero();
+            if n_bridge.length_squared() < 0.25 || n_bridge.z > -0.1 {
+                n_bridge =
+                    Vec3::new(n_bridge.x, n_bridge.y, n_bridge.z.min(-0.35)).normalize_or_zero();
+            }
+
+            let straight_clear = [0.25_f32, 0.50, 0.75].iter().all(|&t| {
+                fin_clearance(p.lerp(q, t), n_bridge, bvh, platform_only, bed_z).is_some()
+            });
+            let curved_mid = mid_snap.and_then(|(dist, cp)| {
+                let want_follow = !straight_clear || dist > 0.35;
+                if want_follow
+                    && cp.z <= p.z.max(q.z) + 0.5
+                    && fin_clearance(cp, n_bridge, bvh, platform_only, bed_z).is_some()
+                    && fin_clearance(p.lerp(cp, 0.5), n_bridge, bvh, platform_only, bed_z).is_some()
+                    && fin_clearance(cp.lerp(q, 0.5), n_bridge, bvh, platform_only, bed_z).is_some()
+                {
+                    Some(cp)
+                } else {
+                    None
+                }
+            });
+
+            let chosen_mid = if let Some(cp) = curved_mid {
+                Some(cp)
+            } else if straight_clear {
+                None
+            } else {
+                continue;
+            };
+
+            let tier = if open_i && open_j { 0 } else { 1 };
+            let score = d + (p.z - q.z).abs() * 0.5;
+            cands.push(Candidate {
+                tier,
+                score,
+                i,
+                j,
+                mid: chosen_mid,
+                normal: n_bridge,
+            });
+        }
+    }
+
+    cands.sort_by(|a, b| {
+        a.tier
+            .cmp(&b.tier)
+            .then_with(|| a.score.total_cmp(&b.score))
+    });
+    let mut bridged_open: HashSet<usize> = HashSet::new();
+    for c in cands {
+        if (vdeg[c.i] == 1 && bridged_open.contains(&c.i))
+            || (vdeg[c.j] == 1 && bridged_open.contains(&c.j))
+            || connected.contains(&(c.i, c.j))
+        {
+            continue;
+        }
+        let p = vpos[c.i];
+        let q = vpos[c.j];
+        if let Some(m) = c.mid {
+            segs.push(EdgeSegment {
+                a: p,
+                b: m,
+                normal: c.normal,
+            });
+            segs.push(EdgeSegment {
+                a: m,
+                b: q,
+                normal: c.normal,
+            });
+        } else {
+            segs.push(EdgeSegment {
+                a: p,
+                b: q,
+                normal: c.normal,
+            });
+        }
+        if vdeg[c.i] == 1 {
+            bridged_open.insert(c.i);
+        }
+        if vdeg[c.j] == 1 {
+            bridged_open.insert(c.j);
+        }
+        connected.insert((c.i, c.j));
+    }
+}
+
 /// Build continuous thin-fin edge supports along all sharp downward convex
 /// edges of a model, chaining contiguous edges into smooth mitered fin ribbons
 /// and returning the watertight fin mesh plus bed-contact points for rafts.
@@ -1775,6 +2087,7 @@ pub fn build_edge_fins(
     }
     let mut segs = sharp_edge_segments(topo, style, bed_z, fin.min_angle_deg);
     weld_and_trim_edge_segments(&mut segs, bvh);
+    bridge_corner_facet_gaps(&mut segs, bvh, platform_only, bed_z);
     let chains = chain_edge_segments(&segs);
     let hw_tip = fin.contact_mm * 0.5;
     let hw_body = fin.body_mm * 0.5;
@@ -2754,5 +3067,225 @@ mod tests {
         let m = slab(10.0, 0.25, pit, |_, _| 0.0);
         let topo = Topology::build(&m);
         assert!(islands(&topo, &PRESETS[1].style, 0.05, 0.05).is_empty());
+    }
+
+    fn convex_mesh_from_planes(planes: &[(Vec3, f32)]) -> Mesh {
+        let mut verts: Vec<Vec3> = Vec::new();
+        let m = planes.len();
+        for i in 0..m {
+            let (n1, d1) = planes[i];
+            for j in (i + 1)..m {
+                let (n2, d2) = planes[j];
+                if n1.cross(n2).length() < 1e-5 {
+                    continue;
+                }
+                for &(n3, d3) in &planes[(j + 1)..m] {
+                    let det = n1.dot(n2.cross(n3));
+                    if det.abs() < 1e-5 {
+                        continue;
+                    }
+                    let p = (n2.cross(n3) * d1 + n3.cross(n1) * d2 + n1.cross(n2) * d3) / det;
+                    if planes.iter().all(|&(n, d)| n.dot(p) <= d + 1e-3)
+                        && verts.iter().all(|&q| p.distance(q) > 1e-2)
+                    {
+                        verts.push(p);
+                    }
+                }
+            }
+        }
+        let mut indices: Vec<u32> = Vec::new();
+        for &(n, d) in planes {
+            let mut ring: Vec<usize> = verts
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| (n.dot(**p) - d).abs() < 1e-2)
+                .map(|(i, _)| i)
+                .collect();
+            if ring.len() < 3 {
+                continue;
+            }
+            let c: Vec3 = ring.iter().map(|&i| verts[i]).sum::<Vec3>() / ring.len() as f32;
+            let u = (verts[ring[0]] - c).normalize();
+            let v = n.cross(u).normalize();
+            ring.sort_by(|&a, &b| {
+                let da = verts[a] - c;
+                let db = verts[b] - c;
+                da.dot(v)
+                    .atan2(da.dot(u))
+                    .total_cmp(&db.dot(v).atan2(db.dot(u)))
+            });
+            for k in 1..(ring.len() - 1) {
+                indices.extend_from_slice(&[ring[0] as u32, ring[k] as u32, ring[k + 1] as u32]);
+            }
+        }
+        Mesh {
+            vertices: verts.into_iter().map(|v| v.to_array()).collect(),
+            indices,
+        }
+    }
+
+    fn assert_lowest_fin_ring_closed_and_clear(
+        label: &str,
+        die: &Mesh,
+        planes: &[(Vec3, f32)],
+        fin: &super::super::EdgeFin,
+    ) {
+        let style = PRESETS[1].style;
+        let topo = Topology::build(die);
+        let bvh = Bvh::build(&die.vertices, &die.indices);
+        let (fin_mesh, bed) = build_edge_fins(&topo, &bvh, &style, fin, true, 0.0);
+        assert!(!fin_mesh.indices.is_empty(), "{label}: empty fin mesh");
+        assert!(!bed.is_empty(), "{label}: no bed points");
+        let health = fin_mesh.health();
+        assert!(
+            health.closed() && health.flipped == 0,
+            "{label}: fin mesh not watertight: {health:?}"
+        );
+        assert!(
+            fin_mesh.signed_volume_mm3() > 0.0,
+            "{label}: fin mesh must be outward wound"
+        );
+
+        // Extract the closed lowest perimeter polygon of the die and verify
+        // there is no gap wider than the fin thickness anywhere along it.
+        let min_z = die
+            .vertices
+            .iter()
+            .map(|v| v[2])
+            .fold(f32::INFINITY, f32::min);
+        let mut ring: Vec<Vec3> = die
+            .vertices
+            .iter()
+            .map(|&v| Vec3::from_array(v))
+            .filter(|p| p.z <= min_z + 0.05)
+            .collect();
+        assert!(ring.len() >= 6, "{label}: expected truncated bottom ring");
+        let center: Vec3 = ring.iter().copied().sum::<Vec3>() / ring.len() as f32;
+        ring.sort_by(|a, b| {
+            (a.y - center.y)
+                .atan2(a.x - center.x)
+                .total_cmp(&(b.y - center.y).atan2(b.x - center.x))
+        });
+
+        let fin_bvh = Bvh::build(&fin_mesh.vertices, &fin_mesh.indices);
+        let max_gap = fin.body_mm;
+        for i in 0..ring.len() {
+            let a = ring[i];
+            let b = ring[(i + 1) % ring.len()];
+            let len = a.distance(b);
+            let steps = (len / (max_gap * 0.4)).ceil().max(2.0) as usize;
+            for s in 0..=steps {
+                let p = a.lerp(b, s as f32 / steps as f32);
+                assert!(
+                    fin_bvh.closest_point(p, max_gap).is_some(),
+                    "{label}: gap wider than {max_gap} mm near {p:?} along edge {a:?}->{b:?}"
+                );
+            }
+        }
+
+        // Verify the fin mesh stays clear of the convex die interior (beyond
+        // the intentional top contact penetration).
+        let allowed_pen = fin.penetration_mm + 0.25;
+        for &v in &fin_mesh.vertices {
+            let p = Vec3::from_array(v);
+            let signed = planes
+                .iter()
+                .map(|&(n, d)| n.dot(p) - d)
+                .fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                signed >= -allowed_pen,
+                "{label}: fin vertex {p:?} penetrates die by {:.2} mm",
+                -signed
+            );
+        }
+    }
+
+    #[test]
+    fn truncated_dodecahedron_edge_fins_close_across_truncated_corners() {
+        let phi = (1.0 + 5.0_f32.sqrt()) * 0.5;
+        let inv = 1.0 / phi;
+        let inradius = 7.65_f32;
+        let r_circum = inradius / ((5.0 + 2.0 * 5.0_f32.sqrt()) / 15.0).sqrt();
+        let d_trunc = r_circum * (1.0 - 0.095);
+
+        let mut raw_planes: Vec<(Vec3, f32)> = Vec::with_capacity(32);
+        for s1 in [-1.0_f32, 1.0] {
+            for s2 in [-1.0_f32, 1.0] {
+                raw_planes.push((Vec3::new(0.0, s1 * phi, s2).normalize(), inradius));
+                raw_planes.push((Vec3::new(s1 * phi, s2, 0.0).normalize(), inradius));
+                raw_planes.push((Vec3::new(s2, 0.0, s1 * phi).normalize(), inradius));
+            }
+        }
+        for sx in [-1.0_f32, 1.0] {
+            for sy in [-1.0_f32, 1.0] {
+                for sz in [-1.0_f32, 1.0] {
+                    raw_planes.push((Vec3::new(sx, sy, sz).normalize(), d_trunc));
+                }
+            }
+        }
+        for s1 in [-1.0_f32, 1.0] {
+            for s2 in [-1.0_f32, 1.0] {
+                raw_planes.push((Vec3::new(0.0, s1 * inv, s2 * phi).normalize(), d_trunc));
+                raw_planes.push((Vec3::new(s1 * inv, s2 * phi, 0.0).normalize(), d_trunc));
+                raw_planes.push((Vec3::new(s2 * phi, 0.0, s1 * inv).normalize(), d_trunc));
+            }
+        }
+
+        // Rest flat on one decagon face, lifted 5 mm above the bed.
+        let rot = glam::Quat::from_rotation_arc(Vec3::new(0.0, phi, -1.0).normalize(), -Vec3::Z);
+        let shift = Vec3::new(0.0, 0.0, 5.0 + inradius);
+        let planes: Vec<(Vec3, f32)> = raw_planes
+            .into_iter()
+            .map(|(n, d)| {
+                let nr = (rot * n).normalize();
+                (nr, d + nr.dot(shift))
+            })
+            .collect();
+        let die = convex_mesh_from_planes(&planes);
+        let h = die.health();
+        assert!(h.closed() && h.flipped == 0, "truncated d12: {h:?}");
+
+        let fin = super::super::EdgeFin {
+            enabled: true,
+            ..Default::default()
+        };
+        assert_lowest_fin_ring_closed_and_clear("truncated d12", &die, &planes, &fin);
+    }
+
+    #[test]
+    fn chamfered_cube_edge_fins_close_across_chamfered_corners() {
+        let half = 8.0_f32;
+        let corner_cut = 3.0_f32;
+        let d_corner = (3.0 * half - corner_cut) / 3.0_f32.sqrt();
+        let shift = Vec3::new(0.0, 0.0, 5.0 + half);
+
+        let mut raw_planes = vec![
+            (Vec3::X, half),
+            (-Vec3::X, half),
+            (Vec3::Y, half),
+            (-Vec3::Y, half),
+            (Vec3::Z, half),
+            (-Vec3::Z, half),
+        ];
+        for sx in [-1.0_f32, 1.0] {
+            for sy in [-1.0_f32, 1.0] {
+                for sz in [-1.0_f32, 1.0] {
+                    raw_planes.push((Vec3::new(sx, sy, sz).normalize(), d_corner));
+                }
+            }
+        }
+        let planes: Vec<(Vec3, f32)> = raw_planes
+            .into_iter()
+            .map(|(n, d)| (n, d + n.dot(shift)))
+            .collect();
+        let die = convex_mesh_from_planes(&planes);
+        let h = die.health();
+        assert!(h.closed() && h.flipped == 0, "chamfered cube: {h:?}");
+
+        let fin = super::super::EdgeFin {
+            enabled: true,
+            ..Default::default()
+        };
+        assert_lowest_fin_ring_closed_and_clear("chamfered cube", &die, &planes, &fin);
     }
 }

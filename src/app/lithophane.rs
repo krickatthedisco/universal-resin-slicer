@@ -942,7 +942,15 @@ impl AmberApp {
         let sources = self.litho.source_paths();
         let job = Job::start(key, ctx, move || {
             let made = litho::make(&sides, lid.as_deref(), &settings)?;
-            litho::export_folder(&made, &settings, &name, &parent, &sources)
+            litho::export_folder(
+                &made,
+                &sides,
+                lid.as_deref(),
+                &settings,
+                &name,
+                &parent,
+                &sources,
+            )
         });
         self.litho.exporting = Some((job, Instant::now()));
     }

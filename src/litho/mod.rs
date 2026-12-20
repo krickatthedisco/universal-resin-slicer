@@ -1252,9 +1252,12 @@ fn clean_stem(raw: &str) -> String {
 /// - `"<name> box.stl"` for a cube's main piece (or `"<name>.stl"` for other shapes)
 /// - `"<name> top.stl"` for the lid, and `"<name> <part>.stl"` for any other separate part
 /// - `"<name>.json"` with Amber's sanitized settings
+/// - `"Color Images Page N.png"` at 300 DPI (with PNG `pHYs` metadata) for light-box panels
 /// - copies of each unique source image file in `source_images`
-pub fn export_folder(
+pub fn export_folder<P: Borrow<Picture>>(
     made: &Made,
+    sides: &[P],
+    lid: Option<&Picture>,
     settings: &Litho,
     name: &str,
     parent: &Path,
@@ -1331,7 +1334,217 @@ pub fn export_folder(
         }
         files.push(dst);
     }
+    if settings.shape == Shape::Cube && !sides.is_empty() {
+        let pages = write_color_pages(sides, lid, &settings.sanitized(), &dir)?;
+        files.extend(pages);
+    }
     Ok(ExportedFolder { dir, files })
+}
+
+/// Resolution of printable colour backing pages, in dots per inch.
+const COLOR_PAGE_DPI: f32 = 300.0;
+/// US Letter sheet dimensions at 300 DPI (215.9 × 279.4 mm).
+const COLOR_PAGE_W_PX: u32 = 2550;
+const COLOR_PAGE_H_PX: u32 = 3300;
+const COLOR_PAGE_MARGIN_MM: f32 = 10.0;
+const COLOR_PAGE_GAP_MM: f32 = 6.0;
+
+fn mm_to_px(mm: f32) -> u32 {
+    ((mm * COLOR_PAGE_DPI / 25.4).round() as u32).max(1)
+}
+
+/// Renders one panel's colour image oriented, cropped, mirrored for placement
+/// behind the lithophane, and scaled to its printed window size at 300 DPI.
+fn render_color_panel(
+    pic: &Picture,
+    turn: u8,
+    crop: [f32; 2],
+    s: &Litho,
+    size_mm: [f32; 2],
+) -> Result<image::RgbaImage> {
+    let mut img = image::RgbaImage::from_raw(pic.width, pic.height, pic.color_rgba())
+        .context("invalid picture dimensions")?;
+    img = match turn % 4 {
+        1 => image::imageops::rotate90(&img),
+        2 => image::imageops::rotate180(&img),
+        3 => image::imageops::rotate270(&img),
+        _ => img,
+    };
+    if s.tone.flip_v {
+        img = image::imageops::flip_vertical(&img);
+    }
+    // Placed face-in behind the lithophane, so mirror horizontally unless the
+    // user's tone already mirrored it.
+    if !s.tone.mirror {
+        img = image::imageops::flip_horizontal(&img);
+    }
+    let out_w = mm_to_px(size_mm[0]);
+    let out_h = mm_to_px(size_mm[1]);
+    let (iw, ih) = img.dimensions();
+    let zoom = s.zoom.clamp(1.0, 4.0);
+    let target_aspect = size_mm[0] / size_mm[1].max(1e-3);
+    let src_aspect = iw as f32 / ih.max(1) as f32;
+    let out = match s.fit {
+        Fit::Fill => {
+            let (mut cw, mut ch) = if src_aspect > target_aspect {
+                (ih as f32 * target_aspect, ih as f32)
+            } else {
+                (iw as f32, iw as f32 / target_aspect)
+            };
+            cw = (cw / zoom).clamp(1.0, iw as f32);
+            ch = (ch / zoom).clamp(1.0, ih as f32);
+            let cx = ((iw as f32 - cw) * crop[0].clamp(0.0, 1.0)).round() as u32;
+            let cy = ((ih as f32 - ch) * crop[1].clamp(0.0, 1.0)).round() as u32;
+            let cw_u = (cw.round() as u32).clamp(1, iw - cx);
+            let ch_u = (ch.round() as u32).clamp(1, ih - cy);
+            let cropped = image::imageops::crop_imm(&img, cx, cy, cw_u, ch_u).to_image();
+            image::imageops::resize(
+                &cropped,
+                out_w,
+                out_h,
+                image::imageops::FilterType::Lanczos3,
+            )
+        }
+        Fit::Stretch => {
+            image::imageops::resize(&img, out_w, out_h, image::imageops::FilterType::Lanczos3)
+        }
+        Fit::Fit => {
+            let (rw, rh) = if src_aspect > target_aspect {
+                (out_w, ((out_w as f32 / src_aspect).round() as u32).max(1))
+            } else {
+                (((out_h as f32 * src_aspect).round() as u32).max(1), out_h)
+            };
+            let resized = image::imageops::resize(
+                &img,
+                rw.min(out_w),
+                rh.min(out_h),
+                image::imageops::FilterType::Lanczos3,
+            );
+            let mut canvas = image::RgbaImage::from_pixel(out_w, out_h, image::Rgba([255; 4]));
+            let ox = i64::from((out_w - resized.width()) / 2);
+            let oy = i64::from((out_h - resized.height()) / 2);
+            image::imageops::overlay(&mut canvas, &resized, ox, oy);
+            canvas
+        }
+    };
+    Ok(out)
+}
+
+/// Writes a PNG with a `pHYs` chunk declaring `dpi` so print dialogs honour
+/// the physical millimetre dimensions.
+fn save_png_with_dpi(img: &image::RgbaImage, path: &Path, dpi: f32) -> Result<()> {
+    let file = std::fs::File::create(path)
+        .with_context(|| format!("could not create {}", path.display()))?;
+    let w = std::io::BufWriter::new(file);
+    let mut enc = png::Encoder::new(w, img.width(), img.height());
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let dpm = (f64::from(dpi) / 0.0254).round() as u32;
+    enc.set_pixel_dims(Some(png::PixelDimensions {
+        xppu: dpm,
+        yppu: dpm,
+        unit: png::Unit::Meter,
+    }));
+    let mut writer = enc
+        .write_header()
+        .with_context(|| format!("could not write PNG header for {}", path.display()))?;
+    writer
+        .write_image_data(img.as_raw())
+        .with_context(|| format!("could not write PNG data for {}", path.display()))?;
+    Ok(())
+}
+
+/// Tiles a light box's panel colour pictures onto 300 DPI paper sheets and
+/// writes `"Color Images Page 1.png"`, `"Color Images Page 2.png"`, etc.
+fn write_color_pages<P: Borrow<Picture>>(
+    sides: &[P],
+    lid: Option<&Picture>,
+    s: &Litho,
+    dir: &Path,
+) -> Result<Vec<PathBuf>> {
+    let [w, d] = s.cube_mm;
+    let h = s.height_mm;
+    let panel_count = s.panels();
+    let mut tiles = Vec::with_capacity(panel_count + usize::from(s.has_lid()));
+    for j in 0..panel_count {
+        let pic = sides.get(j).unwrap_or(&sides[0]).borrow();
+        let panel_w = if j % 2 == 0 { w } else { d };
+        let fw = s.frame_mm.min(panel_w * 0.3).min(h * 0.3);
+        let win = [(panel_w - 2.0 * fw).max(1.0), (h - 2.0 * fw).max(1.0)];
+        tiles.push(render_color_panel(pic, s.turn_of(j), s.crop_of(j), s, win)?);
+    }
+    if s.has_lid() {
+        let pic = lid.unwrap_or_else(|| sides[0].borrow());
+        let face = s.frame_thick_mm.max(s.thickest_mm);
+        let wing = (face + 1.0).min(w * 0.35);
+        let d_lid = (d - wing).max(10.0);
+        let max_groove = (w.min(d) * 0.5 - face - 1.0).max(0.5);
+        let groove = s.lid_groove_mm.clamp(0.5, 8.0).min(max_groove);
+        let lip_play = s.lid_fit_mm.clamp(0.25, 1.0);
+        let cap_inset = (face + groove + lip_play).min(w * 0.45).min(d * 0.45);
+        let front_cap = (d - cap_inset).clamp(wing.min(d_lid * 0.5), d_lid);
+        let fw = s.frame_mm.min(w * 0.3).min(d_lid * 0.3);
+        let u0 = fw.max(cap_inset + 0.5).min(w * 0.4);
+        let u1 = (w - u0).max(u0 + 1.0);
+        let v0 = fw.min(d_lid * 0.4);
+        let v1 = (d_lid - fw).min(front_cap - 0.5).max(v0 + 1.0);
+        let win = [(u1 - u0).max(1.0), (v1 - v0).max(1.0)];
+        tiles.push(render_color_panel(pic, s.lid_turn, s.lid_crop, s, win)?);
+    }
+
+    let margin = mm_to_px(COLOR_PAGE_MARGIN_MM);
+    let gap = mm_to_px(COLOR_PAGE_GAP_MM);
+    let usable_w = COLOR_PAGE_W_PX - 2 * margin;
+    let usable_h = COLOR_PAGE_H_PX - 2 * margin;
+
+    let mut pages: Vec<image::RgbaImage> = Vec::new();
+    let mut x = margin;
+    let mut y = margin;
+    let mut row_h = 0u32;
+
+    for mut tile in tiles {
+        let fits = |tw: u32, th: u32, cur_x: u32, cur_y: u32| {
+            cur_x + tw <= margin + usable_w && cur_y + th <= margin + usable_h
+        };
+        if pages.is_empty() {
+            pages.push(image::RgbaImage::from_pixel(
+                COLOR_PAGE_W_PX,
+                COLOR_PAGE_H_PX,
+                image::Rgba([255; 4]),
+            ));
+        }
+        // Try rotating 90° if that lets the tile fit on the current shelf.
+        if !fits(tile.width(), tile.height(), x, y) && fits(tile.height(), tile.width(), x, y) {
+            tile = image::imageops::rotate90(&tile);
+        }
+        if x + tile.width() > margin + usable_w && x > margin {
+            x = margin;
+            y = y.saturating_add(row_h + gap);
+            row_h = 0;
+        }
+        if y + tile.height() > margin + usable_h && y > margin {
+            pages.push(image::RgbaImage::from_pixel(
+                COLOR_PAGE_W_PX,
+                COLOR_PAGE_H_PX,
+                image::Rgba([255; 4]),
+            ));
+            x = margin;
+            y = margin;
+            row_h = 0;
+        }
+        let page = pages.last_mut().expect("page created above");
+        image::imageops::overlay(page, &tile, i64::from(x), i64::from(y));
+        x = x.saturating_add(tile.width() + gap);
+        row_h = row_h.max(tile.height());
+    }
+
+    let mut out_paths = Vec::with_capacity(pages.len());
+    for (i, page) in pages.iter().enumerate() {
+        let path = dir.join(format!("Color Images Page {}.png", i + 1));
+        save_png_with_dpi(page, &path, COLOR_PAGE_DPI)?;
+        out_paths.push(path);
+    }
+    Ok(out_paths)
 }
 
 #[cfg(test)]

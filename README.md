@@ -188,8 +188,8 @@ Amber shows this warning wherever they can be turned on.
   rings for E12, E14, E26, E27, B22 and harp fittings, pendants and cord
   notches. It shows lit from behind as you tune it, and prints standing up
   without supports, with vents so nothing hollow pulls like a suction cup.
-  Export folder saves every part, the settings and copies of the pictures
-  together. See [docs/lithophanes.md](docs/lithophanes.md).
+  Export folder saves every part, the settings, copies of the pictures and
+  printable colour pages to put behind them. See [docs/lithophanes.md](docs/lithophanes.md).
 - **Case:** a carrying case to print in soft TPU, with a pocket shaped to
   each mini on the plate, like the tray in an action figure's box. Pockets
   open straight up so nothing catches, the fit goes from a tight shrink-wrap
