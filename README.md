@@ -7,15 +7,16 @@ kinds of print file**, carries **402 resins** with about 1,600 published
 starting points, and can send a print to printers on your network and watch
 it run.
 
-The window is a native app (Rust, egui, OpenGL) for Windows, macOS and Linux.
-Nothing is uploaded anywhere, and no account is needed.
+The window is a native app (Rust, egui, OpenGL) for Windows, macOS, Linux
+and Android. Nothing is uploaded anywhere, and no account is needed.
 
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-krickatthedisco-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/krickatthedisco)
 
 ## Get it
 
 Download `amber.exe` (Windows, 64-bit), `Amber-macos.dmg` (macOS 11 or newer,
-Apple silicon or Intel) or `amber-linux-x86_64.tar.gz` from the
+Apple silicon or Intel), `amber-linux-x86_64.tar.gz` or `Amber-android.apk`
+(Android 11 or newer) from the
 [latest release](https://github.com/krickatthedisco/universal-resin-slicer/releases/latest).
 `amber.exe` needs no installer: copy it anywhere and double-click it.
 
@@ -44,6 +45,15 @@ where this README says Ctrl. The command line is inside the app:
 
 On Linux, unpack the archive and run `amber/amber`. It needs OpenGL 3.3 and X11
 or Wayland.
+
+On Android, open `Amber-android.apk` and let your browser or file manager
+install it when asked. It suits a tablet or a Chromebook best; a phone shows
+everything smaller. The first time you open or save a file, tap Allow file
+access and turn it on for Amber, so it can reach your Downloads and other
+folders. Drag beside a model to turn the plate, use two fingers to move and
+zoom, and press and hold where this README says right-click. Everything runs
+on the device, so big models want a fast one with plenty of memory. There is
+no command line there.
 
 ## A first print
 
@@ -393,10 +403,19 @@ cargo build --release --target x86_64-apple-darwin
 packaging/macos/make-app.sh
 ```
 
-GitHub builds all three on every pull request and every push to main
+With the Android SDK, the NDK and Java, build `dist/Amber-android.apk`
+([packaging/android/make-apk.py](packaging/android/make-apk.py) says how to
+point it at them and at a signing key):
+
+```text
+rustup target add aarch64-linux-android x86_64-linux-android
+python3 packaging/android/make-apk.py
+```
+
+GitHub builds all four on every pull request and every push to main
 ([.github/workflows/build.yml](.github/workflows/build.yml)), and
 publishing a release attaches `Amber-macos.dmg`,
-`amber-linux-x86_64.tar.gz` and `amber.exe` to it.
+`amber-linux-x86_64.tar.gz`, `amber.exe` and `Amber-android.apk` to it.
 
 `cargo test --release` runs the test suite.
 

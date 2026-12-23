@@ -1,7 +1,7 @@
-# Builds Amber for macOS, Linux and Windows, and runs the tests on macOS
-# and Linux. Publishing a release on GitHub attaches the three downloads
-# the README names: Amber-macos.dmg, amber-linux-x86_64.tar.gz and
-# amber.exe.
+# Builds Amber for macOS, Linux, Windows and Android, and runs the tests on
+# macOS and Linux. Publishing a release on GitHub attaches the four
+# downloads the README names: Amber-macos.dmg, amber-linux-x86_64.tar.gz,
+# amber.exe and Amber-android.apk.
 name: Build
 
 on:
@@ -167,10 +167,54 @@ jobs:
           path: dist/amber.exe
           if-no-files-found: error
 
+  android:
+    name: Android
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - name: Tools
+        # The runner has the Android SDK, the NDK and Java already.
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add aarch64-linux-android x86_64-linux-android
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: android-${{ hashFiles('Cargo.lock') }}
+          restore-keys: android-
+      - name: Build, pack and sign
+        env:
+          KEYSTORE_BASE64: ${{ secrets.AMBER_KEYSTORE_BASE64 }}
+          AMBER_KEYSTORE_PASSWORD: ${{ secrets.AMBER_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            export AMBER_KEYSTORE="$RUNNER_TEMP/amber.p12"
+            trap 'rm -f "$AMBER_KEYSTORE"' EXIT
+            (umask 077; base64 -d <<<"$KEYSTORE_BASE64" >"$AMBER_KEYSTORE")
+          elif [ "$GITHUB_EVENT_NAME" = release ]; then
+            # Signed with another key, it would not install as an update.
+            echo "::error::A release needs the AMBER_KEYSTORE_BASE64 secret"
+            exit 1
+          fi
+          unset KEYSTORE_BASE64
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          python3 packaging/android/make-apk.py
+      - uses: actions/upload-artifact@v6
+        with:
+          name: amber-android
+          path: dist/Amber-android.apk
+          if-no-files-found: error
+
   publish:
     name: Attach the downloads to the release
     if: github.event_name == 'release'
-    needs: [macos, linux, windows]
+    needs: [macos, linux, windows, android]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -180,7 +224,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          for name in Amber-macos amber-linux amber-windows; do
+          for name in Amber-macos amber-linux amber-windows amber-android; do
             gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$name" --dir files
           done
           ls -l files
@@ -190,4 +234,4 @@ jobs:
           TAG: ${{ github.event.release.tag_name }}
         run: |
           gh release upload "$TAG" files/Amber-macos.dmg files/amber-linux-x86_64.tar.gz files/amber.exe \
-            --clobber --repo "$GITHUB_REPOSITORY"
+            files/Amber-android.apk --clobber --repo "$GITHUB_REPOSITORY"

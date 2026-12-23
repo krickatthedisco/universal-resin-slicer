@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Android
+
+- **Amber runs on Android.** The same slicer as on a computer, for tablets,
+  phones and Chromebooks with Android 11 or newer. Drag beside a model to
+  turn the plate, use two fingers to move and zoom, and press and hold for
+  the menu.
+
 ## 0.6.1
 
 ### Supports

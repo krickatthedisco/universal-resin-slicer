@@ -276,7 +276,9 @@ impl AmberApp {
         if self.texture_shelf == Category::Mine && patterns.is_empty() {
             ui.label(egui::RichText::new("No custom textures yet").weak());
         }
-        if add && let Some(id) = self.add_picture() {
+        if (add || files::ready(&Ask::TexturePicture))
+            && let Some(id) = self.add_picture()
+        {
             if (texture.size_mm - texture.pattern.size_mm()).abs() < 1e-3 {
                 texture.size_mm = Pattern::Custom(id).size_mm();
             }
@@ -319,7 +321,7 @@ impl AmberApp {
     /// Asks for a picture, adds it to the library and keeps a copy for next
     /// time. Returns its id.
     fn add_picture(&mut self) -> Option<u64> {
-        let path = rfd::FileDialog::new()
+        let path = FileDialog::new(Ask::TexturePicture)
             .add_filter(
                 "Pictures",
                 &[

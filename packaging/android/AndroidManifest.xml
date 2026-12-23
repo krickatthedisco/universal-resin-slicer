@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- make-apk.py fills in the version. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.krickatthedisco.amber">
+
+    <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="35" />
+
+    <uses-feature android:glEsVersion="0x00030000" android:required="true" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+
+    <!-- Printers on the local network, and their cameras. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Opening models and saving prints in the folders the user picks.
+         Amber asks for it the first time a file is opened or saved. -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+
+    <!-- hasCode is false: Amber is all in libamber.so. -->
+    <application
+        android:hasCode="false"
+        android:label="Amber"
+        android:icon="@mipmap/icon"
+        android:theme="@style/Amber"
+        android:allowBackup="true"
+        android:largeHeap="true"
+        android:extractNativeLibs="true">
+        <activity
+            android:name="android.app.NativeActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:screenOrientation="sensorLandscape"
+            android:resizeableActivity="true"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboard|keyboardHidden|navigation|uiMode|fontScale|locale|layoutDirection|touchscreen|colorMode">
+            <meta-data android:name="android.app.lib_name" android:value="amber" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

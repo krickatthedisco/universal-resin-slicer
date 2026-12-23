@@ -3,6 +3,7 @@
 //! between, and slice and export one after another.
 
 use super::{AmberApp, View, default_export_name, plural, sanitize_filename, write_print};
+use crate::files::{Ask, FileDialog};
 use crate::scene::{Carried, Document, VolumeKind};
 use crate::slice;
 use eframe::egui;
@@ -405,7 +406,8 @@ impl AmberApp {
             self.status = "Already exporting the plates".into();
             return;
         }
-        let mut dialog = rfd::FileDialog::new().set_title("Folder for the plates' print files");
+        let mut dialog =
+            FileDialog::new(Ask::PlatesFolder).set_title("Folder for the plates' print files");
         // Beside the project, when it has been saved: the likeliest place.
         if let Some(dir) = self.plate_path.as_deref().and_then(std::path::Path::parent) {
             dialog = dialog.set_directory(dir);

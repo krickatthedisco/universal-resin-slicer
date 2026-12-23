@@ -577,11 +577,11 @@ impl AmberApp {
     }
 
     /// Saves the case for the printer that prints TPU.
-    fn case_save(&mut self) {
+    pub(super) fn case_save(&mut self) {
         let Some(output) = self.carrying.made.as_ref().map(|m| Arc::clone(&m.output)) else {
             return;
         };
-        let Some(mut path) = rfd::FileDialog::new()
+        let Some(mut path) = FileDialog::new(Ask::CaseSave)
             .add_filter("3MF", &["3mf"])
             .add_filter("STL", &["stl"])
             .set_file_name(format!("{PLATE_NAME}.3mf"))

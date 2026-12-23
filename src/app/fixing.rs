@@ -405,12 +405,12 @@ impl AmberApp {
         }));
     }
 
-    fn export_model(&mut self, id: u64) {
+    pub(super) fn export_model(&mut self, id: u64) {
         let Some(obj) = self.doc.object(id) else {
             return;
         };
         let name = format!("{}.stl", obj.name);
-        let Some(path) = rfd::FileDialog::new()
+        let Some(path) = FileDialog::new(Ask::ExportModel(id))
             .set_file_name(&name)
             .add_filter("STL", &["stl"])
             .add_filter("OBJ", &["obj"])

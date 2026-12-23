@@ -12,6 +12,8 @@ mod printers;
 mod recovery;
 mod yours;
 
+use crate::files::{self, Ask, FileDialog};
+
 use crate::catalog;
 use crate::cli::{grouped, plural};
 use crate::formats;
@@ -594,6 +596,9 @@ pub struct AmberApp {
     failed_cursor: usize,
     /// This left-drag started off any tip, so it orbits the view.
     support_orbit: bool,
+    /// Two fingers moved the view, or one was held for a menu. Nothing else
+    /// happens until they lift.
+    hands_off: bool,
     /// Text tool: what the next click puts on a model.
     text_template: Label,
     /// The next text is sunken (engraved) rather than raised.
@@ -895,6 +900,7 @@ impl AmberApp {
             support_cache: None,
             failed_cursor: 0,
             support_orbit: false,
+            hands_off: false,
             text_template,
             text_engrave,
             text_note: String::new(),
@@ -1010,7 +1016,7 @@ impl AmberApp {
             .rsplit_once('.')
             .map_or(self.export_name.as_str(), |(stem, _)| stem)
             .to_string();
-        let Some(path) = rfd::FileDialog::new()
+        let Some(path) = FileDialog::new(Ask::MeshExport)
             .set_file_name(format!("{stem}-supported.3mf"))
             .add_filter("3MF, each model and the supports apart", &["3mf"])
             .add_filter("STL, one mesh", &["stl"])
@@ -1057,9 +1063,34 @@ impl AmberApp {
         };
     }
 
+    /// Does again what asked for a file, now that the answer is waiting.
+    fn answered(&mut self, ask: Ask) {
+        match ask {
+            Ask::CaseSave => self.case_save(),
+            Ask::ExportModel(id) => self.export_model(id),
+            Ask::ExportPrint(force) => self.export_print(force),
+            Ask::LayerPicture => self.export_layer_png(),
+            Ask::LithoPicture(side) => self.litho_choose(side),
+            Ask::LithoPictures => self.litho_choose_many(),
+            Ask::MeshExport => self.export_plate_mesh(),
+            Ask::OpenModels => self.open_dialog(),
+            Ask::OpenPlate => self.open_plate_dialog(),
+            Ask::OpenPrint => self.open_print_dialog(),
+            Ask::PlatesFolder => self.export_all_plates(),
+            Ask::SavePlate => self.save_plate(true),
+            // These go on where their button is drawn.
+            Ask::CameraPicture(_)
+            | Ask::Font
+            | Ask::LithoFolder
+            | Ask::SvgNew
+            | Ask::SvgReplace
+            | Ask::TexturePicture => {}
+        }
+    }
+
     fn open_print_dialog(&mut self) {
         let extensions = crate::open::extensions();
-        if let Some(path) = rfd::FileDialog::new()
+        if let Some(path) = FileDialog::new(Ask::OpenPrint)
             .add_filter("Print files", &extensions)
             .pick_file()
         {
@@ -1599,7 +1630,7 @@ impl AmberApp {
                 self.machine.name
             );
         }
-        let mut dialog = rfd::FileDialog::new().set_file_name(&name);
+        let mut dialog = FileDialog::new(Ask::ExportPrint(force)).set_file_name(&name);
         let mut seen: Vec<&str> = Vec::new();
         for format in std::iter::once(chosen).chain(PrintFormat::ALL) {
             let filter_ext = self.machine.format_extension(format);
@@ -1712,7 +1743,7 @@ impl AmberApp {
         };
         let (flip_x, flip_y) = slice::plate_axis_flips(self.layer_machine());
         slice::flip_rgba(&mut rgba, w, h, flip_x, flip_y);
-        let Some(path) = rfd::FileDialog::new()
+        let Some(path) = FileDialog::new(Ask::LayerPicture)
             .set_file_name(format!("layer_{:04}.png", layer.index))
             .add_filter("PNG", &["png"])
             .save_file()
@@ -1894,7 +1925,7 @@ impl AmberApp {
                 .and_then(|name| name.to_str())
                 .unwrap_or("plate.amber")
                 .to_string();
-            let Some(path) = rfd::FileDialog::new()
+            let Some(path) = FileDialog::new(Ask::SavePlate)
                 .set_file_name(name)
                 .add_filter("Amber plate", &["amber"])
                 .save_file()
@@ -1919,7 +1950,7 @@ impl AmberApp {
     }
 
     fn open_plate_dialog(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
+        if let Some(path) = FileDialog::new(Ask::OpenPlate)
             .add_filter("Amber plate", &["amber"])
             .pick_file()
         {
@@ -2132,12 +2163,9 @@ impl AmberApp {
     }
 
     fn open_dialog(&mut self) {
-        if let Some(paths) = rfd::FileDialog::new()
-            .add_filter(
-                "Meshes",
-                &["stl", "obj", "3mf", "ply", "STL", "OBJ", "3MF", "PLY"],
-            )
-            .add_filter("SVG drawings", &["svg", "svgz", "SVG", "SVGZ"])
+        if let Some(paths) = FileDialog::new(Ask::OpenModels)
+            .add_filter("Meshes", &["stl", "obj", "3mf", "ply"])
+            .add_filter("SVG drawings", &["svg", "svgz"])
             .pick_files()
         {
             self.open_files(paths);
@@ -3104,6 +3132,11 @@ impl eframe::App for AmberApp {
         }
     }
 
+    #[cfg(target_os = "android")]
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        crate::android::fit_input(ctx, raw);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         apply_theme(&ctx, self.theme_mode, self.shown_scheme());
@@ -3127,6 +3160,11 @@ impl eframe::App for AmberApp {
         self.poll_lithophane(&ctx);
         self.poll_carrying(&ctx);
         self.poll_recovery(&ctx);
+        #[cfg(target_os = "android")]
+        fit_screen(&ctx);
+        if let Some(ask) = files::show(&ctx) {
+            self.answered(ask);
+        }
         let title = self.window_title();
         if title != self.title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
@@ -4786,11 +4824,12 @@ impl AmberApp {
                     }
                 }
             });
-        if ui
+        if (ui
             .button(icon::FOLDER_OPEN)
             .on_hover_text("Font file (TTF, OTF, TTC)")
             .clicked()
-            && let Some(path) = rfd::FileDialog::new()
+            || files::ready(&Ask::Font))
+            && let Some(path) = FileDialog::new(Ask::Font)
                 .add_filter("Fonts", &["ttf", "otf", "ttc", "otc"])
                 .pick_file()
         {
@@ -4833,11 +4872,12 @@ impl AmberApp {
                 ui.add_space(6.0);
                 let mut gone = false;
                 ui.horizontal_wrapped(|ui| {
-                    if ui
+                    if (ui
                         .button(format!("{}  Replace…", icon::FOLDER_OPEN))
                         .on_hover_text("Swap in another SVG at the same place and width")
                         .clicked()
-                        && let Some(art) = self.pick_svg(label.art.as_ref())
+                        || files::ready(&Ask::SvgReplace))
+                        && let Some(art) = self.pick_svg(Ask::SvgReplace, label.art.as_ref())
                     {
                         label.art = Some(art);
                         changed = true;
@@ -4899,9 +4939,10 @@ impl AmberApp {
                     .button(format!("{}  Open SVG…", icon::FOLDER_OPEN))
                     .on_hover_text("Uses filled shapes and lines, ignores colours · SVGs can also be dropped on the window")
                     .clicked()
+                    || files::ready(&Ask::SvgNew)
                 {
                     let keep = self.art_template.as_ref().and_then(|t| t.art.clone());
-                    if let Some(art) = self.pick_svg(keep.as_ref()) {
+                    if let Some(art) = self.pick_svg(Ask::SvgNew, keep.as_ref()) {
                         self.set_art_template(art);
                     }
                 }
@@ -4951,9 +4992,9 @@ impl AmberApp {
 
     /// Asks for an SVG file. `keep` is the drawing it replaces, whose width
     /// and mirroring carry over.
-    fn pick_svg(&mut self, keep: Option<&crate::art::Art>) -> Option<crate::art::Art> {
-        let path = rfd::FileDialog::new()
-            .add_filter("SVG drawings", &["svg", "svgz", "SVG", "SVGZ"])
+    fn pick_svg(&mut self, ask: Ask, keep: Option<&crate::art::Art>) -> Option<crate::art::Art> {
+        let path = FileDialog::new(ask)
+            .add_filter("SVG drawings", &["svg", "svgz"])
             .pick_file()?;
         self.load_svg(&path, keep)
     }
@@ -5496,7 +5537,11 @@ impl AmberApp {
 
     fn model_actions(&mut self, ui: &mut egui::Ui) {
         let Some(id) = self.doc.edit_target() else {
-            ui.weak("No model selected · right-click a model for its menu");
+            ui.weak(if cfg!(target_os = "android") {
+                "No model selected · press and hold a model for its menu"
+            } else {
+                "No model selected · right-click a model for its menu"
+            });
             return;
         };
         let hollow = self.doc.object(id).is_some_and(|obj| obj.hollow);
@@ -9188,169 +9233,13 @@ impl AmberApp {
     fn viewport_scene(&mut self, ui: &mut egui::Ui) {
         let response = ui.allocate_response(ui.available_size(), egui::Sense::click_and_drag());
         let rect = response.rect;
-        if response.hovered() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll != 0.0 {
-                let before = self.camera.distance;
-                let after = (before * (-scroll * 0.0015).exp()).clamp(30.0, 2500.0);
-                // Zooming in pulls the pivot gently toward what is under the pointer
-                // (only when inside the plate). Zooming out pulls the pivot back toward
-                // the plate center so orbiting stays centered on the build plate.
-                if after < before {
-                    if let Some(pos) = response.hover_pos() {
-                        let (origin, dir) = self.ray_at(&response, pos);
-                        let under = self
-                            .visible_hit(origin, dir)
-                            .map(|(_, p, _)| p)
-                            .or_else(|| hit_z(origin, dir, 0.0));
-                        if let Some(p) = under
-                            && p.x >= 0.0
-                            && p.x <= self.machine.size_x
-                            && p.y >= 0.0
-                            && p.y <= self.machine.size_y
-                            && p.z >= -10.0
-                            && p.z <= self.machine.size_z + 20.0
-                        {
-                            self.camera.target = p + (self.camera.target - p) * (after / before);
-                            self.keep_target_near_plate();
-                        }
-                    }
-                } else if after > before {
-                    let plate_center = Vec3::new(
-                        self.machine.size_x * 0.5,
-                        self.machine.size_y * 0.5,
-                        self.camera.target.z.clamp(0.0, self.machine.size_z * 0.5),
-                    );
-                    let pull = ((after / before) - 1.0).clamp(0.0, 0.35);
-                    self.camera.target = self.camera.target.lerp(plate_center, pull);
-                    self.keep_target_near_plate();
-                }
-                self.camera.distance = after;
-            }
-        }
-        let shift = ui.input(|i| i.modifiers.shift);
-        if ui.input(|i| i.pointer.primary_pressed()) {
-            self.press_shift = shift
-                || ui.input(|i| {
-                    i.events.iter().any(|e| {
-                        matches!(
-                            e,
-                            egui::Event::PointerButton {
-                                button: egui::PointerButton::Primary,
-                                modifiers,
-                                ..
-                            } if modifiers.shift
-                        )
-                    })
-                });
-        }
-        // Combine moves models the way Select does, to set them into each other.
-        let selecting = matches!(self.tool, Tool::Select | Tool::Combine);
-        // Ctrl-drag draws a box: the models whose middle is in it are picked,
-        // with Shift as well as those picked already.
-        if selecting
-            && response.drag_started_by(egui::PointerButton::Primary)
-            && ui.input(|i| i.modifiers.command)
-        {
-            self.marquee = ui.input(|i| i.pointer.press_origin());
-        }
-        if let Some(start) = self.marquee
-            && !response.dragged_by(egui::PointerButton::Primary)
-        {
-            if let Some(end) = response.interact_pointer_pos().or(response.hover_pos()) {
-                self.pick_in_box(&response, egui::Rect::from_two_pos(start, end), shift);
-            }
-            self.marquee = None;
-        }
-        let boxing = self.marquee.is_some();
-        let select_move = selecting
-            && matches!(self.doc.selection, Selection::Object(_))
-            && response.dragged_by(egui::PointerButton::Primary)
-            && !shift
-            && !boxing;
-        if response.dragged_by(egui::PointerButton::Secondary)
-            || (response.dragged_by(egui::PointerButton::Primary)
-                && selecting
-                && !select_move
-                && !shift
-                && !boxing)
-        {
-            self.orbit(response.drag_delta());
-        }
-        if response.dragged_by(egui::PointerButton::Middle)
-            || (response.dragged_by(egui::PointerButton::Primary) && shift && selecting && !boxing)
-        {
-            let d = response.drag_delta();
-            self.camera.pan(d.x, d.y);
-            self.keep_target_near_plate();
-        }
-        // While a model change is worked out the plate only turns and zooms.
-        let busy = self.shaping();
-        if response.dragged_by(egui::PointerButton::Primary)
-            && (matches!(self.tool, Tool::Move | Tool::Rotate | Tool::Scale) || select_move)
-            && !busy
-        {
-            self.drag_transform(&response);
-        }
-        if response.dragged_by(egui::PointerButton::Primary) && self.tool == Tool::Support && !busy
-        {
-            self.drag_support(&response);
-        }
-        if response.dragged_by(egui::PointerButton::Primary)
-            && matches!(self.tool, Tool::Text | Tool::Svg)
-            && !busy
-        {
-            self.drag_label(&response);
-        }
-        if matches!(self.tool, Tool::Paint | Tool::Texture) && !busy {
-            self.paint_input(&response);
-        }
-        if response.clicked_by(egui::PointerButton::Secondary) {
-            let tip = if self.tool == Tool::Support {
-                self.pointer_ray(&response).and_then(|(o, d)| {
-                    let hit = self.visible_hit(o, d);
-                    let (pick_r, max_t) = self.tip_pick_bounds(response.rect, o, d, hit);
-                    self.doc.support_near_ray(o, d, pick_r, max_t)
-                })
-            } else {
-                None
-            };
-            if let Some(id) = tip {
-                self.tip_field_for = None;
-                self.selected_supports.remove(&id);
-                if self.doc.delete_support(id) {
-                    self.invalidate_slice();
-                    self.status = "Tip deleted".into();
-                }
-            } else {
-                self.open_part_menu(&response);
-            }
-        }
-        if response.clicked_by(egui::PointerButton::Primary)
-            && matches!(
-                self.tool,
-                Tool::Support
-                    | Tool::Drain
-                    | Tool::Select
-                    | Tool::Move
-                    | Tool::Rotate
-                    | Tool::Scale
-                    | Tool::Mirror
-                    | Tool::Hollow
-                    | Tool::Measure
-                    | Tool::Text
-                    | Tool::Svg
-                    | Tool::Shapes
-                    | Tool::Cut
-                    | Tool::Combine
-                    | Tool::Drill
-                    | Tool::Mesh
-                    | Tool::LayFlat
-            )
-            && !self.shaping()
-        {
-            self.part_menu = None;
-            self.click_plate(&response);
+        let pinching = self.pinch_view(&response);
+        if response.long_touched() {
+            // Pressing and holding is a finger's right-click.
+            self.hands_off = true;
+            self.right_click(&response);
+        } else if !pinching {
+            self.viewport_input(ui, &response);
         }
         let Some(renderer) = self.renderer.clone() else {
             ui.painter().text(
@@ -9452,10 +9341,223 @@ impl AmberApp {
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "Drop a model or a print file here",
+                if cfg!(target_os = "android") {
+                    "Open a model or a print file to start"
+                } else {
+                    "Drop a model or a print file here"
+                },
                 egui::FontId::proportional(22.0),
                 egui::Color32::from_rgb(180, 164, 140),
             );
+        }
+    }
+
+    /// Two fingers slide the view and spread to zoom. True while they do,
+    /// and until every finger is up: the one left behind is not a drag.
+    fn pinch_view(&mut self, response: &egui::Response) -> bool {
+        let (two, resting) = response.ctx.input(|i| {
+            let p = &i.pointer;
+            (i.multi_touch(), !p.any_down() && !p.any_released())
+        });
+        if resting {
+            self.hands_off = false;
+        }
+        if let Some(two) = two
+            && (self.hands_off || response.rect.contains(two.start_pos))
+        {
+            self.hands_off = true;
+            let slid = two.translation_delta;
+            self.camera.pan(slid.x, slid.y);
+            let distance = self.camera.distance / two.zoom_delta.max(0.01);
+            self.camera.distance = distance.clamp(30.0, 2500.0);
+            self.keep_target_near_plate();
+        }
+        self.hands_off
+    }
+
+    /// Takes away the support tip there, or opens the model's menu.
+    fn right_click(&mut self, response: &egui::Response) {
+        let tip = if self.tool == Tool::Support {
+            self.pointer_ray(response).and_then(|(o, d)| {
+                let hit = self.visible_hit(o, d);
+                let (pick_r, max_t) = self.tip_pick_bounds(response.rect, o, d, hit);
+                self.doc.support_near_ray(o, d, pick_r, max_t)
+            })
+        } else {
+            None
+        };
+        if let Some(id) = tip {
+            self.tip_field_for = None;
+            self.selected_supports.remove(&id);
+            if self.doc.delete_support(id) {
+                self.invalidate_slice();
+                self.status = "Tip deleted".into();
+            }
+        } else {
+            self.open_part_menu(response);
+        }
+    }
+
+    fn viewport_input(&mut self, ui: &mut egui::Ui, response: &egui::Response) {
+        if response.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll != 0.0 {
+                let before = self.camera.distance;
+                let after = (before * (-scroll * 0.0015).exp()).clamp(30.0, 2500.0);
+                // Zooming in pulls the pivot gently toward what is under the pointer
+                // (only when inside the plate). Zooming out pulls the pivot back toward
+                // the plate center so orbiting stays centered on the build plate.
+                if after < before {
+                    if let Some(pos) = response.hover_pos() {
+                        let (origin, dir) = self.ray_at(response, pos);
+                        let under = self
+                            .visible_hit(origin, dir)
+                            .map(|(_, p, _)| p)
+                            .or_else(|| hit_z(origin, dir, 0.0));
+                        if let Some(p) = under
+                            && p.x >= 0.0
+                            && p.x <= self.machine.size_x
+                            && p.y >= 0.0
+                            && p.y <= self.machine.size_y
+                            && p.z >= -10.0
+                            && p.z <= self.machine.size_z + 20.0
+                        {
+                            self.camera.target = p + (self.camera.target - p) * (after / before);
+                            self.keep_target_near_plate();
+                        }
+                    }
+                } else if after > before {
+                    let plate_center = Vec3::new(
+                        self.machine.size_x * 0.5,
+                        self.machine.size_y * 0.5,
+                        self.camera.target.z.clamp(0.0, self.machine.size_z * 0.5),
+                    );
+                    let pull = ((after / before) - 1.0).clamp(0.0, 0.35);
+                    self.camera.target = self.camera.target.lerp(plate_center, pull);
+                    self.keep_target_near_plate();
+                }
+                self.camera.distance = after;
+            }
+        }
+        let shift = ui.input(|i| i.modifiers.shift);
+        if ui.input(|i| i.pointer.primary_pressed()) {
+            self.press_shift = shift
+                || ui.input(|i| {
+                    i.events.iter().any(|e| {
+                        matches!(
+                            e,
+                            egui::Event::PointerButton {
+                                button: egui::PointerButton::Primary,
+                                modifiers,
+                                ..
+                            } if modifiers.shift
+                        )
+                    })
+                });
+        }
+        // Combine moves models the way Select does, to set them into each other.
+        let selecting = matches!(self.tool, Tool::Select | Tool::Combine);
+        // Ctrl-drag draws a box: the models whose middle is in it are picked,
+        // with Shift as well as those picked already.
+        if selecting
+            && response.drag_started_by(egui::PointerButton::Primary)
+            && ui.input(|i| i.modifiers.command)
+        {
+            self.marquee = ui.input(|i| i.pointer.press_origin());
+        }
+        if let Some(start) = self.marquee
+            && !response.dragged_by(egui::PointerButton::Primary)
+        {
+            if let Some(end) = response.interact_pointer_pos().or(response.hover_pos()) {
+                self.pick_in_box(response, egui::Rect::from_two_pos(start, end), shift);
+            }
+            self.marquee = None;
+        }
+        let boxing = self.marquee.is_some();
+        // A finger has no other button to turn the plate with, so one put
+        // down beside the models turns it, whatever the tool.
+        let handling = selecting || matches!(self.tool, Tool::Move | Tool::Rotate | Tool::Scale);
+        if handling
+            && response.drag_started_by(egui::PointerButton::Primary)
+            && ui.input(|i| i.any_touches())
+            && let Some((origin, dir)) = self.press_ray(response)
+            && self.visible_hit(origin, dir).is_none()
+        {
+            self.support_orbit = true;
+        }
+        let turning = handling && self.support_orbit;
+        let select_move = selecting
+            && !turning
+            && matches!(self.doc.selection, Selection::Object(_))
+            && response.dragged_by(egui::PointerButton::Primary)
+            && !shift
+            && !boxing;
+        if response.dragged_by(egui::PointerButton::Secondary)
+            || (response.dragged_by(egui::PointerButton::Primary)
+                && (selecting || turning)
+                && !select_move
+                && !shift
+                && !boxing)
+        {
+            self.orbit(response.drag_delta());
+        }
+        if response.dragged_by(egui::PointerButton::Middle)
+            || (response.dragged_by(egui::PointerButton::Primary) && shift && selecting && !boxing)
+        {
+            let d = response.drag_delta();
+            self.camera.pan(d.x, d.y);
+            self.keep_target_near_plate();
+        }
+        // While a model change is worked out the plate only turns and zooms.
+        let busy = self.shaping();
+        if response.dragged_by(egui::PointerButton::Primary)
+            && (matches!(self.tool, Tool::Move | Tool::Rotate | Tool::Scale) || select_move)
+            && !turning
+            && !busy
+        {
+            self.drag_transform(response);
+        }
+        if response.dragged_by(egui::PointerButton::Primary) && self.tool == Tool::Support && !busy
+        {
+            self.drag_support(response);
+        }
+        if response.dragged_by(egui::PointerButton::Primary)
+            && matches!(self.tool, Tool::Text | Tool::Svg)
+            && !busy
+        {
+            self.drag_label(response);
+        }
+        if matches!(self.tool, Tool::Paint | Tool::Texture) && !busy {
+            self.paint_input(response);
+        }
+        if response.clicked_by(egui::PointerButton::Secondary) {
+            self.right_click(response);
+        }
+        if response.clicked_by(egui::PointerButton::Primary)
+            && matches!(
+                self.tool,
+                Tool::Support
+                    | Tool::Drain
+                    | Tool::Select
+                    | Tool::Move
+                    | Tool::Rotate
+                    | Tool::Scale
+                    | Tool::Mirror
+                    | Tool::Hollow
+                    | Tool::Measure
+                    | Tool::Text
+                    | Tool::Svg
+                    | Tool::Shapes
+                    | Tool::Cut
+                    | Tool::Combine
+                    | Tool::Drill
+                    | Tool::Mesh
+                    | Tool::LayFlat
+            )
+            && !self.shaping()
+        {
+            self.part_menu = None;
+            self.click_plate(response);
         }
     }
 
@@ -10386,6 +10488,19 @@ impl AmberApp {
                 }
                 ui.weak("Plates (.amber) keep models, supports and holes · not a print file");
                 ui.separator();
+                if cfg!(target_os = "android") {
+                    ui.strong("Touch");
+                    help_rows(
+                        ui,
+                        "help-touch",
+                        &[
+                            ("Drag beside the models", "Orbit"),
+                            ("Two fingers", "Pan, and spread to zoom"),
+                            ("Press and hold a model", "Model menu"),
+                            ("Press and hold a tip", "Remove it (Support tool)"),
+                        ],
+                    );
+                }
                 ui.strong("Plate");
                 help_rows(
                     ui,
@@ -10528,7 +10643,11 @@ impl AmberApp {
                     ui.set_min_width(220.0);
                     ui.label(egui::RichText::new(name).strong());
                     ui.separator();
-                    close |= self.part_menu_buttons(ui, id);
+                    // A small screen is shorter than the whole menu.
+                    let tall = ctx.content_rect().height() - 60.0;
+                    egui::ScrollArea::vertical()
+                        .max_height(tall)
+                        .show(ui, |ui| close |= self.part_menu_buttons(ui, id));
                 });
                 menu_rect = frame.response.rect;
             });
@@ -12362,6 +12481,17 @@ fn apply_theme(ctx: &egui::Context, mode: ThemeMode, scheme: Scheme) {
     ctx.set_visuals(visuals);
 }
 
+/// Draws everything smaller on a screen too small for the panels and the
+/// plate side by side.
+#[cfg(target_os = "android")]
+fn fit_screen(ctx: &egui::Context) {
+    let size = ctx.input(|i| i.viewport_rect().size()) * ctx.zoom_factor();
+    let zoom = (size.x / 1100.0).min(size.y / 620.0).clamp(0.45, 1.0);
+    if size.x > 1.0 && (zoom - ctx.zoom_factor()).abs() > 0.01 {
+        ctx.set_zoom_factor(zoom);
+    }
+}
+
 pub fn run(files: Vec<PathBuf>) -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -12372,6 +12502,8 @@ pub fn run(files: Vec<PathBuf>) -> eframe::Result {
                 eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon/amber-256.png"))
                     .unwrap_or_default(),
             ),
+        #[cfg(target_os = "android")]
+        android_app: crate::android::app(),
         renderer: eframe::Renderer::Glow,
         // egui leaves this at 0, which draws every triangle on top of the
         // last one, so you can see through the shell. 24 bits is what the
@@ -12382,13 +12514,14 @@ pub fn run(files: Vec<PathBuf>) -> eframe::Result {
         stencil_buffer: 8,
         // Left at 0 so a machine without multisample still opens the window.
         multisampling: 0,
-        persistence_path: std::env::var_os("AMBER_DATA")
-            .filter(|dir| !dir.is_empty())
-            .and_then(|_| crate::data_dir())
-            .inspect(|dir| {
-                let _ = std::fs::create_dir_all(dir);
-            })
-            .map(|dir| dir.join("app.ron")),
+        persistence_path: (cfg!(target_os = "android")
+            || std::env::var_os("AMBER_DATA").is_some_and(|dir| !dir.is_empty()))
+        .then(crate::data_dir)
+        .flatten()
+        .inspect(|dir| {
+            let _ = std::fs::create_dir_all(dir);
+        })
+        .map(|dir| dir.join("app.ron")),
         ..Default::default()
     };
     eframe::run_native(

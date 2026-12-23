@@ -561,16 +561,20 @@ impl AmberApp {
             None => {}
         }
         if let Some(slot) = pick {
-            self.litho_choose(slot);
+            self.litho_choose(match slot {
+                Slot::Side(side) => Some(side),
+                Slot::Lid => None,
+            });
         }
         if pick_many {
             self.litho_choose_many();
         }
     }
 
-    /// Asks for a picture for `slot`.
-    fn litho_choose(&mut self, slot: Slot) {
-        let Some(path) = rfd::FileDialog::new()
+    /// Asks for a picture for a side, or for the lid.
+    pub(super) fn litho_choose(&mut self, side: Option<usize>) {
+        let slot = side.map_or(Slot::Lid, Slot::Side);
+        let Some(path) = FileDialog::new(Ask::LithoPicture(side))
             .add_filter("Pictures", &PICTURE_KINDS)
             .pick_file()
         else {
@@ -580,8 +584,8 @@ impl AmberApp {
     }
 
     /// Asks for pictures for the sides, first to last.
-    fn litho_choose_many(&mut self) {
-        let Some(mut paths) = rfd::FileDialog::new()
+    pub(super) fn litho_choose_many(&mut self) {
+        let Some(mut paths) = FileDialog::new(Ask::LithoPictures)
             .add_filter("Pictures", &PICTURE_KINDS)
             .pick_files()
         else {
@@ -890,6 +894,7 @@ impl AmberApp {
                 "Save STLs, settings and copies of the source pictures into a folder named after the first picture",
             )
             .clicked()
+            || files::ready(&Ask::LithoFolder)
         {
             self.litho_export_folder(ui.ctx(), key, pictures, lid);
         }
@@ -912,7 +917,8 @@ impl AmberApp {
         pictures: &Pictures,
         lid: Option<&(u64, Arc<Picture>)>,
     ) {
-        let mut dialog = rfd::FileDialog::new().set_title("Project folder for lithophane export");
+        let mut dialog =
+            FileDialog::new(Ask::LithoFolder).set_title("Project folder for lithophane export");
         let start_dir = self
             .plate_path
             .as_deref()

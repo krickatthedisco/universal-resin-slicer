@@ -2145,7 +2145,11 @@ fn link_stages(gl: &glow::Context, stages: &[(u32, &str)]) -> Result<glow::Progr
     // links shaders.
     unsafe {
         let program = gl.create_program().map_err(|e| e.to_string())?;
-        let header = "#version 330\n";
+        let header = if cfg!(target_os = "android") {
+            "#version 300 es\nprecision highp float;\nprecision highp int;\n"
+        } else {
+            "#version 330\n"
+        };
         for &(kind, src) in stages {
             let shader = gl.create_shader(kind).map_err(|e| e.to_string())?;
             gl.shader_source(shader, &format!("{header}{src}"));

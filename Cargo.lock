@@ -55,6 +55,7 @@ name = "amber"
 version = "0.6.1"
 dependencies = [
  "aes",
+ "android-activity",
  "anyhow",
  "bytemuck",
  "des",
@@ -66,6 +67,7 @@ dependencies = [
  "glow",
  "harfrust",
  "image",
+ "jni",
  "libc",
  "lyon_tessellation",
  "manifold-rust",

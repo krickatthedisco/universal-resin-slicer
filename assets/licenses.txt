@@ -472,6 +472,60 @@ https://github.com/zakarumych/allocator-api2
 LICENSE-MIT: the same text as accesskit 0.25.2's accesskit-LICENSE-MIT.txt above.
 
 ------------------------------------------------------------------------
+android-activity 0.6.1 (MIT OR Apache-2.0)
+https://github.com/rust-mobile/android-activity
+
+LICENSE-MIT:
+
+MIT License
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+------------------------------------------------------------------------
+android-properties 0.2.2 (MIT)
+https://github.com/miklelappo/android-properties
+
+LICENSE:
+
+MIT License
+
+Copyright (c) 2020 Mikhail Lappo
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+------------------------------------------------------------------------
 anyhow 1.0.105 (MIT OR Apache-2.0)
 https://github.com/dtolnay/anyhow
 
@@ -1347,27 +1401,7 @@ LICENSE:
 color 0.3.3 (Apache-2.0 OR MIT)
 https://github.com/linebender/color
 
-LICENSE-MIT:
-
-MIT License
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+LICENSE-MIT: the same text as android-activity 0.6.1's LICENSE-MIT above.
 
 ------------------------------------------------------------------------
 color_quant 1.1.0 (MIT)
@@ -1396,6 +1430,34 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+------------------------------------------------------------------------
+combine 4.6.9 (MIT)
+https://github.com/Marwes/combine
+
+LICENSE:
+
+The MIT License (MIT)
+
+Copyright (c) 2015 Markus Westerlind
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
 
 ------------------------------------------------------------------------
 const-oid 0.10.3 (Apache-2.0 OR MIT)
@@ -2597,7 +2659,7 @@ THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR I
 fdeflate 0.3.7 (MIT OR Apache-2.0)
 https://github.com/image-rs/fdeflate
 
-LICENSE-MIT: the same text as color 0.3.3's LICENSE-MIT above.
+LICENSE-MIT: the same text as android-activity 0.6.1's LICENSE-MIT above.
 
 ------------------------------------------------------------------------
 fearless_simd 1.3.0 (Apache-2.0 OR MIT)
@@ -3134,7 +3196,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 half 2.7.1 (MIT OR Apache-2.0)
 https://github.com/VoidStarKat/half-rs
 
-LICENSE-MIT: the same text as color 0.3.3's LICENSE-MIT above.
+LICENSE-MIT: the same text as android-activity 0.6.1's LICENSE-MIT above.
 
 ------------------------------------------------------------------------
 harfrust 0.15.0 (MIT)
@@ -3430,13 +3492,13 @@ DEALINGS IN THE SOFTWARE.
 image 0.25.10 (MIT OR Apache-2.0)
 https://github.com/image-rs/image
 
-LICENSE-MIT: the same text as color 0.3.3's LICENSE-MIT above.
+LICENSE-MIT: the same text as android-activity 0.6.1's LICENSE-MIT above.
 
 ------------------------------------------------------------------------
 image-webp 0.2.5 (MIT OR Apache-2.0)
 https://github.com/image-rs/image-webp
 
-LICENSE-MIT: the same text as color 0.3.3's LICENSE-MIT above.
+LICENSE-MIT: the same text as android-activity 0.6.1's LICENSE-MIT above.
 
 ------------------------------------------------------------------------
 imagesize 0.15.0 (MIT)
@@ -3542,6 +3604,80 @@ itoa 1.0.19 (MIT OR Apache-2.0)
 https://github.com/dtolnay/itoa
 
 LICENSE-MIT: the same text as accesskit 0.25.2's accesskit-LICENSE-MIT.txt above.
+
+------------------------------------------------------------------------
+jni 0.22.4 (MIT OR Apache-2.0)
+https://github.com/jni-rs/jni-rs
+Authors: jni team
+
+jni-rs-LICENSE-MIT.txt (from the project; the package has none):
+
+The MIT License (MIT)
+
+Copyright (c) 2016 Prevoty, Inc. and jni-rs contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+------------------------------------------------------------------------
+jni-macros 0.22.4 (MIT OR Apache-2.0)
+https://github.com/jni-rs/jni-rs
+
+jni-rs-LICENSE-MIT.txt (from the project; the package has none): the same text as jni 0.22.4's jni-rs-LICENSE-MIT.txt above.
+
+------------------------------------------------------------------------
+jni-sys 0.3.1 (MIT OR Apache-2.0)
+https://github.com/jni-rs/jni-sys
+
+LICENSE-MIT:
+
+Copyright (c) 2015 The rust-jni-sys Developers
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+------------------------------------------------------------------------
+jni-sys 0.4.1 (MIT OR Apache-2.0)
+https://github.com/jni-rs/jni-sys
+
+LICENSE-MIT: the same text as jni-sys 0.3.1's LICENSE-MIT above.
+
+------------------------------------------------------------------------
+jni-sys-macros 0.4.1 (MIT OR Apache-2.0)
+https://github.com/jni-rs/jni-sys
+Authors: Robert Bragg <robert@sixbynine.org>
+
+jni-sys-LICENSE-MIT.txt (from the project; the package has none): the same text as jni-sys 0.3.1's LICENSE-MIT above.
 
 ------------------------------------------------------------------------
 kurbo 0.13.1 (Apache-2.0 OR MIT)
@@ -3869,7 +4005,7 @@ Copyright notices are retained in src/* files where relevant.
 linebender_resource_handle 0.1.1 (Apache-2.0 OR MIT)
 https://github.com/linebender/raw_resource_handle
 
-LICENSE-MIT: the same text as color 0.3.3's LICENSE-MIT above.
+LICENSE-MIT: the same text as android-activity 0.6.1's LICENSE-MIT above.
 
 ------------------------------------------------------------------------
 linux-raw-sys 0.4.15 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT)
@@ -4231,6 +4367,27 @@ https://github.com/gfx-rs/wgpu
 LICENSE.MIT: the same text as naga 30.0.2's LICENSE.MIT above.
 
 ------------------------------------------------------------------------
+ndk 0.9.0 (MIT OR Apache-2.0)
+https://github.com/rust-mobile/ndk
+Authors: The Rust Mobile contributors
+
+ndk-LICENSE-MIT.txt (from the project; the package has none): the same text as android-activity 0.6.1's LICENSE-MIT above.
+
+------------------------------------------------------------------------
+ndk-context 0.1.1 (MIT OR Apache-2.0)
+https://github.com/rust-windowing/android-ndk-rs
+Authors: The Rust Windowing contributors
+
+ndk-LICENSE-MIT.txt (from the project; the package has none): the same text as android-activity 0.6.1's LICENSE-MIT above.
+
+------------------------------------------------------------------------
+ndk-sys 0.6.0+11769913 (MIT OR Apache-2.0)
+https://github.com/rust-mobile/ndk
+Authors: The Rust Windowing contributors
+
+ndk-LICENSE-MIT.txt (from the project; the package has none): the same text as android-activity 0.6.1's LICENSE-MIT above.
+
+------------------------------------------------------------------------
 nix 0.32.0 (MIT)
 https://github.com/nix-rust/nix
 
@@ -4346,6 +4503,18 @@ num-traits 0.2.19 (MIT OR Apache-2.0)
 https://github.com/rust-num/num-traits
 
 LICENSE-MIT: the same text as bitflags 1.3.2's LICENSE-MIT above.
+
+------------------------------------------------------------------------
+num_enum 0.7.6 (BSD-3-Clause OR MIT OR Apache-2.0)
+https://github.com/illicitonion/num_enum
+
+LICENSE-MIT: the same text as accesskit 0.25.2's accesskit-LICENSE-MIT.txt above.
+
+------------------------------------------------------------------------
+num_enum_derive 0.7.6 (BSD-3-Clause OR MIT OR Apache-2.0)
+https://github.com/illicitonion/num_enum
+
+LICENSE-MIT: the same text as accesskit 0.25.2's accesskit-LICENSE-MIT.txt above.
 
 ------------------------------------------------------------------------
 objc-sys 0.3.5 (MIT)
@@ -4622,6 +4791,12 @@ potential_utf 0.1.6 (Unicode-3.0)
 https://github.com/unicode-org/icu4x
 
 LICENSE: the same text as icu_collections 2.4.0's LICENSE above.
+
+------------------------------------------------------------------------
+proc-macro-crate 3.5.0 (MIT OR Apache-2.0)
+https://github.com/bkchr/proc-macro-crate
+
+LICENSE-MIT: the same text as accesskit 0.25.2's accesskit-LICENSE-MIT.txt above.
 
 ------------------------------------------------------------------------
 proc-macro2 1.0.107 (MIT OR Apache-2.0)
@@ -5301,6 +5476,18 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------
+simd_cesu8 1.2.0 (Apache-2.0 OR MIT)
+https://github.com/seancroach/simd_cesu8
+
+LICENSE-MIT: the same text as accesskit 0.25.2's accesskit-LICENSE-MIT.txt above.
+
+------------------------------------------------------------------------
+simdutf8 0.1.5 (MIT OR Apache-2.0)
+https://github.com/rusticstuff/simdutf8
+
+LICENSE-MIT: the same text as android-activity 0.6.1's LICENSE-MIT above.
+
+------------------------------------------------------------------------
 simplecss 0.2.2 (Apache-2.0 OR MIT)
 https://github.com/linebender/simplecss
 
@@ -5680,6 +5867,44 @@ tinystr 0.8.5 (Unicode-3.0)
 https://github.com/unicode-org/icu4x
 
 LICENSE: the same text as icu_collections 2.4.0's LICENSE above.
+
+------------------------------------------------------------------------
+toml_datetime 1.1.3+spec-1.1.0 (MIT OR Apache-2.0)
+https://github.com/toml-rs/toml
+
+LICENSE-MIT:
+
+Copyright (c) Individual contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+------------------------------------------------------------------------
+toml_edit 0.25.21+spec-1.1.0 (MIT OR Apache-2.0)
+https://github.com/toml-rs/toml
+
+LICENSE-MIT: the same text as toml_datetime 1.1.3+spec-1.1.0's LICENSE-MIT above.
+
+------------------------------------------------------------------------
+toml_parser 1.1.7+spec-1.1.0 (MIT OR Apache-2.0)
+https://github.com/toml-rs/toml
+
+LICENSE-MIT: the same text as toml_datetime 1.1.3+spec-1.1.0's LICENSE-MIT above.
 
 ------------------------------------------------------------------------
 tracing 0.1.44 (MIT)
@@ -6588,6 +6813,12 @@ winit 0.30.13 (Apache-2.0)
 https://github.com/rust-windowing/winit
 
 LICENSE: the same text as dpi 0.1.2's LICENSE above.
+
+------------------------------------------------------------------------
+winnow 1.0.5 (MIT)
+https://github.com/winnow-rs/winnow
+
+LICENSE-MIT: the same text as accesskit 0.25.2's accesskit-LICENSE-MIT.txt above.
 
 ------------------------------------------------------------------------
 wl-clipboard-rs 0.9.5 (MIT OR Apache-2.0)

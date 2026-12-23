@@ -333,6 +333,9 @@ impl AmberApp {
                     disconnect = true;
                 }
             });
+            if crate::files::ready(&picture_ask(view)) {
+                ask = Some(Ask::Save);
+            }
             match ask {
                 Some(Ask::Again) => begin(&self.printers, view, &ctx, false),
                 Some(Ask::Anyway) => begin(&self.printers, view, &ctx, true),
@@ -389,7 +392,10 @@ impl AmberApp {
             if view.embedded {
                 return true;
             }
-            let (open, ask) = camera_window(&self.printers, view, ctx);
+            let (open, mut ask) = camera_window(&self.printers, view, ctx);
+            if crate::files::ready(&picture_ask(view)) {
+                ask = Some(Ask::Save);
+            }
             match ask {
                 Some(Ask::Again) => begin(&self.printers, view, ctx, false),
                 Some(Ask::Anyway) => begin(&self.printers, view, ctx, true),
@@ -591,11 +597,15 @@ fn busy(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) {
     });
 }
 
+fn picture_ask(view: &CameraView) -> crate::files::Ask {
+    crate::files::Ask::CameraPicture(view.printer.clone())
+}
+
 fn save_picture(view: &mut CameraView) {
     let Some(frame) = &view.picture else {
         return;
     };
-    let Some(path) = rfd::FileDialog::new()
+    let Some(path) = crate::files::FileDialog::new(picture_ask(view))
         .set_file_name(format!("{} camera.png", view.printer))
         .add_filter("PNG", &["png"])
         .save_file()

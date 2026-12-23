@@ -30,6 +30,8 @@ TARGETS = [
     "x86_64-pc-windows-gnu",
     "aarch64-apple-darwin",
     "x86_64-apple-darwin",
+    "aarch64-linux-android",
+    "x86_64-linux-android",
 ]
 
 # File names that hold a package's license or notices.
@@ -49,6 +51,12 @@ UPSTREAM = {
     "emath": "egui-LICENSE-MIT.txt",
     "epaint": "egui-LICENSE-MIT.txt",
     "epaint_default_fonts": "egui-LICENSE-MIT.txt",
+    "jni": "jni-rs-LICENSE-MIT.txt",
+    "jni-macros": "jni-rs-LICENSE-MIT.txt",
+    "jni-sys-macros": "jni-sys-LICENSE-MIT.txt",
+    "ndk": "ndk-LICENSE-MIT.txt",
+    "ndk-context": "ndk-LICENSE-MIT.txt",
+    "ndk-sys": "ndk-LICENSE-MIT.txt",
     "lyon_geom": "lyon-LICENSE-MIT.txt",
     "lyon_path": "lyon-LICENSE-MIT.txt",
     "lyon_tessellation": "lyon-LICENSE-MIT.txt",

@@ -458,8 +458,7 @@ impl AmberApp {
         }
         let ext = self.machine.format_extension(format);
         let file = remote::file_name(&sanitize_filename(&self.export_name, ext));
-        let path =
-            std::env::temp_dir().join(format!("amber-send-{}-{file}", remote::random_hex(6)));
+        let path = crate::temp_dir().join(format!("amber-send-{}-{file}", remote::random_hex(6)));
         let (slice, from) = self.slice_to_write(slice);
         let (machine, settings) = (self.machine, self.settings.clone());
         let target = path.clone();

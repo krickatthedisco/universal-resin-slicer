@@ -14,8 +14,23 @@ pub const LICENSES: &str = include_str!("../assets/licenses.txt");
 pub fn data_dir() -> Option<std::path::PathBuf> {
     match std::env::var_os("AMBER_DATA") {
         Some(dir) if !dir.is_empty() => Some(dir.into()),
+        #[cfg(target_os = "android")]
+        _ => android::data_dir(),
+        #[cfg(not(target_os = "android"))]
         _ => eframe::storage_dir("Amber"),
     }
+}
+
+/// Where files go that are only needed for a moment. Android has no such
+/// folder for every app to share, so there it is one of Amber's own.
+pub fn temp_dir() -> std::path::PathBuf {
+    if cfg!(target_os = "android")
+        && let Some(dir) = data_dir().map(|dir| dir.join("tmp"))
+        && std::fs::create_dir_all(&dir).is_ok()
+    {
+        return dir;
+    }
+    std::env::temp_dir()
 }
 
 /// Runs heavy work, from a thread of its own, on threads kept for work done
@@ -34,6 +49,8 @@ pub fn in_work_pool<R: Send>(work: impl FnOnce() -> R + Send) -> R {
     }
 }
 
+#[cfg(target_os = "android")]
+mod android;
 pub mod anet;
 pub mod anycubic_zip;
 pub mod app;
@@ -51,6 +68,7 @@ pub mod cws;
 pub mod cxdlp;
 pub mod emboss;
 pub mod exposure_test;
+pub mod files;
 pub mod formats;
 pub mod gcode_zip;
 pub mod goo;

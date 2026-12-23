@@ -580,6 +580,8 @@ fn font_dirs() -> Vec<PathBuf> {
         if let Some(home) = &home {
             dirs.push(home.join("Library/Fonts"));
         }
+    } else if cfg!(target_os = "android") {
+        dirs.push("/system/fonts".into());
     } else {
         dirs.push("/usr/share/fonts".into());
         dirs.push("/usr/local/share/fonts".into());
