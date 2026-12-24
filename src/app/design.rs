@@ -2,6 +2,7 @@
 //! drawings and textures live here; Prepare lays the finished models out
 //! and supports them.
 
+use super::touch::Fingers as _;
 use super::*;
 use crate::solids::{Shape, ShapeKind};
 use crate::texture::{Category, Heightmap, Mapping, Pattern, Texture};
@@ -645,12 +646,12 @@ impl AmberApp {
                     ("Front", Vec3::NEG_Y, "Towards the front"),
                     ("Right", Vec3::X, "Towards the right"),
                 ] {
-                    if ui.small_button(label).on_hover_text(about).clicked() {
+                    if ui.little_button(label).on_hover_text(about).clicked() {
                         texture.aim_along(self.in_model_frame(direction));
                     }
                 }
                 if ui
-                    .small_button("At me")
+                    .little_button("At me")
                     .on_hover_text("Along the current view")
                     .clicked()
                 {

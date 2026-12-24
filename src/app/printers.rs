@@ -3,6 +3,7 @@
 
 mod camera;
 
+use super::touch::Fingers as _;
 use super::*;
 use crate::remote::{self, Event, Found, Kind, Order, Printer, RemoteFile, State, Watch};
 use egui_phosphor::regular as icon;
@@ -481,17 +482,21 @@ impl AmberApp {
             return;
         }
         let mut open = true;
-        egui::Window::new(format!("{}  Printers", icon::PRINTER))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(520.0)
-            .default_height(560.0)
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| self.printers_ui(ui));
-            });
+        super::touch::window(
+            ctx,
+            egui::Window::new(format!("{}  Printers", icon::PRINTER))
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(520.0)
+                .default_height(560.0),
+            false,
+        )
+        .show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, true])
+                .show(ui, |ui| self.printers_ui(ui));
+        });
         self.printers.open &= open;
     }
 
@@ -759,7 +764,7 @@ impl AmberApp {
                             )
                             .on_hover_text(hint);
                             let eye = if form.reveal { icon::EYE_SLASH } else { icon::EYE };
-                            if ui.small_button(eye).on_hover_text("Show or hide it").clicked() {
+                            if ui.little_button(eye).on_hover_text("Show or hide it").clicked() {
                                 form.reveal = !form.reveal;
                             }
                         });
@@ -791,13 +796,13 @@ impl AmberApp {
                         ui.label(shown);
                         if form.printer.machine != current.0
                             && ui
-                                .small_button(format!("Use the {}", current.1))
+                                .little_button(format!("Use the {}", current.1))
                                 .on_hover_text("The printer selected in Amber · sending another printer's slice warns first")
                                 .clicked()
                         {
                             form.printer.machine = current.0.to_string();
                         }
-                        if !form.printer.machine.is_empty() && ui.small_button("Any").clicked() {
+                        if !form.printer.machine.is_empty() && ui.little_button("Any").clicked() {
                             form.printer.machine.clear();
                         }
                     });
@@ -1126,12 +1131,12 @@ impl AmberApp {
                 }
                 ui.horizontal(|ui| {
                     if ui
-                        .small_button(format!("{}  Read again", icon::ARROWS_CLOCKWISE))
+                        .little_button(format!("{}  Read again", icon::ARROWS_CLOCKWISE))
                         .clicked()
                     {
                         acts.push(Act::Files(name.clone()));
                     }
-                    if ui.small_button("Close").clicked() {
+                    if ui.little_button("Close").clicked() {
                         self.printers.files_for = None;
                     }
                 });
@@ -1165,6 +1170,8 @@ impl AmberApp {
             egui::Frame::group(ui.style())
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
+                    // The frame takes the row's direction: go down, not along.
+                    ui.vertical(|ui| {
                     ui.set_width(sidebar_w);
                     ui.set_min_height(ui.available_height());
 
@@ -1176,7 +1183,7 @@ impl AmberApp {
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
-                                .small_button(format!("{} Add", icon::PLUS))
+                                .little_button(format!("{} Add", icon::PLUS))
                                 .on_hover_text("Add a network printer by IP or hostname")
                                 .clicked()
                             {
@@ -1217,7 +1224,7 @@ impl AmberApp {
                             if saved.is_empty() {
                                 ui.weak("No printers saved yet.");
                                 ui.add_space(4.0);
-                                ui.weak("Click Scan to find Elegoo/Chitu printers, or + Add for PrusaLink, NanoDLP, Anycubic, or HALOT.");
+                                ui.weak(super::touch::words("Click Scan to find Elegoo/Chitu printers, or + Add for PrusaLink, NanoDLP, Anycubic, or HALOT."));
                             }
                             for p in &saved {
                                 let selected =
@@ -1329,7 +1336,7 @@ impl AmberApp {
                                             |ui| {
                                                 if already {
                                                     ui.weak("Saved");
-                                                } else if ui.small_button("Add").clicked() {
+                                                } else if ui.little_button("Add").clicked() {
                                                     let printer = Printers::printer_from_found(f);
                                                     let pname = printer.name.clone();
                                                     self.printers.saved.push(printer);
@@ -1343,6 +1350,7 @@ impl AmberApp {
                                 }
                             }
                         });
+                    });
                 });
 
             ui.add_space(8.0);
@@ -1480,20 +1488,20 @@ impl AmberApp {
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui
-                                    .small_button(format!("{} Forget", icon::TRASH))
+                                    .little_button(format!("{} Forget", icon::TRASH))
                                     .clicked()
                                 {
                                     acts.push(Act::Remove(name.clone()));
                                 }
                                 if ui
-                                    .small_button(format!("{} Edit", icon::PENCIL_SIMPLE))
+                                    .little_button(format!("{} Edit", icon::PENCIL_SIMPLE))
                                     .clicked()
                                 {
                                     acts.push(Act::Edit(name.clone()));
                                 }
                                 if let Some(url) = printer.web_url()
                                     && ui
-                                        .small_button(format!(
+                                        .little_button(format!(
                                             "{} Open Web UI",
                                             icon::ARROW_SQUARE_OUT
                                         ))
@@ -1981,7 +1989,7 @@ impl AmberApp {
                                                 ui.horizontal(|ui| {
                                                     ui.weak("File list not loaded yet.");
                                                     if online
-                                                        && ui.small_button("Load files").clicked()
+                                                        && ui.little_button("Load files").clicked()
                                                     {
                                                         acts.push(Act::Order(
                                                             name.clone(),
@@ -2081,14 +2089,14 @@ impl AmberApp {
                                                     warn,
                                                     format!("Delete {}?", dfile.name),
                                                 );
-                                                if ui.small_button("Confirm Delete").clicked() {
+                                                if ui.little_button("Confirm Delete").clicked() {
                                                     app.printers.delete_confirm = None;
                                                     acts.push(Act::Order(
                                                         name.clone(),
                                                         Order::Delete(dfile),
                                                     ));
                                                 }
-                                                if ui.small_button("Cancel").clicked() {
+                                                if ui.little_button("Cancel").clicked() {
                                                     app.printers.delete_confirm = None;
                                                 }
                                             });

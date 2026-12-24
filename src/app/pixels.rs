@@ -3,6 +3,7 @@
 //! layers round it too, with an undo of their own. Export saves the layers
 //! as drawn.
 
+use super::touch::Fingers as _;
 use super::*;
 use crate::layer_edit::{self, Brush, Edit, Mark};
 use egui_phosphor::regular as icon;
@@ -319,14 +320,14 @@ impl AmberApp {
                     go = up;
                 }
                 if ui
-                    .small_button("Clean tiny")
+                    .little_button("Clean tiny")
                     .on_hover_text("Remove unsupported islands up to 16 pixels across all layers (Ctrl+Z undoes)")
                     .clicked()
                 {
                     clean_islands = Some(Some(16));
                 }
                 if ui
-                    .small_button("Remove all")
+                    .little_button("Remove all")
                     .on_hover_text("Remove all unsupported islands across every layer (Ctrl+Z undoes)")
                     .clicked()
                 {

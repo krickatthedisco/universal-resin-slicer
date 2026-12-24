@@ -719,20 +719,24 @@ impl AmberApp {
         if self.litho.enlarged {
             let texture = shown.texture.clone();
             let mut open = true;
-            egui::Window::new("Lithophane, lit from behind")
-                .open(&mut open)
-                .default_size(egui::vec2(900.0, 640.0))
-                .resizable(true)
-                .show(ui.ctx(), |ui| {
-                    let size = texture.resolution_vec2();
-                    let room = ui.available_size();
-                    let k = (room.x / size.x).min(room.y / size.y).min(2.0);
-                    let (rect, _) = ui.allocate_exact_size(room, egui::Sense::hover());
-                    ui.painter()
-                        .rect_filled(rect, 4.0, egui::Color32::from_rgb(28, 24, 20));
-                    let image = egui::Rect::from_center_size(rect.center(), size * k);
-                    egui::Image::new((texture.id(), image.size())).paint_at(ui, image);
-                });
+            super::touch::window(
+                ui.ctx(),
+                egui::Window::new("Lithophane, lit from behind")
+                    .open(&mut open)
+                    .default_size(egui::vec2(900.0, 640.0))
+                    .resizable(true),
+                false,
+            )
+            .show(ui.ctx(), |ui| {
+                let size = texture.resolution_vec2();
+                let room = ui.available_size();
+                let k = (room.x / size.x).min(room.y / size.y).min(2.0);
+                let (rect, _) = ui.allocate_exact_size(room, egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(rect, 4.0, egui::Color32::from_rgb(28, 24, 20));
+                let image = egui::Rect::from_center_size(rect.center(), size * k);
+                egui::Image::new((texture.id(), image.size())).paint_at(ui, image);
+            });
             self.litho.enlarged = open;
         }
         response.on_hover_text(about);

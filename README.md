@@ -47,13 +47,15 @@ On Linux, unpack the archive and run `amber/amber`. It needs OpenGL 3.3 and X11
 or Wayland.
 
 On Android, open `Amber-android.apk` and let your browser or file manager
-install it when asked. It suits a tablet or a Chromebook best; a phone shows
-everything smaller. The first time you open or save a file, tap Allow file
+install it when asked. The first time you open or save a file, tap Allow file
 access and turn it on for Amber, so it can reach your Downloads and other
-folders. Drag beside a model to turn the plate, use two fingers to move and
-zoom, and press and hold where this README says right-click. Everything runs
-on the device, so big models want a fast one with plenty of memory. There is
-no command line there.
+folders. On a phone the tools and settings make room for the model, and the
+button at the top right of the plate puts the settings away. Drag beside a
+model to turn the view; use two fingers to slide, zoom and twist it; and press
+and hold where this README says right-click. In the Support tool, turn the
+model until the crosshair is on the spot, then add, move or delete tips with
+the buttons below it. Everything runs on the device, so big models want a fast
+one with plenty of memory. There is no command line there.
 
 ## A first print
 

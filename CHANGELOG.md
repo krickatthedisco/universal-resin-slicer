@@ -1,5 +1,38 @@
 # Changelog
 
+## Unreleased
+
+### Phones
+
+- **A layout made for phones.** Tools show their names, the settings panel
+  can be put away to give the model the whole screen, and every menu and
+  page fits a wide, short screen and scrolls.
+- **Supports by crosshair.** Turn the model under a crosshair in the
+  middle of the screen, then add, move, resize or delete a tip with large
+  buttons, so a finger never covers the spot. **Next** goes straight to
+  each place that still needs a tip, and **Trunks** hides the trunks for a
+  clear look at the model.
+- **Swiping never changes a setting.** Up and down always scrolls; only a
+  sideways drag changes a number or a slider.
+- **More with fingers.** Twist two fingers to turn the plate, and draw a
+  line or an area of tips in one stroke.
+- **One button opens anything.** The button on an empty plate takes models,
+  saved plates and print files.
+- **Back closes what is open.** Android's Back closes the window or page in
+  front, and small buttons are now finger-sized.
+
+### Supports
+
+- **Tips per trunk shows what it does.** The slider reacts evenly over its
+  whole range and says how many trunks there are and what the fullest
+  carries. It is greyed out for pillars, which carry one tip each.
+
+### Fixes
+
+- Selecting a model or a tip no longer asks for a new slice.
+- The printer list on the Device page reads properly before a printer is
+  added.
+
 ## 0.6.2
 
 ### Android

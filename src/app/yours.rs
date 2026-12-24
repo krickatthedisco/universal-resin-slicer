@@ -1,5 +1,6 @@
 //! Your own printers and your saved settings, in the window.
 
+use super::touch::Fingers as _;
 use super::*;
 use crate::own::{self, FileKind, OwnPrinter, SavedSettings};
 use egui_phosphor::regular as icon;
@@ -26,6 +27,15 @@ pub(super) struct Yours {
 }
 
 impl Yours {
+    /// The form for one of your printers is up.
+    pub(super) fn is_open(&self) -> bool {
+        self.form.is_some()
+    }
+
+    pub(super) fn close(&mut self) {
+        self.form = None;
+    }
+
     fn load(&mut self) {
         if !self.loaded {
             self.printers = own::load_printers();
@@ -131,14 +141,18 @@ impl AmberApp {
         } else {
             "Add custom printer"
         };
-        egui::Window::new(format!("{}  {title}", icon::PRINTER))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(460.0)
-            .show(ctx, |ui| {
-                done = self.own_printer_form(ui, &mut form);
-            });
+        super::touch::window(
+            ctx,
+            egui::Window::new(format!("{}  {title}", icon::PRINTER))
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(460.0),
+            true,
+        )
+        .show(ctx, |ui| {
+            done = self.own_printer_form(ui, &mut form);
+        });
         match done {
             Some(true) => self.save_own_printer(form),
             Some(false) => {}
@@ -384,7 +398,7 @@ impl AmberApp {
                         apply = Some(i);
                     }
                     if ui
-                        .small_button(icon::TRASH)
+                        .little_button(icon::TRASH)
                         .on_hover_text("Delete")
                         .clicked()
                     {
@@ -406,7 +420,7 @@ impl AmberApp {
             }
             Some((name, this_printer)) => {
                 let mut finish = None;
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let edit = ui.add(egui::TextEdit::singleline(name).desired_width(180.0));
                     let entered =
                         edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));

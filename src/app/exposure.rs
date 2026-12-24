@@ -3,6 +3,7 @@
 //! put on the plate in one go, each cured for its own time where the printer's
 //! file can do it, or numbered for an Anycubic printer's own RERF.
 
+use super::touch::Fingers as _;
 use super::*;
 use crate::exposure_test::{self, Plan};
 use egui_phosphor::regular as icon;
@@ -72,17 +73,21 @@ impl AmberApp {
             return;
         }
         let mut open = true;
-        egui::Window::new(format!("{}  Exposure test", icon::SUN))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(440.0)
-            .default_pos(egui::pos2(360.0, 80.0))
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| self.exposure_test_ui(ui));
-            });
+        super::touch::window(
+            ctx,
+            egui::Window::new(format!("{}  Exposure test", icon::SUN))
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(440.0)
+                .default_pos(egui::pos2(360.0, 80.0)),
+            false,
+        )
+        .show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, true])
+                .show(ui, |ui| self.exposure_test_ui(ui));
+        });
         self.exposure_test.open &= open;
     }
 
@@ -202,7 +207,7 @@ impl AmberApp {
                     );
                 }
                 if ui
-                    .small_button(format!("Center around {plate_s:.2} s"))
+                    .little_button(format!("Center around {plate_s:.2} s"))
                     .on_hover_text(
                         "Sets Start exposure and 0.25 s step centered around the plate's time",
                     )

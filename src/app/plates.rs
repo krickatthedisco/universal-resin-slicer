@@ -2,7 +2,8 @@
 //! their models, supports and history, to show in turn, move models
 //! between, and slice and export one after another.
 
-use super::{AmberApp, View, default_export_name, plural, sanitize_filename, write_print};
+use super::touch::Fingers as _;
+use super::{AmberApp, View, default_export_name, plural, sanitize_filename, touch, write_print};
 use crate::files::{Ask, FileDialog};
 use crate::scene::{Carried, Document, VolumeKind};
 use crate::slice;
@@ -347,10 +348,31 @@ impl AmberApp {
             {
                 export_all = true;
             }
-            if self.view != View::Preview {
+            if self.view != View::Preview || self.touch.compact {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.touch.compact {
+                        let hidden = self.touch.panel_hidden;
+                        let sides = egui_phosphor::regular::SIDEBAR_SIMPLE;
+                        if ui.selectable_label(!hidden, sides).clicked() {
+                            self.touch.panel_hidden = !hidden;
+                        }
+                    }
+                    if self.view == View::Preview {
+                        return;
+                    }
+                    if touch::on() {
+                        if ui.button(egui_phosphor::regular::ARROW_CLOCKWISE).clicked() {
+                            self.redo_edit();
+                        }
+                        if ui
+                            .button(egui_phosphor::regular::ARROW_COUNTER_CLOCKWISE)
+                            .clicked()
+                        {
+                            self.undo_edit();
+                        }
+                    }
                     if ui
-                        .small_button("Fit")
+                        .little_button("Fit")
                         .on_hover_text("Fit view (F)")
                         .clicked()
                     {
@@ -365,7 +387,12 @@ impl AmberApp {
                         ("Top", 0.0, 89.0, "Top view (Alt+2)"),
                         ("Iso", 32.0, 28.0, "Isometric view (Alt+1)"),
                     ] {
-                        if ui.small_button(label).on_hover_text(tip).clicked() {
+                        // A phone keeps the two a finger cannot easily reach;
+                        // the rest are in the View menu.
+                        if self.touch.compact && !matches!(label, "Iso" | "Bot") {
+                            continue;
+                        }
+                        if ui.little_button(label).on_hover_text(tip).clicked() {
                             self.set_camera_view(yaw, pitch);
                         }
                     }

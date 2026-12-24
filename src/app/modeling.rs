@@ -3,6 +3,7 @@
 //! solid kernel; the panels wait for it, and the answer lands on the plate
 //! as one undo step.
 
+use super::touch::Fingers as _;
 use super::*;
 use crate::csg::{
     self, CancelToken, ConnectorDesign, ConnectorKind, ConnectorShape, Connectors, Frame, Hole,
@@ -541,6 +542,9 @@ impl AmberApp {
             egui::vec2(width, width * 0.7),
             egui::Sense::click_and_drag(),
         );
+        if self.cad.by_hand {
+            super::touch::direct(ui, rect);
+        }
         let painter = ui.painter_at(rect);
         let visuals = ui.visuals();
         painter.rect_filled(rect, 4.0, visuals.extreme_bg_color);
@@ -765,7 +769,7 @@ impl AmberApp {
                     ui.label(egui::RichText::new("Metal rod").weak());
                     for (label, across) in [("1.5 mm", 1.5), ("2 mm", 2.0), ("3 mm", 3.0)] {
                         if ui
-                            .small_button(label)
+                            .little_button(label)
                             .on_hover_text(
                                 "Round, straight pins cut from rod: brass, steel or a paper clip",
                             )
@@ -882,7 +886,7 @@ impl AmberApp {
         }
         let kind = c.kind;
         if ui
-            .small_button("Usual settings")
+            .little_button("Usual settings")
             .on_hover_text("Puts this kind of connector's sizes and fit back as they come")
             .clicked()
         {
@@ -1592,7 +1596,7 @@ impl AmberApp {
     pub(super) fn drill_ui(&mut self, ui: &mut egui::Ui) {
         use egui_phosphor::regular as icon;
         ui.heading(format!("{}  Drill", icon::CROSSHAIR));
-        ui.weak("Click a model to drill");
+        ui.weak(super::touch::words("Click a model to drill"));
         let hole = &mut self.cad.hole;
         let preset = HOLE_PRESETS
             .iter()
@@ -1754,7 +1758,9 @@ impl AmberApp {
     pub(super) fn lay_flat_ui(&mut self, ui: &mut egui::Ui) {
         use egui_phosphor::regular as icon;
         ui.heading(format!("{}  Lay flat", icon::ALIGN_BOTTOM));
-        ui.weak("Click a flat face to lay it on the plate");
+        ui.weak(super::touch::words(
+            "Click a flat face to lay it on the plate",
+        ));
         if let Some(id) = self.design_target()
             && ui.button("Largest face down").clicked()
         {

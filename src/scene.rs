@@ -340,6 +340,9 @@ pub struct SupportStats {
     pub failed: usize,
     /// Tips whose trunk stands on the model.
     pub on_model: usize,
+    /// Trunks the tips share, and the most tips on one of them.
+    pub trunks: usize,
+    pub fullest: usize,
 }
 
 /// Where a texture made away from the window lands: empty until done.
@@ -5239,6 +5242,13 @@ impl Document {
             let routed = self.routed(obj);
             stats.failed = routed.forest.failed.len();
             stats.on_model = routed.forest.on_model.len();
+            let mut loads: HashMap<[i32; 3], usize> = HashMap::new();
+            for base in routed.forest.bases.values() {
+                let spot = base.to_array().map(|v| (v * 100.0).round() as i32);
+                *loads.entry(spot).or_default() += 1;
+            }
+            stats.trunks = loads.len();
+            stats.fullest = loads.values().copied().max().unwrap_or(0);
         }
         stats
     }

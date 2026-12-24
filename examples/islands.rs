@@ -13,6 +13,8 @@
 //! * `--repair`: repair the mesh first, as Auto-Prepare does
 //! * `--no-check`: leave out the slice of the model alone that finds the
 //!   islands the low-point sweep misses
+//! * `--trunk N`: the most tips a trunk may carry (the preset's)
+//! * `--trunk-after N`: the same, changed once the supports are there
 //! * `--px MM`: coarser pixels, to go faster while tuning
 //! * `--list N`: print the N biggest islands of each run (10)
 //! * `--csv FILE`: every island of every run, for a closer look
@@ -40,6 +42,8 @@ struct Options {
     orient: bool,
     repair: bool,
     no_check: bool,
+    trunk: Option<u32>,
+    trunk_after: Option<u32>,
     px: Option<f32>,
     list: usize,
     csv: Option<String>,
@@ -59,6 +63,8 @@ fn options() -> Options {
         orient: false,
         repair: false,
         no_check: false,
+        trunk: None,
+        trunk_after: None,
         px: None,
         list: 10,
         csv: None,
@@ -95,6 +101,8 @@ fn options() -> Options {
             "--orient" => o.orient = true,
             "--repair" => o.repair = true,
             "--no-check" => o.no_check = true,
+            "--trunk" => o.trunk = Some(value().parse().expect("trunk")),
+            "--trunk-after" => o.trunk_after = Some(value().parse().expect("trunk")),
             "--px" => o.px = Some(value().parse().expect("px")),
             "--list" => o.list = value().parse().expect("list"),
             "--csv" => o.csv = Some(value()),
@@ -105,7 +113,7 @@ fn options() -> Options {
     }
     if o.model.is_empty() {
         eprintln!(
-            "islands model.stl [--printer ID] [--layer MM] [--presets 0,1] [--modes tree,pillars] [--plate] [--raft] [--orient] [--px MM] [--list N] [--csv FILE] [--save FILE]"
+            "islands model.stl [--printer ID] [--layer MM] [--presets 0,1] [--modes tree,pillars] [--plate] [--raft] [--orient] [--trunk N] [--trunk-after N] [--px MM] [--list N] [--csv FILE] [--save FILE]"
         );
         std::process::exit(2);
     }
@@ -187,10 +195,17 @@ fn main() {
                 obj.support.style.mode = mode;
                 obj.support.platform_only = o.plate_only;
                 obj.support.raft = o.raft;
+                if let Some(n) = o.trunk {
+                    obj.support.style.max_tips_per_trunk = n;
+                }
             }
             doc.touch();
             let t = Instant::now();
             doc.add_auto_supports();
+            if let Some(n) = o.trunk_after {
+                doc.object_mut(id).unwrap().support.style.max_tips_per_trunk = n;
+                doc.touch();
+            }
             let forests = doc.routed_forests();
             let sup_s = t.elapsed().as_secs_f32();
             let failed: usize = forests.iter().map(|(_, r)| r.forest.failed.len()).sum();

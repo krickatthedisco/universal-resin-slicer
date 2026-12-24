@@ -1,5 +1,6 @@
 //! Prepare, design and preview window.
 
+mod aim;
 mod carrying;
 mod design;
 mod exposure;
@@ -10,9 +11,11 @@ mod pixels;
 mod plates;
 mod printers;
 mod recovery;
+pub(crate) mod touch;
 mod yours;
 
 use crate::files::{self, Ask, FileDialog};
+use touch::Fingers as _;
 
 use crate::catalog;
 use crate::cli::{grouped, plural};
@@ -424,8 +427,8 @@ struct SupportCache {
     structure: u64,
     id: u64,
     stats: crate::scene::SupportStats,
-    /// Spots that still want a tip.
-    gaps: usize,
+    /// Spots that still want a tip, with the way each faces.
+    spots: Vec<(Vec3, Vec3)>,
 }
 
 struct PreviewStamp {
@@ -522,6 +525,8 @@ pub struct AmberApp {
     title: String,
     /// 0 home, 1 printer, 2 resin. Only the Simple view uses it.
     simple_page: u8,
+    touch: touch::Touch,
+    aim: aim::Aim,
     help_open: bool,
     licenses_open: bool,
     measure_a: Option<Vec3>,
@@ -556,6 +561,8 @@ pub struct AmberApp {
     erase_mm: f32,
     /// True after this drag has already stored one undo snapshot.
     stroke_saved: bool,
+    /// Tips the eraser has taken in this stroke.
+    stroke_erased: usize,
     /// The tip whose X/Y fields already have one undo snapshot for this edit.
     tip_field_for: Option<u64>,
     plate_view: PlateView,
@@ -599,6 +606,10 @@ pub struct AmberApp {
     /// Two fingers moved the view, or one was held for a menu. Nothing else
     /// happens until they lift.
     hands_off: bool,
+    /// How far two fingers have turned since they came down, in degrees.
+    touch_twist: f32,
+    /// A finger is drawing a line or box of tips.
+    touch_drawing: bool,
     /// Text tool: what the next click puts on a model.
     text_template: Label,
     /// The next text is sunken (engraved) rather than raised.
@@ -866,6 +877,8 @@ impl AmberApp {
             fixing: fixing::MeshCheck::default(),
             measure_drawn: 0,
             snap_mm: false,
+            touch: touch::Touch::default(),
+            aim: aim::Aim::default(),
             erase_supports: false,
             support_draw: SupportDraw::Single,
             support_anchor: None,
@@ -877,6 +890,7 @@ impl AmberApp {
             uniform_scale: true,
             erase_mm: 3.0,
             stroke_saved: false,
+            stroke_erased: 0,
             tip_field_for: None,
             plate_view,
             export_as: None,
@@ -901,6 +915,8 @@ impl AmberApp {
             failed_cursor: 0,
             support_orbit: false,
             hands_off: false,
+            touch_twist: 0.0,
+            touch_drawing: false,
             text_template,
             text_engrave,
             text_note: String::new(),
@@ -2172,6 +2188,20 @@ impl AmberApp {
         }
     }
 
+    /// Models, plates and print files together, as when dropped on the window.
+    fn open_anything(&mut self) {
+        let mut kinds: Vec<String> = ["stl", "obj", "3mf", "ply", "svg", "svgz", "amber"]
+            .map(String::from)
+            .into();
+        kinds.extend(crate::open::extensions().iter().map(|e| e.to_string()));
+        if let Some(paths) = FileDialog::new(Ask::OpenModels)
+            .add_filter("Models, plates and print files", &kinds)
+            .pick_files()
+        {
+            self.open_files(paths);
+        }
+    }
+
     fn add_builtin(&mut self, kind: &str) {
         self.close_print_file();
         let plate = self.plate();
@@ -2273,7 +2303,7 @@ impl AmberApp {
                     .min()
                     .copied()
                     .map_or(Selection::None, Selection::Object);
-                self.doc.touch_xform();
+                self.touch_view();
                 return;
             }
             self.picked.insert(id);
@@ -2287,7 +2317,7 @@ impl AmberApp {
             self.cad.base = Some(id);
         }
         self.doc.selection = Selection::Object(id);
-        self.doc.touch_xform();
+        self.touch_view();
     }
 
     /// Selects every visible top-level model on the active plate.
@@ -2309,7 +2339,7 @@ impl AmberApp {
             .first()
             .copied()
             .map_or(Selection::None, Selection::Object);
-        self.doc.touch_xform();
+        self.touch_view();
         self.status = if ids.is_empty() {
             "No visible models to select".into()
         } else {
@@ -2321,7 +2351,7 @@ impl AmberApp {
     fn clear_selection(&mut self) {
         self.picked.clear();
         self.doc.selection = Selection::None;
-        self.doc.touch_xform();
+        self.touch_view();
     }
 
     /// Picks the models whose middle shows inside `area` of the view, with
@@ -2362,7 +2392,7 @@ impl AmberApp {
             None if !add => self.doc.selection = Selection::None,
             None => {}
         }
-        self.doc.touch_xform();
+        self.touch_view();
         self.part_menu = None;
         let n = self.picked_ids().len();
         self.status = if n == 0 {
@@ -2646,6 +2676,12 @@ impl AmberApp {
             self.help_open = true;
         } else if escape && self.help_open {
             self.help_open = false;
+            escape_handled = true;
+        } else if escape && touch::on() && self.close_window() {
+            escape_handled = true;
+        } else if escape && touch::on() && self.simple_page != 0 {
+            // Back, from the pages that pick a printer or a resin.
+            self.simple_page = 0;
             escape_handled = true;
         }
         if fit {
@@ -2938,7 +2974,9 @@ impl AmberApp {
             self.focus_next_failed(id);
         }
         if pressed(egui::Key::Escape) {
-            if self.support_anchor.take().is_some() {
+            if self.aim_put_back() {
+                // Nothing else to let go of.
+            } else if self.support_anchor.take().is_some() {
                 self.status = "Start point cleared".into();
             } else if self.erase_supports {
                 self.erase_supports = false;
@@ -2962,7 +3000,7 @@ impl AmberApp {
                 };
                 self.selected_supports.clear();
                 self.doc.selection = owner.map_or(Selection::None, Selection::Object);
-                self.doc.touch_xform();
+                self.touch_view();
             }
         }
     }
@@ -3045,7 +3083,7 @@ impl AmberApp {
             let (at, normal) = self.doc.support_world(&support);
             self.look_along(at, normal);
             self.doc.selection = Selection::Support(pick);
-            self.doc.touch_xform();
+            self.touch_view();
             self.status = format!(
                 "Problem tip {} of {} · move it or press Delete",
                 (self.failed_cursor + failed.len() - 1) % failed.len() + 1,
@@ -3132,9 +3170,10 @@ impl eframe::App for AmberApp {
         }
     }
 
-    #[cfg(target_os = "android")]
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        #[cfg(target_os = "android")]
         crate::android::fit_input(ctx, raw);
+        self.touch.read_finger(ctx, raw);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -3160,8 +3199,7 @@ impl eframe::App for AmberApp {
         self.poll_lithophane(&ctx);
         self.poll_carrying(&ctx);
         self.poll_recovery(&ctx);
-        #[cfg(target_os = "android")]
-        fit_screen(&ctx);
+        self.touch.fit_screen(&ctx);
         if let Some(ask) = files::show(&ctx) {
             self.answered(ask);
         }
@@ -3298,14 +3336,30 @@ impl eframe::App for AmberApp {
         if self.view == View::Device {
             egui::CentralPanel::default().show(ui, |ui| self.device_page(ui));
         } else {
-            egui::Panel::left("tools")
-                .resizable(false)
-                .exact_size(104.0)
-                .show(ui, |ui| self.tool_rail(ui));
-            egui::Panel::right("props")
-                .resizable(true)
-                .default_size(332.0)
-                .show(ui, |ui| self.props_panel(ui));
+            if self.touch.compact {
+                // The layers need the room more than tools that leave them.
+                if self.view != View::Preview {
+                    egui::Panel::left("tools-compact")
+                        .resizable(false)
+                        .exact_size(76.0)
+                        .show(ui, |ui| self.compact_rail(ui));
+                }
+                if !self.touch.panel_hidden {
+                    egui::Panel::right("props-compact")
+                        .resizable(false)
+                        .exact_size(286.0)
+                        .show(ui, |ui| self.props_panel(ui));
+                }
+            } else {
+                egui::Panel::left("tools")
+                    .resizable(false)
+                    .exact_size(104.0)
+                    .show(ui, |ui| self.tool_rail(ui));
+                egui::Panel::right("props")
+                    .resizable(true)
+                    .default_size(332.0)
+                    .show(ui, |ui| self.props_panel(ui));
+            }
             // A panel of its own: the view below clears all of its panel when it
             // draws.
             egui::Panel::top("plates").show(ui, |ui| self.plate_tabs(ui));
@@ -3324,354 +3378,19 @@ impl eframe::App for AmberApp {
 impl AmberApp {
     fn menu(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.menu_button("File", |ui| {
-                if ui.button("Open model…").clicked() {
-                    self.open_dialog();
-                    ui.close();
-                }
-                if ui.button("Open plate…").clicked() {
-                    self.open_plate_dialog();
-                    ui.close();
-                }
-                if let Some(offer) = &self.recovery.offer {
-                    let about = offer.describe();
-                    let empty = self.project_empty();
-                    if ui
-                        .add_enabled(empty, egui::Button::new("Restore last plate"))
-                        .on_hover_text(about)
-                        .on_disabled_hover_text("Clear the plate first · restoring replaces it")
-                        .clicked()
-                    {
-                        self.restore_plate();
-                        ui.close();
-                    }
-                }
-                if ui
-                    .button("Open print file…")
-                    .on_hover_text("Sliced file from any slicer · view layers, edit times and lifts, re-export for any printer")
-                    .clicked()
-                {
-                    self.open_print_dialog();
-                    ui.close();
-                }
-                if ui.button("Save plate…").clicked() {
-                    self.save_plate(true);
-                    ui.close();
-                }
-                if ui
-                    .button("New plate")
-                    .on_hover_text("Another plate in this project · each slices and exports on its own")
-                    .clicked()
-                {
-                    let i = self.add_plate();
-                    self.show_plate(i);
-                    ui.close();
-                }
-                if self.plates.len() > 1
-                    && ui
-                        .button("Export all plates…")
-                        .on_hover_text("Slices every plate with models and writes a print file for each into one folder")
-                        .clicked()
-                {
-                    self.export_all_plates();
-                    ui.close();
-                }
-                if ui
-                    .button("Export plate as 3MF or STL…")
-                    .on_hover_text("Models and supports as a mesh · 3MF keeps each part separate")
-                    .clicked()
-                {
-                    self.export_plate_mesh();
-                    ui.close();
-                }
-                if !self.recent.is_empty() {
-                    ui.separator();
-                    ui.label("Recent");
-                    let recent = self.recent.clone();
-                    for path in recent {
-                        let label = std::path::Path::new(&path)
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or(&path)
-                            .to_string();
-                        if ui.button(label).clicked() {
-                            self.import_path(PathBuf::from(path));
-                            ui.close();
-                        }
-                    }
-                    ui.separator();
-                }
-                ui.menu_button("Add test object", |ui| {
-                    if ui
-                        .button("#3DBenchy")
-                        .on_hover_text("Public-domain test boat from 3dbenchy.com (CC0)")
-                        .clicked()
-                    {
-                        self.add_shape("3DBenchy", shapes::benchy());
-                        ui.close();
-                    }
-                    if ui.button("20 mm cube").clicked() {
-                        self.add_builtin("cube");
-                        ui.close();
-                    }
-                    if ui.button("Overhang bridge").clicked() {
-                        self.add_builtin("bridge");
-                        ui.close();
-                    }
-                    if ui
-                        .button("Drain cup")
-                        .on_hover_text("Cup with a floor, for hollowing and drain hole tests")
-                        .clicked()
-                    {
-                        self.add_shape("Drain cup", shapes::drain_cup());
-                        ui.close();
-                    }
+            if self.touch.compact {
+                // One button for them all: a phone has no room for the row.
+                ui.menu_button(egui_phosphor::regular::LIST, |ui| {
+                    touch::tall(ui, |ui| {
+                        self.menus(ui);
+                        ui.separator();
+                        self.layout_choice(ui);
+                    });
                 });
-                ui.menu_button("Add primitive", |ui| {
-                    let shapes: [Primitive; 12] = [
-                        ("Cube", || shapes::cube(20.0)),
-                        ("Sphere", || shapes::sphere(10.0)),
-                        ("Hemisphere", || shapes::hemisphere(10.0)),
-                        ("Cylinder", || shapes::cylinder(8.0, 20.0)),
-                        ("Cone", || shapes::cone(10.0, 20.0)),
-                        ("Pyramid", || shapes::pyramid(16.0, 16.0)),
-                        ("Torus", || shapes::torus(10.0, 3.0)),
-                        ("Tube", || shapes::tube(10.0, 7.0, 20.0, 180)),
-                        ("Capsule", || shapes::capsule(6.0, 16.0)),
-                        ("Wedge", || shapes::wedge(16.0, 12.0, 10.0)),
-                        ("Hex prism", || shapes::hex_prism(12.0, 16.0)),
-                        ("Slab", || shapes::slab(30.0, 20.0, 2.0)),
-                    ];
-                    for (name, make) in shapes {
-                        if ui.button(name).clicked() {
-                            self.add_shape(name, make());
-                            ui.close();
-                        }
-                    }
-                });
-                ui.menu_button("Calibration models", |ui| {
-                    if ui
-                        .button("Exposure test…")
-                        .on_hover_text("Pins, fins, slits and holes at several exposure times in one print")
-                        .clicked()
-                    {
-                        self.open_exposure_test();
-                        ui.close();
-                    }
-                    ui.separator();
-                    ui.label("Web downloads");
-                    if ui
-                        .button("AmeraLabs Town…")
-                        .on_hover_text("Download page · then right-click the model → Arrange on the RERF grid")
-                        .clicked()
-                    {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(
-                            "https://ameralabs.com/blog/town-calibration-part/",
-                        ));
-                        ui.close();
-                    }
-                    if ui
-                        .button("Cones of Calibration…")
-                        .on_hover_text("Tableflip Foundry download page")
-                        .clicked()
-                    {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(
-                            "https://www.tableflipfoundry.com/3d-printing/the-cones-of-calibration-v3/",
-                        ));
-                        ui.close();
-                    }
-                    if ui
-                        .button("Photonsters XP2 matrix…")
-                        .on_hover_text("Validation Matrix STL on the GitHub releases page")
-                        .clicked()
-                    {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(
-                            "https://github.com/Photonsters/Resin-exposure-finder-v2/releases",
-                        ));
-                        ui.close();
-                    }
-                });
-                if ui.button("Quit").clicked() {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            });
-            ui.menu_button("Edit", |ui| {
-                if ui.button("Undo").clicked() {
-                    self.undo_edit();
-                    ui.close();
-                }
-                if ui.button("Redo").clicked() {
-                    self.redo_edit();
-                    ui.close();
-                }
+            } else {
+                self.menus(ui);
                 ui.separator();
-                if ui.button("Select all  (Ctrl+A)").clicked() {
-                    self.select_all_models();
-                    ui.close();
-                }
-                if ui.button("Deselect all  (Ctrl+Shift+A)").clicked() {
-                    self.clear_selection();
-                    ui.close();
-                }
-                ui.separator();
-                if ui.button("Duplicate  (Ctrl+D)").clicked() {
-                    self.duplicate_selected();
-                    ui.close();
-                }
-                let picked = !self.picked_ids().is_empty();
-                if ui
-                    .add_enabled(picked, egui::Button::new("Copy"))
-                    .on_hover_text("Ctrl+C · the selected models with their supports, to paste on any plate")
-                    .clicked()
-                {
-                    self.copy_models(ui.ctx(), false);
-                    ui.close();
-                }
-                if ui
-                    .add_enabled(picked, egui::Button::new("Cut"))
-                    .on_hover_text("Ctrl+X")
-                    .clicked()
-                {
-                    self.copy_models(ui.ctx(), true);
-                    ui.close();
-                }
-                if ui
-                    .add_enabled(self.clipboard.is_some(), egui::Button::new("Paste"))
-                    .on_hover_text("Ctrl+V · onto the plate in view, in free space")
-                    .clicked()
-                {
-                    if let Some(copied) = self.clipboard.clone() {
-                        self.paste_models(&copied);
-                    }
-                    ui.close();
-                }
-                if ui.button("Delete").clicked() {
-                    self.delete_selected();
-                    ui.close();
-                }
-            });
-            ui.menu_button("View", |ui| {
-                if ui.button("Home").clicked() {
-                    let ortho = self.camera.ortho;
-                    self.camera = Camera::looking_at_plate(self.plate());
-                    self.camera.ortho = ortho;
-                    ui.close();
-                }
-                if ui.button("Top").clicked() {
-                    self.camera.pitch = 89.0;
-                    self.camera.yaw = 0.0;
-                    ui.close();
-                }
-                if ui.button("Front").clicked() {
-                    self.camera.pitch = 8.0;
-                    self.camera.yaw = 0.0;
-                    ui.close();
-                }
-                if ui.button("Right").clicked() {
-                    self.camera.pitch = 8.0;
-                    self.camera.yaw = 90.0;
-                    ui.close();
-                }
-                if ui.button("Below the bed").clicked() {
-                    self.camera.pitch = -55.0;
-                    ui.close();
-                }
-                if ui.button("Fit to selection").clicked() {
-                    self.fit_view();
-                    ui.close();
-                }
-                ui.checkbox(&mut self.camera.ortho, "Orthographic");
-                ui.checkbox(&mut self.show_overhangs, "Show overhangs");
-                ui.separator();
-                self.section_controls(ui);
-                ui.separator();
-                self.support_visibility(ui);
-                ui.separator();
-                self.theme_menu(ui);
-            });
-            ui.menu_button("Settings", |ui| {
-                let mut changed = false;
-                changed |= ui
-                    .checkbox(&mut self.machine.rotate_180, "Rotate exposure 180°")
-                    .changed();
-                changed |= ui
-                    .checkbox(&mut self.machine.mirror_x, "Mirror X")
-                    .changed();
-                changed |= ui
-                    .checkbox(&mut self.machine.mirror_y, "Mirror Y")
-                    .changed();
-                if changed {
-                    self.invalidate_slice();
-                }
-            });
-            ui.menu_button("Slice", |ui| {
-                if ui.button("Slice").clicked() {
-                    self.start_slice(false);
-                    ui.close();
-                }
-                if ui.button("Slice and save…").clicked() {
-                    self.start_slice(true);
-                    ui.close();
-                }
-                let export_label = format!(
-                    "Export .{}…",
-                    self.machine.format_extension(self.chosen_format())
-                );
-                if ui.button(export_label).clicked() {
-                    self.export_print(None);
-                    ui.close();
-                }
-                if self.chosen_format() != PrintFormat::Sl1 && ui.button("Export .sl1…").clicked()
-                {
-                    self.export_print(Some(PrintFormat::Sl1));
-                    ui.close();
-                }
-                if ui.button("Export preview PNG…").clicked() {
-                    self.export_layer_png();
-                    ui.close();
-                }
-                ui.separator();
-                if ui
-                    .add_enabled(
-                        self.cups_to_vent() > 0,
-                        egui::Button::new("Vent suction cups"),
-                    )
-                    .on_hover_text(VENT_HINT)
-                    .on_disabled_hover_text("No suction cups in the last slice")
-                    .clicked()
-                {
-                    self.vent_cups();
-                    ui.close();
-                }
-                ui.separator();
-                if ui.button("Printers on the network…").clicked() {
-                    self.printers.open = true;
-                    ui.close();
-                }
-            });
-            ui.menu_button("Help", |ui| {
-                if ui.button("How to print").clicked() {
-                    self.help_open = true;
-                    ui.close();
-                }
-                if ui.button("Licenses").clicked() {
-                    self.licenses_open = true;
-                    ui.close();
-                }
-                if ui.button("Buy me a coffee").clicked() {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(
-                        "https://buymeacoffee.com/krickatthedisco",
-                    ));
-                    ui.close();
-                }
-            });
-            ui.separator();
-            if ui.selectable_label(!self.workshop, "Simple").clicked() {
-                self.workshop = false;
-                self.simple_page = 0;
-            }
-            if ui.selectable_label(self.workshop, "Workshop").clicked() {
-                self.workshop = true;
+                self.layout_choice(ui);
             }
             ui.separator();
             for (view, label, tip) in [
@@ -3723,6 +3442,379 @@ impl AmberApp {
                 self.printers_button(ui);
             });
         });
+    }
+
+    /// The menus, in a row or one under the other.
+    fn menus(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("File", |ui| touch::tall(ui, |ui| self.file_menu(ui)));
+        ui.menu_button("Edit", |ui| touch::tall(ui, |ui| self.edit_menu(ui)));
+        ui.menu_button("View", |ui| touch::tall(ui, |ui| self.view_menu(ui)));
+        ui.menu_button("Settings", |ui| {
+            touch::tall(ui, |ui| self.settings_menu(ui))
+        });
+        ui.menu_button("Slice", |ui| touch::tall(ui, |ui| self.slice_menu(ui)));
+        ui.menu_button("Help", |ui| touch::tall(ui, |ui| self.help_menu(ui)));
+    }
+
+    /// Simple or Workshop.
+    fn layout_choice(&mut self, ui: &mut egui::Ui) {
+        if ui.selectable_label(!self.workshop, "Simple").clicked() {
+            self.workshop = false;
+            self.simple_page = 0;
+        }
+        if ui.selectable_label(self.workshop, "Workshop").clicked() {
+            self.workshop = true;
+        }
+    }
+
+    fn file_menu(&mut self, ui: &mut egui::Ui) {
+        if ui.button("Open model…").clicked() {
+            self.open_dialog();
+            ui.close();
+        }
+        if ui.button("Open plate…").clicked() {
+            self.open_plate_dialog();
+            ui.close();
+        }
+        if let Some(offer) = &self.recovery.offer {
+            let about = offer.describe();
+            let empty = self.project_empty();
+            if ui
+                .add_enabled(empty, egui::Button::new("Restore last plate"))
+                .on_hover_text(about)
+                .on_disabled_hover_text("Clear the plate first · restoring replaces it")
+                .clicked()
+            {
+                self.restore_plate();
+                ui.close();
+            }
+        }
+        if ui
+            .button("Open print file…")
+            .on_hover_text("Sliced file from any slicer · view layers, edit times and lifts, re-export for any printer")
+            .clicked()
+        {
+            self.open_print_dialog();
+            ui.close();
+        }
+        if ui.button("Save plate…").clicked() {
+            self.save_plate(true);
+            ui.close();
+        }
+        if ui
+            .button("New plate")
+            .on_hover_text("Another plate in this project · each slices and exports on its own")
+            .clicked()
+        {
+            let i = self.add_plate();
+            self.show_plate(i);
+            ui.close();
+        }
+        if self.plates.len() > 1
+            && ui
+                .button("Export all plates…")
+                .on_hover_text("Slices every plate with models and writes a print file for each into one folder")
+                .clicked()
+        {
+            self.export_all_plates();
+            ui.close();
+        }
+        if ui
+            .button("Export plate as 3MF or STL…")
+            .on_hover_text("Models and supports as a mesh · 3MF keeps each part separate")
+            .clicked()
+        {
+            self.export_plate_mesh();
+            ui.close();
+        }
+        if !self.recent.is_empty() {
+            ui.separator();
+            ui.label("Recent");
+            let recent = self.recent.clone();
+            for path in recent {
+                let label = std::path::Path::new(&path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&path)
+                    .to_string();
+                if ui.button(label).clicked() {
+                    self.import_path(PathBuf::from(path));
+                    ui.close();
+                }
+            }
+            ui.separator();
+        }
+        ui.menu_button("Add test object", |ui| {
+            if ui
+                .button("#3DBenchy")
+                .on_hover_text("Public-domain test boat from 3dbenchy.com (CC0)")
+                .clicked()
+            {
+                self.add_shape("3DBenchy", shapes::benchy());
+                ui.close();
+            }
+            if ui.button("20 mm cube").clicked() {
+                self.add_builtin("cube");
+                ui.close();
+            }
+            if ui.button("Overhang bridge").clicked() {
+                self.add_builtin("bridge");
+                ui.close();
+            }
+            if ui
+                .button("Drain cup")
+                .on_hover_text("Cup with a floor, for hollowing and drain hole tests")
+                .clicked()
+            {
+                self.add_shape("Drain cup", shapes::drain_cup());
+                ui.close();
+            }
+        });
+        ui.menu_button("Add primitive", |ui| {
+            let shapes: [Primitive; 12] = [
+                ("Cube", || shapes::cube(20.0)),
+                ("Sphere", || shapes::sphere(10.0)),
+                ("Hemisphere", || shapes::hemisphere(10.0)),
+                ("Cylinder", || shapes::cylinder(8.0, 20.0)),
+                ("Cone", || shapes::cone(10.0, 20.0)),
+                ("Pyramid", || shapes::pyramid(16.0, 16.0)),
+                ("Torus", || shapes::torus(10.0, 3.0)),
+                ("Tube", || shapes::tube(10.0, 7.0, 20.0, 180)),
+                ("Capsule", || shapes::capsule(6.0, 16.0)),
+                ("Wedge", || shapes::wedge(16.0, 12.0, 10.0)),
+                ("Hex prism", || shapes::hex_prism(12.0, 16.0)),
+                ("Slab", || shapes::slab(30.0, 20.0, 2.0)),
+            ];
+            for (name, make) in shapes {
+                if ui.button(name).clicked() {
+                    self.add_shape(name, make());
+                    ui.close();
+                }
+            }
+        });
+        ui.menu_button("Calibration models", |ui| {
+            if ui
+                .button("Exposure test…")
+                .on_hover_text("Pins, fins, slits and holes at several exposure times in one print")
+                .clicked()
+            {
+                self.open_exposure_test();
+                ui.close();
+            }
+            ui.separator();
+            ui.label("Web downloads");
+            if ui
+                .button("AmeraLabs Town…")
+                .on_hover_text(
+                    "Download page · then right-click the model → Arrange on the RERF grid",
+                )
+                .clicked()
+            {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(
+                    "https://ameralabs.com/blog/town-calibration-part/",
+                ));
+                ui.close();
+            }
+            if ui
+                .button("Cones of Calibration…")
+                .on_hover_text("Tableflip Foundry download page")
+                .clicked()
+            {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(
+                    "https://www.tableflipfoundry.com/3d-printing/the-cones-of-calibration-v3/",
+                ));
+                ui.close();
+            }
+            if ui
+                .button("Photonsters XP2 matrix…")
+                .on_hover_text("Validation Matrix STL on the GitHub releases page")
+                .clicked()
+            {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(
+                    "https://github.com/Photonsters/Resin-exposure-finder-v2/releases",
+                ));
+                ui.close();
+            }
+        });
+        if ui.button("Quit").clicked() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn edit_menu(&mut self, ui: &mut egui::Ui) {
+        if ui.button("Undo").clicked() {
+            self.undo_edit();
+            ui.close();
+        }
+        if ui.button("Redo").clicked() {
+            self.redo_edit();
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Select all  (Ctrl+A)").clicked() {
+            self.select_all_models();
+            ui.close();
+        }
+        if ui.button("Deselect all  (Ctrl+Shift+A)").clicked() {
+            self.clear_selection();
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Duplicate  (Ctrl+D)").clicked() {
+            self.duplicate_selected();
+            ui.close();
+        }
+        let picked = !self.picked_ids().is_empty();
+        if ui
+            .add_enabled(picked, egui::Button::new("Copy"))
+            .on_hover_text(
+                "Ctrl+C · the selected models with their supports, to paste on any plate",
+            )
+            .clicked()
+        {
+            self.copy_models(ui.ctx(), false);
+            ui.close();
+        }
+        if ui
+            .add_enabled(picked, egui::Button::new("Cut"))
+            .on_hover_text("Ctrl+X")
+            .clicked()
+        {
+            self.copy_models(ui.ctx(), true);
+            ui.close();
+        }
+        if ui
+            .add_enabled(self.clipboard.is_some(), egui::Button::new("Paste"))
+            .on_hover_text("Ctrl+V · onto the plate in view, in free space")
+            .clicked()
+        {
+            if let Some(copied) = self.clipboard.clone() {
+                self.paste_models(&copied);
+            }
+            ui.close();
+        }
+        if ui.button("Delete").clicked() {
+            self.delete_selected();
+            ui.close();
+        }
+    }
+
+    fn view_menu(&mut self, ui: &mut egui::Ui) {
+        if ui.button("Home").clicked() {
+            let ortho = self.camera.ortho;
+            self.camera = Camera::looking_at_plate(self.plate());
+            self.camera.ortho = ortho;
+            ui.close();
+        }
+        if ui.button("Top").clicked() {
+            self.camera.pitch = 89.0;
+            self.camera.yaw = 0.0;
+            ui.close();
+        }
+        if ui.button("Front").clicked() {
+            self.camera.pitch = 8.0;
+            self.camera.yaw = 0.0;
+            ui.close();
+        }
+        if ui.button("Right").clicked() {
+            self.camera.pitch = 8.0;
+            self.camera.yaw = 90.0;
+            ui.close();
+        }
+        if ui.button("Below the bed").clicked() {
+            self.camera.pitch = -55.0;
+            ui.close();
+        }
+        if ui.button("Fit to selection").clicked() {
+            self.fit_view();
+            ui.close();
+        }
+        ui.checkbox(&mut self.camera.ortho, "Orthographic");
+        ui.checkbox(&mut self.show_overhangs, "Show overhangs");
+        ui.separator();
+        self.section_controls(ui);
+        ui.separator();
+        self.support_visibility(ui);
+        ui.separator();
+        self.theme_menu(ui);
+    }
+
+    fn settings_menu(&mut self, ui: &mut egui::Ui) {
+        let mut changed = false;
+        changed |= ui
+            .checkbox(&mut self.machine.rotate_180, "Rotate exposure 180°")
+            .changed();
+        changed |= ui
+            .checkbox(&mut self.machine.mirror_x, "Mirror X")
+            .changed();
+        changed |= ui
+            .checkbox(&mut self.machine.mirror_y, "Mirror Y")
+            .changed();
+        if changed {
+            self.invalidate_slice();
+        }
+    }
+
+    fn slice_menu(&mut self, ui: &mut egui::Ui) {
+        if ui.button("Slice").clicked() {
+            self.start_slice(false);
+            ui.close();
+        }
+        if ui.button("Slice and save…").clicked() {
+            self.start_slice(true);
+            ui.close();
+        }
+        let export_label = format!(
+            "Export .{}…",
+            self.machine.format_extension(self.chosen_format())
+        );
+        if ui.button(export_label).clicked() {
+            self.export_print(None);
+            ui.close();
+        }
+        if self.chosen_format() != PrintFormat::Sl1 && ui.button("Export .sl1…").clicked() {
+            self.export_print(Some(PrintFormat::Sl1));
+            ui.close();
+        }
+        if ui.button("Export preview PNG…").clicked() {
+            self.export_layer_png();
+            ui.close();
+        }
+        ui.separator();
+        if ui
+            .add_enabled(
+                self.cups_to_vent() > 0,
+                egui::Button::new("Vent suction cups"),
+            )
+            .on_hover_text(VENT_HINT)
+            .on_disabled_hover_text("No suction cups in the last slice")
+            .clicked()
+        {
+            self.vent_cups();
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Printers on the network…").clicked() {
+            self.printers.open = true;
+            ui.close();
+        }
+    }
+
+    fn help_menu(&mut self, ui: &mut egui::Ui) {
+        if ui.button("How to print").clicked() {
+            self.help_open = true;
+            ui.close();
+        }
+        if ui.button("Licenses").clicked() {
+            self.licenses_open = true;
+            ui.close();
+        }
+        if ui.button("Buy me a coffee").clicked() {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(
+                "https://buymeacoffee.com/krickatthedisco",
+            ));
+            ui.close();
+        }
     }
 
     /// The tools on the left for a view.
@@ -3901,12 +3993,35 @@ impl AmberApp {
                 button
             });
             if response.on_hover_text(tip).clicked() {
-                self.tool = tool;
-                self.support_anchor = None;
-                if self.view == View::Preview {
-                    self.view = view;
-                }
+                self.pick_tool(tool, view);
             }
+        }
+    }
+
+    /// The tools as icons over their names, in a strip that scrolls.
+    fn compact_rail(&mut self, ui: &mut egui::Ui) {
+        let view = if self.view == View::Preview {
+            View::Prepare
+        } else {
+            self.view
+        };
+        egui::ScrollArea::vertical()
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                for (tool, glyph, label, _) in Self::rail(view) {
+                    if touch::icon_button(ui, glyph, label, 46.0, self.tool == tool).clicked() {
+                        self.pick_tool(tool, view);
+                    }
+                }
+            });
+    }
+
+    fn pick_tool(&mut self, tool: Tool, view: View) {
+        self.tool = tool;
+        self.support_anchor = None;
+        if self.view == View::Preview {
+            self.view = view;
         }
     }
 
@@ -3918,7 +4033,11 @@ impl AmberApp {
             return format!("Print file · exports for {}", self.machine.name);
         }
         if self.doc.objects.is_empty() {
-            return "Empty plate · open or drop a model".into();
+            return if touch::on() {
+                "Empty plate".into()
+            } else {
+                "Empty plate · open or drop a model".into()
+            };
         }
         if self.doc.outside_plate(self.plate()) {
             return "Model outside the plate".into();
@@ -4000,6 +4119,17 @@ impl AmberApp {
     }
 
     fn status_bar(&self, ui: &mut egui::Ui) {
+        if self.touch.compact {
+            ui.horizontal(|ui| {
+                ui.strong(self.next_step());
+                ui.separator();
+                if self.opening.is_some() || !self.importing.is_empty() {
+                    ui.spinner();
+                }
+                ui.add(egui::Label::new(&self.status).truncate());
+            });
+            return;
+        }
         ui.label(egui::RichText::new(self.next_step()).strong());
         ui.horizontal(|ui| {
             let tris: usize = self
@@ -4081,7 +4211,7 @@ impl AmberApp {
             let mut pick = None;
             egui::ScrollArea::vertical()
                 .id_salt("simple-printers")
-                .max_height(360.0)
+                .max_height(touch::list_height(360.0))
                 .show(ui, |ui| {
                     for printer in catalog::all() {
                         if !filter.is_empty()
@@ -4140,7 +4270,7 @@ impl AmberApp {
             let mut pick = None;
             egui::ScrollArea::vertical()
                 .id_salt("simple-resins")
-                .max_height(360.0)
+                .max_height(touch::list_height(360.0))
                 .show(ui, |ui| {
                     for resin in resin_catalog() {
                         if only_profiled && !with_profile.contains(resin.id) {
@@ -4166,22 +4296,7 @@ impl AmberApp {
             self.saved_settings_ui(ui);
             return;
         }
-        egui::Grid::new("simple-setup")
-            .num_columns(3)
-            .show(ui, |ui| {
-                ui.label("Printer");
-                ui.strong(self.machine.name);
-                if ui.small_button("Change").clicked() {
-                    self.simple_page = 1;
-                }
-                ui.end_row();
-                ui.label("Resin");
-                ui.strong(&self.settings.resin);
-                if ui.small_button("Change").clicked() {
-                    self.simple_page = 2;
-                }
-                ui.end_row();
-            });
+        self.printer_and_resin(ui);
         ui.separator();
         if self.opened.is_some() {
             self.print_file_note(ui);
@@ -4582,7 +4697,7 @@ impl AmberApp {
                 });
             }
             None => {
-                ui.label("Click a model to place · click text to edit");
+                ui.label(touch::words("Click a model to place · click text to edit"));
                 let mut label = self.text_template.clone();
                 let mut engrave = self.text_engrave;
                 if self.label_fields(ui, &mut label, &mut engrave, true) {
@@ -5159,10 +5274,10 @@ impl AmberApp {
                 ui.label(format!("To {:.1}, {:.1}, {:.1}", b.x, b.y, b.z));
             }
             (Some(_), None) => {
-                ui.label("Click the second point");
+                ui.label(touch::words("Click the second point"));
             }
             _ => {
-                ui.label("Click a point on a model or the bed");
+                ui.label(touch::words("Click a point on a model or the bed"));
             }
         }
         if ui.button("Clear").clicked() {
@@ -5657,7 +5772,18 @@ impl AmberApp {
     }
 
     fn props_panel(&mut self, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        let mut scroll = egui::ScrollArea::vertical();
+        // On a phone's short panel, another tool's settings start at the top,
+        // not where the last one's were left.
+        let empty = self.doc.selection == Selection::None;
+        let page = Some((self.view, self.tool, self.simple_page, empty));
+        if self.touch.compact && self.touch.page != page {
+            self.touch.page = page;
+            scroll = scroll.vertical_scroll_offset(0.0);
+        }
+        scroll.show(ui, |ui| {
+            // As wide as the panel, whatever it holds.
+            ui.set_min_width(ui.available_width());
             // A model change being worked out shows on every tab, with Stop.
             let busy = self.shape_job_banner(ui);
             if self.view == View::Design {
@@ -5670,6 +5796,10 @@ impl AmberApp {
                 egui::CollapsingHeader::new("Models")
                     .default_open(self.workshop)
                     .show(ui, |ui| self.model_list(ui));
+                return;
+            }
+            if self.simple_page != 0 && touch::on() {
+                self.simple_panel(ui);
                 return;
             }
             if !self.workshop {
@@ -5685,12 +5815,27 @@ impl AmberApp {
                 self.tool_panel(ui);
                 return;
             }
-            self.model_list(ui);
+            if self.touch.compact && self.view == View::Preview {
+                self.slice_ui(ui);
+                return;
+            }
+            // A phone shows a few lines at a time: a tool's own come first.
+            let tool_first = self.touch.compact && self.tool != Tool::Select;
+            if tool_first {
+                self.tool_panel(ui);
+            } else {
+                self.model_list(ui);
+            }
             ui.separator();
-            self.tool_panel(ui);
+            if tool_first {
+                self.model_list(ui);
+            } else {
+                self.tool_panel(ui);
+            }
             ui.separator();
             egui::CollapsingHeader::new("Print settings")
-                .default_open(true)
+                .id_salt(("print-settings", touch::on()))
+                .default_open(!touch::on())
                 .show(ui, |ui| self.slice_ui(ui));
         });
     }
@@ -6041,7 +6186,7 @@ impl AmberApp {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Align");
                 if ui
-                    .small_button("X")
+                    .little_button("X")
                     .on_hover_text("Align selected models to the same X center")
                     .clicked()
                 {
@@ -6064,7 +6209,7 @@ impl AmberApp {
                     }
                 }
                 if ui
-                    .small_button("Y")
+                    .little_button("Y")
                     .on_hover_text("Align selected models to the same Y center")
                     .clicked()
                 {
@@ -6251,10 +6396,10 @@ impl AmberApp {
                     self.settings.layer_mm,
                     self.machine.pixel_um
                 ));
-            if ui.small_button("Tilt X").clicked() {
+            if ui.little_button("Tilt X").clicked() {
                 self.turn_many(&targets, 0, optimal_deg);
             }
-            if ui.small_button("Tilt Y").clicked() {
+            if ui.little_button("Tilt Y").clicked() {
                 self.turn_many(&targets, 1, optimal_deg);
             }
         });
@@ -6356,7 +6501,7 @@ impl AmberApp {
                 (1.5, "150%"),
                 (2.0, "200%"),
             ] {
-                if ui.small_button(label).clicked() {
+                if ui.little_button(label).clicked() {
                     if targets.len() > 1 {
                         self.doc.remember_plate();
                     } else {
@@ -6379,7 +6524,7 @@ impl AmberApp {
             ui.label("Shrinkage")
                 .on_hover_text("Multiply current scale to compensate for resin cure shrinkage");
             for (mul, label) in [(1.005f32, "+0.5%"), (1.01, "+1%"), (1.02, "+2%")] {
-                if ui.small_button(label).clicked() {
+                if ui.little_button(label).clicked() {
                     if targets.len() > 1 {
                         self.doc.remember_plate();
                     } else {
@@ -6927,17 +7072,18 @@ impl AmberApp {
             && self.doc.routes_ready(id)
         {
             let stats = self.doc.support_stats(id);
-            let gaps = self.doc.unsupported_spots(id).len();
+            let spots = self.doc.unsupported_spots(id);
+            let spots = spots.iter().map(|s| (s.pos, s.normal)).collect();
             self.support_cache = Some(SupportCache {
                 structure: self.doc.structure,
                 id,
                 stats,
-                gaps,
+                spots,
             });
         }
         self.support_cache
             .as_ref()
-            .map(|c| (c.stats, c.gaps))
+            .map(|c| (c.stats, c.spots.len()))
             .unwrap_or_default()
     }
 
@@ -7208,7 +7354,7 @@ impl AmberApp {
                     if self.doc.selection != Selection::Object(id) {
                         self.doc.selection = Selection::Object(id);
                         self.picked.clear();
-                        self.doc.touch_xform();
+                        self.touch_view();
                     }
                     self.paint_here(id, point, face, erase);
                 }
@@ -7250,7 +7396,7 @@ impl AmberApp {
                     if self.doc.selection != Selection::Object(id) {
                         self.doc.selection = Selection::Object(id);
                         self.picked.clear();
-                        self.doc.touch_xform();
+                        self.touch_view();
                     }
                     self.paint_here(id, point, face, erase);
                     self.doc.end_paint();
@@ -7258,7 +7404,7 @@ impl AmberApp {
                 None => {
                     self.doc.selection = Selection::None;
                     self.picked.clear();
-                    self.doc.touch_xform();
+                    self.touch_view();
                 }
             }
         }
@@ -7499,7 +7645,7 @@ impl AmberApp {
                 ui.label(
                     egui::RichText::new(format!("{} · modified", PRESETS[current].name)).weak(),
                 );
-                if ui.small_button("Reset").clicked() {
+                if ui.little_button("Reset").clicked() {
                     chosen = Some(current);
                 }
             });
@@ -7804,14 +7950,14 @@ impl AmberApp {
                     ),
                 );
                 if ui
-                    .small_button("Focus next failed")
+                    .little_button("Focus next failed")
                     .on_hover_text("Zoom camera to the next unreachable red tip (N)")
                     .clicked()
                 {
                     self.focus_next_failed(id);
                 }
                 if ui
-                    .small_button("Delete failed tips")
+                    .little_button("Delete failed tips")
                     .on_hover_text(
                         "Remove only the red tips that could not reach the build plate or model",
                     )
@@ -7825,7 +7971,7 @@ impl AmberApp {
                 }
                 if profile.platform_only
                     && ui
-                        .small_button("Allow on-model supports")
+                        .little_button("Allow on-model supports")
                         .on_hover_text("Let trapped overhangs land supports on the model below")
                         .clicked()
                 {
@@ -7852,7 +7998,7 @@ impl AmberApp {
                     ),
                 );
                 if ui
-                    .small_button("Add missing tips")
+                    .little_button("Add missing tips")
                     .on_hover_text(
                         "Keep existing supports and add tips where overhangs are still unsupported",
                     )
@@ -7868,6 +8014,19 @@ impl AmberApp {
         ui.separator();
         ui.strong("Edit by hand");
         ui.horizontal_wrapped(|ui| {
+            let single = !self.erase_supports && self.support_draw == SupportDraw::Single;
+            if ui
+                .selectable_label(single && self.aim.on, "Crosshair")
+                .on_hover_text(
+                    "Move the model under a crosshair and use the buttons below the view · made for touch screens",
+                )
+                .clicked()
+            {
+                self.aim.on = true;
+                self.erase_supports = false;
+                self.support_draw = SupportDraw::Single;
+                self.support_anchor = None;
+            }
             for (draw, name, hint) in [
                 (
                     SupportDraw::Single,
@@ -7885,11 +8044,13 @@ impl AmberApp {
                     "Tips on every underside in a box · click two corners",
                 ),
             ] {
-                if ui
-                    .selectable_label(!self.erase_supports && self.support_draw == draw, name)
-                    .on_hover_text(hint)
-                    .clicked()
-                {
+                let lit = !self.erase_supports
+                    && self.support_draw == draw
+                    && !(draw == SupportDraw::Single && self.aim.on);
+                if ui.selectable_label(lit, name).on_hover_text(hint).clicked() {
+                    if draw == SupportDraw::Single {
+                        self.aim.on = false;
+                    }
                     self.erase_supports = false;
                     self.support_draw = draw;
                     self.support_anchor = None;
@@ -7917,7 +8078,7 @@ impl AmberApp {
             if self.support_draw == SupportDraw::Line {
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .small_button("Continuous (0.6 mm, Fine)")
+                        .little_button("Continuous (0.6 mm, Fine)")
                         .on_hover_text("Dense line of fine tips for sharp edges")
                         .clicked()
                     {
@@ -7926,7 +8087,13 @@ impl AmberApp {
                     }
                 });
             }
-            ui.label(if self.support_draw == SupportDraw::Line {
+            ui.label(if touch::on() {
+                if self.support_draw == SupportDraw::Line {
+                    "Draw a line across an underside with one finger · two fingers move the view"
+                } else {
+                    "Draw a box over undersides with one finger · two fingers move the view"
+                }
+            } else if self.support_draw == SupportDraw::Line {
                 "Click the start, then the end · Esc to restart"
             } else {
                 "Click two corners · undersides only · Esc to restart"
@@ -7934,7 +8101,11 @@ impl AmberApp {
         }
         if self.erase_supports {
             let _ = drag_f32(ui, "Eraser size", &mut self.erase_mm, 0.05, 0.4, 20.0, "mm");
-            ui.label("Click or drag across tips · the red ball shows the reach");
+            ui.label(if touch::on() {
+                "Rub over tips to remove them · drag beside the model to turn it"
+            } else {
+                "Click or drag across tips · the red ball shows the reach"
+            });
         } else {
             ui.horizontal(|ui| {
                 ui.label("Tip size");
@@ -7959,16 +8130,25 @@ impl AmberApp {
                     }
                 }
             });
+            let drawing = touch::on() && self.support_draw != SupportDraw::Single;
+            if !drawing {
+                ui.label(if self.aiming() {
+                "Tap the model to aim there · one finger turns it, two slide and zoom · then use the buttons below the view"
+            } else if touch::on() {
+                "Tap an underside: add a tip · drag a tip or its base: move it · press and hold a tip: remove it"
+            } else {
+                "Click: place or select · Shift+click: multi-select · drag tip or base · right-click: remove"
+            });
+            }
+        }
+        if !touch::on() {
             ui.label(
-                "Click: place or select · Shift+click: multi-select · drag tip or base · right-click: remove",
+                egui::RichText::new(
+                    "1 2 3 tip size · E eraser · N next problem tip · Delete remove · Esc deselect",
+                )
+                .weak(),
             );
         }
-        ui.label(
-            egui::RichText::new(
-                "1 2 3 tip size · E eraser · N next problem tip · Delete remove · Esc deselect",
-            )
-            .weak(),
-        );
         if let Selection::Support(_) = self.doc.selection {
             self.tip_fields(ui);
         }
@@ -8195,10 +8375,14 @@ impl AmberApp {
             20.0,
             "mm",
         );
+        let tree = style.mode == SupportMode::Tree;
         let mut max_tips = style.max_tips_per_trunk;
+        // Low numbers change the most, so they get most of the slider.
         if ui
-            .add(
+            .add_enabled(
+                tree,
                 decimal_slider(&mut max_tips, 1..=32)
+                    .logarithmic(true)
                     .update_while_editing(false)
                     .text("Tips per trunk")
                     .clamping(egui::SliderClamping::Always),
@@ -8208,6 +8392,25 @@ impl AmberApp {
             style.max_tips_per_trunk = max_tips;
             changed = true;
         }
+        let (stats, _) = self.support_numbers(id);
+        ui.weak(if !tree {
+            "Pillars carry one tip each · pick Tree to share trunks".to_string()
+        } else if stats.trunks == 0 {
+            "The most tips one trunk may carry".to_string()
+        } else if stats.fullest < style.max_tips_per_trunk as usize {
+            format!(
+                "{} now · the fullest carries {} · only tips close together can share, \
+                 so a higher limit may change little here",
+                plural(stats.trunks, "trunk", "trunks"),
+                stats.fullest
+            )
+        } else {
+            format!(
+                "{} now · the fullest carries {}",
+                plural(stats.trunks, "trunk", "trunks"),
+                stats.fullest
+            )
+        });
         changed |= drag_f32(
             ui,
             "Clearance",
@@ -8412,44 +8615,27 @@ impl AmberApp {
         self.invalidate_slice();
     }
 
-    fn slice_ui(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Slice");
-        self.print_file_note(ui);
-        let px = if (self.machine.pixel_um - self.machine.pixel_um_y).abs() < 0.05 {
-            format!("{:.0} µm", self.machine.pixel_um)
-        } else {
-            format!(
-                "{:.0}×{:.0} µm",
-                self.machine.pixel_um, self.machine.pixel_um_y
-            )
-        };
-        ui.label(format!(
-            "{} · {}×{} · {:.2} × {:.2} × {:.0} mm · {px}",
-            self.machine.name,
-            self.machine.res_x,
-            self.machine.res_y,
-            self.machine.size_x,
-            self.machine.size_y,
-            self.machine.size_z
-        ));
-        self.format_combo(ui);
-        let format = self.chosen_format();
-        let ext = self.machine.format_extension(format);
-        if self.machine.reads_format(format) {
-            ui.label(format!("Writes .{ext} for {}", self.machine.name));
-        } else if let Some(native) = self.machine.native_format() {
-            ui.label(format!(
-                "Writes .{ext} · {} expects .{} ({})",
-                self.machine.name,
-                self.machine.format_extension(native),
-                native.label()
-            ));
-        } else {
-            ui.label(format!(
-                "Writes .{ext} · {} expects .{} ({}), not supported",
-                self.machine.name, self.machine.printer_extension, self.machine.format_name
-            ));
-        }
+    /// The printer and resin in use, each with a way to its page.
+    fn printer_and_resin(&mut self, ui: &mut egui::Ui) {
+        egui::Grid::new("simple-setup")
+            .num_columns(3)
+            .show(ui, |ui| {
+                ui.label("Printer");
+                ui.strong(self.machine.name);
+                if ui.little_button("Change").clicked() {
+                    self.simple_page = 1;
+                }
+                ui.end_row();
+                ui.label("Resin");
+                ui.strong(&self.settings.resin);
+                if ui.little_button("Change").clicked() {
+                    self.simple_page = 2;
+                }
+                ui.end_row();
+            });
+    }
+
+    fn printer_and_resin_lists(&mut self, ui: &mut egui::Ui) {
         ui.strong("Printer");
         ui.add(
             egui::TextEdit::singleline(&mut self.printer_filter)
@@ -8582,6 +8768,59 @@ impl AmberApp {
                     }
                 }
             });
+        if let Some(id) = pick_printer {
+            self.select_printer(id);
+        }
+        if let Some(name) = pick_resin {
+            self.apply_resin(name);
+        }
+    }
+
+    fn slice_ui(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Slice");
+        self.print_file_note(ui);
+        let px = if (self.machine.pixel_um - self.machine.pixel_um_y).abs() < 0.05 {
+            format!("{:.0} µm", self.machine.pixel_um)
+        } else {
+            format!(
+                "{:.0}×{:.0} µm",
+                self.machine.pixel_um, self.machine.pixel_um_y
+            )
+        };
+        ui.label(format!(
+            "{} · {}×{} · {:.2} × {:.2} × {:.0} mm · {px}",
+            self.machine.name,
+            self.machine.res_x,
+            self.machine.res_y,
+            self.machine.size_x,
+            self.machine.size_y,
+            self.machine.size_z
+        ));
+        self.format_combo(ui);
+        let format = self.chosen_format();
+        let ext = self.machine.format_extension(format);
+        if self.machine.reads_format(format) {
+            ui.label(format!("Writes .{ext} for {}", self.machine.name));
+        } else if let Some(native) = self.machine.native_format() {
+            ui.label(format!(
+                "Writes .{ext} · {} expects .{} ({})",
+                self.machine.name,
+                self.machine.format_extension(native),
+                native.label()
+            ));
+        } else {
+            ui.label(format!(
+                "Writes .{ext} · {} expects .{} ({}), not supported",
+                self.machine.name, self.machine.printer_extension, self.machine.format_name
+            ));
+        }
+        if touch::on() {
+            // Lists with a scroll of their own catch a finger, so each has a
+            // page to itself.
+            self.printer_and_resin(ui);
+        } else {
+            self.printer_and_resin_lists(ui);
+        }
         if self.profile_note.starts_with("No published") {
             ui.colored_label(
                 egui::Color32::from_rgb(214, 154, 62),
@@ -8595,12 +8834,6 @@ impl AmberApp {
                     ui.add(egui::Label::new(self.profile_note.as_str()).wrap());
                 });
         }
-        if let Some(id) = pick_printer {
-            self.select_printer(id);
-        }
-        if let Some(name) = pick_resin {
-            self.apply_resin(name);
-        }
         self.saved_settings_ui(ui);
         let format = self.chosen_format();
         let support = self.machine.lift_support(format);
@@ -8612,7 +8845,7 @@ impl AmberApp {
         changed |= variable_layers_ui(ui, s, self.machine, format);
         changed |= drag_f32(ui, "Exposure", &mut s.exposure_s, 0.05, 0.5, 20.0, "s");
         let find_time = ui
-            .small_button("Exposure test…")
+            .little_button("Exposure test…")
             .on_hover_text("Pins, fins, slits and holes at several exposure times in one print")
             .clicked();
         changed |= drag_f32(
@@ -9104,7 +9337,7 @@ impl AmberApp {
 
     fn viewport(&mut self, ui: &mut egui::Ui) {
         let avail = ui.available_size();
-        let bar = 96.0;
+        let bar = if self.touch.compact { 72.0 } else { 96.0 };
         ui.horizontal(|ui| {
             ui.allocate_ui_with_layout(
                 egui::vec2((avail.x - bar - 8.0).max(1.0), avail.y),
@@ -9122,7 +9355,10 @@ impl AmberApp {
     /// Two cut handles. The top one starts at the top of the part.
     fn cut_bar(&mut self, ui: &mut egui::Ui) {
         let step = self.settings.layer_mm.max(0.01);
-        ui.label("Top");
+        let compact = self.touch.compact;
+        if !compact {
+            ui.label("Top");
+        }
         if ui
             .add(arrow_button(true, egui::vec2(64.0, 26.0)))
             .on_hover_text("Raise the top cut by one layer")
@@ -9130,7 +9366,7 @@ impl AmberApp {
         {
             self.nudge_top_cut(step);
         }
-        let footer = 118.0;
+        let footer = if compact { 108.0 } else { 118.0 };
         let slider_h = (ui.available_height() - footer).max(72.0);
         let (min_z, max_z) = self.cut_limits();
         self.dual_cut_slider(ui, min_z, max_z, slider_h);
@@ -9142,7 +9378,9 @@ impl AmberApp {
             self.nudge_top_cut(-step);
         }
         ui.label(format!("{:.2} mm", self.plate_view.section_z));
-        ui.label(format!("bottom {:.2}", self.plate_view.section_lo));
+        if !compact {
+            ui.label(format!("bottom {:.2}", self.plate_view.section_lo));
+        }
         let mut cut = self.plate_view.section;
         if ui
             .checkbox(&mut cut, "Cut")
@@ -9160,6 +9398,7 @@ impl AmberApp {
     fn dual_cut_slider(&mut self, ui: &mut egui::Ui, min_z: f32, max_z: f32, height: f32) -> bool {
         let (rect, response) =
             ui.allocate_exact_size(egui::vec2(36.0, height), egui::Sense::click_and_drag());
+        touch::direct(ui, rect);
         let max_z = max_z.max(min_z);
         let span = (max_z - min_z).max(0.2);
         let y_of = |v: f32| {
@@ -9232,15 +9471,22 @@ impl AmberApp {
 
     fn viewport_scene(&mut self, ui: &mut egui::Ui) {
         let response = ui.allocate_response(ui.available_size(), egui::Sense::click_and_drag());
+        touch::direct(ui, response.rect);
         let rect = response.rect;
         let pinching = self.pinch_view(&response);
         if response.long_touched() {
-            // Pressing and holding is a finger's right-click.
+            // Pressing and holding is a finger's right-click. With the
+            // crosshair up it has buttons for tips, and only opens the menu.
             self.hands_off = true;
-            self.right_click(&response);
+            if self.aiming() {
+                self.open_part_menu(&response);
+            } else {
+                self.right_click(&response);
+            }
         } else if !pinching {
             self.viewport_input(ui, &response);
         }
+        self.step_aim(ui.ctx(), rect);
         let Some(renderer) = self.renderer.clone() else {
             ui.painter().text(
                 rect.center(),
@@ -9258,6 +9504,7 @@ impl AmberApp {
         let clip = self.view_clip();
         let ghost = match self.tool {
             Tool::Drain => self.hole_ghost(&response),
+            Tool::Support if self.aiming() => self.aim_ghost(rect),
             Tool::Support => self.support_ghost(&response),
             Tool::Drill => self.drill_ghost(&response),
             Tool::LayFlat => self.lay_flat_ghost(&response),
@@ -9337,18 +9584,26 @@ impl AmberApp {
                 egui::StrokeKind::Middle,
             );
         }
+        if self.aiming() {
+            self.aim_overlay(ui, rect);
+        }
         if self.doc.objects.is_empty() {
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                if cfg!(target_os = "android") {
-                    "Open a model or a print file to start"
-                } else {
-                    "Drop a model or a print file here"
-                },
-                egui::FontId::proportional(22.0),
-                egui::Color32::from_rgb(180, 164, 140),
-            );
+            if touch::on() {
+                let label = egui::RichText::new("Open a model or print file").size(18.0);
+                let size = egui::vec2(260.0, 52.0);
+                let at = egui::Rect::from_center_size(rect.center(), size);
+                if ui.put(at, egui::Button::new(label)).clicked() {
+                    self.open_anything();
+                }
+            } else {
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "Drop a model or a print file here",
+                    egui::FontId::proportional(22.0),
+                    egui::Color32::from_rgb(180, 164, 140),
+                );
+            }
         }
     }
 
@@ -9361,15 +9616,28 @@ impl AmberApp {
         });
         if resting {
             self.hands_off = false;
+            self.touch_twist = 0.0;
         }
         if let Some(two) = two
             && (self.hands_off || response.rect.contains(two.start_pos))
         {
+            if !self.hands_off && self.aiming() {
+                // Zoom toward what the crosshair is on.
+                self.pivot_on_aim(response.rect);
+            }
             self.hands_off = true;
+            // Turning the two fingers turns the plate, once they have turned
+            // further than a pinch does by accident.
+            let turn = two.rotation_delta.to_degrees();
+            self.touch_twist += turn;
+            if self.touch_twist.abs() > 12.0 {
+                self.camera.yaw += turn;
+            }
             let slid = two.translation_delta;
             self.camera.pan(slid.x, slid.y);
             let distance = self.camera.distance / two.zoom_delta.max(0.01);
-            self.camera.distance = distance.clamp(30.0, 2500.0);
+            let nearest = if self.aiming() { 12.0 } else { 30.0 };
+            self.camera.distance = distance.clamp(nearest, 2500.0);
             self.keep_target_near_plate();
         }
         self.hands_off
@@ -9476,12 +9744,35 @@ impl AmberApp {
         let boxing = self.marquee.is_some();
         // A finger has no other button to turn the plate with, so one put
         // down beside the models turns it, whatever the tool.
-        let handling = selecting || matches!(self.tool, Tool::Move | Tool::Rotate | Tool::Scale);
+        // Tools that only take taps turn it from anywhere.
+        let tapping = matches!(
+            self.tool,
+            Tool::Mirror
+                | Tool::Hollow
+                | Tool::Drain
+                | Tool::Measure
+                | Tool::LayFlat
+                | Tool::Shapes
+                | Tool::Drill
+                | Tool::Mesh
+                | Tool::Carry
+                | Tool::Lithophane
+        );
+        let handling = selecting
+            || tapping
+            || matches!(
+                self.tool,
+                Tool::Move | Tool::Rotate | Tool::Scale | Tool::Cut
+            )
+            || (self.tool == Tool::Support && self.erase_supports);
+        let touched = ui.input(|i| i.any_touches());
         if handling
             && response.drag_started_by(egui::PointerButton::Primary)
-            && ui.input(|i| i.any_touches())
-            && let Some((origin, dir)) = self.press_ray(response)
-            && self.visible_hit(origin, dir).is_none()
+            && touched
+            && (tapping
+                || self
+                    .press_ray(response)
+                    .is_some_and(|(origin, dir)| self.visible_hit(origin, dir).is_none()))
         {
             self.support_orbit = true;
         }
@@ -9517,7 +9808,21 @@ impl AmberApp {
         {
             self.drag_transform(response);
         }
-        if response.dragged_by(egui::PointerButton::Primary) && self.tool == Tool::Support && !busy
+        let drawing = self.tool == Tool::Support
+            && !self.erase_supports
+            && self.support_draw != SupportDraw::Single;
+        if self.aiming() {
+            if response.dragged_by(egui::PointerButton::Primary) {
+                self.aim_drag(response);
+            }
+        } else if drawing && (touched || self.touch_drawing) && !busy {
+            // A finger draws the line or box in one go, from where it goes
+            // down to where it lifts.
+            self.draw_by_finger(ui, response);
+        } else if response.dragged_by(egui::PointerButton::Primary)
+            && self.tool == Tool::Support
+            && !turning
+            && !busy
         {
             self.drag_support(response);
         }
@@ -9558,6 +9863,29 @@ impl AmberApp {
         {
             self.part_menu = None;
             self.click_plate(response);
+        }
+    }
+
+    fn draw_by_finger(&mut self, ui: &egui::Ui, response: &egui::Response) {
+        let rect = response.rect;
+        let share = |p: egui::Pos2| {
+            [
+                (p.x - rect.left()) / rect.width().max(1.0),
+                (p.y - rect.top()) / rect.height().max(1.0),
+            ]
+        };
+        if response.drag_started_by(egui::PointerButton::Primary)
+            && let Some(start) = ui.input(|i| i.pointer.press_origin())
+        {
+            self.support_anchor = Some(share(start));
+            self.touch_drawing = true;
+        }
+        if response.drag_stopped() && self.touch_drawing {
+            self.touch_drawing = false;
+            if let Some(end) = response.interact_pointer_pos() {
+                let aspect = (rect.width() / rect.height().max(1.0)).clamp(0.2, 5.0);
+                self.draw_supports(share(end), aspect);
+            }
         }
     }
 
@@ -9691,7 +10019,7 @@ impl AmberApp {
                 self.picked.insert(id);
             }
             self.doc.selection = Selection::Object(id);
-            self.doc.touch_xform();
+            self.touch_view();
             self.part_menu = Some(pointer);
             self.part_menu_fresh = true;
         }
@@ -9824,9 +10152,9 @@ impl AmberApp {
         let Some(anchor) = self.support_anchor.take() else {
             self.support_anchor = Some(at);
             self.status = if self.support_draw == SupportDraw::Line {
-                "Click the line's end · Esc to restart".into()
+                touch::words("Click the line's end · Esc to restart")
             } else {
-                "Click the opposite corner · Esc to restart".into()
+                touch::words("Click the opposite corner · Esc to restart")
             };
             return;
         };
@@ -10092,33 +10420,7 @@ impl AmberApp {
             return;
         }
         if let Some(id) = self.dragging_base {
-            let Some(support) = self.doc.supports.iter().find(|s| s.id == id).copied() else {
-                return;
-            };
-            let Some(obj) = self.doc.object(support.object_id) else {
-                return;
-            };
-            let bed_z = if obj.support.raft {
-                obj.support.raft_mm
-            } else {
-                0.0
-            };
-            let (tip_w, _) = self.doc.support_world(&support);
-            let model_target = if !obj.support.platform_only {
-                self.visible_hit(origin, dir)
-                    .filter(|(_, p, n)| n.z > 0.25 && p.z < tip_w.z - 0.5 && p.z > bed_z + 0.15)
-                    .map(|(_, p, _)| p)
-            } else {
-                None
-            };
-            let plate_target = hit_z(origin, dir, bed_z).map(|p| {
-                Vec3::new(
-                    p.x.clamp(0.0, self.machine.size_x),
-                    p.y.clamp(0.0, self.machine.size_y),
-                    bed_z,
-                )
-            });
-            let Some(target) = model_target.or(plate_target) else {
+            let Some(target) = self.base_target(id, origin, dir) else {
                 return;
             };
             if !self.drag_undo_armed {
@@ -10160,7 +10462,7 @@ impl AmberApp {
         let Some((id, point, normal)) = self.visible_hit(origin, dir) else {
             self.doc.selection = Selection::None;
             self.picked.clear();
-            self.doc.touch_xform();
+            self.touch_view();
             return;
         };
         if let Some(label) = self.doc.object(id).and_then(|o| o.label.as_deref()) {
@@ -10169,7 +10471,7 @@ impl AmberApp {
             self.tool = if art { Tool::Svg } else { Tool::Text };
             self.view = View::Design;
             self.picked.clear();
-            self.doc.touch_xform();
+            self.touch_view();
             self.status = if art {
                 "Drawing selected".into()
             } else {
@@ -10333,13 +10635,16 @@ impl AmberApp {
         if record_undo {
             self.doc.remember_supports();
             self.stroke_saved = true;
+            self.stroke_erased = 0;
         }
         let removed = self
             .doc
             .erase_supports_near(object_id, point, self.erase_mm);
         if removed > 0 {
             self.invalidate_slice();
-            self.status = format!("Removed {}", plural(removed, "tip", "tips"));
+            // One stroke is one count, however many steps it came in.
+            self.stroke_erased += removed;
+            self.status = format!("Removed {}", plural(self.stroke_erased, "tip", "tips"));
         }
     }
 
@@ -10470,15 +10775,19 @@ impl AmberApp {
             return;
         }
         let mut open = true;
-        egui::Window::new("How to print")
+        touch::window(ctx, egui::Window::new("How to print")
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_width(460.0)
-            .show(ctx, |ui| {
+            .default_width(460.0), true)
+.show(ctx, |ui| {
                 ui.strong("Steps");
                 for step in [
-                    "1. Open or drop a model",
+                    if touch::on() {
+                        "1. Open a model"
+                    } else {
+                        "1. Open or drop a model"
+                    },
                     "2. Pick the printer and resin · times come from published tables",
                     "3. Print models solid · hollowing is at your own risk and needs a drain hole near the bottom",
                     "4. Floating parts and steep undersides: add supports",
@@ -10488,19 +10797,35 @@ impl AmberApp {
                 }
                 ui.weak("Plates (.amber) keep models, supports and holes · not a print file");
                 ui.separator();
-                if cfg!(target_os = "android") {
+                if touch::on() {
                     ui.strong("Touch");
                     help_rows(
                         ui,
                         "help-touch",
                         &[
-                            ("Drag beside the models", "Orbit"),
-                            ("Two fingers", "Pan, and spread to zoom"),
+                            ("Drag beside the models", "Turn the view"),
+                            ("Two fingers", "Slide, spread to zoom, twist to turn"),
+                            ("Drag a model", "Move it"),
                             ("Press and hold a model", "Model menu"),
-                            ("Press and hold a tip", "Remove it (Support tool)"),
+                            ("Drag a setting sideways", "Change it · up and down scrolls"),
+                        ],
+                    );
+                    ui.strong("Supports by hand");
+                    help_rows(
+                        ui,
+                        "help-aim",
+                        &[
+                            ("Turn, slide or tap the model", "Put a place under the crosshair"),
+                            ("Add tip", "Place a tip there"),
+                            ("Move, Move base", "Slide the view and it follows · Set down"),
+                            ("Next", "Go to the next place that needs a tip"),
+                            ("Pick", "Choose several, to delete or resize together"),
+                            ("Trunks", "Hide the trunks to see the model"),
                         ],
                     );
                 }
+                // A phone has neither a mouse nor keys.
+                if !self.touch.compact {
                 ui.strong("Plate");
                 help_rows(
                     ui,
@@ -10558,6 +10883,7 @@ impl AmberApp {
                         ("F1", "This page"),
                     ],
                 );
+                }
                 ui.separator();
                 ui.label("Amber is free. If it saves you a print, you can buy Tyler a coffee.");
                 let coffee = egui::Button::new(
@@ -10584,6 +10910,19 @@ impl AmberApp {
         self.help_open = open;
     }
 
+    /// Android's Back closes the window on top, if one is open.
+    fn close_window(&mut self) -> bool {
+        let open = self.licenses_open
+            || self.exposure_test.open
+            || self.printers.open
+            || self.yours.is_open();
+        self.licenses_open = false;
+        self.exposure_test.open = false;
+        self.printers.open = false;
+        self.yours.close();
+        open
+    }
+
     /// Amber's license and those of the libraries and fonts built into it.
     fn show_licenses(&mut self, ctx: &egui::Context) {
         if !self.licenses_open {
@@ -10592,31 +10931,33 @@ impl AmberApp {
         static LINES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
         let lines = LINES.get_or_init(|| crate::LICENSES.lines().collect());
         let mut open = true;
-        egui::Window::new("Licenses")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_size([640.0, 540.0])
-            .show(ctx, |ui| {
-                ui.label("Amber: MIT License · notices for the bundled libraries and fonts");
-                if ui.button("Copy all").clicked() {
-                    ui.ctx().copy_text(crate::LICENSES.to_string());
-                }
-                ui.separator();
-                let row = ui.text_style_height(&egui::TextStyle::Monospace);
-                egui::ScrollArea::both().auto_shrink(false).show_rows(
-                    ui,
-                    row,
-                    lines.len(),
-                    |ui, range| {
-                        for line in &lines[range] {
-                            ui.add(
-                                egui::Label::new(egui::RichText::new(*line).monospace()).extend(),
-                            );
-                        }
-                    },
-                );
-            });
+        touch::window(
+            ctx,
+            egui::Window::new("Licenses")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_size([640.0, 540.0]),
+            false,
+        )
+        .show(ctx, |ui| {
+            ui.label("Amber: MIT License · notices for the bundled libraries and fonts");
+            if ui.button("Copy all").clicked() {
+                ui.ctx().copy_text(crate::LICENSES.to_string());
+            }
+            ui.separator();
+            let row = ui.text_style_height(&egui::TextStyle::Monospace);
+            egui::ScrollArea::both().auto_shrink(false).show_rows(
+                ui,
+                row,
+                lines.len(),
+                |ui, range| {
+                    for line in &lines[range] {
+                        ui.add(egui::Label::new(egui::RichText::new(*line).monospace()).extend());
+                    }
+                },
+            );
+        });
         self.licenses_open = open;
     }
 
@@ -10894,7 +11235,7 @@ impl AmberApp {
         if click(ui, "Place holes by clicking") {
             self.tool = Tool::Drain;
             self.view = View::Prepare;
-            self.status = "Click the shell to punch a drain".into();
+            self.status = touch::words("Click the shell to punch a drain");
             close = true;
         }
         ui.separator();
@@ -11118,6 +11459,7 @@ impl AmberApp {
         let aspect = (response.rect.width() / response.rect.height().max(1.0)).clamp(0.2, 5.0);
         let (origin, dir) = self.camera.ray(rel_x, rel_y, aspect);
         match self.tool {
+            Tool::Support if self.aiming() => self.aim_tap(response),
             Tool::Support => {
                 if self.erase_supports {
                     self.erase_at(response.rect, origin, dir, true);
@@ -11170,7 +11512,7 @@ impl AmberApp {
                         } else {
                             self.status = "Tip selected".into();
                         }
-                        self.doc.touch_xform();
+                        self.touch_view();
                     } else if let Some(point) = self.island_near(origin, dir, pick_r, max_t) {
                         self.plant_mark(point);
                         if let Selection::Support(new_id) = self.doc.selection {
@@ -11205,7 +11547,7 @@ impl AmberApp {
                         };
                         self.selected_supports.clear();
                         self.doc.selection = owner.map_or(Selection::None, Selection::Object);
-                        self.doc.touch_xform();
+                        self.touch_view();
                     }
                 }
             }
@@ -11255,7 +11597,7 @@ impl AmberApp {
                 } else if !multi {
                     self.picked.clear();
                     self.doc.selection = Selection::None;
-                    self.doc.touch_xform();
+                    self.touch_view();
                 }
             }
         }
@@ -11273,13 +11615,15 @@ impl AmberApp {
         }
         self.preview_index = self.preview_index.min(count - 1);
         let clock = slice_clock(slice);
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(&clock).strong());
-            if ui.button("Copy").clicked() {
-                ui.ctx().copy_text(clock.clone());
-                self.status = "Print summary copied".into();
-            }
-        });
+        if !self.touch.compact {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(&clock).strong());
+                if ui.button("Copy").clicked() {
+                    ui.ctx().copy_text(clock.clone());
+                    self.status = "Print summary copied".into();
+                }
+            });
+        }
         if mark_note {
             ui.label("Islands are marked in red on the plate (Prepare)");
         }
@@ -11359,7 +11703,10 @@ impl AmberApp {
     }
 
     fn layer_bar(&mut self, ui: &mut egui::Ui, count: usize) {
-        ui.label("Layer");
+        let compact = self.touch.compact;
+        if !compact {
+            ui.label("Layer");
+        }
         if ui
             .add(arrow_button(true, egui::vec2(64.0, 28.0)))
             .on_hover_text("Up one layer")
@@ -11370,7 +11717,7 @@ impl AmberApp {
         // egui's vertical slider uses Spacing::slider_width for its length,
         // not the rectangle passed to add_sized. Stretch it to the gap
         // between the step buttons.
-        let footer = 128.0;
+        let footer = if compact { 84.0 } else { 128.0 };
         let slider_h = (ui.available_height() - footer).max(64.0);
         ui.spacing_mut().slider_width = slider_h;
         let mut layer = self.preview_index;
@@ -11381,6 +11728,7 @@ impl AmberApp {
                 .show_value(false),
         );
         self.preview_index = layer;
+        touch::direct(ui, slider.rect.expand2(egui::vec2(8.0, 4.0)));
         self.area_strip(ui, slider.rect, count);
         self.thickness_strip(ui, slider.rect, count);
         if ui
@@ -11391,7 +11739,9 @@ impl AmberApp {
             self.preview_index = self.preview_index.saturating_sub(1);
         }
         ui.add_space(4.0);
-        ui.label("Go to");
+        if !compact {
+            ui.label("Go to");
+        }
         let mut text = format!("{}", self.preview_index + 1);
         let response = ui.add(egui::TextEdit::singleline(&mut text).desired_width(64.0));
         if response.changed()
@@ -11400,7 +11750,9 @@ impl AmberApp {
         {
             self.preview_index = (n - 1).min(count - 1);
         }
-        ui.label(format!("/ {count}"));
+        if !compact {
+            ui.label(format!("/ {count}"));
+        }
     }
 
     /// Beside the layer slider, each layer's cured area as a bar that
@@ -11459,6 +11811,7 @@ impl AmberApp {
             egui::pos2(left, rail.top()),
             egui::pos2(left + width + 1.0, rail.bottom()),
         );
+        touch::direct(ui, strip);
         let response = ui
             .interact(
                 strip,
@@ -11534,7 +11887,13 @@ impl AmberApp {
             (plate.width, plate.height)
         };
         let avail = ui.available_size();
-        let toolbar_h = ui.spacing().interact_size.y + 8.0;
+        // Fingers pinch to zoom and tap twice to fit, and need no buttons.
+        let buttons = !self.touch.compact;
+        let toolbar_h = if buttons {
+            ui.spacing().interact_size.y + 8.0
+        } else {
+            0.0
+        };
         let image_h = (avail.y - toolbar_h).max(32.0);
         let ppp = ui.ctx().pixels_per_point();
         let tw = ((avail.x * ppp).round() as u32).clamp(1, 4096);
@@ -11553,47 +11912,50 @@ impl AmberApp {
         } else {
             [src_w as f32 * 0.5, src_h as f32 * 0.5]
         };
-        ui.horizontal(|ui| {
-            if ui
-                .button("Fit")
-                .on_hover_text("Show the whole plate")
-                .clicked()
-            {
-                self.preview_zoom = 0.0;
-                zoom = fit;
-                center = [src_w as f32 * 0.5, src_h as f32 * 0.5];
-            }
-            if ui
-                .button("1:1")
-                .on_hover_text("One printer pixel per screen pixel")
-                .clicked()
-            {
-                if self.preview_zoom <= 0.0 {
+        if buttons {
+            ui.horizontal(|ui| {
+                if ui
+                    .button("Fit")
+                    .on_hover_text("Show the whole plate")
+                    .clicked()
+                {
+                    self.preview_zoom = 0.0;
+                    zoom = fit;
                     center = [src_w as f32 * 0.5, src_h as f32 * 0.5];
                 }
-                zoom = 1.0;
-                self.preview_zoom = 1.0;
-            }
-            if ui.button("+").on_hover_text("Zoom in").clicked() {
-                zoom *= 1.25;
-                self.preview_zoom = zoom;
-            }
-            if ui.button("−").on_hover_text("Zoom out").clicked() {
-                zoom /= 1.25;
-                self.preview_zoom = zoom;
-            }
-            ui.label(format!("{:.0}%", zoom * 100.0))
-                .on_hover_text("100% is one printer pixel per screen pixel");
-            ui.label(
-                egui::RichText::new("Top-view orientation · scroll: zoom · drag: pan")
-                    .weak()
-                    .small(),
-            );
-        });
+                if ui
+                    .button("1:1")
+                    .on_hover_text("One printer pixel per screen pixel")
+                    .clicked()
+                {
+                    if self.preview_zoom <= 0.0 {
+                        center = [src_w as f32 * 0.5, src_h as f32 * 0.5];
+                    }
+                    zoom = 1.0;
+                    self.preview_zoom = 1.0;
+                }
+                if ui.button("+").on_hover_text("Zoom in").clicked() {
+                    zoom *= 1.25;
+                    self.preview_zoom = zoom;
+                }
+                if ui.button("−").on_hover_text("Zoom out").clicked() {
+                    zoom /= 1.25;
+                    self.preview_zoom = zoom;
+                }
+                ui.label(format!("{:.0}%", zoom * 100.0))
+                    .on_hover_text("100% is one printer pixel per screen pixel");
+                ui.label(
+                    egui::RichText::new("Top-view orientation · scroll: zoom · drag: pan")
+                        .weak()
+                        .small(),
+                );
+            });
+        }
         zoom = slice::clamp_preview_zoom(zoom, fit);
         center = slice::clamp_preview_center(center, zoom, aspect, src_w, src_h, tw, th);
         let size = egui::vec2(avail.x.max(1.0), image_h);
         let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+        touch::direct(ui, rect);
         // While drawing on the layer, the left button draws and the others pan.
         let editing = self.pixels.on;
         let panning = if editing {
@@ -11608,20 +11970,26 @@ impl AmberApp {
             center = [src_w as f32 * 0.5, src_h as f32 * 0.5];
             center = slice::clamp_preview_center(center, zoom, aspect, src_w, src_h, tw, th);
         }
-        if panning {
-            let delta = response.drag_delta();
+        let two = ui
+            .input(|i| i.multi_touch())
+            .filter(|two| rect.contains(two.start_pos));
+        if panning || two.is_some() {
+            let delta = two.map_or(response.drag_delta(), |two| two.translation_delta);
             center[0] -= delta.x * ppp / zoom;
             center[1] -= delta.y * ppp / (zoom * aspect);
             self.preview_zoom = zoom;
         }
-        if response.hovered() {
+        if response.hovered() || two.is_some() {
             let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
             let mut factor = pinch;
             if scroll.abs() > 0.0 {
                 factor *= (scroll * 0.0016).exp();
             }
             if (factor - 1.0).abs() > 0.001
-                && let Some(pos) = response.hover_pos().or(ui.input(|i| i.pointer.hover_pos()))
+                && let Some(pos) = two
+                    .map(|two| two.center_pos)
+                    .or(response.hover_pos())
+                    .or(ui.input(|i| i.pointer.hover_pos()))
             {
                 let tx = (pos.x - rect.left()) * ppp;
                 let ty = (pos.y - rect.top()) * ppp;
@@ -11654,6 +12022,7 @@ impl AmberApp {
             ppp,
         });
         if let Some(view) = view
+            && two.is_none()
             && self.pixel_input(ui, &response, view)
         {
             self.preview_stamp = None;
@@ -12479,17 +12848,6 @@ fn apply_theme(ctx: &egui::Context, mode: ThemeMode, scheme: Scheme) {
     visuals.widgets.noninteractive.fg_stroke.color = rgb(p.text);
     visuals.override_text_color = Some(rgb(p.text));
     ctx.set_visuals(visuals);
-}
-
-/// Draws everything smaller on a screen too small for the panels and the
-/// plate side by side.
-#[cfg(target_os = "android")]
-fn fit_screen(ctx: &egui::Context) {
-    let size = ctx.input(|i| i.viewport_rect().size()) * ctx.zoom_factor();
-    let zoom = (size.x / 1100.0).min(size.y / 620.0).clamp(0.45, 1.0);
-    if size.x > 1.0 && (zoom - ctx.zoom_factor()).abs() > 0.01 {
-        ctx.set_zoom_factor(zoom);
-    }
 }
 
 pub fn run(files: Vec<PathBuf>) -> eframe::Result {
