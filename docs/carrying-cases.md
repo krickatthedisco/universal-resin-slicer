@@ -33,7 +33,8 @@ block rises to hold them.
 | --- | --- |
 | Fit | How closely the pocket follows the mini. 100% hugs every detail. Lower settings bridge narrow gaps, such as between the legs, and take away thin posts under thin parts. 0% is a plain, rounded pocket with a nearly flat floor. |
 | Clearance | The gap all round the mini. |
-| Smoothing | Rounds the floors and shelves inside. |
+| Wall smoothing | Turns the side walls into flowing curves, which print cleaner in TPU. 0 follows every fold of the mini. The clearance is kept at any setting. |
+| Floor smoothing | Rounds the floors and shelves inside. |
 | Flare | Leans the walls outward toward the opening, so minis go in and out more easily. |
 | Below the top | How deep the mini's highest point sits below the top of the block, so nothing sticks out. |
 

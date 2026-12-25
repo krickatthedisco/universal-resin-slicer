@@ -766,7 +766,8 @@ impl AmberApp {
                     "How closely each pocket follows its mini\n0%: a plain, rounded pocket\n100%: a tight shrink-wrap of every detail",
                 );
                 mm_field(ui, "Clearance", &mut p.clearance_mm, 0.0..=3.0, "Gap all round each mini");
-                mm_field(ui, "Smoothing", &mut p.smoothing_radius_mm, 0.0..=5.0, "Rounds the floors and shelves inside the pockets");
+                mm_field(ui, "Wall smoothing", &mut p.wall_smoothing_mm, 0.0..=5.0, "Turns the pockets' side walls into flowing curves, which print cleaner in TPU\n0: follow every fold of the mini\nThe clearance is kept whatever it is set to");
+                mm_field(ui, "Floor smoothing", &mut p.smoothing_radius_mm, 0.0..=5.0, "Rounds the floors and shelves inside the pockets");
                 ui.horizontal(|ui| {
                     ui.label("Flare");
                     ui.add(

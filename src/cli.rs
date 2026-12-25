@@ -193,6 +193,8 @@ amber case <model>... [options]            make a carrying case for miniatures:
                            plain rounded pocket, to 100, a tight shrink-wrap
                            (default 70)
   --clearance MM           gap all round each mini (default 0.5)
+  --wall-smoothing MM      how far the pockets' walls are smoothed into
+                           curves, 0 to 5 (default 2)
   --bumps off|light|normal|firm   bumps the minis click past, to hold them
                            in (default normal)
   --base loose|snug|tight  how closely round bases are gripped (default snug)
@@ -2287,6 +2289,7 @@ pub fn case(args: &[String]) -> Result<()> {
             "--keep-place" => keep_place = true,
             "--fit" => params.conformity_pct = number(arg, value()?)?,
             "--clearance" => params.clearance_mm = number(arg, value()?)?,
+            "--wall-smoothing" => params.wall_smoothing_mm = number(arg, value()?)?,
             "--bumps" => {
                 params.retention_level = match value()? {
                     "off" => RetentionLevel::Off,

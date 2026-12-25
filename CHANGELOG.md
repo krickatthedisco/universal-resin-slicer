@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Carrying cases
+
+- **Smooth pocket walls.** The sides of each pocket are flowing curves
+  instead of small steps, which prints far cleaner in TPU. A new **Wall
+  smoothing** setting says how flowing, and the minis keep their clearance
+  at any setting.
+- **Crisp blocks.** The outside of the block is exactly flat and square, with
+  even chamfers round the pockets.
+
+### View
+
+- Sharp edges on detailed models are drawn sharp.
+
 ## 0.6.3
 
 ### Phones

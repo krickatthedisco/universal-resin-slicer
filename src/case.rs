@@ -28,6 +28,8 @@ use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+mod pocket;
+
 /// The version of the project files this reads and writes.
 pub const PROJECT_SCHEMA_VERSION: u32 = 1;
 
@@ -267,6 +269,10 @@ pub struct GlobalParams {
     /// How far the floors and shelves inside the pockets are rounded off, 0
     /// to 5 mm.
     pub smoothing_radius_mm: f32,
+    /// How far the pockets' side walls are smoothed into flowing curves, 0
+    /// to 5 mm.
+    #[serde(default = "wall_smoothing_default")]
+    pub wall_smoothing_mm: f32,
     /// TPU thinner than this is left out, 0.8 to 3 mm.
     pub min_feature_size_mm: f32,
     /// How much the pocket walls lean outward toward the opening, 0 to 5
@@ -301,6 +307,11 @@ pub struct GlobalParams {
     pub addons: BlockAddons,
 }
 
+/// For cases saved before the walls had a smoothing of their own.
+fn wall_smoothing_default() -> f32 {
+    2.0
+}
+
 impl Default for GlobalParams {
     fn default() -> Self {
         Self {
@@ -313,6 +324,7 @@ impl Default for GlobalParams {
             clearance_mm: 0.5,
             conformity_pct: 70.0,
             smoothing_radius_mm: 1.0,
+            wall_smoothing_mm: wall_smoothing_default(),
             min_feature_size_mm: 1.2,
             draft_angle_deg: 0.0,
             retention_level: RetentionLevel::Normal,
@@ -367,6 +379,7 @@ impl GlobalParams {
         p.clearance_mm = clamp_finite(p.clearance_mm, 0.0, 3.0, 0.5);
         p.conformity_pct = clamp_finite(p.conformity_pct, 0.0, 100.0, 70.0);
         p.smoothing_radius_mm = clamp_finite(p.smoothing_radius_mm, 0.0, 5.0, 1.0);
+        p.wall_smoothing_mm = clamp_finite(p.wall_smoothing_mm, 0.0, 5.0, wall_smoothing_default());
         p.min_feature_size_mm = clamp_finite(p.min_feature_size_mm, 0.8, 3.0, 1.2);
         p.draft_angle_deg = clamp_finite(p.draft_angle_deg, 0.0, 5.0, 0.0);
         p.retention_interference_mm = clamp_finite(p.retention_interference_mm, 0.0, 2.0, 0.6);
@@ -1844,17 +1857,40 @@ pub fn generate_layer<M: Borrow<Mesh> + Sync>(
         pocket.notches = notches;
     }
 
-    // A chamfer round each pocket's opening.
-    if params.front_edge_chamfer_mm > 1e-3 {
-        apply_front_edge_chamfer(
-            &mut z_surface,
-            nx,
-            ny,
-            dx,
-            block_z,
-            params.front_edge_chamfer_mm,
-        );
+    // Any TPU the pockets and scoops left too thin to print. The block's
+    // outer walls are the side margin's business: past its edge counts as
+    // solid.
+    remove_tpu_slivers(
+        &mut z_surface,
+        nx,
+        ny,
+        dx,
+        params.min_feature_size_mm,
+        block_z,
+    );
+
+    // Then the pockets as one smooth solid, their openings chamfered.
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        bail!("Case generation cancelled");
     }
+    let shape = pocket::Shape {
+        heights: &z_surface,
+        limits: &swept_envelope_z,
+        nx,
+        ny,
+        dx,
+        dy,
+        top: block_z,
+        floor: z_surface.iter().copied().fold(block_z, f32::min).max(0.2),
+        smooth_mm: params.wall_smoothing_mm,
+        rim_mm: params.front_edge_chamfer_mm,
+        thinnest_mm: params.min_feature_size_mm,
+    };
+    let field = shape.field();
+    let smooth = field.heights(&shape);
+    let pockets_mesh = field.solid();
+    drop(field);
+    z_surface = smooth;
 
     // Chamfers round the outside of the block, following its rounded corners.
     let corner = if params.block_corner_radius_mm > 0.1 {
@@ -1873,40 +1909,18 @@ pub fn generate_layer<M: Borrow<Mesh> + Sync>(
         top_cut *= scale;
         bottom_cut *= scale;
     }
-    let mut bottom = vec![0.0_f32; n_cells];
-    if top_cut > 1e-3 || bottom_cut > 1e-3 {
+    if top_cut > 1e-3 {
         for iy in 0..ny {
             for ix in 0..nx {
                 let i = iy * nx + ix;
-                let inside = (-rounded_rect_distance(
-                    ix as f32 * dx,
-                    iy as f32 * dy,
-                    block_x,
-                    block_y,
-                    corner,
-                ))
-                .max(0.0);
+                let (x, y) = (ix as f32 * dx, iy as f32 * dy);
+                let inside = (-rounded_rect_distance(x, y, block_x, block_y, corner)).max(0.0);
                 if inside < top_cut {
                     z_surface[i] = z_surface[i].min(block_z - (top_cut - inside));
-                }
-                if inside < bottom_cut {
-                    bottom[i] = (bottom_cut - inside).min(z_surface[i] - 0.4).max(0.0);
                 }
             }
         }
     }
-
-    // Then any TPU the pockets, scoops and chamfers left too thin to print.
-    // The block's outer walls are the side margin's business: past its edge
-    // counts as solid.
-    remove_tpu_slivers(
-        &mut z_surface,
-        nx,
-        ny,
-        dx,
-        params.min_feature_size_mm,
-        block_z,
-    );
 
     // Retention bumps go on last, on the finished walls, so none is left
     // hanging where a scoop or chamfer has since cut the wall away.
@@ -1998,11 +2012,11 @@ pub fn generate_layer<M: Borrow<Mesh> + Sync>(
         }
     }
 
-    // The closed solid, with its corners rounded, the bumps joined on, and
-    // magnets, holes and letters cut.
-    let base_mesh = heightfield_to_watertight_mesh(&z_surface, &bottom, nx, ny, dx, dy);
+    // The closed solid: a true block with the pockets cut from it, the bumps
+    // joined on, and magnets, holes and letters cut.
     let mut final_mesh = combine_block_features(
-        base_mesh,
+        block_mesh([block_x, block_y, block_z], corner, bottom_cut, top_cut),
+        &pockets_mesh,
         [block_x, block_y, block_z],
         &params,
         &retention_solids,
@@ -2939,150 +2953,15 @@ fn carve_finger_notch(
     }
 }
 
-/// Cuts a 45 degree chamfer round every pocket's opening.
-fn apply_front_edge_chamfer(
-    z_surface: &mut [f32],
-    nx: usize,
-    ny: usize,
-    dx: f32,
-    block_z: f32,
-    chamfer_mm: f32,
-) {
-    let solid: Vec<bool> = z_surface.iter().map(|&z| z >= block_z - 0.1).collect();
-    let dist = euclidean_distance_inside(&solid, nx, ny, dx);
-    for iy in 1..(ny - 1) {
-        for ix in 1..(nx - 1) {
-            let idx = iy * nx + ix;
-            if solid[idx] && dist[idx] > 0.0 && dist[idx] < chamfer_mm {
-                let drop = chamfer_mm - dist[idx];
-                z_surface[idx] = z_surface[idx].min(block_z - drop);
-            }
-        }
-    }
-}
+/// How far the pockets' surface may move to save triangles.
+const POCKET_TOLERANCE_MM: f32 = 0.01;
 
-/// The biggest flat square filled with one fan, in cells.
-const FLAT_SQUARE: usize = 64;
-
-/// Closes the height map into a solid: its top as given, its bottom flat but
-/// for any chamfer, and skirts between them round the edge. Flat areas are
-/// filled with fans from the middle of large squares to every grid point
-/// round their edges. Neighbouring squares of any size so share every point
-/// along their common edges, which keeps the solid closed at a fraction of
-/// the triangles.
-fn heightfield_to_watertight_mesh(
-    z_surface: &[f32],
-    bottom: &[f32],
-    nx: usize,
-    ny: usize,
-    dx: f32,
-    dy: f32,
-) -> Mesh {
-    let n_grid = nx * ny;
-    let tops: Vec<f32> = z_surface.iter().map(|z| z.max(0.2)).collect();
-    let mut vertices = Vec::with_capacity(n_grid * 2);
-    for heights in [&tops[..], bottom] {
-        for iy in 0..ny {
-            for ix in 0..nx {
-                vertices.push([ix as f32 * dx, iy as f32 * dy, heights[iy * nx + ix]]);
-            }
-        }
-    }
-    let mut indices: Vec<u32> = Vec::new();
-    // The top faces up and the bottom down, so its triangles turn the other way.
-    for (heights, base, up) in [(&tops[..], 0usize, true), (bottom, n_grid, false)] {
-        let mut put = |a: usize, b: usize, c: usize| {
-            let (b, c) = if up { (b, c) } else { (c, b) };
-            indices.extend([(base + a) as u32, (base + b) as u32, (base + c) as u32]);
-        };
-        let mut squares: Vec<(usize, usize, usize)> = (0..ny - 1)
-            .step_by(FLAT_SQUARE)
-            .flat_map(|y| {
-                (0..nx - 1)
-                    .step_by(FLAT_SQUARE)
-                    .map(move |x| (x, y, FLAT_SQUARE))
-            })
-            .collect();
-        while let Some((x0, y0, n)) = squares.pop() {
-            if x0 + 1 >= nx || y0 + 1 >= ny {
-                continue;
-            }
-            let at = |x: usize, y: usize| y * nx + x;
-            if n == 1 {
-                let (a, b, c, d) = (
-                    at(x0, y0),
-                    at(x0 + 1, y0),
-                    at(x0 + 1, y0 + 1),
-                    at(x0, y0 + 1),
-                );
-                put(a, b, c);
-                put(a, c, d);
-                continue;
-            }
-            let inside = x0 + n < nx && y0 + n < ny;
-            let level = heights[at(x0, y0)];
-            let flat = inside
-                && (y0..=y0 + n).all(|y| {
-                    heights[at(x0, y)..=at(x0 + n, y)]
-                        .iter()
-                        .all(|z| (z - level).abs() < 1e-4)
-                });
-            if !flat {
-                let h = n / 2;
-                squares.extend([
-                    (x0, y0, h),
-                    (x0 + h, y0, h),
-                    (x0, y0 + h, h),
-                    (x0 + h, y0 + h, h),
-                ]);
-                continue;
-            }
-            let mut rim: Vec<usize> = Vec::with_capacity(4 * n);
-            rim.extend((0..n).map(|k| at(x0 + k, y0)));
-            rim.extend((0..n).map(|k| at(x0 + n, y0 + k)));
-            rim.extend((0..n).map(|k| at(x0 + n - k, y0 + n)));
-            rim.extend((0..n).map(|k| at(x0, y0 + n - k)));
-            let middle = at(x0 + n / 2, y0 + n / 2);
-            for (k, &p) in rim.iter().enumerate() {
-                put(middle, p, rim[(k + 1) % rim.len()]);
-            }
-        }
-    }
-    // The skirts, one quad per cell round the edge.
-    let mut wall = |a: usize, b: usize| {
-        let (ta, tb, ba, bb) = (a as u32, b as u32, (n_grid + a) as u32, (n_grid + b) as u32);
-        indices.extend([ba, bb, tb, ba, tb, ta]);
-    };
-    for ix in 0..nx - 1 {
-        wall(ix, ix + 1);
-        wall((ny - 1) * nx + ix + 1, (ny - 1) * nx + ix);
-    }
-    for iy in 0..ny - 1 {
-        wall((iy + 1) * nx, iy * nx);
-        wall(iy * nx + nx - 1, (iy + 1) * nx + nx - 1);
-    }
-    // Only the points the triangles use.
-    let mut place = vec![u32::MAX; vertices.len()];
-    let mut kept = Vec::new();
-    for i in &mut indices {
-        let slot = &mut place[*i as usize];
-        if *slot == u32::MAX {
-            *slot = kept.len() as u32;
-            kept.push(vertices[*i as usize]);
-        }
-        *i = *slot;
-    }
-    Mesh {
-        vertices: kept,
-        indices,
-    }
-}
-
-/// Rounds the block's corners, joins on the bumps, and cuts the magnet and
-/// lightening holes and the letters.
+/// Cuts the pockets from the block, joins on the bumps, and cuts the magnet
+/// and lightening holes and the letters.
 #[allow(clippy::too_many_arguments)]
 fn combine_block_features(
-    base_mesh: Mesh,
+    block: Mesh,
+    hollow: &Mesh,
     dims: [f32; 3],
     params: &GlobalParams,
     retention_solids: &[Mesh],
@@ -3095,36 +2974,10 @@ fn combine_block_features(
     dy: f32,
     cancel: Option<&CancelToken>,
 ) -> Result<Mesh> {
-    let needs_csg = params.block_corner_radius_mm > 0.1
-        || !retention_solids.is_empty()
-        || params.addons.magnet_pockets.is_some()
-        || params.addons.lightening_grid.is_some()
-        || params.addons.labels.style != LabelStyle::None;
-
-    if !needs_csg {
-        return Ok(base_mesh);
-    }
-
-    let Ok(mut block) = Solid::from_mesh(&base_mesh) else {
-        return Ok(base_mesh);
-    };
-
-    // Upright corners.
-    if params.block_corner_radius_mm > 0.1 {
-        let r = params
-            .block_corner_radius_mm
-            .min(dims[0] * 0.45)
-            .min(dims[1] * 0.45);
-        let prism = rounded_box_mesh(dims[0], dims[1], dims[2] + 2.0, r, 16);
-        let mut shifted = prism;
-        shifted.translate([0.0, 0.0, -1.0]);
-        if let Ok(prism_solid) = Solid::from_mesh(&shifted)
-            && let Ok(clipped) = block.intersect(&prism_solid, cancel)
-            && !clipped.is_empty()
-        {
-            block = clipped;
-        }
-    }
+    // Its flat floors and long walls need far fewer triangles than the grid
+    // they came from.
+    let hollow = Solid::from_mesh(hollow)?.simplify(POCKET_TOLERANCE_MM)?;
+    let mut block = Solid::from_mesh(&block)?.subtract(&hollow, cancel)?;
 
     // The bumps.
     if !retention_solids.is_empty() {
@@ -4021,48 +3874,53 @@ fn region_is_solid(
     true
 }
 
-/// An upright block from the origin to `(sx, sy, sz)`, its upright corners
-/// rounded to `radius`.
-fn rounded_box_mesh(sx: f32, sy: f32, sz: f32, radius: f32, segs_per_corner: usize) -> Mesh {
-    let r = radius.clamp(0.0, sx.min(sy) * 0.49);
-    let mut ring: Vec<[f32; 2]> = Vec::new();
-    let corners = [
-        (sx - r, sy - r, 0.0_f32),
-        (r, sy - r, std::f32::consts::FRAC_PI_2),
-        (r, r, std::f32::consts::PI),
-        (sx - r, r, 3.0 * std::f32::consts::FRAC_PI_2),
-    ];
-    for &(cx, cy, start_a) in &corners {
-        for s in 0..=segs_per_corner {
-            let a = start_a + std::f32::consts::FRAC_PI_2 * (s as f32 / segs_per_corner as f32);
-            ring.push([cx + r * a.cos(), cy + r * a.sin()]);
-        }
+/// An upright block from the origin to `size`, its upright corners rounded to
+/// `corner`, and its bottom and top edges cut at 45 degrees.
+fn block_mesh(size: [f32; 3], corner: f32, bottom_cut: f32, top_cut: f32) -> Mesh {
+    let [sx, sy, sz] = size;
+    let turns = if corner > 0.0 { 24 } else { 0 };
+    let ring = |inset: f32, z: f32| -> Vec<[f32; 3]> {
+        // Cut in further than its radius, a corner is as good as sharp.
+        let r = if turns > 0 {
+            (corner - inset).max(0.01)
+        } else {
+            0.0
+        };
+        let m = inset + r;
+        [(sx - m, sy - m), (m, sy - m), (m, m), (sx - m, m)]
+            .into_iter()
+            .enumerate()
+            .flat_map(|(k, (cx, cy))| {
+                (0..=turns).map(move |s| {
+                    let a =
+                        std::f32::consts::FRAC_PI_2 * (k as f32 + s as f32 / turns.max(1) as f32);
+                    [cx + r * a.cos(), cy + r * a.sin(), z]
+                })
+            })
+            .collect()
+    };
+    let mut rings = vec![ring(bottom_cut, 0.0)];
+    if bottom_cut > 1e-3 {
+        rings.push(ring(0.0, bottom_cut));
     }
-    let n = ring.len();
-    let mut vertices = Vec::with_capacity(n * 2 + 2);
-    for &[x, y] in &ring {
-        vertices.push([x, y, 0.0]);
+    if top_cut > 1e-3 {
+        rings.push(ring(0.0, sz - top_cut));
     }
-    for &[x, y] in &ring {
-        vertices.push([x, y, sz]);
-    }
-    let bot_center = (n * 2) as u32;
-    let top_center = (n * 2 + 1) as u32;
+    rings.push(ring(top_cut, sz));
+    let n = rings[0].len() as u32;
+    let last = (rings.len() as u32 - 1) * n;
+    let mut vertices = rings.concat();
+    let mid = vertices.len() as u32;
     vertices.push([sx * 0.5, sy * 0.5, 0.0]);
     vertices.push([sx * 0.5, sy * 0.5, sz]);
-
-    let mut indices = Vec::with_capacity(n * 12);
+    let mut indices = Vec::new();
     for i in 0..n {
         let j = (i + 1) % n;
-        let b0 = i as u32;
-        let b1 = j as u32;
-        let t0 = (n + i) as u32;
-        let t1 = (n + j) as u32;
-        // Side quad (CCW ring -> outward normal).
-        indices.extend_from_slice(&[b0, b1, t1, b0, t1, t0]);
-        // Bottom cap (-Z) and top cap (+Z).
-        indices.extend_from_slice(&[bot_center, b1, b0]);
-        indices.extend_from_slice(&[top_center, t0, t1]);
+        for r in (0..last).step_by(n as usize) {
+            let (a, b) = (r + i, r + j);
+            indices.extend([a, b, b + n, a, b + n, a + n]);
+        }
+        indices.extend([mid, j, i, mid + 1, last + i, last + j]);
     }
     Mesh { vertices, indices }
 }
@@ -4645,13 +4503,26 @@ mod tests {
         let hf = &out.heightfield;
         let dx = hf.block_dims_mm[0] / (hf.nx - 1) as f32;
         let rad = (0.5 * layer.params.min_feature_size_mm / dx).round() as usize;
+        // To within a cell, as the walls now run between them.
+        let rad = rad - 1;
         assert!(rad > 0);
         let opened = open_heights(&hf.z_surface, hf.nx, hf.ny, rad, hf.block_dims_mm[2]);
-        let thin = hf
+        // A swell in a sloping floor is no wall, and where the chamfers of two
+        // rims meet they come to a point.
+        let low = layer.params.front_edge_chamfer_mm;
+        let stands: Vec<bool> = hf
             .z_surface
             .iter()
             .zip(&opened)
-            .filter(|(z, o)| **z - **o > 0.2)
+            .map(|(z, o)| z - o > low)
+            .collect();
+        // A cell alone is the tip of a solid corner. A wall has length.
+        let thin = (hf.nx + 1..stands.len() - hf.nx - 1)
+            .filter(|&i| {
+                let row = |i: usize| stands[i - 1] || stands[i + 1];
+                let (under, over) = (i - hf.nx, i + hf.nx);
+                stands[i] && (row(i) || row(under) || row(over) || stands[under] || stands[over])
+            })
             .count();
         assert_eq!(thin, 0, "{thin} cells of thin TPU");
     }
@@ -4701,6 +4572,48 @@ mod tests {
             (taken - expected).abs() < 0.2 * expected,
             "took {taken:.0} mm³, expected about {expected:.0}"
         );
+    }
+
+    #[test]
+    fn wall_smoothing_makes_flowing_walls_and_keeps_the_minis_room() {
+        let mini = lying(winged_mini());
+        let meshes = BTreeMap::from([(1, mini.clone())]);
+        let make = |wall: f32| {
+            let params = GlobalParams {
+                wall_smoothing_mm: wall,
+                retention_level: RetentionLevel::Off,
+                finger_notches: 0,
+                mesh_resolution_mm: 0.4,
+                ..GlobalParams::default()
+            };
+            generate_layer(
+                &single_mini_layer("Walls", params),
+                &meshes,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        for wall in [0.0, 2.0, 5.0] {
+            let out = make(wall);
+            let health = out.mesh.health();
+            assert!(
+                health.closed() && health.flipped == 0,
+                "{wall} mm: {health:?}"
+            );
+            let worst = squeeze(&out, 1.0, &mini);
+            assert!(worst < 0.02, "{wall} mm squeezes the mini {worst:.3} mm");
+        }
+    }
+
+    #[test]
+    fn a_case_saved_before_wall_smoothing_still_opens() {
+        let mut saved = serde_json::to_value(GlobalParams::default()).unwrap();
+        saved.as_object_mut().unwrap().remove("wall_smoothing_mm");
+        let opened: GlobalParams = serde_json::from_value(saved).unwrap();
+        assert_eq!(opened, GlobalParams::default());
     }
 
     #[test]

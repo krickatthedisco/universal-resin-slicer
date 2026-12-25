@@ -860,6 +860,8 @@ fn local_tris(mesh: &Mesh) -> Vec<f32> {
             })
             .collect();
         let mut vert_n = vec![Vec3::ZERO; mesh.vertices.len()];
+        // Sculpts shade best with one normal a point, but a square edge must
+        // not be blended away: points on one get a normal for each side.
         for (tri, &cross) in mesh.indices.chunks_exact(3).zip(&face_cross) {
             vert_n[tri[0] as usize] += cross;
             vert_n[tri[1] as usize] += cross;
@@ -869,13 +871,43 @@ fn local_tris(mesh: &Mesh) -> Vec<f32> {
             let len = n.length();
             *n = if len < 1e-8 { Vec3::Z } else { *n / len };
         });
+        // Two faces more than 60 degrees apart put at least one of them 30
+        // from their average.
+        let mut edge_faces: std::collections::HashMap<u32, Vec<u32>> = mesh
+            .indices
+            .par_iter()
+            .enumerate()
+            .filter(|&(k, &v)| {
+                let cross = face_cross[k / 3];
+                cross.dot(vert_n[v as usize]) < 0.866 * cross.length()
+            })
+            .map(|(_, &v)| (v, Vec::new()))
+            .collect();
+        if !edge_faces.is_empty() {
+            for (k, v) in mesh.indices.iter().enumerate() {
+                if let Some(list) = edge_faces.get_mut(v) {
+                    list.push((k / 3) as u32);
+                }
+            }
+        }
         let mut tris = vec![0.0f32; faces * 27];
         tris.par_chunks_exact_mut(27)
             .zip(mesh.indices.par_chunks_exact(3))
-            .for_each(|(out, tri)| {
+            .enumerate()
+            .for_each(|(face, (out, tri))| {
                 for (corner, &index) in tri.iter().enumerate() {
                     let p = mesh.vertices[index as usize];
-                    let n = vert_n[index as usize].to_array();
+                    let mut n = vert_n[index as usize];
+                    if let Some(list) = edge_faces.get(&index) {
+                        let mine = face_cross[face];
+                        let sum: Vec3 = list
+                            .iter()
+                            .map(|&f| face_cross[f as usize])
+                            .filter(|c| mine.dot(*c) >= 0.5 * mine.length() * c.length())
+                            .sum();
+                        n = sum.try_normalize().unwrap_or(n);
+                    }
+                    let n = n.to_array();
                     let o = corner * 9;
                     out[o] = p[0];
                     out[o + 1] = p[1];
@@ -2174,6 +2206,32 @@ pub type SharedRenderer = Arc<std::sync::Mutex<Renderer>>;
 mod tests {
     use super::{Camera, local_tris};
     use glam::Vec3;
+
+    #[test]
+    fn a_big_mesh_keeps_its_square_edges() {
+        // Two sides of a block that share an edge along Y, split finely
+        // enough to be shaded as a sculpt.
+        let n = 230u32;
+        let mut mesh = crate::mesh::Mesh::empty();
+        let at = |i: u32, j: u32| i * (n + 1) + j;
+        for i in 0..=2 * n {
+            for j in 0..=n {
+                let (x, z) = if i <= n { (i, 0) } else { (n, i - n) };
+                mesh.vertices.push([x as f32, j as f32, -(z as f32)]);
+            }
+        }
+        for i in 0..2 * n {
+            for j in 0..n {
+                let (a, b, c, d) = (at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1));
+                mesh.indices.extend([a, b, c, a, c, d]);
+            }
+        }
+        assert!(mesh.indices.len() / 3 > super::SMOOTH_FAST_FACES);
+        for corner in super::local_tris(&mesh).chunks_exact(9) {
+            let square = corner[3].abs().max(corner[5].abs());
+            assert!(square > 0.999, "{corner:?}");
+        }
+    }
 
     #[test]
     fn multi_select_draws_bounding_box_for_every_selected_model() {
