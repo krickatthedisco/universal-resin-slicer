@@ -1382,7 +1382,11 @@ pub fn load_mesh(path: &Path) -> Result<Mesh> {
     Ok(mesh)
 }
 
-pub fn load_meshes(path: &Path) -> Result<Vec<(String, Mesh)>> {
+/// Reads a model file whose sizes are in another unit: `factor` is how many
+/// millimetres one of its units is. The corners are scaled before the mesh is
+/// tidied, because tidying merges corners closer than 0.0001 mm and so would
+/// ruin a model that was read far too small.
+pub fn load_meshes_scaled(path: &Path, factor: f32) -> Result<Vec<(String, Mesh)>> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -1400,6 +1404,13 @@ pub fn load_meshes(path: &Path) -> Result<Vec<(String, Mesh)>> {
         bail!("File has no triangles");
     }
     for (_, mesh) in &mut meshes {
+        if factor != 1.0 {
+            for v in &mut mesh.vertices {
+                v[0] *= factor;
+                v[1] *= factor;
+                v[2] *= factor;
+            }
+        }
         mesh.ensure_sound()?;
         mesh.tidy_import();
     }
@@ -1410,6 +1421,46 @@ pub fn load_meshes(path: &Path) -> Result<Vec<(String, Mesh)>> {
         }
     }
     Ok(meshes)
+}
+
+/// Reads a model file whose sizes are already millimetres.
+pub fn load_meshes(path: &Path) -> Result<Vec<(String, Mesh)>> {
+    load_meshes_scaled(path, 1.0)
+}
+
+/// The size of the box round a file's models, in mm, when it is so small that
+/// the file is likely in another unit. 3MF files say theirs.
+pub fn looks_too_small(path: &Path, meshes: &[(String, Mesh)]) -> Option<[f32; 3]> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "3mf" {
+        return None;
+    }
+    let mut low = [f32::INFINITY; 3];
+    let mut high = [f32::NEG_INFINITY; 3];
+    let mut any = false;
+    for (_, mesh) in meshes {
+        if let Some((l, h)) = mesh.bounds() {
+            any = true;
+            for i in 0..3 {
+                low[i] = low[i].min(l[i]);
+                high[i] = high[i].max(h[i]);
+            }
+        }
+    }
+    if !any {
+        return None;
+    }
+    let mut size = [0.0f32; 3];
+    let mut longest = 0.0f32;
+    for i in 0..3 {
+        size[i] = high[i] - low[i];
+        longest = longest.max(size[i]);
+    }
+    if longest < 5.0 { Some(size) } else { None }
 }
 
 /// Writes a mesh as a binary STL, or as OBJ when the name ends in `.obj`.
@@ -2285,6 +2336,63 @@ fn add_quad(mesh: &mut Mesh, a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3])
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wavy_grid() -> Mesh {
+        let n = 200usize;
+        let width = 0.01f32;
+        let step = width / n as f32;
+        let mut vertices = Vec::with_capacity((n + 1) * (n + 1));
+        for iy in 0..=n {
+            for ix in 0..=n {
+                let x = ix as f32 * step;
+                let y = iy as f32 * step;
+                let z = 0.000_002 * ((ix as f32 * 0.2).sin() + (iy as f32 * 0.2).cos());
+                vertices.push([x, y, z]);
+            }
+        }
+        let mut indices = Vec::with_capacity(n * n * 6);
+        for iy in 0..n {
+            for ix in 0..n {
+                let a = iy * (n + 1) + ix;
+                let b = a + 1;
+                let c = a + (n + 1);
+                let d = c + 1;
+                indices.extend([a, b, d, a, d, c].map(|i| i as u32));
+            }
+        }
+        Mesh { vertices, indices }
+    }
+
+    #[test]
+    fn units_are_set_before_corners_are_merged() {
+        let path = std::env::temp_dir().join(format!("amber_units_{}.stl", std::process::id()));
+        let mesh = wavy_grid();
+        save_mesh(&mesh, &path).unwrap();
+        let big = load_meshes_scaled(&path, 1000.0).unwrap();
+        assert_eq!(big.len(), 1);
+        let (_, scaled) = &big[0];
+        assert_eq!(scaled.triangle_count(), 80_000);
+        let (low, high) = scaled.bounds().expect("scaled mesh has bounds");
+        assert!((high[0] - low[0] - 10.0).abs() < 0.01);
+        match load_meshes(&path) {
+            Ok(small) => {
+                let count: usize = small.iter().map(|(_, m)| m.triangle_count()).sum();
+                assert!(count < 80_000);
+            }
+            Err(_) => {}
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn units_are_asked_about_only_for_tiny_models() {
+        let meshes = vec![("model".to_string(), box_mesh([0.0; 3], [0.1, 0.05, 0.02]))];
+        let size = looks_too_small(Path::new("a.stl"), &meshes).expect("tiny model is small");
+        assert!((size[0] - 0.1).abs() < 0.000_1);
+        assert!(looks_too_small(Path::new("a.3MF"), &meshes).is_none());
+        let big = vec![("model".to_string(), box_mesh([0.0; 3], [20.0, 10.0, 5.0]))];
+        assert!(looks_too_small(Path::new("a.stl"), &big).is_none());
+    }
 
     #[test]
     fn parts_save_as_3mf_objects_and_one_stl() {

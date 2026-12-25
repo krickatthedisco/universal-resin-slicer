@@ -194,11 +194,20 @@ enum Fix {
     PutBack,
 }
 
-/// A model file being read and tidied away from the window.
+/// A model file being read and tidied away from the window. The last part is
+/// true once the unit of the file has been said, so that a tiny model is not
+/// asked about twice.
 type Importing = (
     PathBuf,
     std::thread::JoinHandle<anyhow::Result<Vec<(String, Mesh)>>>,
+    bool,
 );
+
+/// A model that came in tiny, waiting for its unit to be said.
+struct UnitQuestion {
+    path: PathBuf,
+    size: [f32; 3],
+}
 
 struct Job {
     progress: Arc<AtomicU32>,
@@ -680,6 +689,8 @@ pub struct AmberApp {
     opening: Option<Opening>,
     /// Model files being read, in the order they were opened.
     importing: std::collections::VecDeque<Importing>,
+    /// Tiny models that are waiting for the person to say their unit.
+    unit_questions: std::collections::VecDeque<UnitQuestion>,
     /// Models on the plate before several files were opened together: once
     /// they are all in, the plate is arranged if more than one was added.
     arrange_after: Option<usize>,
@@ -979,6 +990,7 @@ impl AmberApp {
             opened: None,
             opening: None,
             importing: std::collections::VecDeque::new(),
+            unit_questions: std::collections::VecDeque::new(),
             arrange_after: None,
             mesh_export: None,
         }
@@ -1816,21 +1828,30 @@ impl AmberApp {
         let target = path.clone();
         let worker = std::thread::spawn(move || crate::mesh::load_meshes(&target));
         self.status = format!("Opening {}…", path.display());
-        self.importing.push_back((path, worker));
+        self.importing.push_back((path, worker, false));
     }
 
     /// Puts each model file on the plate once it has been read, in the
-    /// order the files were opened.
+    /// order the files were opened. A model that came in tiny and has not
+    /// had its unit said yet waits for an answer instead.
     fn poll_importing(&mut self, ctx: &egui::Context) {
         while self
             .importing
             .front()
-            .is_some_and(|(_, worker)| worker.is_finished())
+            .is_some_and(|(_, worker, _)| worker.is_finished())
         {
-            let Some((path, worker)) = self.importing.pop_front() else {
+            let Some((path, worker, unit_said)) = self.importing.pop_front() else {
                 break;
             };
             match worker.join() {
+                Ok(Ok(parts)) if !unit_said => {
+                    if let Some(size) = crate::mesh::looks_too_small(&path, &parts) {
+                        self.status = format!("Waiting for the unit of {}", path.display());
+                        self.unit_questions.push_back(UnitQuestion { path, size });
+                    } else {
+                        self.add_imported(&path, Ok(parts));
+                    }
+                }
                 Ok(read) => self.add_imported(&path, read),
                 Err(_) => {
                     self.status = format!("Could not import {}: reading it failed", path.display())
@@ -1839,6 +1860,9 @@ impl AmberApp {
         }
         if !self.importing.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
+        if !self.unit_questions.is_empty() {
             return;
         }
         if let Some(before) = self.arrange_after.take()
@@ -3384,6 +3408,7 @@ impl eframe::App for AmberApp {
         self.show_part_menu(&ctx);
         self.show_help(&ctx);
         self.show_licenses(&ctx);
+        self.show_unit_question(&ctx);
         self.show_printers(&ctx);
         self.show_cameras(&ctx);
         self.show_exposure_test(&ctx);
@@ -6520,7 +6545,7 @@ impl AmberApp {
                     decimal_drag(&mut size)
                         .update_while_editing(false)
                         .speed(0.1)
-                        .range(0.1..=2000.0)
+                        .range(0.001..=2000.0)
                         .custom_formatter(|v, _| short_number(v))
                         .suffix(" mm"),
                 );
@@ -10881,6 +10906,100 @@ impl AmberApp {
         open
     }
 
+    /// Writes a size in millimetres the way a person would read it: whole
+    /// numbers from ten up, one decimal from one up, and two significant
+    /// digits below that.
+    fn fmt_mm(size: f32) -> String {
+        if size >= 10.0 {
+            format!("{size:.0}")
+        } else if size >= 1.0 {
+            format!("{size:.1}")
+        } else if size.abs() < f32::EPSILON {
+            format!("{size:.2}")
+        } else {
+            let shift = size.abs().log10().floor() as i32;
+            let decimals = (1 - shift).max(0) as usize;
+            format!("{size:.decimals$}")
+        }
+    }
+
+    /// Asks which unit a tiny model is in, and reads it again at that scale.
+    fn show_unit_question(&mut self, ctx: &egui::Context) {
+        let Some(front) = self.unit_questions.front() else {
+            return;
+        };
+        let path = front.path.clone();
+        let size = front.size;
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.display().to_string());
+        let choices: [(&str, f32); 4] = [
+            ("Metres", 1000.0),
+            ("Inches", 25.4),
+            ("Centimetres", 10.0),
+            ("Keep as millimetres", 1.0),
+        ];
+        let longest = size[0].max(size[1]).max(size[2]);
+        let likeliest = [25.4f32, 10.0, 1000.0]
+            .into_iter()
+            .find(|factor| longest * factor >= 10.0)
+            .unwrap_or(1000.0);
+        let mut ordered: Vec<(&str, f32)> = choices
+            .iter()
+            .filter(|(_, factor)| *factor == likeliest)
+            .map(|(name, factor)| (*name, *factor))
+            .collect();
+        ordered.extend(
+            choices
+                .iter()
+                .filter(|(_, factor)| *factor != likeliest)
+                .map(|(name, factor)| (*name, *factor)),
+        );
+        let mut chosen: Option<f32> = None;
+        touch::window(
+            ctx,
+            egui::Window::new("Very small model")
+                .collapsible(false)
+                .resizable(false)
+                .default_width(360.0)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO),
+            true,
+        )
+        .show(ctx, |ui| {
+            ui.label(format!(
+                "{name} is only {} × {} × {} mm · it may be in another unit",
+                Self::fmt_mm(size[0]),
+                Self::fmt_mm(size[1]),
+                Self::fmt_mm(size[2])
+            ));
+            for (label, factor) in &ordered {
+                let mut button = egui::Button::new(format!(
+                    "{label} · {} × {} × {} mm",
+                    Self::fmt_mm(size[0] * factor),
+                    Self::fmt_mm(size[1] * factor),
+                    Self::fmt_mm(size[2] * factor)
+                ));
+                if *factor == likeliest {
+                    button = button.fill(egui::Color32::from_rgb(224, 122, 47));
+                }
+                if ui.add_sized([ui.available_width(), 30.0], button).clicked() {
+                    chosen = Some(*factor);
+                }
+            }
+        });
+        if let Some(factor) = chosen
+            && let Some(question) = self.unit_questions.pop_front()
+        {
+            let UnitQuestion { path, .. } = question;
+            let target = path.clone();
+            let worker =
+                std::thread::spawn(move || crate::mesh::load_meshes_scaled(&target, factor));
+            self.status = format!("Opening {}…", path.display());
+            self.importing.push_back((path, worker, true));
+        }
+    }
+
     /// Amber's license and those of the libraries and fonts built into it.
     fn show_licenses(&mut self, ctx: &egui::Context) {
         if !self.licenses_open {
@@ -12362,7 +12481,7 @@ fn percent_drag(value: &mut f32) -> egui::DragValue<'_> {
     decimal_drag(value)
         .update_while_editing(false)
         .speed(0.5)
-        .range(1.0..=10_000.0)
+        .range(0.1..=1_000_000.0)
         .custom_formatter(|v, _| short_number(v))
         .suffix("%")
 }

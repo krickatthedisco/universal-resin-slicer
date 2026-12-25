@@ -1616,7 +1616,7 @@ impl Document {
     pub fn rescale(&mut self, ids: &[u64], to: impl Fn(Vec3) -> Vec3) {
         for &id in ids {
             self.keep_floor(id, |obj| {
-                let size = to(obj.scale.abs()).clamp(Vec3::splat(0.001), Vec3::splat(1000.0));
+                let size = to(obj.scale.abs()).clamp(Vec3::splat(0.001), Vec3::splat(10_000.0));
                 obj.scale = size.copysign(obj.scale);
             });
         }

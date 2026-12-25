@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Features
+
+- **Units check.** Amber asks which unit a file uses when a model comes in
+  tiny.
+
+### Fixes
+
+- Models can be scaled up to 1,000,000%.
+
 ## 0.6.5
 
 ### Features
