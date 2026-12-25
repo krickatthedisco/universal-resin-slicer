@@ -141,8 +141,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
-          rustup update stable --no-self-update
-          rustup default stable
+          # Pinned: linked with this runner's MinGW, programs from Rust 1.101
+          # crash as they start.
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          rustup default 1.100.1
           rustup target add x86_64-pc-windows-gnu
       - name: Check the license notices are current
         run: python3 packaging/licenses.py --check
@@ -153,8 +155,8 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: windows-${{ hashFiles('Cargo.lock') }}
-          restore-keys: windows-
+          key: windows-1.100.1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: windows-1.100.1-
       - name: Build
         run: cargo build --release --locked --target x86_64-pc-windows-gnu
       - name: Collect
@@ -166,6 +168,24 @@ jobs:
           name: amber-windows
           path: dist/amber.exe
           if-no-files-found: error
+
+  windows-starts:
+    name: Windows program starts
+    needs: windows
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          name: amber-windows
+      - name: Start it
+        shell: pwsh
+        run: |
+          foreach ($words in @("--version"), @("printers", "saturn")) {
+            $run = Start-Process ./amber.exe -ArgumentList $words -PassThru
+            if (-not $run.WaitForExit(60000)) { throw "amber $words did not finish" }
+            if ($run.ExitCode -ne 0) { throw "amber $words ended with $($run.ExitCode)" }
+          }
 
   android:
     name: Android
@@ -214,7 +234,7 @@ jobs:
   publish:
     name: Attach the downloads to the release
     if: github.event_name == 'release'
-    needs: [macos, linux, windows, android]
+    needs: [macos, linux, windows, windows-starts, android]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
