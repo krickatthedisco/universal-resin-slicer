@@ -153,6 +153,9 @@ impl FileDialog {
     /// The answer when it is waiting, or else opens the browser.
     fn browse(self, kind: Kind) -> Option<Vec<PathBuf>> {
         STATE.with_borrow_mut(|state| {
+            if let Some(path) = state.ready.take() {
+                return Some(vec![path]);
+            }
             if let Some(answer) = state.answer.take()
                 && answer.ask == self.ask
             {
@@ -200,10 +203,17 @@ struct State {
     answer: Option<Answer>,
     /// The folder last chosen from.
     last: Option<PathBuf>,
+    /// Given to the next question at once, when Amber is driven.
+    ready: Option<PathBuf>,
 }
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::default();
+}
+
+/// Answers the next question for a file or folder before it is asked.
+pub fn answer_next(path: PathBuf) {
+    STATE.with_borrow_mut(|state| state.ready = Some(path));
 }
 
 /// Whether an answer to `ask` is waiting, for a button whose work goes on

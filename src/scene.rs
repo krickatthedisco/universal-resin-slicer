@@ -1611,6 +1611,18 @@ impl Document {
         }
     }
 
+    /// Sets the scale of models from the one each has, as sizes: a mirrored
+    /// model stays mirrored. They stay where they stand.
+    pub fn rescale(&mut self, ids: &[u64], to: impl Fn(Vec3) -> Vec3) {
+        for &id in ids {
+            self.keep_floor(id, |obj| {
+                let size = to(obj.scale.abs()).clamp(Vec3::splat(0.001), Vec3::splat(1000.0));
+                obj.scale = size.copysign(obj.scale);
+            });
+        }
+        self.touch_xform();
+    }
+
     /// Eight corners of the cached local bounds, after the transform.
     pub fn display_bounds(obj: &Object) -> Option<(Vec3, Vec3)> {
         if obj.mesh.vertices.is_empty() {
@@ -6490,6 +6502,28 @@ mod tests {
     use super::*;
     use crate::mesh::box_mesh;
     use crate::supports::SupportMode;
+
+    #[test]
+    fn rescaling_keeps_models_mirrored_and_standing_where_they_were() {
+        let mut doc = Document::new();
+        let id = doc.add_mesh(
+            "Box".into(),
+            crate::mesh::box_mesh([0.0; 3], [10.0, 20.0, 30.0]),
+        );
+        doc.mirror(id, 0);
+        let floor = Document::world_bounds(doc.object(id).unwrap()).unwrap().0.z;
+        doc.push_xform_undo(id);
+        doc.rescale(&[id], |_| Vec3::splat(1.5));
+        let obj = doc.object(id).unwrap();
+        assert_eq!(obj.scale, Vec3::new(-1.5, 1.5, 1.5));
+        let (lo, hi) = Document::world_bounds(obj).unwrap();
+        assert!((hi - lo - Vec3::new(15.0, 30.0, 45.0)).abs().max_element() < 1e-3);
+        assert!((lo.z - floor).abs() < 1e-3);
+        doc.rescale(&[id], |s| s * Vec3::new(2.0, 1.0, 1.0));
+        assert_eq!(doc.object(id).unwrap().scale, Vec3::new(-3.0, 1.5, 1.5));
+        assert!(doc.undo());
+        assert_eq!(doc.object(id).unwrap().scale, Vec3::new(-1.0, 1.0, 1.0));
+    }
 
     #[test]
     fn a_models_resin_follows_its_scale_and_mesh() {

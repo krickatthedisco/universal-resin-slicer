@@ -4,7 +4,8 @@
 //! Windows, macOS, or Linux: list printers and resins, inspect and repair 3D
 //! meshes, run full slicing workflows (orient, hollow, auto-drain, vent cups,
 //! auto-supports, continuous edge fins, raft, export), and run hardware-safety
-//! verification on exported print files.
+//! verification on exported print files. It can also work the window itself,
+//! off the screen, to try out the interface (see `app::drive`).
 
 use crate::catalog;
 use crate::cli;
@@ -85,13 +86,20 @@ pub fn handle_request(req: &Value) -> Option<Value> {
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             match call_tool(name, &args) {
-                Ok(payload) => Ok(json!({
-                    "content": [{
+                Ok(mut payload) => {
+                    // A picture goes beside the text, not in it.
+                    let picture = payload.as_object_mut().and_then(|p| p.remove(PICTURE));
+                    let mut content = vec![json!({
                         "type": "text",
                         "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
-                    }],
-                    "isError": false
-                })),
+                    })];
+                    if let Some(data) = picture {
+                        content.push(
+                            json!({ "type": "image", "data": data, "mimeType": "image/png" }),
+                        );
+                    }
+                    Ok(json!({ "content": content, "isError": false }))
+                }
                 Err(msg) => Ok(json!({
                     "content": [{
                         "type": "text",
@@ -114,8 +122,174 @@ pub fn handle_request(req: &Value) -> Option<Value> {
     })
 }
 
+/// Where a tool's answer holds a picture, as base64.
+const PICTURE: &str = "picture_png";
+
+/// The window being worked, if one is open.
+#[cfg(not(target_os = "android"))]
+static WINDOW: std::sync::Mutex<Option<Window>> = std::sync::Mutex::new(None);
+
+#[cfg(not(target_os = "android"))]
+struct Window {
+    process: std::process::Child,
+    say: Option<std::process::ChildStdin>,
+    hear: io::BufReader<std::process::ChildStdout>,
+}
+
+#[cfg(not(target_os = "android"))]
+impl Window {
+    fn open(touch: bool) -> Result<Self> {
+        use std::process::{Command, Stdio};
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .arg("--drive")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if touch {
+            command.env("AMBER_TOUCH", "1");
+        }
+        let mut process = command.spawn()?;
+        let say = process.stdin.take();
+        let hear = process
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("no way to hear Amber"))?;
+        Ok(Self {
+            process,
+            say,
+            hear: io::BufReader::new(hear),
+        })
+    }
+
+    /// One command, and what came of it.
+    fn tell(&mut self, command: &str) -> Result<Value> {
+        let say = self
+            .say
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("Amber is closing"))?;
+        // A command is one line, whatever it holds.
+        writeln!(say, "{}", command.replace(['\r', '\n'], " "))?;
+        say.flush()?;
+        let mut line = String::new();
+        anyhow::ensure!(self.hear.read_line(&mut line)? > 0, "Amber has closed");
+        Ok(serde_json::from_str(&line)?)
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+impl Drop for Window {
+    fn drop(&mut self) {
+        // With nobody to ask it for anything, it closes by itself.
+        self.say = None;
+        let _ = self.process.wait();
+    }
+}
+
+#[cfg(target_os = "android")]
+fn work_window(_: &str, _: &Value) -> std::result::Result<Value, String> {
+    Err("not on Android".into())
+}
+
+#[cfg(not(target_os = "android"))]
+fn work_window(name: &str, args: &Value) -> std::result::Result<Value, String> {
+    let mut window = WINDOW.lock().map_err(|_| "the window is in a bad way")?;
+    if name == "amber_app_stop" {
+        return Ok(json!({ "closed": window.take().is_some() }));
+    }
+    let mut commands: Vec<String> = Vec::new();
+    let texts = |key: &str| -> Vec<String> {
+        let list = args.get(key).and_then(|v| v.as_array());
+        let texts = list.into_iter().flatten().filter_map(|v| v.as_str());
+        texts.map(str::to_owned).collect()
+    };
+    if name == "amber_app_start" {
+        *window = None;
+        let touch = args.get("touch").and_then(|v| v.as_bool()).unwrap_or(false);
+        *window = Some(Window::open(touch).map_err(|e| format!("{e:#}"))?);
+        commands.push("wait 0.5".into());
+        commands.extend(texts("files").iter().map(|f| format!("open {f}")));
+    } else {
+        commands.extend(texts("commands"));
+    }
+    let Some(app) = window.as_mut() else {
+        return Err("no window is open · call amber_app_start first".into());
+    };
+    // Up to the first that fails: the rest were meant for what it would do.
+    let mut answers = Vec::new();
+    let mut failed = false;
+    for command in &commands {
+        let answer = match app.tell(command) {
+            Ok(answer) => answer,
+            Err(e) => {
+                *window = None;
+                return Err(format!("{command}: {e:#}"));
+            }
+        };
+        failed = answer["ok"] != json!(true);
+        answers.push(json!({ "command": command, "answer": answer }));
+        if failed {
+            break;
+        }
+    }
+    let mut result = json!({ "ok": !failed, "answers": answers });
+    let wanted = args.get("screenshot").and_then(|v| v.as_bool());
+    if wanted.unwrap_or(true)
+        && let Some(app) = window.as_mut()
+    {
+        let path = std::env::temp_dir().join(format!("amber-shot-{}.png", std::process::id()));
+        let area: Vec<String> = args
+            .get("area")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_f64())
+            .map(|v| v.to_string())
+            .collect();
+        let command = format!("shot {} {}", path.display(), area.join(" "));
+        let shot = app.tell(command.trim()).map_err(|e| format!("{e:#}"))?;
+        if let Ok(png) = std::fs::read(&path) {
+            result[PICTURE] = crate::remote::base64(&png).into();
+            let _ = std::fs::remove_file(&path);
+        } else {
+            result["screenshot_error"] = shot["error"].clone();
+        }
+    }
+    Ok(result)
+}
+
 fn tool_definitions() -> Value {
     json!([
+        {
+            "name": "amber_app_start",
+            "description": "Open Amber's real window off the screen to try out or test its interface. It never touches the person's screen, mouse, clipboard or settings. Returns a screenshot. A window already open this way is closed first.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "files": { "type": "array", "items": { "type": "string" }, "description": "Models, plates or print files to open, as absolute paths." },
+                    "touch": { "type": "boolean", "description": "Use the layout for touch screens (default false)." },
+                    "screenshot": { "type": "boolean", "description": "Return a picture of the window (default true)." }
+                }
+            }
+        },
+        {
+            "name": "amber_app_do",
+            "description": format!("Work the window opened by amber_app_start, as a person would with mouse and keyboard. Commands run in order, each once Amber has finished the one before, and stop at the first that fails. Returns each one's answer and a screenshot, a pixel a point.\n\nCommands:\n{}", crate::app::DRIVE_HELP),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "commands": { "type": "array", "items": { "type": "string" }, "description": "For example: [\"click Scale\", \"fill X > 1 = 150\", \"list mm\"]." },
+                    "screenshot": { "type": "boolean", "description": "Return a picture of the window afterwards (default true)." },
+                    "area": { "type": "array", "items": { "type": "number" }, "description": "Only this part of the window in the picture: x, y, width, height in points." }
+                },
+                "required": ["commands"]
+            }
+        },
+        {
+            "name": "amber_app_stop",
+            "description": "Close the window opened by amber_app_start. Its settings and unsaved work are thrown away.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
         {
             "name": "amber_list_printers",
             "description": "List supported resin 3D printers from Amber's catalog, optionally filtered by keyword (e.g. 'gk3', 'saturn', 'photon').",
@@ -213,6 +387,7 @@ fn tool_definitions() -> Value {
 
 fn call_tool(name: &str, args: &Value) -> std::result::Result<Value, String> {
     match name {
+        "amber_app_start" | "amber_app_do" | "amber_app_stop" => work_window(name, args),
         "amber_list_printers" => {
             let query = args
                 .get("query")

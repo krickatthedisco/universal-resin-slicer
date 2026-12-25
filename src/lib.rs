@@ -194,11 +194,17 @@ pub fn start() -> anyhow::Result<()> {
         Some("--help" | "-h" | "help") => {
             println!("Amber {VERSION}\n");
             println!("amber [files...]    open the window, with these models or .amber plates");
+            println!("amber mcp           serve AI agents, over the Model Context Protocol");
+            println!("amber --drive       work the window from standard input, off the screen");
             println!("amber --licenses    the licenses of Amber and of everything built into it\n");
             println!("{}", cli::help());
             return Ok(());
         }
         _ => {}
+    }
+    #[cfg(not(target_os = "android"))]
+    if args.first().is_some_and(|arg| arg == "--drive") {
+        return app::drive::launch(&args[1..]);
     }
     let files = args
         .iter()

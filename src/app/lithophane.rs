@@ -118,6 +118,12 @@ enum Slot {
 }
 
 /// The Lithophane tool's settings, pictures and work under way.
+impl Lithophane {
+    pub(super) fn working(&self) -> bool {
+        self.looking.is_some() || self.making.is_some() || self.exporting.is_some()
+    }
+}
+
 pub(super) struct Lithophane {
     pub(super) settings: Litho,
     /// A picture for each side that takes one. A side without its own

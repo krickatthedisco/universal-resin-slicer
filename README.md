@@ -319,6 +319,9 @@ RTSP camera sending H.264, or an HTTP camera sending Motion JPEG). See
 [docs/network.md](docs/network.md) for what each kind can do and how to set
 it up.
 
+AI agents can slice, repair and check files, and work the window itself, through
+`amber mcp`: see [docs/testing.md](docs/testing.md).
+
 ## Command line
 
 The same program slices without opening the window. Run `amber --help` for

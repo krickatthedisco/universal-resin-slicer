@@ -64,6 +64,12 @@ struct Checked {
 }
 
 /// The Mesh tool's settings, its checks and the marks they leave.
+impl MeshCheck {
+    pub(super) fn working(&self) -> bool {
+        self.deep_job.is_some()
+    }
+}
+
 pub(super) struct MeshCheck {
     pub settings: Settings,
     /// Draw the problems on the model.

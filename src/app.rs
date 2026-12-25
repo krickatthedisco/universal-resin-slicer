@@ -3,6 +3,12 @@
 mod aim;
 mod carrying;
 mod design;
+#[cfg(not(target_os = "android"))]
+pub mod drive;
+#[cfg(not(target_os = "android"))]
+pub(crate) use drive::HELP as DRIVE_HELP;
+#[cfg(target_os = "android")]
+pub(crate) const DRIVE_HELP: &str = "";
 mod exposure;
 mod fixing;
 mod lithophane;
@@ -526,6 +532,8 @@ pub struct AmberApp {
     /// 0 home, 1 printer, 2 resin. Only the Simple view uses it.
     simple_page: u8,
     touch: touch::Touch,
+    #[cfg(not(target_os = "android"))]
+    drive: Option<drive::Drive>,
     aim: aim::Aim,
     help_open: bool,
     licenses_open: bool,
@@ -556,7 +564,8 @@ pub struct AmberApp {
     edge_fin_mode: bool,
     /// Step size (degrees) for the Rotate panel +/- buttons.
     rotate_step_deg: f32,
-    /// Lock X/Y/Z aspect ratio when editing dimensions in the Scale panel.
+    /// A size or percentage set for one direction in the Scale panel scales
+    /// the others with it.
     uniform_scale: bool,
     erase_mm: f32,
     /// True after this drag has already stored one undo snapshot.
@@ -878,6 +887,8 @@ impl AmberApp {
             measure_drawn: 0,
             snap_mm: false,
             touch: touch::Touch::default(),
+            #[cfg(not(target_os = "android"))]
+            drive: drive::Drive::start(&cc.egui_ctx),
             aim: aim::Aim::default(),
             erase_supports: false,
             support_draw: SupportDraw::Single,
@@ -3173,6 +3184,11 @@ impl eframe::App for AmberApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         #[cfg(target_os = "android")]
         crate::android::fit_input(ctx, raw);
+        #[cfg(not(target_os = "android"))]
+        if let Some(mut drive) = self.drive.take() {
+            drive.step(self, ctx, raw);
+            self.drive = Some(drive);
+        }
         self.touch.read_finger(ctx, raw);
     }
 
@@ -5977,16 +5993,16 @@ impl AmberApp {
         let before_scale = obj.scale;
         let mut value = match kind {
             "pos" => obj.position,
-            "rot" => obj.rotation_deg,
-            _ => obj.scale,
+            _ => obj.rotation_deg,
         };
         let mut started = false;
         let mut changed = false;
         grid_drag(ui, &mut value, speed, suffix, &mut started, &mut changed);
-        if started && !self.gesture {
+        if (started || changed) && !self.gesture {
             self.doc
                 .remember_xform(id, before_pos, before_rot, before_scale);
-            self.gesture = true;
+            // A typed number is a step of its own.
+            self.gesture = started;
         }
         if changed {
             match kind {
@@ -5995,10 +6011,7 @@ impl AmberApp {
                         obj.position = value;
                     }
                 }
-                "rot" => self.doc.keep_floor(id, |obj| obj.rotation_deg = value),
-                _ => self.doc.keep_floor(id, |obj| {
-                    obj.scale = Vec3::new(nonzero(value.x), nonzero(value.y), nonzero(value.z))
-                }),
+                _ => self.doc.keep_floor(id, |obj| obj.rotation_deg = value),
             }
             self.doc.touch_xform();
             self.invalidate_slice();
@@ -6440,189 +6453,134 @@ impl AmberApp {
 
     fn scale_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Scale");
-        ui.weak("1.00 = original size · dragging in the view scales evenly");
         let Selection::Object(id) = self.doc.selection else {
             ui.weak("No model selected");
             return;
         };
-        let picked = self.picked_ids();
-        let targets: Vec<u64> = if picked.len() > 1 { picked } else { vec![id] };
-        ui.checkbox(&mut self.uniform_scale, "Uniform scale (lock aspect ratio)")
-            .on_hover_text("Changing X, Y, or Z size scales all three axes proportionally");
-        self.edit_vec(ui, id, "scale", 0.005, "");
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Reset 100%").clicked() {
-                if targets.len() > 1 {
-                    self.doc.remember_plate();
-                } else {
-                    self.doc.push_xform_undo(id);
-                }
-                for &tid in &targets {
-                    self.doc.keep_floor(tid, |obj| obj.scale = Vec3::ONE);
-                }
-                self.doc.touch_xform();
-                self.invalidate_slice();
-            }
-            if ui
-                .button("Fit to bed")
-                .on_hover_text(
-                    "Scales proportionally to fit inside the build volume with 2 mm margin",
-                )
-                .clicked()
-            {
-                let max_x = (self.machine.size_x - 4.0).max(5.0);
-                let max_y = (self.machine.size_y - 4.0).max(5.0);
-                let max_z = (self.machine.size_z - 4.0).max(5.0);
-                if targets.len() > 1 {
-                    self.doc.remember_plate();
-                } else {
-                    self.doc.push_xform_undo(id);
-                }
-                for &tid in &targets {
-                    if let Some((lo, hi)) = self.doc.object(tid).and_then(Document::world_bounds) {
-                        let span = (hi - lo).max(Vec3::splat(1e-3));
-                        let k = (max_x / span.x).min(max_y / span.y).min(max_z / span.z);
-                        self.doc.keep_floor(tid, |obj| obj.scale *= k);
-                        self.doc
-                            .center_on_plate(tid, self.machine.size_x, self.machine.size_y);
-                    }
-                }
-                self.doc.touch_xform();
-                self.invalidate_slice();
-                self.status = "Scaled to fit build volume".into();
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Quick");
-            for (factor, label) in [
-                (0.5f32, "50%"),
-                (0.75, "75%"),
-                (1.25, "125%"),
-                (1.5, "150%"),
-                (2.0, "200%"),
-            ] {
-                if ui.little_button(label).clicked() {
-                    if targets.len() > 1 {
-                        self.doc.remember_plate();
-                    } else {
-                        self.doc.push_xform_undo(id);
-                    }
-                    for &tid in &targets {
-                        self.doc.keep_floor(tid, |obj| {
-                            let sx = obj.scale.x.signum();
-                            let sy = obj.scale.y.signum();
-                            let sz = obj.scale.z.signum();
-                            obj.scale = Vec3::new(sx * factor, sy * factor, sz * factor);
-                        });
-                    }
-                    self.doc.touch_xform();
-                    self.invalidate_slice();
-                }
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Shrinkage")
-                .on_hover_text("Multiply current scale to compensate for resin cure shrinkage");
-            for (mul, label) in [(1.005f32, "+0.5%"), (1.01, "+1%"), (1.02, "+2%")] {
-                if ui.little_button(label).clicked() {
-                    if targets.len() > 1 {
-                        self.doc.remember_plate();
-                    } else {
-                        self.doc.push_xform_undo(id);
-                    }
-                    for &tid in &targets {
-                        self.doc.keep_floor(tid, |obj| obj.scale *= mul);
-                    }
-                    self.doc.touch_xform();
-                    self.invalidate_slice();
-                    self.status = format!("Applied {label} shrinkage compensation");
-                }
-            }
-        });
-        self.size_editors(ui, id);
-        self.size_label(ui, id);
-    }
-
-    fn size_editors(&mut self, ui: &mut egui::Ui, id: u64) {
         let Some(obj) = self.doc.object(id) else {
             return;
         };
-        let local = [
-            (obj.bounds_max[0] - obj.bounds_min[0]).abs().max(1e-4),
-            (obj.bounds_max[1] - obj.bounds_min[1]).abs().max(1e-4),
-            (obj.bounds_max[2] - obj.bounds_min[2]).abs().max(1e-4),
-        ];
-        let signs = [
-            obj.scale.x.signum(),
-            obj.scale.y.signum(),
-            obj.scale.z.signum(),
-        ];
-        let orig = Vec3::new(
-            local[0] * obj.scale.x.abs(),
-            local[1] * obj.scale.y.abs(),
-            local[2] * obj.scale.z.abs(),
-        );
-        let mut size = orig;
-        let before_pos = obj.position;
-        let before_rot = obj.rotation_deg;
-        let before_scale = obj.scale;
-        ui.label("Size along the model axes");
-        let mut started = false;
-        let mut changed_axis: Option<usize> = None;
-        for (axis, label) in [(0, "X"), (1, "Y"), (2, "Z")] {
-            let value = match axis {
-                0 => &mut size.x,
-                1 => &mut size.y,
-                _ => &mut size.z,
-            };
-            ui.horizontal(|ui| {
-                ui.label(label);
+        let scale = obj.scale.abs();
+        let own = (Vec3::from(obj.bounds_max) - Vec3::from(obj.bounds_min))
+            .abs()
+            .max(Vec3::splat(1e-4));
+        let picked = self.picked_ids();
+        let targets: Vec<u64> = if picked.len() > 1 { picked } else { vec![id] };
+        if targets.len() > 1 {
+            ui.weak(format!("{} models", targets.len()));
+        }
+
+        // One number for the whole model. A stretched one shows its average,
+        // and a new number here takes the stretch out.
+        let mut percent = 100.0 * scale.element_sum() / 3.0;
+        ui.horizontal(|ui| {
+            let height = ui.spacing().interact_size.y.max(30.0);
+            let field = ui.scope(|ui| {
+                ui.style_mut()
+                    .text_styles
+                    .insert(egui::TextStyle::Button, egui::FontId::proportional(18.0));
+                ui.add_sized([110.0, height], percent_drag(&mut percent))
+            });
+            let field = field
+                .inner
+                .on_hover_text("Click and type a percentage, or drag sideways");
+            if self.scale_field(&field, &targets) {
+                let to = percent / 100.0;
+                self.rescale(&targets, |_| Vec3::splat(to));
+            }
+            let reset = egui::Button::new("Reset").min_size(egui::vec2(0.0, height));
+            if ui
+                .add_enabled((scale - Vec3::ONE).abs().max_element() > 1e-5, reset)
+                .on_hover_text("Back to 100%")
+                .clicked()
+            {
+                self.remember_scale(&targets);
+                self.rescale(&targets, |_| Vec3::ONE);
+            }
+        });
+
+        ui.add_space(4.0);
+        ui.checkbox(&mut self.uniform_scale, "Uniform")
+            .on_hover_text(
+                "On: X, Y and Z keep their ratio when you change any of them\nOff: each changes by itself",
+            );
+        // A new number scales every model picked by as much as it changed.
+        let mut by = None;
+        egui::Grid::new("scale-axes").num_columns(3).show(ui, |ui| {
+            for (axis, name) in ["X", "Y", "Z"].into_iter().enumerate() {
+                ui.label(name);
+                let mut part = scale[axis] * 100.0;
+                let response = ui.add(percent_drag(&mut part));
+                if self.scale_field(&response, &targets) {
+                    by = Some((axis, part / (scale[axis] * 100.0).max(1e-6)));
+                }
+                let whole = own[axis] * scale[axis];
+                let mut size = whole;
                 let response = ui.add(
-                    decimal_drag(value)
+                    decimal_drag(&mut size)
                         .update_while_editing(false)
                         .speed(0.1)
                         .range(0.1..=2000.0)
+                        .custom_formatter(|v, _| short_number(v))
                         .suffix(" mm"),
                 );
-                started |= response.drag_started();
-                if response.changed() {
-                    changed_axis = Some(axis);
+                if self.scale_field(&response, &targets) {
+                    by = Some((axis, size / whole.max(1e-6)));
                 }
-            });
-        }
-        if started && !self.gesture {
-            self.doc
-                .remember_xform(id, before_pos, before_rot, before_scale);
-            self.gesture = true;
-        }
-        if let Some(axis) = changed_axis {
-            let sign = |s: f32| if s < 0.0 { -1.0 } else { 1.0 };
-            if self.uniform_scale {
-                let ratio = match axis {
-                    0 => size.x / orig.x.max(1e-4),
-                    1 => size.y / orig.y.max(1e-4),
-                    _ => size.z / orig.z.max(1e-4),
-                }
-                .max(0.001);
-                self.doc.keep_floor(id, |obj| {
-                    obj.scale = Vec3::new(
-                        sign(signs[0]) * (before_scale.x.abs() * ratio).max(0.01),
-                        sign(signs[1]) * (before_scale.y.abs() * ratio).max(0.01),
-                        sign(signs[2]) * (before_scale.z.abs() * ratio).max(0.01),
-                    );
-                });
-            } else {
-                self.doc.keep_floor(id, |obj| {
-                    obj.scale = Vec3::new(
-                        sign(signs[0]) * (size.x / local[0]).max(0.01),
-                        sign(signs[1]) * (size.y / local[1]).max(0.01),
-                        sign(signs[2]) * (size.z / local[2]).max(0.01),
-                    );
-                });
+                ui.end_row();
             }
-            self.doc.touch_xform();
-            self.invalidate_slice();
+        });
+        if let Some((axis, k)) = by {
+            let mut all = Vec3::splat(if self.uniform_scale { k } else { 1.0 });
+            all[axis] = k;
+            self.rescale(&targets, |s| s * all);
         }
+
+        ui.add_space(4.0);
+        if ui
+            .button("Fill the plate")
+            .on_hover_text("As big as fits the printer, with 2 mm to spare all round")
+            .clicked()
+        {
+            self.remember_scale(&targets);
+            let room = Vec3::new(
+                self.machine.size_x,
+                self.machine.size_y,
+                self.machine.size_z,
+            ) - Vec3::splat(4.0);
+            let room = room.max(Vec3::splat(5.0));
+            for &tid in &targets {
+                if let Some((lo, hi)) = self.doc.object(tid).and_then(Document::world_bounds) {
+                    let k = (room / (hi - lo).max(Vec3::splat(1e-3))).min_element();
+                    self.rescale(&[tid], |s| s * k);
+                    self.doc
+                        .center_on_plate(tid, self.machine.size_x, self.machine.size_y);
+                }
+            }
+            self.status = "Scaled to fill the plate".into();
+        }
+    }
+
+    /// Whether a scale field holds a new number. Keeps one step to undo for
+    /// each drag, and one for each number typed.
+    fn scale_field(&mut self, response: &egui::Response, targets: &[u64]) -> bool {
+        if (response.drag_started() || response.changed()) && !self.gesture {
+            self.remember_scale(targets);
+            self.gesture = response.dragged();
+        }
+        response.changed()
+    }
+
+    fn remember_scale(&mut self, targets: &[u64]) {
+        match targets {
+            [id] => self.doc.push_xform_undo(*id),
+            _ => self.doc.remember_plate(),
+        }
+    }
+
+    fn rescale(&mut self, targets: &[u64], to: impl Fn(Vec3) -> Vec3) {
+        self.doc.rescale(targets, to);
+        self.invalidate_slice();
     }
 
     fn mirror_ui(&mut self, ui: &mut egui::Ui) {
@@ -12399,6 +12357,22 @@ fn decimal_drag<N: egui::emath::Numeric>(value: &mut N) -> egui::DragValue<'_> {
     egui::DragValue::new(value).custom_parser(read_number)
 }
 
+/// A scale as a percentage.
+fn percent_drag(value: &mut f32) -> egui::DragValue<'_> {
+    decimal_drag(value)
+        .update_while_editing(false)
+        .speed(0.5)
+        .range(1.0..=10_000.0)
+        .custom_formatter(|v, _| short_number(v))
+        .suffix("%")
+}
+
+/// A number to two decimals, without the zeros at its end.
+fn short_number(v: f64) -> String {
+    let text = format!("{v:.2}");
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
 /// A slider whose number also reads a decimal comma.
 fn decimal_slider<N: egui::emath::Numeric>(
     value: &mut N,
@@ -12851,15 +12825,18 @@ fn apply_theme(ctx: &egui::Context, mode: ThemeMode, scheme: Scheme) {
 }
 
 pub fn run(files: Vec<PathBuf>) -> eframe::Result {
+    let window = egui::ViewportBuilder::default()
+        .with_inner_size([1440.0, 900.0])
+        .with_min_inner_size([1100.0, 700.0])
+        .with_title(format!("Amber {}", crate::VERSION))
+        .with_icon(
+            eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon/amber-256.png"))
+                .unwrap_or_default(),
+        );
+    #[cfg(not(target_os = "android"))]
+    let window = drive::aside(window);
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([1100.0, 700.0])
-            .with_title(format!("Amber {}", crate::VERSION))
-            .with_icon(
-                eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon/amber-256.png"))
-                    .unwrap_or_default(),
-            ),
+        viewport: window,
         #[cfg(target_os = "android")]
         android_app: crate::android::app(),
         renderer: eframe::Renderer::Glow,

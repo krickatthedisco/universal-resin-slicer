@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Features
+
+- **Simpler scaling.** Type one percentage to scale a model, or set its size
+  in millimetres. X, Y and Z change together or on their own.
+- **AI agents can use the app itself,** through the built-in MCP server,
+  without touching your screen or settings.
+
+### Fixes
+
+- Uniform scaling now applies to the percentages too.
+- Numbers typed for position, rotation and scale can now be undone.
+
 ## 0.6.4
 
 ### Features

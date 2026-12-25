@@ -54,6 +54,12 @@ struct Making {
 }
 
 /// The Carrying case tool's settings and work under way.
+impl CarryingCase {
+    pub(super) fn working(&self) -> bool {
+        self.making.is_some()
+    }
+}
+
 pub(super) struct CarryingCase {
     pub(super) params: GlobalParams,
     /// Case only the picked models, not all on the plate.
