@@ -66,3 +66,9 @@ input. Set `AMBER_DATA` to a folder to keep its settings between runs, and
   3D view has no names in it, so it is worked this way.
 
 `shift+`, `ctrl+` or `alt+` before a command holds that key: `shift+click 500 400`.
+
+## Updates
+
+`python3 packaging/try-update.py` with a built `amber.exe`, `.tar.gz` or
+`.dmg` has that build update itself from a server on this computer that stands
+in for GitHub, and go back again. GitHub Actions does so on all three systems.

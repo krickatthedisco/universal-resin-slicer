@@ -3,7 +3,7 @@
 //! requests Amber publishes.
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
 const CONNECT: u8 = 1;
@@ -23,9 +23,9 @@ pub struct Broker {
 }
 
 impl Broker {
-    /// Listens on a free port on every address.
-    pub fn bind() -> Result<Broker, String> {
-        let listener = TcpListener::bind("0.0.0.0:0")
+    /// Listens on a free port of this computer's address `at`.
+    pub fn bind(at: IpAddr) -> Result<Broker, String> {
+        let listener = TcpListener::bind((at, 0))
             .map_err(|err| format!("Cannot listen for the printer: {err}"))?;
         let port = listener.local_addr().map_err(|err| err.to_string())?.port();
         listener
@@ -313,7 +313,7 @@ mod tests {
 
     #[test]
     fn a_packet_too_big_to_be_true_ends_the_connection() {
-        let mut broker = Broker::bind().unwrap();
+        let mut broker = Broker::bind(std::net::Ipv4Addr::LOCALHOST.into()).unwrap();
         let port = broker.port();
         let printer = std::thread::spawn(move || {
             let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();

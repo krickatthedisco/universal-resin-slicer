@@ -66,6 +66,8 @@ pub mod ctb;
 pub mod cutting;
 pub mod cws;
 pub mod cxdlp;
+#[cfg(test)]
+mod damage;
 pub mod emboss;
 pub mod exposure_test;
 pub mod files;
@@ -105,6 +107,7 @@ pub mod text;
 pub mod texture;
 pub mod thumbs;
 pub mod unwrap;
+pub mod update;
 pub mod verify;
 pub mod viewport;
 pub mod voxl;
@@ -126,6 +129,7 @@ const COMMANDS: &[&str] = &[
     "case",
     "remote",
     "verify",
+    "update",
     "mcp",
     "--version",
     "-V",
@@ -198,6 +202,7 @@ pub fn start() -> anyhow::Result<()> {
         Some("remote") => return cli::network::run(&args[1..]),
         Some("verify") => return cli::verify_cmd(&args[1..]),
         Some("mcp") => return mcp::serve_stdio(),
+        Some("update") => return update::command(&args[1..]),
         Some("--version" | "-V") => {
             println!("Amber {VERSION}");
             return Ok(());
@@ -213,6 +218,8 @@ pub fn start() -> anyhow::Result<()> {
             println!("amber [files...]    open the window, with these models or .amber plates");
             println!("amber mcp           serve AI agents, over the Model Context Protocol");
             println!("amber --drive       work the window from standard input, off the screen");
+            println!("amber update        install the newest version (--check only looks,");
+            println!("                    --back returns to the version before)");
             println!("amber --licenses    the licenses of Amber and of everything built into it\n");
             println!("{}", cli::help());
             return Ok(());
@@ -234,7 +241,8 @@ pub fn start() -> anyhow::Result<()> {
         .filter(|arg| !arg.starts_with('-'))
         .map(std::path::PathBuf::from)
         .collect();
-    app::run(files).map_err(|err| anyhow::anyhow!("{err}"))
+    app::run(files).map_err(|err| anyhow::anyhow!("{err}"))?;
+    update::start_again().map_err(|err| anyhow::anyhow!(err))
 }
 
 #[cfg(test)]

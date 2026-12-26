@@ -147,6 +147,12 @@ impl Http {
         let Some(challenge) = reply.header("www-authenticate").and_then(parse_challenge) else {
             return Ok(reply);
         };
+        if !answers(challenge.algorithm.as_deref()) {
+            return Err(format!(
+                "The printer wants a {} login, which Amber does not know",
+                challenge.algorithm.unwrap_or_default()
+            ));
+        }
         if let Ok(mut c) = self.challenge.lock() {
             *c = Some(challenge);
         }
@@ -186,7 +192,8 @@ impl Http {
         let shown = super::quoted(user);
         let mut value = format!(
             "Digest username=\"{shown}\", realm=\"{}\", nonce=\"{}\", uri=\"{uri}\", response=\"{response}\"",
-            c.realm, c.nonce
+            super::quoted(&c.realm),
+            super::quoted(&c.nonce)
         );
         if let Some(algorithm) = &c.algorithm {
             value.push_str(&format!(", algorithm={algorithm}"));
@@ -195,7 +202,7 @@ impl Http {
             value.push_str(&format!(", qop={q}, nc={nc}, cnonce=\"{cnonce}\""));
         }
         if let Some(opaque) = &c.opaque {
-            value.push_str(&format!(", opaque=\"{opaque}\""));
+            value.push_str(&format!(", opaque=\"{}\"", super::quoted(opaque)));
         }
         Some(("Authorization".into(), value))
     }
@@ -279,6 +286,12 @@ fn describe(url: &str, err: ureq::Error) -> String {
         ureq::Error::ConnectionFailed => format!("Cannot reach the printer at {url}."),
         other => format!("{url}: {other}"),
     }
+}
+
+/// True for the digest Amber works out. An answer in it to a printer that
+/// asks for another would only look like a wrong password.
+pub(super) fn answers(algorithm: Option<&str>) -> bool {
+    algorithm.is_none_or(|a| a.eq_ignore_ascii_case("MD5"))
 }
 
 /// Reads `Digest realm="…", nonce="…", qop="auth", …`.
@@ -458,6 +471,26 @@ mod tests {
         assert_eq!(c.qop.as_deref(), Some("auth,auth-int"));
         assert_eq!(c.opaque.as_deref(), Some("xyz"));
         assert_eq!(c.algorithm.as_deref(), Some("MD5"));
+    }
+
+    #[test]
+    fn a_login_name_with_quotes_in_it_goes_back_as_it_came() {
+        let http = Http::new(
+            "localhost",
+            80,
+            Auth::Digest {
+                user: "me".into(),
+                password: "pw".into(),
+            },
+        );
+        let asked = r#"Digest realm="Jo's \"big\" printer", nonce="a\\b", opaque="x\"y""#;
+        *http.challenge.lock().unwrap() = parse_challenge(asked);
+        let (_, value) = http.answer("GET", "/").unwrap();
+        let back = parse_challenge(&value).unwrap();
+        assert_eq!(back.realm, "Jo's \"big\" printer");
+        assert_eq!(back.nonce, "a\\b");
+        assert_eq!(back.opaque.as_deref(), Some("x\"y"));
+        assert!(answers(None) && answers(Some("md5")) && !answers(Some("SHA-256")));
     }
 
     #[test]

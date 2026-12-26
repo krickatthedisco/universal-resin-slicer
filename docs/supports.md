@@ -117,6 +117,21 @@ within 5 µm of the true round shape, a quarter of a 20 µm pixel. Pillars
 keep the section the preset gives them, a hexagon, which is stiffer than
 a round pillar as wide across the flats.
 
+## Fins
+
+A fin is one thin wall under an edge instead of a row of tips. It tapers to
+a fraction of a millimetre where it touches, and peels off in a strip.
+
+- **Edge supports** finds every sharp lower edge by itself. It is made for
+  dice and other shapes with flat faces and straight edges. On a figure it
+  finds little and takes long, and the panel says so.
+- **Edit by hand › Fin** stands one just where it is wanted, such as under a
+  wing, a blade or the hem of a cape. Click along the edge, point by point.
+  Clicks near a lower edge take the edge, and the wall follows it between
+  them; any other line is held where it was drawn. Right-click or Esc
+  finishes. No other support changes. The eraser takes away part of a fin,
+  and a right-click on one removes it.
+
 ## Tall pillars
 
 A thin pillar standing tall on its own sways under the peel and snaps. One

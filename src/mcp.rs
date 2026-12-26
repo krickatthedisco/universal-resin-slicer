@@ -207,9 +207,18 @@ impl Window {
 #[cfg(not(target_os = "android"))]
 impl Drop for Window {
     fn drop(&mut self) {
-        // With nobody to ask it for anything, it closes by itself.
+        // With nobody to ask it for anything, it closes by itself. One that
+        // hangs is ended, or whoever runs this would hang with it.
         self.say = None;
-        let _ = self.process.wait();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while matches!(self.process.try_wait(), Ok(None)) {
+            if std::time::Instant::now() >= end {
+                let _ = self.process.kill();
+                let _ = self.process.wait();
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 }
 
@@ -275,10 +284,12 @@ fn work_window(name: &str, args: &Value) -> std::result::Result<Value, String> {
             .map(|v| v.to_string())
             .collect();
         let command = format!("shot {} {}", path.display(), area.join(" "));
-        let shot = app.tell(command.trim()).map_err(|e| format!("{e:#}"))?;
-        if let Ok(png) = std::fs::read(&path) {
+        let shot = app.tell(command.trim());
+        let png = std::fs::read(&path);
+        let _ = std::fs::remove_file(&path);
+        let shot = shot.map_err(|e| format!("{e:#}"))?;
+        if let Ok(png) = png {
             result[PICTURE] = crate::remote::base64(&png).into();
-            let _ = std::fs::remove_file(&path);
         } else {
             result["screenshot_error"] = shot["error"].clone();
         }

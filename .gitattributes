@@ -1,0 +1,9 @@
+# The same bytes on every system: tests and the license notices compare text
+# that is built into the program.
+* text=auto eol=lf
+*.stl binary
+*.ttf binary
+*.otf binary
+*.png binary
+*.ico binary
+*.icns binary

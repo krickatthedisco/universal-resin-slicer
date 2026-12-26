@@ -20,6 +20,7 @@ mod plates;
 mod printers;
 mod recovery;
 pub(crate) mod touch;
+mod updates;
 mod yours;
 
 use crate::files::{self, Ask, FileDialog};
@@ -540,6 +541,7 @@ pub struct AmberApp {
     /// The copy of the plate kept while the window runs, and one a closed
     /// window left behind.
     recovery: recovery::Recovery,
+    updates: updates::Updates,
     /// The window title last sent, so it is only sent again when it changes.
     title: String,
     /// 0 home, 1 printer, 2 resin. Only the Simple view uses it.
@@ -897,6 +899,7 @@ impl AmberApp {
             all_export: None,
             clipboard: None,
             recovery: recovery::Recovery::start(),
+            updates: updates::Updates::new(),
             title: String::new(),
             simple_page: 0,
             help_open: false,
@@ -2247,6 +2250,16 @@ impl AmberApp {
         self.recovery.adopt(self.project_stamp());
     }
 
+    /// Started in place of a window that closed for an update: what it had
+    /// open is opened without asking.
+    fn take_over(&mut self) {
+        self.restore_plate();
+        self.status = format!(
+            "This is Amber {} · what's new: Help › Updates",
+            crate::VERSION
+        );
+    }
+
     /// The plate's copy offered at the top of the window while the bed is empty.
     fn recovery_banner(&mut self, ui: &mut egui::Ui) {
         let Some(offer) = &self.recovery.offer else {
@@ -3329,6 +3342,7 @@ impl eframe::App for AmberApp {
         self.poll_lithophane(&ctx);
         self.poll_carrying(&ctx);
         self.poll_recovery(&ctx);
+        self.poll_updates(&ctx);
         self.touch.fit_screen(&ctx);
         if let Some(ask) = files::show(&ctx) {
             self.answered(ask);
@@ -3459,6 +3473,7 @@ impl eframe::App for AmberApp {
         }
 
         egui::Panel::top("menu").show(ui, |ui| self.menu(ui));
+        self.updates_strip(ui);
         if self.recovery.offer.is_some() && self.project_empty() && self.opened.is_none() {
             egui::Panel::top("recovery").show(ui, |ui| self.recovery_banner(ui));
         }
@@ -3498,6 +3513,7 @@ impl eframe::App for AmberApp {
         self.show_part_menu(&ctx);
         self.show_help(&ctx);
         self.show_licenses(&ctx);
+        self.updates_window(&ctx);
         self.show_unit_question(&ctx);
         self.show_printers(&ctx);
         self.show_cameras(&ctx);
@@ -3950,6 +3966,11 @@ impl AmberApp {
     fn help_menu(&mut self, ui: &mut egui::Ui) {
         if ui.button("How to print").clicked() {
             self.help_open = true;
+            ui.close();
+        }
+        if ui.button("Updates…").clicked() {
+            let ctx = ui.ctx().clone();
+            self.open_updates(&ctx);
             ui.close();
         }
         if ui.button("Licenses").clicked() {
@@ -6107,10 +6128,7 @@ impl AmberApp {
             }
         });
         if stats.tips > 0 || stats.fins > 0 {
-            let mut line = plural(stats.tips, "tip", "tips");
-            if stats.fins > 0 {
-                line += &format!(" · {}", plural(stats.fins, "drawn fin", "drawn fins"));
-            }
+            let mut line = stats.words();
             if stats.failed > 0 {
                 line += &format!(" · {} with no way down (red)", stats.failed);
             }
@@ -7972,10 +7990,7 @@ impl AmberApp {
         if stats.tips == 0 && stats.fins == 0 {
             ui.label("No tips");
         } else {
-            let mut line = plural(stats.tips, "tip", "tips");
-            if stats.fins > 0 {
-                line += &format!(" · {}", plural(stats.fins, "drawn fin", "drawn fins"));
-            }
+            let mut line = stats.words();
             if stats.manual > 0 {
                 line += &format!(" · {} by hand", stats.manual);
             }
@@ -8056,7 +8071,7 @@ impl AmberApp {
                     self.fill_gaps();
                 }
             });
-        } else if stats.tips > 0 && stats.failed == 0 {
+        } else if stats.tips + stats.fins > 0 && stats.failed == 0 {
             ui.colored_label(good, "All islands and overhangs supported");
         }
 
@@ -9733,7 +9748,7 @@ impl AmberApp {
             self.pointer_ray(response).and_then(|(o, d)| {
                 let hit = self.visible_hit(o, d);
                 let (pick_r, max_t) = self.tip_pick_bounds(response.rect, o, d, hit);
-                self.doc.support_near_ray(o, d, pick_r, max_t)
+                self.support_under(o, d, pick_r, max_t)
             })
         } else {
             None
@@ -10694,17 +10709,7 @@ impl AmberApp {
             self.status = "No model selected".into();
             return;
         };
-        let point = hit.map(|(_, point, _)| point).or_else(|| {
-            let id = self
-                .doc
-                .support_near_ray(origin, dir, self.erase_mm.max(pick_r), max_t)?;
-            self.doc
-                .supports
-                .iter()
-                .find(|s| s.id == id)
-                .map(|s| self.doc.support_world(s).0)
-        });
-        let Some(point) = point else {
+        let Some(point) = self.erase_point(origin, dir, hit, pick_r, max_t) else {
             return;
         };
         let limit = self.erase_mm.max(0.0);
@@ -10725,15 +10730,53 @@ impl AmberApp {
             self.stroke_saved = true;
             self.stroke_erased = 0;
         }
+        let tips = |doc: &Document| doc.supports.iter().filter(|s| s.fin == 0).count();
+        let before = tips(&self.doc);
         let removed = self
             .doc
             .erase_supports_near(object_id, point, self.erase_mm);
         if removed > 0 {
             self.invalidate_slice();
             // One stroke is one count, however many steps it came in.
-            self.stroke_erased += removed;
-            self.status = format!("Removed {}", plural(self.stroke_erased, "tip", "tips"));
+            let gone = before - tips(&self.doc);
+            self.stroke_erased += gone;
+            self.status = if self.stroke_erased == 0 {
+                "Trimmed a fin".into()
+            } else {
+                format!("Removed {}", plural(self.stroke_erased, "tip", "tips"))
+            };
         }
+    }
+
+    /// The tip a ray passes close to, or else the drawn fin whose wall it
+    /// meets.
+    fn support_under(&self, origin: Vec3, dir: Vec3, pick_r: f32, max_t: f32) -> Option<u64> {
+        self.doc
+            .support_near_ray(origin, dir, pick_r, max_t)
+            .or_else(|| self.doc.fin_near_ray(origin, dir, max_t))
+    }
+
+    /// Where the eraser rubs: along the top of a fin whose wall it is on,
+    /// else on the model, else at the tip it is near.
+    fn erase_point(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        hit: Option<(u64, Vec3, Vec3)>,
+        pick_r: f32,
+        max_t: f32,
+    ) -> Option<Vec3> {
+        let at = |id: u64| {
+            let s = self.doc.supports.iter().find(|s| s.id == id)?;
+            Some(self.doc.support_world(s).0)
+        };
+        let fin = self.doc.fin_near_ray(origin, dir, max_t);
+        fin.and_then(at)
+            .or_else(|| hit.map(|(_, point, _)| point))
+            .or_else(|| {
+                let reach = self.erase_mm.max(pick_r);
+                at(self.doc.support_near_ray(origin, dir, reach, max_t)?)
+            })
     }
 
     fn view_clip(&self) -> Option<(f32, f32)> {
@@ -10798,14 +10841,7 @@ impl AmberApp {
                 .unwrap_or(self.doc.style)
         };
         if self.erase_supports {
-            let point = hit.map(|(_, p, _)| p).or_else(|| {
-                let id =
-                    self.doc
-                        .support_near_ray(origin, dir, self.erase_mm.max(pick_r), max_t)?;
-                let s = self.doc.supports.iter().find(|s| s.id == id)?;
-                Some(self.doc.support_world(s).0)
-            });
-            let Some(point) = point else {
+            let Some(point) = self.erase_point(origin, dir, hit, pick_r, max_t) else {
                 return Vec::new();
             };
             let ball = crate::shapes::uv_sphere(point.to_array(), self.erase_mm.max(0.2), 10, 20);
@@ -10825,9 +10861,12 @@ impl AmberApp {
             let ball = crate::shapes::uv_sphere(base.to_array(), r, 10, 20);
             return viewport::colored_tris(&ball, [0.40, 0.96, 1.0]);
         }
-        if let Some(id) = self.doc.support_near_ray(origin, dir, pick_r, max_t)
+        if let Some(id) = self.support_under(origin, dir, pick_r, max_t)
             && let Some(support) = self.doc.supports.iter().find(|s| s.id == id)
         {
+            if support.fin > 0 {
+                return self.fin_lit(id);
+            }
             let (at, normal) = self.doc.support_world(support);
             let mut big = style_of(support.object_id);
             big.contact_mm *= 1.5;
@@ -11006,7 +11045,8 @@ impl AmberApp {
         let open = self.licenses_open
             || self.exposure_test.open
             || self.printers.open
-            || self.yours.is_open();
+            || self.yours.is_open()
+            || self.updates.close();
         self.licenses_open = false;
         self.exposure_test.open = false;
         self.printers.open = false;
@@ -11680,7 +11720,8 @@ impl AmberApp {
                                 base_pick_r,
                                 base_max_t,
                             )
-                        });
+                        })
+                        .or_else(|| self.doc.fin_near_ray(origin, dir, max_t));
                     if let Some(id) = picked_tip {
                         let owner = self
                             .doc
@@ -11702,6 +11743,8 @@ impl AmberApp {
                             } else {
                                 format!("{} selected", plural(n, "tip", "tips"))
                             };
+                        } else if self.doc.supports.iter().any(|s| s.id == id && s.fin > 0) {
+                            self.status = "Fin selected · Delete or right-click removes it".into();
                         } else {
                             self.status = "Tip selected".into();
                         }
@@ -12839,7 +12882,11 @@ fn plate_contents(data: &PlateData) -> String {
     format!(
         "{} · {}",
         plural(data.objects.len(), "model", "models"),
-        plural(data.supports.len(), "support", "supports")
+        plural(
+            crate::supports::count(&data.supports),
+            "support",
+            "supports"
+        )
     )
 }
 
@@ -13126,6 +13173,9 @@ pub fn run(files: Vec<PathBuf>) -> eframe::Result {
         options,
         Box::new(move |cc| {
             let mut app = AmberApp::new(cc);
+            if crate::update::takes_over() {
+                app.take_over();
+            }
             app.open_files(files);
             Ok(Box::new(app))
         }),

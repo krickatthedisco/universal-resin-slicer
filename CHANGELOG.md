@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.6.10
+
+### Features
+
+- **Updates.** Amber finds and installs new versions by itself, and can go back
+  to the one before. Help › Updates sets whether it installs them, only tells
+  you, or does neither.
+- **Fins by hand.** Click along the edge of a wing, a blade or a cape and a
+  thin wall stands under it. It follows the edge between clicks, and your
+  other supports stay as they are.
+
+### Fixes
+
+- Continuous edge supports say that they are made for dice and other shapes
+  with flat faces, and offer a fin by hand on anything else.
+- **Safety.** Damaged or hostile project and model files are refused instead of
+  crashing Amber or filling its memory.
+- Printers can only be answered from their own network while Amber sends to
+  them.
+- Logins to printers and cameras with unusual names work.
+
 ## 0.6.9
 
 ### Features

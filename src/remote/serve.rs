@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,9 +28,9 @@ pub struct Server {
 }
 
 impl Server {
-    /// Listens on a free port on every address.
-    pub fn start() -> Result<Server, String> {
-        let listener = TcpListener::bind("0.0.0.0:0")
+    /// Listens on a free port of this computer's address `at`.
+    pub fn start(at: IpAddr) -> Result<Server, String> {
+        let listener = TcpListener::bind((at, 0))
             .map_err(|err| format!("Cannot serve files to the printer: {err}"))?;
         let port = listener.local_addr().map_err(|err| err.to_string())?.port();
         listener

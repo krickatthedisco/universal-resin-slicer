@@ -9,7 +9,7 @@ use crate::supports::fin::Spot;
 const PREVIEW_SAMPLES: usize = 48;
 /// A click this near a lower edge means the edge, as a share of the view's
 /// height: about as well as a hand aims.
-const AIM: f32 = 0.03;
+const AIM: f32 = 0.04;
 
 /// The fin being drawn.
 #[derive(Default)]
@@ -114,6 +114,19 @@ impl AmberApp {
         viewport::colored_tris(&dot, [0.98, 0.72, 0.32])
     }
 
+    /// The top of a fin that stands, lit up from end to end.
+    pub(super) fn fin_lit(&self, id: u64) -> Vec<f32> {
+        let mut lit = Vec::new();
+        for id in self.doc.whole_fins(&[id]) {
+            if let Some(s) = self.doc.supports.iter().find(|s| s.id == id) {
+                let at = self.doc.support_world(s).0;
+                let dot = crate::shapes::uv_sphere(at.to_array(), 0.7, 6, 12);
+                lit.extend(viewport::colored_tris(&dot, [1.0, 0.92, 0.62]));
+            }
+        }
+        lit
+    }
+
     /// The undersides below a line across the view, from the fin's end to a
     /// place in the view, both as shares of it.
     fn fin_line(
@@ -132,54 +145,48 @@ impl AmberApp {
             .fin_spot_near(to, aspect)
             .filter(|(id, _)| *id == from.model)
             .map(|(_, spot)| spot);
-        let hugs = from.spot.edge && end.is_some_and(|spot| spot.edge);
-        // From edge to edge the wall keeps to the edge, however it bows. Any
-        // other line is held just where it was drawn.
-        let reach = match end {
-            Some(end) if hugs => (end.pos.distance(from.spot.pos) * 0.5).clamp(10.0, 60.0),
-            _ => 0.0,
-        };
         let (dx, dy) = (to[0] - a[0], to[1] - a[1]);
         let n = samples.unwrap_or_else(|| (dx.hypot(dy) * 600.0).clamp(12.0, 500.0) as usize);
+        let places = || (1..=n).map(|k| k as f32 / n as f32);
+        let look = |p: [f32; 2], reach: f32| {
+            self.fin_spot(p, aspect, Some(reach))
+                .filter(|(id, _)| *id == from.model)
+                .map(|(_, spot)| spot)
+        };
+        let on_line = |t: f32| [a[0] + dx * t, a[1] + dy * t];
+        // Any line across an underside is held just where it was drawn.
+        let mut found = vec![Some(from.spot)];
+        found.extend(places().map(|t| look(on_line(t), 0.0)));
+        let Some(end) = end else {
+            return found;
+        };
+        // From edge to edge the wall keeps to the edge, however it bows. So
+        // it does when most of the line is in the open air beside the model:
+        // only the edge can have been meant.
+        let missed = found.iter().filter(|spot| spot.is_none()).count();
+        if !(from.spot.edge && end.edge) && missed * 5 < n * 2 {
+            // It ends where the dot under the pointer said it would.
+            found.pop();
+            found.push(Some(end));
+            return found;
+        }
+        let reach = (end.pos.distance(from.spot.pos) * 0.5).clamp(10.0, 60.0);
         // Across the line, as a share of the view's height, for where a bowed
         // edge leaves the line in the open air beside it.
         let long = (dx * aspect).hypot(dy).max(1e-6);
         let across = [-dy / long / aspect, dx * aspect / long];
         let apart = (long * 0.02).max(0.006);
-        let aside = |p: [f32; 2]| {
-            (1..=16)
-                .flat_map(|k| [k as f32 * apart, k as f32 * -apart])
-                .find_map(|d| {
-                    self.fin_spot(
-                        [p[0] + across[0] * d, p[1] + across[1] * d],
-                        aspect,
-                        Some(reach),
-                    )
-                    .filter(|(id, ..)| *id == from.model)
-                })
-        };
-        let mut found = vec![Some(from.spot)];
-        found.extend((1..=n).map(|k| {
-            let t = k as f32 / n as f32;
-            let p = [a[0] + dx * t, a[1] + dy * t];
-            self.fin_spot(p, aspect, Some(reach))
-                .filter(|(id, ..)| *id == from.model)
-                .or_else(|| if hugs { aside(p) } else { None })
-                .map(|(_, spot)| spot)
-        }));
-        if let Some(end) = end
-            && hugs
-        {
-            let near: Vec<Spot> = found.into_iter().flatten().collect();
-            let line = self.doc.fin_along(from.model, from.spot, end, &near);
-            return line.into_iter().map(Some).collect();
-        }
-        // It ends where the dot under the pointer said it would.
-        if end.is_some() {
-            found.pop();
-            found.push(end);
-        }
-        found
+        let near: Vec<Spot> = places()
+            .filter_map(|t| {
+                let p = on_line(t);
+                let beside = (1..=16).flat_map(|k| [k as f32 * apart, k as f32 * -apart]);
+                std::iter::once(0.0)
+                    .chain(beside)
+                    .find_map(|d| look([p[0] + across[0] * d, p[1] + across[1] * d], reach))
+            })
+            .collect();
+        let line = self.doc.fin_along(from.model, from.spot, end, &near);
+        line.into_iter().map(Some).collect()
     }
 
     /// A click with the Fin tool: the first picks where the fin starts, each

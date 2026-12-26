@@ -57,6 +57,19 @@ model until the crosshair is on the spot, then add, move or delete tips with
 the buttons below it. Everything runs on the device, so big models want a fast
 one with plenty of memory. There is no command line there.
 
+### Updates
+
+Amber keeps itself up to date on Windows, macOS and Linux. Once a day it asks
+GitHub whether there is a new version, fetches it while you work and has it
+ready the next time Amber opens. Nothing about you or your models is sent.
+
+A new version is put in place only after it matches the checksum GitHub gives
+for it and has opened its window on your computer. The one before is kept.
+**Help › Updates** goes back to it, looks for a new version at any time, and
+sets whether Amber installs new versions, only tells you, or does neither.
+`amber update` does the same from the command line. On Android it says when
+there is one to download.
+
 ## A first print
 
 1. **Open a model** (Ctrl+O, or drop STL, OBJ, 3MF or PLY files on the
@@ -142,7 +155,8 @@ Help → How to print (F1) repeats the steps.
   ghost shows it first, red where the face points up), pick its kind
   (straight, tree, mini strut or brace), Shift+click to select several,
   drag a tip or its base, type its position, nudge it, erase tips in a
-  radius, draw a **line** of tips, or fill an **area**. Edits by hand leave
+  radius, draw a **line** of tips, fill an **area**, or stand a thin **fin**
+  under an edge such as a wing's, click by click. Edits by hand leave
   the automatic supports where they are. Tip size presets, contact shape
   and every diameter are adjustable.
 - **Paint** support enforcers (blue) and blockers (red) on the model;

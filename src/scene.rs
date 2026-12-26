@@ -388,6 +388,20 @@ pub struct SupportStats {
     pub fullest: usize,
 }
 
+impl SupportStats {
+    /// "30 tips · 1 drawn fin", leaving out what there is none of.
+    pub fn words(&self) -> String {
+        let mut words = Vec::new();
+        if self.tips > 0 || self.fins == 0 {
+            words.push(crate::cli::plural(self.tips, "tip", "tips"));
+        }
+        if self.fins > 0 {
+            words.push(crate::cli::plural(self.fins, "drawn fin", "drawn fins"));
+        }
+        words.join(" · ")
+    }
+}
+
 /// Where a texture made away from the window lands: empty until done.
 type TextureJob = Arc<std::sync::Mutex<Option<Option<Arc<texture::Textured>>>>>;
 
@@ -4231,6 +4245,38 @@ impl Document {
         best.map(|(_, id)| id)
     }
 
+    /// The fin drawn by hand whose wall this ray meets, no further than
+    /// `max_t` along it: the point of the fin nearest to where.
+    pub fn fin_near_ray(&self, origin: Vec3, dir: Vec3, max_t: f32) -> Option<u64> {
+        let mut best: Option<(f32, u64)> = None;
+        for obj in &self.objects {
+            for fin in self.fins_of(obj.id) {
+                let points: Vec<(u64, Vec3)> = fin
+                    .iter()
+                    .filter_map(|id| self.supports.iter().find(|s| s.id == *id))
+                    .map(|s| (s.id, self.support_world(s).0))
+                    .collect();
+                for pair in points.windows(2) {
+                    let [(ida, a), (idb, b)] = [pair[0], pair[1]];
+                    // Seen from above, where the ray crosses the wall.
+                    let (along, way) = ((b - a).truncate(), dir.truncate());
+                    let square = way.perp_dot(along);
+                    if square.abs() < 1e-6 {
+                        continue;
+                    }
+                    let to = (a - origin).truncate();
+                    let (t, s) = (to.perp_dot(along) / square, to.perp_dot(way) / square);
+                    let z = origin.z + dir.z * t;
+                    let on_wall = (0.0..=1.0).contains(&s) && z >= 0.0 && z <= a.lerp(b, s).z;
+                    if on_wall && t > 0.0 && t <= max_t && best.is_none_or(|(old, _)| t < old) {
+                        best = Some((t, if s < 0.5 { ida } else { idb }));
+                    }
+                }
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+
     /// Where a tip would land on its model if moved to this plate column:
     /// the underside surface nearest its current height.
     fn seat_in_column(&self, id: u64, x: f32, y: f32) -> Option<(Vec3, Vec3)> {
@@ -4521,20 +4567,9 @@ impl Document {
         Some((rows.len(), last))
     }
 
-    /// The fins drawn by hand on one model, each as the ids of its points
-    /// from end to end. Erasing the middle of a fin makes it two.
+    /// The fins drawn by hand on one model: see [`supports::fins`].
     pub fn fins_of(&self, object_id: u64) -> Vec<Vec<u64>> {
-        let mut points: Vec<(u64, u32, u64)> = self
-            .supports
-            .iter()
-            .filter(|s| s.object_id == object_id && s.manual && s.fin > 0)
-            .map(|s| (s.group, s.fin, s.id))
-            .collect();
-        points.sort_unstable();
-        points
-            .chunk_by(|a, b| a.0 == b.0 && a.1 + 1 == b.1)
-            .map(|run| run.iter().map(|p| p.2).collect())
-            .collect()
+        supports::fins(self.supports.iter().filter(|s| s.object_id == object_id))
     }
 
     /// These supports, with every fin that has a point among them whole.
@@ -4559,13 +4594,7 @@ impl Document {
 
     /// How many supports stand on the plate, a fin drawn by hand as one.
     pub fn support_count(&self) -> usize {
-        let tips = self.supports.iter().filter(|s| s.fin == 0).count();
-        let fins: usize = self
-            .objects
-            .iter()
-            .map(|obj| self.fins_of(obj.id).len())
-            .sum();
-        tips + fins
+        supports::count(&self.supports)
     }
 
     /// Plant supports under islands that belong to the selected model.
@@ -7451,6 +7480,13 @@ mod tests {
         assert!(drawn.iter().all(|s| doc.supports.contains(s)));
         doc.undo();
         same(&doc, "generated again and undone");
+        // Pointing at the wall finds the fin, unless something is in front.
+        let wall = (Vec3::new(20.0, -30.0, 4.0), Vec3::Y);
+        let hit = doc.fin_near_ray(wall.0, wall.1, f32::MAX).unwrap();
+        let hit = doc.supports.iter().find(|s| s.id == hit).unwrap();
+        assert!(hit.fin > 0 && (hit.x - 20.0).abs() < 1.5, "{hit:?}");
+        assert_eq!(doc.fin_near_ray(wall.0, wall.1, 20.0), None);
+        assert_eq!(doc.fin_near_ray(wall.0 + Vec3::Z * 9.0, wall.1, 99.0), None);
         // One point stands for the whole fin when it is deleted; the eraser
         // takes away part of it.
         assert_eq!(doc.whole_fins(&[end]).len(), drawn.len());

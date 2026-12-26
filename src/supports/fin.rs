@@ -262,7 +262,8 @@ pub fn build(points: &[Point], bvh: &Bvh, fin: &EdgeFin, platform_only: bool, be
     let mut alone = Vec::new();
     let mut hits = Vec::new();
     let joined = |a: usize, b: usize| {
-        points[a].place + 1 == points[b].place && !jumps(points[a].pos, points[b].pos)
+        points[a].place.checked_add(1) == Some(points[b].place)
+            && !jumps(points[a].pos, points[b].pos)
     };
     let mut rest = order.as_slice();
     while !rest.is_empty() {

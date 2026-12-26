@@ -7,7 +7,7 @@
 //! is written.
 
 use crate::label::Label;
-use crate::mesh::Mesh;
+use crate::mesh::{FARTHEST_MM, Mesh};
 use crate::paint::Paint;
 use crate::printer::PrintSettings;
 use crate::scene::{DrainHole, InfillPattern, ModelSupport, Object, VolumeKind, next_mesh_rev};
@@ -305,18 +305,51 @@ fn write_objects(
     Ok(saved)
 }
 
-fn open_zip(path: &Path) -> Result<(ZipArchive<std::fs::File>, PlateJson)> {
-    let file =
-        std::fs::File::open(path).with_context(|| format!("could not open {}", path.display()))?;
-    let mut zip = ZipArchive::new(file).context("that file is not an Amber plate")?;
-    let json: PlateJson = {
-        let mut entry = zip
-            .by_name("plate.json")
-            .context("that file has no plate.json")?;
-        let mut raw = String::new();
-        entry.read_to_string(&mut raw)?;
-        serde_json::from_str(&raw).context("plate.json could not be read")?
-    };
+/// A plate file, and how much more it may unpack to. A damaged or crafted
+/// file of a few megabytes could otherwise fill the memory.
+struct PlateZip {
+    zip: ZipArchive<std::fs::File>,
+    room: u64,
+}
+
+impl PlateZip {
+    fn open(path: &Path) -> Result<Self> {
+        let file = std::fs::File::open(path)
+            .with_context(|| format!("could not open {}", path.display()))?;
+        let packed = file.metadata()?.len();
+        let zip = ZipArchive::new(file).context("that file is not an Amber plate")?;
+        // Meshes and text pack to a tenth at best, nowhere near this.
+        let room = SPARE_BYTES.saturating_add(packed.saturating_mul(100));
+        Ok(Self { zip, room })
+    }
+
+    /// Unpacks one part whole. `None` when the file has no such part.
+    fn read(&mut self, name: &str, most: u64) -> Result<Option<Vec<u8>>> {
+        let entry = match self.zip.by_name(name) {
+            Ok(entry) => entry,
+            Err(zip::result::ZipError::FileNotFound) => return Ok(None),
+            Err(err) => return Err(err).with_context(|| format!("could not read {name}")),
+        };
+        let most = most.min(self.room);
+        let mut raw = Vec::new();
+        entry.take(most + 1).read_to_end(&mut raw)?;
+        if raw.len() as u64 > most {
+            return Err(anyhow!(
+                "{name} unpacks to more than {} MiB, far more than it should",
+                most >> 20
+            ));
+        }
+        self.room -= raw.len() as u64;
+        Ok(Some(raw))
+    }
+}
+
+fn open_zip(path: &Path) -> Result<(PlateZip, PlateJson)> {
+    let mut zip = PlateZip::open(path)?;
+    let raw = zip
+        .read("plate.json", MOST_ENTRY_BYTES)?
+        .context("that file has no plate.json")?;
+    let json: PlateJson = serde_json::from_slice(&raw).context("plate.json could not be read")?;
     if json.version > VERSION {
         return Err(anyhow!(
             "Plate from a newer Amber (plate version {}) · this one reads up to version {VERSION}",
@@ -330,13 +363,10 @@ fn open_zip(path: &Path) -> Result<(ZipArchive<std::fs::File>, PlateJson)> {
 pub fn summary(path: &Path) -> Result<Summary> {
     let (mut zip, json) = open_zip(path)?;
     let note: Note = zip
-        .by_name("note.json")
+        .read("note.json", MOST_NOTE_BYTES)
         .ok()
-        .and_then(|mut entry| {
-            let mut raw = String::new();
-            entry.read_to_string(&mut raw).ok()?;
-            serde_json::from_str(&raw).ok()
-        })
+        .flatten()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
         .unwrap_or_default();
     Ok(Summary {
         names: json
@@ -345,7 +375,7 @@ pub fn summary(path: &Path) -> Result<Summary> {
             .chain(json.more.into_iter().flat_map(|plate| plate.objects))
             .map(|obj| obj.name)
             .collect(),
-        supports: json.supports.len(),
+        supports: crate::supports::count(&json.supports),
         from: note.from,
     })
 }
@@ -355,27 +385,29 @@ pub fn read_plate(path: &Path) -> Result<PlateData> {
     // Pictures the textures use. One that cannot be read leaves its texture
     // flat rather than failing the plate.
     let names: Vec<String> = zip
+        .zip
         .file_names()
         .filter_map(Result::ok)
         .filter(|n| n.starts_with("textures/") && n.ends_with(".png"))
         .map(|n| n.into_owned())
         .collect();
     for name in names {
-        let mut raw = Vec::new();
-        if let Ok(mut entry) = zip.by_name(&name)
-            && entry.read_to_end(&mut raw).is_ok()
+        if let Ok(Some(raw)) = zip.read(&name, MOST_ENTRY_BYTES)
             && let Ok(map) = crate::texture::Heightmap::from_png(&raw)
         {
             crate::texture::add_picture(map);
         }
     }
     let objects = read_objects(&mut zip, json.objects)?;
+    let (supports, drains) = at_hand(&objects, json.supports, json.drains);
     let mut more = Vec::with_capacity(json.more.len());
     for plate in json.more {
+        let objects = read_objects(&mut zip, plate.objects)?;
+        let (supports, drains) = at_hand(&objects, plate.supports, plate.drains);
         more.push(PlateBody {
-            objects: read_objects(&mut zip, plate.objects)?,
-            supports: plate.supports,
-            drains: plate.drains,
+            objects,
+            supports,
+            drains,
         });
     }
     Ok(PlateData {
@@ -385,38 +417,72 @@ pub fn read_plate(path: &Path) -> Result<PlateData> {
         mirror_y: json.mirror_y,
         settings: json.settings,
         objects,
-        supports: json.supports,
-        drains: json.drains,
+        supports,
+        drains,
         more,
         names: json.names,
         shown: json.shown,
     })
 }
 
-/// The objects plate.json lists, with their meshes and paint from the zip.
+/// The tips and holes that lie on or near their models. In a damaged file
+/// one may be a kilometre up, with a pillar to match.
+fn at_hand(
+    objects: &[Object],
+    mut supports: Vec<Support>,
+    mut drains: Vec<DrainHole>,
+) -> (Vec<Support>, Vec<DrainHole>) {
+    let reach: std::collections::HashMap<u64, Vec3> = objects
+        .iter()
+        .map(|obj| {
+            let far = obj
+                .mesh
+                .vertices
+                .iter()
+                .fold(Vec3::ZERO, |far, v| far.max(Vec3::from_array(*v).abs()));
+            (obj.id, far + 10.0)
+        })
+        .collect();
+    let plate = Vec3::splat(10_000.0);
+    let near = |p: Vec3, most: Vec3| p.abs().cmple(most).all();
+    supports.retain(|s| {
+        let most = if s.local {
+            reach.get(&s.object_id)
+        } else {
+            None
+        };
+        near(s.point(), *most.unwrap_or(&plate))
+            && Vec3::from_array(s.normal).is_finite()
+            && s.base.is_none_or(|b| near(Vec3::from_array(b), plate))
+    });
+    drains.retain(|d| {
+        let most = d.object_id.and_then(|id| reach.get(&id));
+        let sizes = [d.radius_mm, d.depth_mm, d.inner_radius_mm, d.extend_mm];
+        near(d.origin, *most.unwrap_or(&plate))
+            && d.axis.is_finite()
+            && sizes.iter().all(|v| v.abs() <= plate.x)
+    });
+    (supports, drains)
+}
+
 /// The most one part of a plate file may unpack to: far more than any
 /// mesh Amber can show, and little enough that a damaged or crafted file
 /// cannot make it read without end.
 const MOST_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
+/// The note says only where a plate came from.
+const MOST_NOTE_BYTES: u64 = 1024 * 1024;
+/// What the parts of a small file may unpack to together, however well they
+/// are packed.
+const SPARE_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Reads an entry of a plate file whole, refusing one past the limit.
-fn read_entry(entry: impl Read, name: &str) -> Result<Vec<u8>> {
-    let mut raw = Vec::new();
-    entry.take(MOST_ENTRY_BYTES + 1).read_to_end(&mut raw)?;
-    if raw.len() as u64 > MOST_ENTRY_BYTES {
-        return Err(anyhow!("{name} unpacks to more than 512 MiB"));
-    }
-    Ok(raw)
-}
-
-fn read_objects(zip: &mut ZipArchive<std::fs::File>, list: Vec<ObjectJson>) -> Result<Vec<Object>> {
+/// The objects plate.json lists, with their meshes and paint from the zip.
+fn read_objects(zip: &mut PlateZip, list: Vec<ObjectJson>) -> Result<Vec<Object>> {
     let mut objects = Vec::with_capacity(list.len());
     for saved in list {
         let mesh = {
-            let entry = zip
-                .by_name(&saved.mesh)
+            let raw = zip
+                .read(&saved.mesh, MOST_ENTRY_BYTES)?
                 .with_context(|| format!("missing mesh {}", saved.mesh))?;
-            let raw = read_entry(entry, &saved.mesh)?;
             // Other programs may keep to a kind of mesh file they know.
             let mesh = match saved.mesh.rsplit_once('.') {
                 Some((_, ext)) if !raw.starts_with(b"AMSH") => {
@@ -426,10 +492,23 @@ fn read_objects(zip: &mut ZipArchive<std::fs::File>, list: Vec<ObjectJson>) -> R
             };
             mesh.with_context(|| format!("bad mesh {}", saved.mesh))?
         };
+        // A placement no model could have would be worked on for hours.
+        let reach = mesh
+            .vertices
+            .iter()
+            .flatten()
+            .fold(0.0f32, |far, c| far.max(c.abs()));
+        anyhow::ensure!(
+            saved.rotation_deg.is_finite()
+                && saved.position.abs().max_element() <= FARTHEST_MM
+                && reach * saved.scale.abs().max_element() <= FARTHEST_MM,
+            "{} is placed more than 10 km away · the file is damaged",
+            saved.name
+        );
         // Paint that cannot be read, or no longer fits its mesh, is left
         // off rather than failing the whole plate.
         let paint = saved.paint.as_ref().and_then(|entry| {
-            let raw = read_entry(zip.by_name(entry).ok()?, entry).ok()?;
+            let raw = zip.read(entry, MOST_ENTRY_BYTES).ok()??;
             Paint::from_bytes(&raw).filter(|paint| paint.fits(&mesh))
         });
         objects.push(Object {
@@ -858,6 +937,97 @@ mod tests {
         left.sort();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(left, ["boat.amber", "copy.amber"]);
+    }
+
+    #[test]
+    fn a_plate_that_unpacks_without_end_is_refused() {
+        // Blanks pack a thousandfold: a small file, a gigabyte of plate.json.
+        let path = std::env::temp_dir().join(format!("amber-bomb-{}.amber", std::process::id()));
+        let blanks = vec![b' '; 1 << 20];
+        let pack = |parts: &[(&str, usize)]| {
+            let mut zip = ZipWriter::new(std::fs::File::create(&path).unwrap());
+            for &(name, mib) in parts {
+                zip.start_file(name, SimpleFileOptions::default()).unwrap();
+                if name == "note.json" {
+                    zip.write_all(b"{}").unwrap();
+                }
+                for _ in 0..mib {
+                    zip.write_all(&blanks).unwrap();
+                }
+            }
+            zip.finish().unwrap();
+        };
+        pack(&[("plate.json", 300)]);
+        assert!(std::fs::metadata(&path).unwrap().len() < 1 << 20);
+        let told = |err: anyhow::Error| format!("{err:#}");
+        assert!(told(read_plate(&path).map(|_| ()).unwrap_err()).contains("unpacks to more"));
+        assert!(told(summary(&path).map(|_| ()).unwrap_err()).contains("unpacks to more"));
+        // Many parts that each fit do not get past it together.
+        pack(&[("a", 60), ("b", 60), ("c", 60)]);
+        let mut zip = PlateZip::open(&path).unwrap();
+        assert!(zip.read("a", MOST_ENTRY_BYTES).unwrap().is_some());
+        assert!(zip.read("nothing", MOST_ENTRY_BYTES).unwrap().is_none());
+        assert!(zip.read("b", MOST_ENTRY_BYTES).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn damaged_plates_are_refused_not_crashed_on() {
+        let mut doc = Document::new();
+        let id = doc.add_mesh("cup".into(), box_mesh([0.0; 3], [10.0, 12.0, 8.0]));
+        doc.add_support_at(Vec3::new(2.0, 2.0, 0.0), id);
+        doc.punch_bottom_drain(id);
+        doc.paint_all(id, crate::paint::TEXTURE, crate::paint::TEXTURE);
+        let data = PlateData {
+            objects: doc.objects.clone(),
+            supports: doc.supports.clone(),
+            drains: doc.drains.clone(),
+            ..Default::default()
+        };
+        let path = std::env::temp_dir().join(format!("amber-hurt-{}.amber", std::process::id()));
+        write_plate(&path, &data).unwrap();
+        let whole = std::fs::read(&path).unwrap();
+        let mut zip = PlateZip::open(&path).unwrap();
+        let names: Vec<String> = zip
+            .zip
+            .file_names()
+            .filter_map(Result::ok)
+            .map(|n| n.into_owned())
+            .collect();
+        let parts: Vec<(String, Vec<u8>)> = names
+            .into_iter()
+            .map(|name| {
+                let raw = zip.read(&name, MOST_ENTRY_BYTES).unwrap().unwrap();
+                (name, raw)
+            })
+            .collect();
+        drop(zip);
+        let read = |bytes: &[u8]| {
+            std::fs::write(&path, bytes).unwrap();
+            let _ = summary(&path);
+            if let Ok(back) = read_plate(&path) {
+                // What opens must be fit to work with.
+                let mut doc = Document::new();
+                doc.load_plate(back.objects, back.supports, back.drains);
+                let _ = doc.solids();
+            }
+        };
+        crate::damage::check("the file", &whole, 120, &read);
+        // Inside the zip, where its checksums do not catch it first.
+        for (hurt, raw) in &parts {
+            crate::damage::check(hurt, raw, 120, |bytes| {
+                let mut out = std::io::Cursor::new(Vec::new());
+                let mut zip = ZipWriter::new(&mut out);
+                for (name, raw) in &parts {
+                    zip.start_file(name, SimpleFileOptions::default()).unwrap();
+                    zip.write_all(if name == hurt { bytes } else { raw })
+                        .unwrap();
+                }
+                zip.finish().unwrap();
+                read(out.get_ref());
+            });
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

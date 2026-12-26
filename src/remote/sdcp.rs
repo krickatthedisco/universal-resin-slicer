@@ -749,9 +749,11 @@ impl V1 {
             .find(|s| !s.is_empty())
             .ok_or("The printer did not say which board it is")?;
         let machine = text(&v["Id"]);
-        let mut broker = Broker::bind()?;
-        let files = Server::start()?;
-        let socket = UdpSocket::bind("0.0.0.0:0").map_err(|err| err.to_string())?;
+        // Only the network the printer is on can reach what it connects to.
+        let at = super::address_facing(addr);
+        let mut broker = Broker::bind(at)?;
+        let files = Server::start(at)?;
+        let socket = UdpSocket::bind((at, 0)).map_err(|err| err.to_string())?;
         socket
             .send_to(format!("M66666 {}", broker.port()).as_bytes(), addr)
             .map_err(|err| unreachable(&host, &err))?;

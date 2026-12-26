@@ -418,7 +418,7 @@ impl AmberApp {
         let hit = self.visible_hit(origin, dir);
         if self.aim.grab.is_none() {
             let (reach, max_t) = self.tip_pick_bounds(response.rect, origin, dir, hit);
-            if let Some(id) = self.doc.support_near_ray(origin, dir, reach * 2.0, max_t)
+            if let Some(id) = self.support_under(origin, dir, reach * 2.0, max_t)
                 && let Some(s) = self.doc.supports.iter().find(|s| s.id == id)
             {
                 let (at, _) = self.doc.support_world(s);

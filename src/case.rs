@@ -563,7 +563,7 @@ impl NamedPreset {
 
     pub fn save(&self, path: &Path) -> Result<()> {
         let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, json).with_context(|| format!("writing preset {}", path.display()))
+        crate::mesh::write_atomic(path, json.as_bytes())
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -737,7 +737,7 @@ impl Default for CaseProject {
 impl CaseProject {
     pub fn save(&self, path: &Path) -> Result<()> {
         let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, json).with_context(|| format!("saving project {}", path.display()))
+        crate::mesh::write_atomic(path, json.as_bytes())
     }
 
     pub fn load(path: &Path) -> Result<Self> {

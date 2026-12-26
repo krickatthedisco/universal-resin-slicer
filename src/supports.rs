@@ -638,6 +638,26 @@ impl Support {
     }
 }
 
+/// The fins drawn by hand among some supports, each as the ids of its points
+/// from end to end. Erasing the middle of a fin makes it two.
+pub fn fins<'a>(supports: impl IntoIterator<Item = &'a Support>) -> Vec<Vec<u64>> {
+    let mut points: Vec<(u64, u64, u32, u64)> = supports
+        .into_iter()
+        .filter(|s| s.manual && s.fin > 0)
+        .map(|s| (s.object_id, s.group, s.fin, s.id))
+        .collect();
+    points.sort_unstable();
+    points
+        .chunk_by(|a, b| (a.0, a.1) == (b.0, b.1) && a.2.checked_add(1) == Some(b.2))
+        .map(|run| run.iter().map(|p| p.3).collect())
+        .collect()
+}
+
+/// How many supports there are, a fin drawn by hand as one.
+pub fn count(supports: &[Support]) -> usize {
+    supports.iter().filter(|s| s.fin == 0).count() + fins(supports).len()
+}
+
 pub fn needs_support(normal: [f32; 3], overhang_deg: f32) -> bool {
     if normal[2] >= -0.02 {
         return false;

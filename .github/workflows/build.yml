@@ -193,6 +193,70 @@ jobs:
             if ($run.ExitCode -ne 0) { throw "amber $words ended with $($run.ExitCode)" }
           }
 
+  # Each build fetches itself from a stand-in for GitHub and takes its own
+  # place, as it will on people's computers. The release does not wait for it.
+  updates:
+    name: Updates itself (${{ matrix.system }})
+    needs: [macos, linux, windows]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: macOS, on: macos-15, build: Amber-macos, file: Amber-macos.dmg }
+          - { system: Linux, on: ubuntu-24.04, build: amber-linux, file: amber-linux-x86_64.tar.gz }
+          - { system: Windows, on: windows-2025, build: amber-windows, file: amber.exe }
+    runs-on: ${{ matrix.on }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v6
+        with:
+          name: ${{ matrix.build }}
+          path: build
+      - name: Update and go back, on a screen of its own
+        if: matrix.system == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth \
+            libgl1 libgl1-mesa-dri libegl1 libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2
+          xvfb-run -a -s "-screen 0 1600x1000x24" \
+            python3 packaging/try-update.py build/${{ matrix.file }}
+      - name: Update and go back
+        if: matrix.system != 'Linux'
+        run: python3 packaging/try-update.py build/${{ matrix.file }}
+
+  # Mistakes the compiler lets through, and libraries with known security
+  # advisories. The release does not wait for this either: an advisory can
+  # come out on any day, about a library Amber does not use that way.
+  checks:
+    name: Checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add clippy
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libx11-dev libxcb1-dev libxkbcommon-dev libgl1-mesa-dev libwayland-dev
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: checks-${{ hashFiles('Cargo.lock') }}
+          restore-keys: checks-
+      - name: Look for known advisories
+        run: python3 packaging/advisories.py
+      - name: Look for mistakes
+        if: success() || failure()
+        run: cargo clippy --locked --all-targets -- -A clippy::all -D clippy::correctness -D clippy::suspicious
+
   # The release does not wait for this: the program itself is made and
   # started by the jobs above.
   windows-tests:

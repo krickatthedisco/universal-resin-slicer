@@ -2886,10 +2886,12 @@ fn refine_line(
         out: &mut Vec<f32>,
     ) {
         let span = (t1 - t0) * len;
-        if span < 2.0 * least {
+        let m = (t0 + t1) * 0.5;
+        // On an edge of a damaged file, longer than any model, the halves
+        // never get short and the middle runs into an end.
+        if span < 2.0 * least || !span.is_finite() || m <= t0 || m >= t1 {
             return;
         }
-        let m = (t0 + t1) * 0.5;
         let hm = h(m, 0.0);
         let along = (hm - (h0 + h1) * 0.5).abs();
         let half = span * 0.5;
@@ -2901,6 +2903,9 @@ fn refine_line(
         out.push(m);
         split(m, hm, t1, h1, len, h, tol, least, out);
     }
+    // No edge of a model that prints is this long, and a damaged file's
+    // would take all the memory.
+    let least = least.max(len / 50_000.0);
     let heights: Vec<f32> = ts.iter().map(|&t| h(t, 0.0)).collect();
     let mut out = vec![ts[0]];
     for j in 1..ts.len() {

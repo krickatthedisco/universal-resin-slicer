@@ -342,6 +342,21 @@ fn resolve(host: &str, port: u16) -> Result<SocketAddr, String> {
         .ok_or_else(|| format!("Cannot find {host}."))
 }
 
+/// This computer's own address on the network that leads to `addr`, or every
+/// address when the system does not say. Nothing is sent to find out.
+fn address_facing(addr: SocketAddr) -> std::net::IpAddr {
+    let any: std::net::IpAddr = match addr {
+        SocketAddr::V4(_) => std::net::Ipv4Addr::UNSPECIFIED.into(),
+        SocketAddr::V6(_) => std::net::Ipv6Addr::UNSPECIFIED.into(),
+    };
+    UdpSocket::bind((any, 0))
+        .and_then(|socket| {
+            socket.connect(addr)?;
+            socket.local_addr()
+        })
+        .map_or(any, |own| own.ip())
+}
+
 /// How a print is going, as far as the printer says.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum State {

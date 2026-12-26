@@ -13,18 +13,25 @@ use std::path::Path;
 /// More triangles than any plate prints: a file whose objects place one
 /// another over and over stops here instead of filling memory.
 const MOST_TRIANGLES: usize = 50_000_000;
+/// What placing an object counts for beside its triangles.
+const AN_OBJECT: usize = 50;
 /// Objects inside objects, at most this deep.
 const DEEPEST: u32 = 32;
+
+/// The most a 3MF's model part and its relationships may unpack to.
+const MOST_MODEL_BYTES: u64 = 512 * 1024 * 1024;
+const MOST_RELS_BYTES: u64 = 1024 * 1024;
+/// What all the model parts of a small file may unpack to together, however
+/// well they are packed.
+const SPARE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Each object the package builds, placed as the file places it and named
 /// by its object (`model` when the object has no name). A package with no
 /// build gives every object that has a mesh, where its mesh lies.
-/// The most a 3MF's model part and its relationships may unpack to.
-const MOST_MODEL_BYTES: u64 = 512 * 1024 * 1024;
-const MOST_RELS_BYTES: u64 = 1024 * 1024;
-
 pub(super) fn load(path: &Path) -> Result<Vec<(String, Mesh)>> {
     let file = std::fs::File::open(path)?;
+    // XML packs to a tenth or so, nowhere near a hundredth.
+    let mut room = SPARE_BYTES.saturating_add(file.metadata()?.len().saturating_mul(100));
     let mut zip = zip::ZipArchive::new(file).map_err(|err| anyhow!("3MF zip: {err}"))?;
     let mut parts = HashMap::new();
     let mut rels = String::new();
@@ -35,15 +42,18 @@ pub(super) fn load(path: &Path) -> Result<Vec<(String, Mesh)>> {
         // Each part read up to a limit, so a small file that unpacks to
         // gigabytes is refused before it fills the memory.
         if key.ends_with(".model") {
+            let most = MOST_MODEL_BYTES.min(room);
             let mut xml = String::new();
             (&mut entry)
-                .take(MOST_MODEL_BYTES + 1)
+                .take(most + 1)
                 .read_to_string(&mut xml)
                 .map_err(|err| anyhow!("3MF read {name}: {err}"))?;
             ensure!(
-                xml.len() as u64 <= MOST_MODEL_BYTES,
-                "3MF part {name} unpacks to more than 512 MiB"
+                xml.len() as u64 <= most,
+                "3MF part {name} unpacks to more than {} MiB, far more than it should",
+                most >> 20
             );
+            room -= xml.len() as u64;
             let part = read_part(&xml).with_context(|| format!("3MF part {name}"))?;
             parts.insert(key, part);
         } else if key == "/_rels/.rels" {
@@ -113,7 +123,8 @@ fn build(parts: &HashMap<String, Part>, rels: &str) -> Result<Vec<(String, Mesh)
 }
 
 /// Adds object `id` of part `key` to `out`, moved by `at`, with the objects
-/// it places. `placed` counts the triangles added so far.
+/// it places. `placed` counts the triangles added so far, and each object as
+/// some: empty ones that place one another twice over would never end.
 fn place(
     parts: &HashMap<String, Part>,
     key: &str,
@@ -128,7 +139,7 @@ fn place(
         .get(key)
         .and_then(|part| part.objects.get(&id))
         .with_context(|| format!("3MF names object {id} in {key}, and the file has none"))?;
-    *placed += object.mesh.indices.len() / 3;
+    *placed += AN_OBJECT + object.mesh.indices.len() / 3;
     ensure!(
         *placed <= MOST_TRIANGLES
             && out.vertices.len() + object.mesh.vertices.len() <= 3 * MOST_TRIANGLES,
@@ -613,6 +624,24 @@ mod tests {
 <triangle v1="0" v2="1" v3="5"/><triangle v1="0" v2="5" v3="4"/><triangle v1="1" v2="2" v3="6"/><triangle v1="1" v2="6" v3="5"/>
 <triangle v1="2" v2="3" v3="7"/><triangle v1="2" v2="7" v3="6"/><triangle v1="3" v2="0" v3="4"/><triangle v1="3" v2="4" v3="7"/>
 </triangles></mesh>"#;
+
+    #[test]
+    fn empty_objects_placed_over_and_over_end() {
+        // Each places the next twice: four billion by the last.
+        let mut xml = String::from(r#"<model unit="millimeter"><resources>"#);
+        for id in 1..=30 {
+            let next = id + 1;
+            xml += &format!(
+                r#"<object id="{id}"><components><component objectid="{next}"/><component objectid="{next}"/></components></object>"#
+            );
+        }
+        xml += &format!(r#"<object id="31">{CUBE}</object></resources>"#);
+        xml += r#"<build><item objectid="1"/></build></model>"#;
+        let hollow = xml.replace(CUBE, "<mesh><vertices/><triangles/></mesh>");
+        for xml in [&xml, &hollow] {
+            assert!(build(&parts(&[("3D/a.model", xml)]), "").is_err());
+        }
+    }
 
     fn parts(list: &[(&str, &str)]) -> HashMap<String, Part> {
         list.iter()

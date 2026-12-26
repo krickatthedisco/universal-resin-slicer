@@ -227,6 +227,7 @@ pub(super) struct Drive {
     lines: Receiver<String>,
     seen: Arc<Mutex<Vec<Seen>>>,
     now: Option<Doing>,
+    finger: Finger,
 }
 
 /// A command under way.
@@ -268,6 +269,7 @@ impl Drive {
             lines,
             seen,
             now: None,
+            finger: Finger::default(),
         })
     }
 
@@ -299,7 +301,11 @@ impl Drive {
         };
         ctx.request_repaint();
         if let Some(events) = doing.frames.pop_front() {
-            raw.events = events;
+            raw.events = if super::touch::on() {
+                self.finger.touch(events)
+            } else {
+                events
+            };
             return;
         }
         if doing.settle > 0 {
@@ -557,6 +563,50 @@ fn button(
     }
 }
 
+/// Turns the main mouse button into a finger, for the layout phones get.
+/// The system tells egui of both, the finger first.
+#[derive(Default)]
+struct Finger {
+    down: bool,
+}
+
+impl Finger {
+    fn touch(&mut self, events: Vec<egui::Event>) -> Vec<egui::Event> {
+        let mut out = Vec::with_capacity(events.len() * 2);
+        for event in events {
+            let felt = match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    ..
+                } => {
+                    self.down = pressed;
+                    let phase = if pressed {
+                        egui::TouchPhase::Start
+                    } else {
+                        egui::TouchPhase::End
+                    };
+                    Some((phase, pos))
+                }
+                egui::Event::PointerMoved(pos) if self.down => Some((egui::TouchPhase::Move, pos)),
+                _ => None,
+            };
+            if let Some((phase, pos)) = felt {
+                out.push(egui::Event::Touch {
+                    device_id: egui::TouchDeviceId(1),
+                    id: egui::TouchId(1),
+                    phase,
+                    pos,
+                    force: None,
+                });
+            }
+            out.push(event);
+        }
+        out
+    }
+}
+
 fn press(
     frames: &mut VecDeque<Vec<egui::Event>>,
     at: egui::Pos2,
@@ -652,6 +702,7 @@ impl AmberApp {
             || self.fixing.working()
             || self.cad.limbs.preparing()
             || self.reading_picture.is_some()
+            || self.updates.working()
     }
 }
 

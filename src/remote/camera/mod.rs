@@ -772,7 +772,17 @@ impl Login {
                 .get(..name.len())
                 .is_some_and(|p| p.eq_ignore_ascii_case(name))
         };
-        if let Some(digest) = offered.iter().find(|h| scheme(h, "digest")) {
+        // A camera may offer the same login worked out in several ways.
+        let known = |h: &&&str| {
+            scheme(h, "digest")
+                && crate::remote::http::answers(
+                    crate::remote::http::params(&h.trim()[6..])
+                        .iter()
+                        .find(|(key, _)| key.eq_ignore_ascii_case("algorithm"))
+                        .map(|(_, value)| value.as_str()),
+                )
+        };
+        if let Some(digest) = offered.iter().find(known) {
             let mut way = Way::Digest {
                 realm: String::new(),
                 nonce: String::new(),
@@ -844,6 +854,7 @@ impl Login {
                     None => md5_hex(format!("{ha1}:{nonce}:{ha2}").as_bytes()),
                 };
                 let shown = crate::remote::quoted(user);
+                let (realm, nonce) = (crate::remote::quoted(realm), crate::remote::quoted(nonce));
                 let mut value = format!(
                     "Digest username=\"{shown}\", realm=\"{realm}\", nonce=\"{nonce}\", uri=\"{uri}\", response=\"{response}\""
                 );
@@ -854,6 +865,7 @@ impl Login {
                     value.push_str(&format!(", qop={q}, nc={nc}, cnonce=\"{cnonce}\""));
                 }
                 if let Some(opaque) = opaque {
+                    let opaque = crate::remote::quoted(opaque);
                     value.push_str(&format!(", opaque=\"{opaque}\""));
                 }
                 Some(value)

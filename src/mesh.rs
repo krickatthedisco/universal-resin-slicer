@@ -921,6 +921,13 @@ impl Mesh {
             self.vertices.iter().flatten().all(|c| c.is_finite()),
             "a corner's position is not a number"
         );
+        ensure!(
+            self.vertices
+                .iter()
+                .flatten()
+                .all(|c| c.abs() <= FARTHEST_MM),
+            "a corner lies more than 10 km away · the file is damaged"
+        );
         Ok(())
     }
 
@@ -1364,6 +1371,10 @@ fn flat_face(vertices: &[[f32; 3]], t: [u32; 3]) -> bool {
     twice_area2 <= 1e-24 || twice_area2 <= 1e-18 * longest2 * longest2
 }
 
+/// How far from the origin a corner may lie, in mm. Past it a position is
+/// not even known to the millimetre, and only damaged files go there.
+pub(crate) const FARTHEST_MM: f32 = 1e7;
+
 pub fn load_mesh(path: &Path) -> Result<Mesh> {
     let mut meshes = load_meshes(path)?;
     if meshes.is_empty() {
@@ -1525,7 +1536,7 @@ pub(crate) fn staging_path(path: &Path, suffix: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(staged)
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let staged = staging_path(path, "amber-part");
     let written = (|| {
         let mut file = File::create(&staged)?;
@@ -2369,6 +2380,67 @@ fn add_quad(mesh: &mut Mesh, a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3])
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn damaged_models_are_refused_not_crashed_on() {
+        let mesh = crate::shapes::sphere(6.0);
+        let dir = std::env::temp_dir().join(format!("amber-hurt-models-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut text = String::from("solid ball\n");
+        for t in mesh.indices.chunks_exact(3) {
+            text += "facet normal 0 0 0\nouter loop\n";
+            for &i in t {
+                let [x, y, z] = mesh.vertices[i as usize];
+                text += &format!("vertex {x} {y} {z}\n");
+            }
+            text += "endloop\nendfacet\n";
+        }
+        text += "endsolid ball\n";
+        let saved = |ext: &str| {
+            let path = dir.join(format!("good.{ext}"));
+            save_parts(&[("ball".into(), mesh.clone())], &path).unwrap();
+            std::fs::read(path).unwrap()
+        };
+        let three = saved("3mf");
+        for (name, ext, bytes) in [
+            ("binary STL", "stl", stl_bytes(&mesh)),
+            ("text STL", "stl", text.into_bytes()),
+            ("OBJ", "obj", saved("obj")),
+            ("3MF", "3mf", three.clone()),
+        ] {
+            let path = dir.join(format!("hurt.{ext}"));
+            let read = |bytes: &[u8]| {
+                std::fs::write(&path, bytes).unwrap();
+                for (_, mesh) in load_meshes(&path).unwrap_or_default() {
+                    // What opens has only corners it has, at real places.
+                    assert!(mesh.ensure_sound().is_ok());
+                }
+            };
+            read(&bytes);
+            assert!(load_meshes(&path).is_ok(), "{name}");
+            crate::damage::check(name, &bytes, 160, read);
+        }
+        // Inside the 3MF, where the zip's checksums do not catch it first.
+        let mut xml = Vec::new();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&three)).unwrap();
+        for i in 0..zip.len() {
+            let mut entry = zip.by_index(i).unwrap();
+            if entry.name().unwrap().ends_with(".model") {
+                std::io::Read::read_to_end(&mut entry, &mut xml).unwrap();
+            }
+        }
+        assert!(!xml.is_empty());
+        let path = dir.join("hurt.3mf");
+        crate::damage::check("3MF model part", &xml, 160, |bytes| {
+            let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+            zip.start_file("3D/3dmodel.model", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(bytes).unwrap();
+            zip.finish().unwrap();
+            let _ = load_meshes(&path);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn wavy_grid() -> Mesh {
         let n = 200usize;
