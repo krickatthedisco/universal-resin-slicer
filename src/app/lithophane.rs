@@ -46,9 +46,19 @@ impl<T: Send + 'static> Job<T> {
         ctx: &egui::Context,
         work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
     ) -> Self {
+        let ctx = ctx.clone();
+        Self::quiet(key, work, move || ctx.request_repaint())
+    }
+
+    /// As [`Job::start`], where there is no window at hand: `wake` is
+    /// called when it is done.
+    pub(super) fn quiet(
+        key: u64,
+        work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+        wake: impl FnOnce() + Send + 'static,
+    ) -> Self {
         let done = Arc::new(Mutex::new(None));
         let slot = Arc::clone(&done);
-        let ctx = ctx.clone();
         std::thread::spawn(move || {
             let answer = crate::in_work_pool(move || {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
@@ -58,7 +68,7 @@ impl<T: Send + 'static> Job<T> {
             if let Ok(mut slot) = slot.lock() {
                 *slot = Some(answer);
             }
-            ctx.request_repaint();
+            wake();
         });
         Job { key, done }
     }
@@ -111,7 +121,7 @@ struct OnPlate {
 }
 
 /// Where a picture goes.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Slot {
     Side(usize),
     Lid,
@@ -120,7 +130,10 @@ enum Slot {
 /// The Lithophane tool's settings, pictures and work under way.
 impl Lithophane {
     pub(super) fn working(&self) -> bool {
-        self.looking.is_some() || self.making.is_some() || self.exporting.is_some()
+        self.looking.is_some()
+            || self.making.is_some()
+            || self.exporting.is_some()
+            || !self.loading.is_empty()
     }
 }
 
@@ -130,6 +143,8 @@ pub(super) struct Lithophane {
     /// takes the first picture there is.
     sides: Vec<Option<Chosen>>,
     lid: Option<Chosen>,
+    /// Pictures being read, and where each goes.
+    loading: Vec<(Slot, PathBuf, Job<Picture>)>,
     next_serial: u64,
     shown: Option<Shown>,
     /// The preview shown large in a window of its own.
@@ -162,6 +177,7 @@ impl Lithophane {
             settings,
             sides: Vec::new(),
             lid: None,
+            loading: Vec::new(),
             next_serial: 1,
             shown: None,
             enlarged: false,
@@ -609,17 +625,32 @@ impl AmberApp {
 
     /// Reads the picture at `path` into `slot`.
     fn litho_take(&mut self, slot: Slot, path: &std::path::Path) {
-        match Picture::open(path) {
-            Ok(picture) => {
-                let name = path.file_stem().map_or_else(
-                    || "Picture".to_string(),
-                    |n| n.to_string_lossy().into_owned(),
-                );
-                self.status = format!("Loaded {name}");
-                self.litho
-                    .put(slot, name, Some(path.to_path_buf()), picture);
+        let from = path.to_path_buf();
+        // Away from the window: a camera's picture takes a moment.
+        let job = Job::quiet(0, move || Picture::open(&from), || {});
+        self.litho.loading.retain(|(other, ..)| *other != slot);
+        self.litho.loading.push((slot, path.to_path_buf(), job));
+        self.status = "Reading the picture…".into();
+    }
+
+    /// Puts pictures in their places as they are read.
+    fn poll_pictures(&mut self, ctx: &egui::Context) {
+        for (slot, path, job) in std::mem::take(&mut self.litho.loading) {
+            match job.take() {
+                None => self.litho.loading.push((slot, path, job)),
+                Some(Ok(picture)) => {
+                    let name = path.file_stem().map_or_else(
+                        || "Picture".to_string(),
+                        |n| n.to_string_lossy().into_owned(),
+                    );
+                    self.status = format!("Loaded {name}");
+                    self.litho.put(slot, name, Some(path), picture);
+                }
+                Some(Err(err)) => self.status = format!("Could not read the picture: {err}"),
             }
-            Err(err) => self.status = format!("Could not read the picture: {err:#}"),
+        }
+        if !self.litho.loading.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
     }
 
@@ -637,7 +668,10 @@ impl AmberApp {
         // The first side without a picture, or the first side.
         let panels = self.litho.settings.panels();
         let free = (0..panels)
-            .find(|&j| self.litho.sides.get(j).is_none_or(Option::is_none))
+            .find(|&j| {
+                self.litho.sides.get(j).is_none_or(Option::is_none)
+                    && !self.litho.loading.iter().any(|l| l.0 == Slot::Side(j))
+            })
             .unwrap_or(0);
         self.litho_take(Slot::Side(free), path);
         true
@@ -1000,6 +1034,7 @@ impl AmberApp {
 
     /// Puts a finished lithophane on the plate, or reports a finished folder export.
     pub(super) fn poll_lithophane(&mut self, ctx: &egui::Context) {
+        self.poll_pictures(ctx);
         if let Some((job, _)) = &self.litho.exporting {
             if let Some(answer) = job.take() {
                 self.litho.exporting = None;

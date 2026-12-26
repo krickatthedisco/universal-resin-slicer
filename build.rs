@@ -12,13 +12,22 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/icon/amber.ico");
+    println!("cargo:rerun-if-env-changed=WINDRES");
+    println!("cargo:rerun-if-env-changed=AMBER_NEEDS_ICON");
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "windows" {
         return;
     }
 
     let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".into());
-    let mut numbers = version.split('.');
+    // Numbers alone: "1.2.3-beta" is 1, 2 and 3 here.
+    let mut numbers = version.split('.').map(|part| {
+        let digits = part.find(|c: char| !c.is_ascii_digit());
+        match &part[..digits.unwrap_or(part.len())] {
+            "" => "0",
+            number => number,
+        }
+    });
     let major = numbers.next().unwrap_or("0");
     let minor = numbers.next().unwrap_or("0");
     let patch = numbers.next().unwrap_or("0");
@@ -99,18 +108,36 @@ END
     );
     fs::write(&rc_path, rc).expect("write rc");
 
-    let windres = env::var("WINDRES").unwrap_or_else(|_| "x86_64-w64-mingw32-windres".into());
-    let status = Command::new(&windres)
-        .arg("-O")
-        .arg("coff")
-        .arg("-i")
-        .arg(&rc_path)
-        .arg("-o")
-        .arg(&obj_path)
-        .status()
-        .unwrap_or_else(|err| panic!("run {windres}: {err}"));
-    if !status.success() {
-        panic!("{windres} failed to embed the Windows version resource");
+    // The one named, or whichever of the usual ones is there.
+    let named = env::var("WINDRES").ok();
+    let usual = ["x86_64-w64-mingw32-windres", "windres", "llvm-windres"];
+    let tools: Vec<&str> = match &named {
+        Some(tool) => vec![tool],
+        None => usual.to_vec(),
+    };
+    for tool in &tools {
+        let run = Command::new(tool)
+            .arg("-O")
+            .arg("coff")
+            .arg("-i")
+            .arg(&rc_path)
+            .arg("-o")
+            .arg(&obj_path)
+            .status();
+        match run {
+            Err(_) => continue,
+            Ok(status) if status.success() => {
+                println!("cargo:rustc-link-arg={}", obj_path.display());
+                return;
+            }
+            Ok(_) => panic!("{tool} failed to embed the Windows version resource"),
+        }
     }
-    println!("cargo:rustc-link-arg={}", obj_path.display());
+    // Good enough to work on Amber with, but not to hand out: Defender
+    // takes a program without them for malware.
+    let missing = format!("no windres found ({})", tools.join(", "));
+    if env::var_os("AMBER_NEEDS_ICON").is_some() || named.is_some() {
+        panic!("{missing}");
+    }
+    println!("cargo:warning={missing}: amber.exe gets no icon and no version details");
 }

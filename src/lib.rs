@@ -147,6 +147,22 @@ fn quiet_pipes() {
 #[cfg(not(unix))]
 fn quiet_pipes() {}
 
+/// Whether a first argument is a plain word that names no file.
+fn no_command(word: &str) -> bool {
+    !word.is_empty()
+        && !word.starts_with('-')
+        && !word.contains(['.', '/', '\\'])
+        && !std::path::Path::new(word).exists()
+}
+
+#[test]
+fn a_misspelt_command_is_not_taken_for_a_file() {
+    assert!(no_command("slic"));
+    for fine in ["model.stl", "--drive", "src", "C:\\models\\cube", "a/b"] {
+        assert!(!no_command(fine), "{fine}");
+    }
+}
+
 pub fn start() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Commands end quietly when the pipe they print into closes
@@ -199,6 +215,12 @@ pub fn start() -> anyhow::Result<()> {
             println!("amber --licenses    the licenses of Amber and of everything built into it\n");
             println!("{}", cli::help());
             return Ok(());
+        }
+        // A word that is no file: a command misspelt, not a model.
+        Some(word) if no_command(word) => {
+            anyhow::bail!(
+                "there is no command or file called {word} · amber --help lists the commands"
+            )
         }
         _ => {}
     }

@@ -5,7 +5,7 @@
 //! widen into the body. There is the joint, and all the rings on one limb
 //! come to the same. The joints that share one body are the figure's own.
 
-use super::{NONE, Ring, Tracer};
+use super::{CancelToken, NONE, Ring, Tracer};
 use glam::Vec3;
 use rayon::prelude::*;
 use std::collections::{BinaryHeap, VecDeque};
@@ -102,7 +102,9 @@ impl Tracer {
 
     /// The cuts that take a figure apart at its joints: shoulders, hips and
     /// neck, or whatever it has for limbs.
-    pub fn limbs(&self) -> Vec<Ring> {
+    /// None when stopped before it is done.
+    pub fn limbs(&self, cancel: Option<&CancelToken>) -> Vec<Ring> {
+        let going = || !cancel.is_some_and(CancelToken::is_cancelled);
         let patches = self.patches();
         let n = patches.area.len();
         if n < 200 {
@@ -113,6 +115,7 @@ impl Tracer {
         // Rings from all over, each pushed in to where its limb ends.
         let ends: Vec<Slid> = seeds
             .par_iter()
+            .filter(|_| going())
             .flat_map_iter(|&p| self.push(patches.middle[p as usize], whole))
             .collect();
         // Those that end up together are one joint.
@@ -139,6 +142,7 @@ impl Tracer {
         let most = joints.iter().map(|j| j.0).max().unwrap_or(0);
         let mut found: Vec<(bool, Vec<Ring>)> = joints
             .into_par_iter()
+            .filter(|_| going())
             .filter(|(count, j)| *count >= 4.max(most / 20) && j.came > j.long / PI * 0.6)
             .filter_map(|(_, j)| {
                 let (_, _, from, _) = self.bvh.closest_point(j.on, self.size)?;
@@ -160,6 +164,9 @@ impl Tracer {
                 (!ways.is_empty()).then_some((head, ways))
             })
             .collect();
+        if !going() {
+            return Vec::new();
+        }
         // A neck is short: the shoulders make way for it.
         found.sort_by_key(|(head, _)| !head);
         self.choose(found.into_iter().map(|f| f.1).collect(), whole)

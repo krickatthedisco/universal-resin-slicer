@@ -704,6 +704,7 @@ pub(super) fn fit(
     seam: &Seam,
     connectors: &Connectors,
     spots: &[Vec2],
+    cancel: Option<&CancelToken>,
 ) -> Result<Fitted, CsgError> {
     let c = connectors.sanitized();
     let frame = seam.frame;
@@ -730,13 +731,17 @@ pub(super) fn fit(
             ConnectorKind::Dowel => c.depth_mm * 0.5,
             _ => c.depth_mm,
         };
-        let keeps = |spot: Vec3| c.kept(bvh, frame, spot);
+        let stopped = || cancel.is_some_and(CancelToken::is_cancelled);
+        let keeps = |spot: Vec3| (!stopped()).then(|| c.kept(bvh, frame, spot)).flatten();
         let mut fitted: Vec<(Vec3, f32)> = spots
             .iter()
             .filter_map(|&spot| keeps(spot).map(|part| (spot, part)))
             // A magnet is as tall as it is.
             .filter(|&(_, part)| c.kind != ConnectorKind::Magnet || part == 1.0)
             .collect();
+        if stopped() {
+            return Err(CsgError::Cancelled);
+        }
         if c.kind == ConnectorKind::Dowel {
             // Loose pins must all be the same, or nobody could tell which
             // goes where.
@@ -807,7 +812,7 @@ fn join(
     let mut done = Fitted::default();
     if connectors.kind != ConnectorKind::None {
         let bvh = Bvh::build(&mesh.vertices, &mesh.indices);
-        done = fit(&bvh, seam, connectors, spots)?;
+        done = fit(&bvh, seam, connectors, spots, cancel)?;
     }
     let mut pegged = [false; 2];
     if let Some(pegs) = Solid::union_all(done.pegs, cancel)? {

@@ -277,9 +277,10 @@ impl AmberApp {
         if self.texture_shelf == Category::Mine && patterns.is_empty() {
             ui.label(egui::RichText::new("No custom textures yet").weak());
         }
-        if (add || files::ready(&Ask::TexturePicture))
-            && let Some(id) = self.add_picture()
-        {
+        if add || files::ready(&Ask::TexturePicture) {
+            self.add_picture(ui.ctx());
+        }
+        if let Some(id) = self.added_picture() {
             if (texture.size_mm - texture.pattern.size_mm()).abs() < 1e-3 {
                 texture.size_mm = Pattern::Custom(id).size_mm();
             }
@@ -319,32 +320,45 @@ impl AmberApp {
         handle
     }
 
-    /// Asks for a picture, adds it to the library and keeps a copy for next
-    /// time. Returns its id.
-    fn add_picture(&mut self) -> Option<u64> {
-        let path = FileDialog::new(Ask::TexturePicture)
+    /// Asks for a picture and starts reading it for the library.
+    fn add_picture(&mut self, ctx: &egui::Context) {
+        let Some(path) = FileDialog::new(Ask::TexturePicture)
             .add_filter(
                 "Pictures",
                 &[
                     "png", "jpg", "jpeg", "bmp", "webp", "tga", "tif", "tiff", "gif",
                 ],
             )
-            .pick_file()?;
-        let name = path.file_name().map_or_else(
-            || "Picture".to_string(),
-            |n| n.to_string_lossy().into_owned(),
-        );
-        let made = std::fs::read(&path)
-            .map_err(|e| format!("Could not read {}: {e}", path.display()))
-            .and_then(|bytes| Heightmap::from_picture(&bytes, &name));
-        let map = match made {
-            Ok(map) => map,
+            .pick_file()
+        else {
+            return;
+        };
+        self.status = "Reading the picture…".into();
+        self.reading_picture = Some(super::lithophane::Job::start(0, ctx, move || {
+            let name = path.file_name().map_or_else(
+                || "Picture".to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            let bytes = std::fs::read(&path)
+                .map_err(|e| anyhow::anyhow!("Could not read {}: {e}", path.display()))?;
+            let map = Heightmap::from_picture(&bytes, &name).map_err(anyhow::Error::msg)?;
+            let png = map.to_png();
+            Ok((map, png))
+        }));
+    }
+
+    /// Adds a picture just read to the library, and keeps a copy for next
+    /// time. Returns its id.
+    fn added_picture(&mut self) -> Option<u64> {
+        let read = self.reading_picture.as_ref()?.take()?;
+        self.reading_picture = None;
+        let (map, png) = match read {
+            Ok(read) => read,
             Err(err) => {
                 self.status = err;
                 return None;
             }
         };
-        let png = map.to_png();
         let shown = map.name.clone();
         let id = texture::add_picture(map);
         let kept = picture_dir().is_some_and(|dir| {

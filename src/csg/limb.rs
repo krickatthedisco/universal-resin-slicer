@@ -464,14 +464,19 @@ pub struct Tracer {
 }
 
 impl Tracer {
-    pub fn new(mesh: &Mesh) -> Tracer {
+    /// Makes a model ready to trace on. A detailed one takes seconds; `None`
+    /// when stopped before that.
+    pub fn new(mesh: &Mesh, cancel: Option<&CancelToken>) -> Option<Tracer> {
+        let going = || (!cancel.is_some_and(CancelToken::is_cancelled)).then_some(());
         let mut mesh = mesh.clone();
         mesh.weld(1e-4);
+        going()?;
         let size = mesh.bounds().map_or(1.0, |(lo, hi)| {
             Vec3::from_array(hi).distance(Vec3::from_array(lo))
         });
         // Long faces are split, so a bent cut crosses them on its curve.
         split_long(&mut mesh, size / 120.0);
+        going()?;
         let faces: Vec<[u32; 3]> = mesh
             .indices
             .chunks_exact(3)
@@ -531,7 +536,9 @@ impl Tracer {
                 over[pair[1].2 as usize][pair[1].3 as usize] = pair[0].2;
             }
         }
+        going()?;
         let bvh = Bvh::build(&mesh.vertices, &mesh.indices);
+        going()?;
         let mut tracer = Tracer {
             corners,
             faces,
@@ -545,7 +552,7 @@ impl Tracer {
             size,
         };
         tracer.find_creases();
-        tracer
+        Some(tracer)
     }
 
     /// The way round the surface where `f`, a height for each corner, is
@@ -1095,7 +1102,11 @@ impl Tracer {
 
     /// The pieces the surface falls into along `rings`, each closed by the
     /// cut's face, and the pieces ahead of and behind each.
-    fn come_apart(&self, rings: &[Ring]) -> Result<(Vec<Mesh>, Vec<[usize; 2]>), CsgError> {
+    fn come_apart(
+        &self,
+        rings: &[Ring],
+        cancel: Option<&CancelToken>,
+    ) -> Result<(Vec<Mesh>, Vec<[usize; 2]>), CsgError> {
         let parting = self.part(rings).ok_or(CsgError::Crossing)?;
         let mut names: HashMap<u32, usize> = HashMap::new();
         let mut pieces: Vec<(Mesh, HashMap<u32, u32, path::Quick>)> = Vec::new();
@@ -1113,6 +1124,9 @@ impl Tracer {
         };
         let mut sides = Vec::with_capacity(rings.len());
         for (ring, [ahead, behind]) in rings.iter().zip(&parting.sides) {
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                return Err(CsgError::Cancelled);
+            }
             if ahead == behind {
                 return Err(CsgError::Joined);
             }
@@ -1398,7 +1412,7 @@ pub fn cut_limbs(
     let (parts, sides) = if rings.iter().any(Ring::hollow) {
         cut_hollow(mesh, rings, cancel)?
     } else {
-        tracer.come_apart(rings)?
+        tracer.come_apart(rings, cancel)?
     };
     let mut out = LimbCut {
         parts: Vec::new(),
@@ -1431,7 +1445,7 @@ pub fn cut_limbs(
             height: &|_| 0.0,
             uneven,
         };
-        let done: Fitted = fit(&tracer.bvh, &seam, c, &[Vec2::ZERO])?;
+        let done: Fitted = fit(&tracer.bvh, &seam, c, &[Vec2::ZERO], cancel)?;
         add[if c.flip { limb } else { body }].extend(done.pegs);
         let [ahead, behind] = done.sockets;
         take[limb].extend(ahead);
@@ -1584,7 +1598,7 @@ mod tests {
     #[test]
     fn one_click_goes_round_the_arm_square_to_it() {
         let mesh = figure();
-        let tracer = Tracer::new(&mesh);
+        let tracer = Tracer::new(&mesh, None).unwrap();
         let ring = tracer.wrap(Vec3::new(20.0, -4.0, 45.0)).unwrap();
         assert!(ring.frame.normal.x.abs() > 0.99, "{:?}", ring.frame.normal);
         assert!((ring.across() - 8.0).abs() < 0.3, "{}", ring.across());
@@ -1601,7 +1615,7 @@ mod tests {
     #[test]
     fn clicks_in_any_order_bend_the_cut_through_them() {
         let mesh = figure();
-        let tracer = Tracer::new(&mesh);
+        let tracer = Tracer::new(&mesh, None).unwrap();
         // Further out on top and below than at the sides.
         let on = |deg: f32, x: f32| {
             let (s, c) = deg.to_radians().sin_cos();
@@ -1632,7 +1646,7 @@ mod tests {
             rod(3.0, Vec3::new(-5.0, 0.0, 45.0), Vec3::new(20.0, 0.0, 45.0)),
             box_mesh([14.0, -4.0, 10.0], [22.0, 4.0, 50.0]),
         ]);
-        let tracer = Tracer::new(&mesh);
+        let tracer = Tracer::new(&mesh, None).unwrap();
         let ring = |z: f32| tracer.wrap(Vec3::new(7.0, -3.0, z)).unwrap();
         let mut one = vec![ring(15.0)];
         assert_eq!(tracer.free(&mut one), [Frees::Joined]);
@@ -1648,7 +1662,7 @@ mod tests {
     #[test]
     fn a_peg_sized_for_the_limb_joins_the_pieces() {
         let mesh = figure();
-        let tracer = Tracer::new(&mesh);
+        let tracer = Tracer::new(&mesh, None).unwrap();
         for kind in [
             ConnectorKind::Plug,
             ConnectorKind::Dowel,
@@ -1674,7 +1688,7 @@ mod tests {
 
     #[test]
     fn a_peg_can_be_moved_turned_and_sized() {
-        let tracer = Tracer::new(&rod(10.0, Vec3::ZERO, Vec3::new(60.0, 0.0, 0.0)));
+        let tracer = Tracer::new(&rod(10.0, Vec3::ZERO, Vec3::new(60.0, 0.0, 0.0)), None).unwrap();
         let ring = tracer.wrap(Vec3::new(30.0, -10.0, 0.0)).unwrap();
         let seat = ring.seat(Some(Vec3::new(30.0, 4.0, 0.0))).unwrap();
         assert!(seat.at.distance(Vec3::new(30.0, 4.0, 0.0)) < 0.1);
@@ -1722,7 +1736,7 @@ mod tests {
             let j = (k + 1) % n;
             mesh.indices.extend([n, j, k, n + 1, k, j]);
         }
-        let tracer = Tracer::new(&mesh);
+        let tracer = Tracer::new(&mesh, None).unwrap();
         for kind in [
             ConnectorKind::Plug,
             ConnectorKind::Dowel,
@@ -1763,14 +1777,14 @@ mod tests {
             mesh.indices.extend([2 * n, j, k, 2 * n + 1, n + k, n + j]);
             mesh.indices.extend([k, j, n + j, k, n + j, n + k]);
         }
-        let tracer = Tracer::new(&mesh);
+        let tracer = Tracer::new(&mesh, None).unwrap();
         let ring = tracer.wrap(Vec3::new(10.0, -5.5, 0.0)).unwrap();
         assert!(ring.frame.normal.x.abs() > 0.998, "{:?}", ring.frame.normal);
     }
 
     #[test]
     fn a_limb_wraps_into_nodes_that_make_the_same_cut() {
-        let tracer = Tracer::new(&figure());
+        let tracer = Tracer::new(&figure(), None).unwrap();
         let click = Vec3::new(20.0, -4.0, 45.0);
         let ring = tracer.wrap(click).unwrap();
         let mut nodes = ring.nodes(8, click);
@@ -1792,7 +1806,7 @@ mod tests {
         let solid = rod(6.0, Vec3::ZERO, Vec3::new(50.0, 0.0, 0.0));
         let core = rod(4.0, Vec3::new(3.0, 0.0, 0.0), Vec3::new(47.0, 0.0, 0.0));
         let mesh = boolean(&solid, &core, BooleanOp::Difference, None).unwrap();
-        let tracer = Tracer::new(&mesh);
+        let tracer = Tracer::new(&mesh, None).unwrap();
         let ring = tracer.wrap(Vec3::new(20.0, -6.0, 0.0)).unwrap();
         let done = cut(&mesh, &tracer, &mut [ring], None);
         assert_eq!(done.parts.len(), 2);
@@ -1818,14 +1832,14 @@ mod tests {
             .collect();
         assert!(keep.len() < mesh.indices.len());
         mesh.indices = keep;
-        let tracer = Tracer::new(&mesh);
+        let tracer = Tracer::new(&mesh, None).unwrap();
         assert!(tracer.wrap(Vec3::new(20.0, 0.0, -6.0)).is_err());
     }
 
     #[test]
     fn a_leaning_peg_still_joins_the_pieces() {
         let mesh = rod(10.0, Vec3::ZERO, Vec3::new(60.0, 0.0, 0.0));
-        let tracer = Tracer::new(&mesh);
+        let tracer = Tracer::new(&mesh, None).unwrap();
         for (kind, shape) in [
             (ConnectorKind::Plug, ConnectorShape::Square),
             (ConnectorKind::Dowel, ConnectorShape::DShape),
@@ -1869,7 +1883,7 @@ mod tests {
             box_mesh([-20.0, -20.0, -20.0], [0.0, 20.0, 20.0]),
             rod(5.0, Vec3::new(-5.0, 0.0, 0.0), Vec3::new(30.0, 0.0, 0.0)),
         ]);
-        let tracer = Tracer::new(&mesh);
+        let tracer = Tracer::new(&mesh, None).unwrap();
         let ring = tracer.wrap(Vec3::new(3.0, -5.0, 0.0)).unwrap();
         let off = ring.line.iter().map(|p| p.x.abs()).fold(0.0, f32::max);
         assert!(off < 0.6, "{off} mm out of the crease");
@@ -1891,8 +1905,8 @@ mod tests {
             rod(4.0, Vec3::new(4.5, 0.0, 33.0), Vec3::new(10.0, 0.0, 0.0)),
             rod(4.0, Vec3::new(-4.5, 0.0, 33.0), Vec3::new(-12.0, 0.0, 0.0)),
         ]);
-        let tracer = Tracer::new(&mesh);
-        let mut rings = tracer.limbs();
+        let tracer = Tracer::new(&mesh, None).unwrap();
+        let mut rings = tracer.limbs(None);
         let at: Vec<Vec3> = rings
             .iter()
             .map(|r| r.line.iter().sum::<Vec3>() / r.line.len() as f32)

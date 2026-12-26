@@ -384,6 +384,10 @@ Install Rust 1.90 or newer.
 cargo build --release
 ```
 
+On Windows, `windres` from MinGW-w64 on the `PATH` (or named in `WINDRES`)
+gives amber.exe its icon and version details. Without it the build says so
+and leaves them out.
+
 Linux needs a few system packages first:
 
 ```text

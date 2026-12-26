@@ -43,7 +43,7 @@ use eframe::egui;
 use glam::Vec3;
 use glow::HasContext;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// How far the widest layer's bar reaches beside the Preview layer slider.
@@ -607,6 +607,8 @@ pub struct AmberApp {
     picked: HashSet<u64>,
     /// Selected support tips (single click or Shift+click multi-select).
     selected_supports: HashSet<u64>,
+    /// A hollowing setting is being dragged, and undo has it already.
+    hollowing: bool,
     /// Support id whose base handle is being dragged.
     dragging_base: Option<u64>,
     /// Whether the active tip/base drag has already pushed its one undo step.
@@ -669,6 +671,8 @@ pub struct AmberApp {
     texture_template: texture::Texture,
     /// Texture previews drawn so far, by pattern and dark theme.
     swatches: std::collections::HashMap<(texture::Pattern, bool), egui::TextureHandle>,
+    /// A picture for the texture library being read, and its copy to keep.
+    reading_picture: Option<lithophane::Job<(texture::Heightmap, Vec<u8>)>>,
     /// The shape the Shapes tool adds next, and what it does.
     shape: crate::solids::Shape,
     shape_use: ShapeUse,
@@ -929,6 +933,7 @@ impl AmberApp {
             light_scheme,
             picked: HashSet::new(),
             selected_supports: HashSet::new(),
+            hollowing: false,
             dragging_base: None,
             drag_undo_armed: false,
             press_shift: false,
@@ -961,6 +966,7 @@ impl AmberApp {
             texture_shelf: texture::Category::Grip,
             texture_template: texture::Texture::default(),
             swatches: std::collections::HashMap::new(),
+            reading_picture: None,
             shape: crate::solids::Shape::default(),
             shape_use: ShapeUse::Model,
             // Settings from an older Amber come up to date once: a cube
@@ -1663,12 +1669,9 @@ impl AmberApp {
         }
         let chosen = force.unwrap_or_else(|| self.chosen_format());
         let ext = self.machine.format_extension(chosen);
-        let name = sanitize_filename(&self.export_name, ext);
-        if chosen == PrintFormat::Photon && name.len() > 24 {
-            self.status = format!(
-                "File name too long for {} (24 characters at most)",
-                self.machine.name
-            );
+        let mut name = sanitize_filename(&self.export_name, ext);
+        if chosen == PrintFormat::Photon {
+            name = short_name(&name, PHOTON_NAME);
         }
         let mut dialog = FileDialog::new(Ask::ExportPrint(force)).set_file_name(&name);
         let mut seen: Vec<&str> = Vec::new();
@@ -1726,7 +1729,17 @@ impl AmberApp {
             .worker
             .join()
             .unwrap_or_else(|_| Err(std::io::Error::other("the writer stopped unexpectedly")));
+        let long = export.format == PrintFormat::Photon
+            && export
+                .path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().chars().count() > PHOTON_NAME);
         self.status = match result {
+            Ok(()) if long => format!(
+                "Wrote {} · {} reads names of up to {PHOTON_NAME} characters, so give the file a shorter one",
+                export.path.display(),
+                self.machine.name
+            ),
             Ok(()) => format!(
                 "Wrote {} · {:.1} MB in {:.1} s · {}",
                 export.path.display(),
@@ -2064,6 +2077,7 @@ impl AmberApp {
         self.active_plate = 0;
         self.plate_rename = None;
         self.picked.clear();
+        self.selected_supports.clear();
         self.hidden_models.clear();
         for (k, body) in data.more.into_iter().enumerate() {
             let mut doc = self.doc.empty_like();
@@ -2760,11 +2774,11 @@ impl AmberApp {
             self.status = "Selection cleared".into();
         }
         let ringing = self.ringing();
-        if undo && !(in_preview && self.undo_pixels()) && !(ringing && self.undo_nodes()) {
-            self.undo_edit();
+        if undo {
+            self.undo_here();
         }
-        if redo && !(in_preview && self.redo_pixels()) {
-            self.redo_edit();
+        if redo {
+            self.redo_here();
         }
         if in_preview && self.pixels.on {
             let (smaller, bigger) = ctx.input(|i| {
@@ -3243,6 +3257,7 @@ impl eframe::App for AmberApp {
         self.poll_mesh_export(&ctx);
         self.poll_printers(&ctx);
         self.poll_shape_job(&ctx);
+        self.poll_limbs(&ctx);
         self.poll_mesh_check(&ctx);
         self.poll_lithophane(&ctx);
         self.poll_carrying(&ctx);
@@ -3690,13 +3705,29 @@ impl AmberApp {
         }
     }
 
+    /// Takes back the last edit of whatever is being worked on: a layer's
+    /// pixels, a limb cut's nodes, or the plate.
+    fn undo_here(&mut self) {
+        let in_preview = self.view == View::Preview;
+        if !(in_preview && self.undo_pixels()) && !(self.ringing() && self.undo_nodes()) {
+            self.undo_edit();
+        }
+    }
+
+    fn redo_here(&mut self) {
+        let in_preview = self.view == View::Preview;
+        if !(in_preview && self.redo_pixels()) && !(self.ringing() && self.redo_nodes()) {
+            self.redo_edit();
+        }
+    }
+
     fn edit_menu(&mut self, ui: &mut egui::Ui) {
         if ui.button("Undo").clicked() {
-            self.undo_edit();
+            self.undo_here();
             ui.close();
         }
         if ui.button("Redo").clicked() {
-            self.redo_edit();
+            self.redo_here();
             ui.close();
         }
         ui.separator();
@@ -5513,38 +5544,32 @@ impl AmberApp {
         }
         // Each model, then the text on it, indented.
         let mut order: Vec<&crate::scene::Object> = Vec::with_capacity(self.doc.objects.len());
+        let mut parts: HashMap<u64, usize> = HashMap::new();
+        let mut texts: HashMap<u64, Vec<&crate::scene::Object>> = HashMap::new();
         for obj in &self.doc.objects {
-            let attached = obj
-                .label_host()
-                .is_some_and(|host| self.doc.object(host).is_some());
-            if attached {
+            *parts.entry(obj.assembly_id()).or_default() += 1;
+            if let Some(host) = obj.label_host() {
+                texts.entry(host).or_default().push(obj);
+            }
+        }
+        let mut tips: HashMap<u64, usize> = HashMap::new();
+        for support in &self.doc.supports {
+            *tips.entry(support.object_id).or_default() += 1;
+        }
+        let ids: HashSet<u64> = self.doc.objects.iter().map(|o| o.id).collect();
+        for obj in &self.doc.objects {
+            if obj.label_host().is_some_and(|host| ids.contains(&host)) {
                 continue;
             }
             order.push(obj);
-            for text in &self.doc.objects {
-                if text.label_host() == Some(obj.id) {
-                    order.push(text);
-                }
-            }
+            order.extend(texts.remove(&obj.id).unwrap_or_default());
         }
         let aside = self.doc.aside_groups();
         let rows: Vec<(u64, String, usize, bool)> = order
             .into_iter()
             .map(|obj| {
-                let n = self
-                    .doc
-                    .supports
-                    .iter()
-                    .filter(|s| s.object_id == obj.id)
-                    .count();
-                let asm = obj.assembly_id();
-                let grouped = self
-                    .doc
-                    .objects
-                    .iter()
-                    .filter(|other| other.assembly_id() == asm)
-                    .count()
-                    > 1;
+                let n = tips.get(&obj.id).copied().unwrap_or(0);
+                let grouped = parts.get(&obj.assembly_id()).is_some_and(|&n| n > 1);
                 let negative = obj.kind == VolumeKind::Negative;
                 let mut name = obj.name.clone();
                 if obj.label_host().is_some() {
@@ -5575,6 +5600,7 @@ impl AmberApp {
                 let mut shown = !self.hidden_models.contains(&id);
                 if ui
                     .checkbox(&mut shown, "")
+                    .named(&format!("Show {}", label.trim()))
                     .on_hover_text("Show in view · hidden models still print")
                     .changed()
                 {
@@ -5624,7 +5650,7 @@ impl AmberApp {
         {
             ui.horizontal(|ui| {
                 ui.label("Name");
-                ui.text_edit_singleline(&mut obj.name);
+                ui.text_edit_singleline(&mut obj.name).named("Model name");
             });
             if let Some(line) = self.size_line(id) {
                 ui.weak(line);
@@ -6937,6 +6963,7 @@ impl AmberApp {
         let Some(obj) = self.doc.object_mut(id) else {
             return;
         };
+        let before = obj.clone();
         let mut changed = false;
         changed |= ui.checkbox(&mut obj.hollow, "Hollow").changed();
         ui.add_enabled_ui(obj.hollow, |ui| {
@@ -6992,10 +7019,19 @@ impl AmberApp {
             }
         });
         if changed {
+            // A drag is one step back, however far it went.
+            let held = ui.input(|i| i.pointer.any_down());
+            if !self.hollowing {
+                self.doc.remember_model(before);
+            }
+            self.hollowing = held;
             // A thicker wall or cap must not leave a hole short of the hollow.
             self.doc.deepen_drains(id);
             self.doc.touch_xform();
             self.invalidate_slice();
+        }
+        if !ui.input(|i| i.pointer.any_down()) {
+            self.hollowing = false;
         }
         ui.add_space(4.0);
         let hollow = self.doc.object(id).is_some_and(|obj| obj.hollow);
@@ -9351,8 +9387,11 @@ impl AmberApp {
             ui.label("Top");
         }
         if ui
-            .add(arrow_button(true, egui::vec2(64.0, 26.0)))
-            .on_hover_text("Raise the top cut by one layer")
+            .add(arrow_button(
+                true,
+                "Raise the top cut by one layer",
+                egui::vec2(64.0, 26.0),
+            ))
             .clicked()
         {
             self.nudge_top_cut(step);
@@ -9362,8 +9401,11 @@ impl AmberApp {
         let (min_z, max_z) = self.cut_limits();
         self.dual_cut_slider(ui, min_z, max_z, slider_h);
         if ui
-            .add(arrow_button(false, egui::vec2(64.0, 26.0)))
-            .on_hover_text("Lower the top cut by one layer")
+            .add(arrow_button(
+                false,
+                "Lower the top cut by one layer",
+                egui::vec2(64.0, 26.0),
+            ))
             .clicked()
         {
             self.nudge_top_cut(-step);
@@ -9991,13 +10033,10 @@ impl AmberApp {
                 });
             }
             Tool::Scale => {
-                self.doc.keep_floor(id, |obj| {
-                    let factor = 1.0 - delta.y * 0.005;
-                    obj.scale *= factor;
-                    obj.scale.x = nonzero(obj.scale.x);
-                    obj.scale.y = nonzero(obj.scale.y);
-                    obj.scale.z = nonzero(obj.scale.z);
-                });
+                // However fast the pointer moves, never through nothing, nor
+                // past what the size fields take.
+                let factor = (1.0 - delta.y * 0.005).max(0.1);
+                self.doc.rescale(&[id], |size| size * factor);
             }
             _ => {}
         }
@@ -11803,8 +11842,7 @@ impl AmberApp {
             ui.label("Layer");
         }
         if ui
-            .add(arrow_button(true, egui::vec2(64.0, 28.0)))
-            .on_hover_text("Up one layer")
+            .add(arrow_button(true, "Up one layer", egui::vec2(64.0, 28.0)))
             .clicked()
         {
             self.preview_index = (self.preview_index + 1).min(count - 1);
@@ -11827,8 +11865,11 @@ impl AmberApp {
         self.area_strip(ui, slider.rect, count);
         self.thickness_strip(ui, slider.rect, count);
         if ui
-            .add(arrow_button(false, egui::vec2(64.0, 28.0)))
-            .on_hover_text("Down one layer")
+            .add(arrow_button(
+                false,
+                "Down one layer",
+                egui::vec2(64.0, 28.0),
+            ))
             .clicked()
         {
             self.preview_index = self.preview_index.saturating_sub(1);
@@ -12253,11 +12294,28 @@ fn write_print(
     formats::save_print(path, &slice, machine, settings, format)
 }
 
+/// Names a control that shows no words of its own, for screen readers and
+/// for `amber --drive`.
+pub(crate) trait Named {
+    fn named(self, name: &str) -> Self;
+}
+
+impl Named for egui::Response {
+    fn named(self, name: &str) -> Self {
+        self.ctx
+            .accesskit_node_builder(self.id, |node| node.set_label(name));
+        self
+    }
+}
+
 /// A step button with a drawn arrow, so it does not depend on the font
 /// having a triangle.
-fn arrow_button(up: bool, size: egui::Vec2) -> impl egui::Widget {
+fn arrow_button(up: bool, name: &'static str, size: egui::Vec2) -> impl egui::Widget {
     move |ui: &mut egui::Ui| {
-        let response = ui.add(egui::Button::new("").min_size(size));
+        let response = ui
+            .add(egui::Button::new("").min_size(size))
+            .named(name)
+            .on_hover_text(name);
         let c = response.rect.center();
         let (w, h) = (7.0, 4.5);
         let points = if up {
@@ -12547,12 +12605,15 @@ fn hit_z(origin: Vec3, dir: Vec3, z: f32) -> Option<Vec3> {
     }
 }
 
-fn nonzero(v: f32) -> f32 {
-    if v.abs() < 0.01 {
-        if v.is_sign_negative() { -0.01 } else { 0.01 }
-    } else {
-        v
-    }
+/// The longest file name, suffix and all, older Anycubic printers read.
+const PHOTON_NAME: usize = 24;
+
+/// A file name cut to `most` characters, its suffix kept.
+fn short_name(name: &str, most: usize) -> String {
+    let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+    let room = most.saturating_sub(ext.len() + 1).max(1);
+    let stem: String = stem.chars().take(room).collect();
+    format!("{}.{ext}", stem.trim_end_matches(['_', '-']))
 }
 
 fn sanitize_filename(name: &str, ext: &str) -> String {

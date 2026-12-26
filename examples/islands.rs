@@ -159,6 +159,7 @@ fn main() {
         "sup s",
         "slice s"
     );
+    let mut islands = 0;
     for &preset in &o.presets {
         for &mode in &o.modes {
             let mut doc = Document::new();
@@ -263,6 +264,7 @@ fn main() {
                 }
             }
             let model_islands = found.iter().filter(|(_, m)| *m).count();
+            islands += found.len();
             println!(
                 "{:<8} {:<8} {:>6} {:>6} {:>8} {:>8} {:>10} {:>8} {:>9} {:>7.1} {:>7.1}",
                 PRESETS[preset].name,
@@ -305,5 +307,10 @@ fn main() {
                 );
             }
         }
+    }
+    // So that a script or a build can tell.
+    if islands > 0 {
+        eprintln!("{islands} islands found");
+        std::process::exit(1);
     }
 }

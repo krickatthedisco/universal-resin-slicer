@@ -81,6 +81,8 @@ pub(super) fn aside(window: egui::ViewportBuilder) -> egui::ViewportBuilder {
 #[derive(Clone, Debug)]
 struct Seen {
     name: String,
+    /// What is in a field that has a name as well.
+    holds: Option<String>,
     role: Role,
     rect: egui::Rect,
     off: bool,
@@ -110,6 +112,9 @@ impl Seen {
             Some(true) => line += " (on)",
             Some(false) => line += " (off)",
             None => {}
+        }
+        if let Some(holds) = &self.holds {
+            line += &format!(" = \"{holds}\"");
         }
         if self.off {
             line += " (greyed out)";
@@ -156,10 +161,21 @@ impl egui::Plugin for Reader {
                 let name = match node.numeric_value() {
                     // A number's own name is what stands after it.
                     Some(v) => format!("{}{}", short_number(v), label.unwrap_or("")),
-                    None => label?.to_owned(),
+                    None => match (label, control(node.role())) {
+                        (Some(label), _) if !plain(label).is_empty() => label.to_owned(),
+                        // Shown as what it is, so it can be put right.
+                        (_, true) => NAMELESS.to_owned(),
+                        _ => return None,
+                    },
                 };
+                // A field with a name of its own also says what is in it.
+                let holds = node
+                    .value()
+                    .filter(|_| node.label().is_some() && node.role() == Role::TextInput)
+                    .map(str::to_owned);
                 Some(Seen {
                     name: plain(&name),
+                    holds,
                     role: node.role(),
                     rect,
                     off: node.is_disabled(),
@@ -177,6 +193,25 @@ impl egui::Plugin for Reader {
             *all = seen;
         }
     }
+}
+
+/// How a control nobody gave a name is listed.
+const NAMELESS: &str = "(no name)";
+
+/// Whether a person works this kind of thing, so it needs a name.
+fn control(role: Role) -> bool {
+    matches!(
+        role,
+        Role::Button
+            | Role::CheckBox
+            | Role::ComboBox
+            | Role::Link
+            | Role::RadioButton
+            | Role::Slider
+            | Role::SpinButton
+            | Role::TextInput
+            | Role::MultilineTextInput
+    )
 }
 
 /// A name without the icons in it.
@@ -570,7 +605,7 @@ fn shoot(ctx: &egui::Context, rest: &str) -> Result<Receiver<Result<Value, Strin
     ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
         egui::ScreenshotCallback::new(move |shot| {
             let save = || -> Result<Value, String> {
-                let [w, h] = shot.size();
+                let [w, h] = shot.resolution();
                 let pixels = shot.pixels().iter().flat_map(|c| [c.r(), c.g(), c.b()]);
                 let whole = image::RgbImage::from_raw(w as u32, h as u32, pixels.collect())
                     .ok_or("the picture came out empty")?;
@@ -624,6 +659,7 @@ mod tests {
 
     fn seen(name: &str, role: Role, x: f32, y: f32) -> Seen {
         Seen {
+            holds: None,
             name: name.into(),
             role,
             rect: egui::Rect::from_center_size(egui::pos2(x, y), egui::vec2(40.0, 20.0)),

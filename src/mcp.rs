@@ -23,35 +23,62 @@ const PROTOCOL_VERSION: &str = "2024-11-05";
 
 /// Run the MCP server over stdin/stdout until EOF.
 pub fn serve_stdio() -> Result<()> {
-    let stdin = io::stdin();
+    let mut stdin = io::stdin().lock();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
 
-    for line in stdin.lock().lines() {
-        let line = line?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let req: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(e) => {
-                let err = json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": { "code": -32700, "message": format!("Parse error: {e}") }
-                });
-                writeln!(out, "{err}")?;
-                out.flush()?;
-                continue;
-            }
-        };
-        if let Some(resp) = handle_request(&req) {
+    while let Some(line) = next_line(&mut stdin, MOST_LINE)? {
+        if let Some(resp) = answer(&line) {
             writeln!(out, "{resp}")?;
             out.flush()?;
         }
     }
     Ok(())
+}
+
+/// The longest request read. They hold paths and commands, not files.
+const MOST_LINE: usize = 16 << 20;
+
+/// The next line, or `None` at the end. One longer than `most` is read past
+/// and comes back empty of all but its start, which is no request.
+fn next_line(from: &mut impl BufRead, most: usize) -> io::Result<Option<Vec<u8>>> {
+    let mut line = Vec::new();
+    if io::Read::take(&mut *from, most as u64).read_until(b'\n', &mut line)? == 0 {
+        return Ok(None);
+    }
+    if line.len() >= most && !line.ends_with(b"\n") {
+        line.truncate(64);
+        loop {
+            let held = from.fill_buf()?;
+            let end = held.iter().position(|&b| b == b'\n');
+            let used = end.map_or(held.len(), |at| at + 1);
+            from.consume(used);
+            if end.is_some() || used == 0 {
+                break;
+            }
+        }
+    }
+    Ok(Some(line))
+}
+
+/// What to say to one line: nothing to an empty one or a notification.
+fn answer(line: &[u8]) -> Option<Value> {
+    let line = line.trim_ascii();
+    if line.is_empty() {
+        return None;
+    }
+    let refuse = |code: i32, message: String| {
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": { "code": code, "message": message }
+        }))
+    };
+    match serde_json::from_slice::<Value>(line) {
+        Ok(Value::Array(_)) => refuse(-32600, "Send one request at a time, not a batch".into()),
+        Ok(req) => handle_request(&req),
+        Err(e) => refuse(-32700, format!("Parse error: {e}")),
+    }
 }
 
 /// Dispatch one MCP JSON-RPC 2.0 request object. Returns `None` for notifications.
@@ -237,7 +264,8 @@ fn work_window(name: &str, args: &Value) -> std::result::Result<Value, String> {
     if wanted.unwrap_or(true)
         && let Some(app) = window.as_mut()
     {
-        let path = std::env::temp_dir().join(format!("amber-shot-{}.png", std::process::id()));
+        let name = format!("amber-shot-{}.png", crate::remote::random_hex(8));
+        let path = std::env::temp_dir().join(name);
         let area: Vec<String> = args
             .get("area")
             .and_then(|v| v.as_array())
@@ -325,19 +353,20 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "amber_repair_model",
-            "description": "Repair a non-manifold or broken 3D mesh and save the repaired mesh to disk.",
+            "description": "Repair a non-manifold or broken 3D mesh and save the repaired mesh to disk, at any path the user can write to. A file already there is kept unless overwrite is true.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "input": { "type": "string", "description": "Path to input STL/OBJ/3MF/PLY." },
-                    "output": { "type": "string", "description": "Path to write repaired STL." }
+                    "output": { "type": "string", "description": "Path to write repaired STL." },
+                    "overwrite": { "type": "boolean", "description": "Replace the output file if there is one (default false)." }
                 },
                 "required": ["input", "output"]
             }
         },
         {
             "name": "amber_slice_workflow",
-            "description": "Run a full end-to-end resin slicing workflow (orient, hollow + auto-drain, vent suction cups, auto-supports, continuous edge fins, raft, slice, export, and hardware-safety verification).",
+            "description": "Run a full end-to-end resin slicing workflow (orient, hollow + auto-drain, vent suction cups, auto-supports, continuous edge fins, raft, slice, export, and hardware-safety verification). Writes to any path the user can write to; a file already there is kept unless overwrite is true.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -354,7 +383,8 @@ fn tool_definitions() -> Value {
                     "supports": { "type": "string", "description": "Support preset: none, light, medium, heavy, hairpin." },
                     "edge_fins": { "type": "boolean", "description": "Enable continuous thin-fin edge supports with bottom vents." },
                     "raft": { "type": "string", "description": "Raft kind: none, skate, solid, grid." },
-                    "verify": { "type": "boolean", "description": "Re-parse and hardware-verify the output file (default true)." }
+                    "verify": { "type": "boolean", "description": "Re-parse and hardware-verify the output file (default true)." },
+                    "overwrite": { "type": "boolean", "description": "Replace the output file if there is one (default false)." }
                 },
                 "required": ["models", "output"]
             }
@@ -383,6 +413,18 @@ fn tool_definitions() -> Value {
             }
         }
     ])
+}
+
+/// Whether a tool may write `output`: not over a file that is there, unless
+/// told to.
+fn may_write(output: &str, args: &Value) -> std::result::Result<(), String> {
+    let told = args.get("overwrite").and_then(Value::as_bool) == Some(true);
+    if !told && Path::new(output).exists() {
+        return Err(format!(
+            "{output} is there already · choose another name, or pass overwrite: true"
+        ));
+    }
+    Ok(())
 }
 
 fn call_tool(name: &str, args: &Value) -> std::result::Result<Value, String> {
@@ -474,6 +516,7 @@ fn call_tool(name: &str, args: &Value) -> std::result::Result<Value, String> {
                 .get("output")
                 .and_then(|v| v.as_str())
                 .ok_or("missing required argument: output")?;
+            may_write(output, args)?;
             let mut m = mesh::load_mesh(Path::new(input)).map_err(|e| format!("{e:#}"))?;
             let health = m.repair();
             mesh::save_mesh(&m, Path::new(output)).map_err(|e| format!("{e:#}"))?;
@@ -498,6 +541,7 @@ fn call_tool(name: &str, args: &Value) -> std::result::Result<Value, String> {
                 .get("output")
                 .and_then(|v| v.as_str())
                 .ok_or("missing required argument: output")?;
+            may_write(output, args)?;
             let mut cli_args: Vec<String> = Vec::new();
             for m in models {
                 if let Some(s) = m.as_str() {
@@ -620,5 +664,36 @@ fn call_tool(name: &str, args: &Value) -> std::result::Result<Value, String> {
             serde_json::to_value(&report).map_err(|e| e.to_string())
         }
         other => Err(format!("Unknown tool: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod line_tests {
+    use super::*;
+
+    #[test]
+    fn lines_too_long_and_batches_are_answered_not_swallowed() {
+        let mut text = vec![b'x'; 5000];
+        text.extend_from_slice(b"\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n\n[{}]");
+        let mut from = io::BufReader::with_capacity(100, &text[..]);
+        let mut said = Vec::new();
+        while let Some(line) = next_line(&mut from, 1000).unwrap() {
+            assert!(line.len() <= 1000);
+            said.push(answer(&line));
+        }
+        assert_eq!(said.len(), 4);
+        let code = |v: &Option<Value>| v.as_ref().unwrap()["error"]["code"].clone();
+        assert_eq!(code(&said[0]), -32700);
+        assert_eq!(said[1].as_ref().unwrap()["id"], 1);
+        assert!(said[2].is_none());
+        assert_eq!(code(&said[3]), -32600);
+    }
+
+    #[test]
+    fn tools_keep_files_that_are_there() {
+        let here = file!();
+        assert!(may_write(here, &json!({})).is_err());
+        assert!(may_write(here, &json!({ "overwrite": true })).is_ok());
+        assert!(may_write("no/such/file.ctb", &json!({})).is_ok());
     }
 }

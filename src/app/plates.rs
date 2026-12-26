@@ -2,6 +2,7 @@
 //! their models, supports and history, to show in turn, move models
 //! between, and slice and export one after another.
 
+use super::Named as _;
 use super::touch::Fingers as _;
 use super::{AmberApp, View, default_export_name, plural, sanitize_filename, touch, write_print};
 use crate::files::{Ask, FileDialog};
@@ -114,6 +115,8 @@ impl AmberApp {
         self.plates[self.active_plate].doc = Some(left);
         self.active_plate = i;
         self.picked.clear();
+        // Tips are numbered plate by plate: these are other tips there.
+        self.selected_supports.clear();
         self.hidden_models.clear();
         self.tip_field_for = None;
         self.island_marks.clear();
@@ -264,7 +267,9 @@ impl AmberApp {
                 if let Some((editing, name, focused)) = self.plate_rename.as_mut()
                     && *editing == i
                 {
-                    let edit = ui.add(egui::TextEdit::singleline(name).desired_width(110.0));
+                    let edit = ui
+                        .add(egui::TextEdit::singleline(name).desired_width(110.0))
+                        .named("Plate name");
                     if !*focused {
                         edit.request_focus();
                         *focused = true;
@@ -361,14 +366,19 @@ impl AmberApp {
                         return;
                     }
                     if touch::on() {
-                        if ui.button(egui_phosphor::regular::ARROW_CLOCKWISE).clicked() {
-                            self.redo_edit();
+                        if ui
+                            .button(egui_phosphor::regular::ARROW_CLOCKWISE)
+                            .named("Redo")
+                            .clicked()
+                        {
+                            self.redo_here();
                         }
                         if ui
                             .button(egui_phosphor::regular::ARROW_COUNTER_CLOCKWISE)
+                            .named("Undo")
                             .clicked()
                         {
-                            self.undo_edit();
+                            self.undo_here();
                         }
                     }
                     if ui

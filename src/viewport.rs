@@ -2188,13 +2188,19 @@ fn link_stages(gl: &glow::Context, stages: &[(u32, &str)]) -> Result<glow::Progr
             gl.compile_shader(shader);
             if !gl.get_shader_compile_status(shader) {
                 let log = gl.get_shader_info_log(shader);
+                gl.delete_shader(shader);
+                gl.delete_program(program);
                 return Err(format!("shader: {log}"));
             }
             gl.attach_shader(program, shader);
+            // Kept by the program for as long as it needs it.
+            gl.delete_shader(shader);
         }
         gl.link_program(program);
         if !gl.get_program_link_status(program) {
-            return Err(gl.get_program_info_log(program));
+            let log = gl.get_program_info_log(program);
+            gl.delete_program(program);
+            return Err(log);
         }
         Ok(program)
     }

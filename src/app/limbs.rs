@@ -37,6 +37,63 @@ struct Loop {
     peg: OwnPeg,
     /// The peg that makes, as it will be cut.
     shown: Option<Peg>,
+    /// It had a cut, to be worked out again once the model is ready.
+    again: bool,
+}
+
+/// The nodes of every cut, their pegs, and whether each had a cut: what
+/// undo keeps.
+type Nodes = Vec<(Vec<Vec3>, OwnPeg, bool)>;
+
+/// What to do once the model is ready to trace on.
+enum Waiting {
+    Click(u64, Vec3),
+    Find(u64),
+}
+
+/// A model for tracing, or what it takes to place one.
+enum Placing {
+    Done(crate::mesh::Mesh),
+    Wanted(Box<crate::scene::Object>),
+}
+
+/// A model being made ready to trace on, away from the window: a detailed
+/// one takes seconds.
+struct Making {
+    key: u64,
+    cancel: crate::csg::CancelToken,
+    done: Arc<Mutex<Option<Option<Arc<Tracer>>>>>,
+}
+
+impl Making {
+    fn start(key: u64, mesh: Placing) -> Making {
+        let cancel = crate::csg::CancelToken::new();
+        let done = Arc::new(Mutex::new(None));
+        let (token, slot) = (cancel.clone(), Arc::clone(&done));
+        std::thread::spawn(move || {
+            let made = crate::in_work_pool(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mesh = match mesh {
+                        Placing::Done(mesh) => mesh,
+                        Placing::Wanted(obj) => Document::world_mesh(&obj),
+                    };
+                    Tracer::new(&mesh, Some(&token)).map(Arc::new)
+                }))
+                .ok()
+                .flatten()
+            });
+            if let Ok(mut slot) = slot.lock() {
+                *slot = Some(made);
+            }
+        });
+        Making { key, cancel, done }
+    }
+}
+
+impl Drop for Making {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
 }
 
 /// What was changed on a cut's peg by hand. The rest suits the limb.
@@ -126,11 +183,15 @@ pub(super) struct Limbs {
     stroke_at: egui::Pos2,
     /// The peg's handles are out.
     shaping_peg: bool,
-    /// The nodes before each change, to undo.
-    past: Vec<Vec<(Vec<Vec3>, OwnPeg, bool)>>,
+    /// The nodes before each change, to undo, and those undone, to redo.
+    past: Vec<Nodes>,
+    future: Vec<Nodes>,
     /// The model and place the nodes belong to.
     key: u64,
+    placed: Option<((u64, u64), glam::Mat4)>,
     tracer: Option<(u64, Arc<Tracer>)>,
+    making: Option<Making>,
+    waiting: Vec<Waiting>,
     pub connectors: Connectors,
 }
 
@@ -148,8 +209,12 @@ impl Default for Limbs {
             stroke_at: egui::Pos2::ZERO,
             shaping_peg: false,
             past: Vec::new(),
+            future: Vec::new(),
             key: 0,
+            placed: None,
             tracer: None,
+            making: None,
+            waiting: Vec::new(),
             connectors: Connectors {
                 kind: ConnectorKind::Plug,
                 // A single round peg would let the limb turn.
@@ -163,14 +228,53 @@ impl Default for Limbs {
 
 impl Limbs {
     fn remember(&mut self) {
-        self.past.push(
-            self.loops
-                .iter()
-                .map(|l| (l.nodes.clone(), l.peg, l.ring.is_some()))
-                .collect(),
-        );
+        self.past.push(self.nodes());
+        self.future.clear();
         if self.past.len() > 200 {
             self.past.remove(0);
+        }
+    }
+
+    fn nodes(&self) -> Nodes {
+        self.loops
+            .iter()
+            .map(|l| (l.nodes.clone(), l.peg, l.ring.is_some() || l.again))
+            .collect()
+    }
+
+    /// Puts back nodes that undo or redo kept. Their cuts are worked out
+    /// again next.
+    fn put_back(&mut self, nodes: Nodes) {
+        self.loops = nodes
+            .into_iter()
+            .map(|(nodes, peg, again)| Loop {
+                nodes,
+                peg,
+                again,
+                ..Loop::default()
+            })
+            .collect();
+        self.node = None;
+        self.now = self.loops.len().saturating_sub(1);
+    }
+
+    /// Takes the nodes along as the model moves, turns or changes size.
+    fn carry(&mut self, by: glam::Mat4) {
+        let now = self.now;
+        let node = self.node;
+        let kept = self.nodes();
+        self.put_back(kept);
+        (self.now, self.node) = (now, node);
+        let shift = |nodes: &mut Vec<Vec3>, peg: &mut OwnPeg| {
+            for p in nodes.iter_mut().chain(&mut peg.at) {
+                *p = by.transform_point3(*p);
+            }
+        };
+        for l in &mut self.loops {
+            shift(&mut l.nodes, &mut l.peg);
+        }
+        for (nodes, peg, _) in self.past.iter_mut().chain(&mut self.future).flatten() {
+            shift(nodes, peg);
         }
     }
 
@@ -352,8 +456,8 @@ impl AmberApp {
             && self.cad.method == super::modeling::CutMethod::Limb
     }
 
-    /// The model ready to trace on. Nodes put on another model, or before
-    /// it moved, are dropped.
+    /// The model ready to trace on. `None` while that is still being worked
+    /// out, which starts here.
     fn limb_tracer(&mut self, id: u64) -> Option<Arc<Tracer>> {
         let key = self.limb_key(id)?;
         if let Some((k, tracer)) = &self.cad.limbs.tracer
@@ -361,36 +465,104 @@ impl AmberApp {
         {
             return Some(Arc::clone(tracer));
         }
-        // As it is cut: with any texture on it.
-        let obj = self.doc.object(id)?;
-        let tracer = Arc::new(Tracer::new(&self.doc.printed_mesh(obj)));
-        self.limb_tracer_from(id, tracer)
+        if self.cad.limbs.making.as_ref().is_none_or(|m| m.key != key) {
+            // As it is cut: with any texture on it.
+            let obj = self.doc.object(id)?;
+            let mesh = if obj.painted(crate::paint::TEXTURE).is_some() {
+                Placing::Done(self.doc.printed_mesh(obj))
+            } else {
+                Placing::Wanted(Box::new(obj.clone()))
+            };
+            self.cad.limbs.making = Some(Making::start(key, mesh));
+        }
+        self.status = "Getting the model ready to cut…".into();
+        None
     }
 
-    /// Takes a tracer made elsewhere for the model as it is.
-    fn limb_tracer_from(&mut self, id: u64, tracer: Arc<Tracer>) -> Option<Arc<Tracer>> {
-        let key = self.limb_key(id)?;
-        self.cad.limbs.tracer = Some((key, Arc::clone(&tracer)));
-        Some(tracer)
+    /// Takes the model once it is ready to trace on, and does what waited
+    /// for that.
+    pub(super) fn poll_limbs(&mut self, ctx: &egui::Context) {
+        let Some(making) = &self.cad.limbs.making else {
+            return;
+        };
+        let Some(made) = making.done.lock().ok().and_then(|mut slot| slot.take()) else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            return;
+        };
+        let key = making.key;
+        self.cad.limbs.making = None;
+        let waiting = std::mem::take(&mut self.cad.limbs.waiting);
+        let Some(tracer) = made else {
+            self.status = "The model could not be made ready to cut".into();
+            return;
+        };
+        let limbs = &mut self.cad.limbs;
+        if key != limbs.key {
+            // For the model as it was.
+            return;
+        }
+        limbs.tracer = Some((key, Arc::clone(&tracer)));
+        self.status = "Ready to cut".into();
+        if limbs.loops.iter().any(|l| l.again) {
+            self.trace_again(&tracer);
+        }
+        for wait in waiting {
+            match wait {
+                Waiting::Click(id, point) => self.put_node(id, point),
+                Waiting::Find(id) => self.find_limbs(id),
+            }
+        }
+        self.limbs_changed();
     }
 
-    /// Which model it is, and where. Nodes put on another, or before it
-    /// moved, are dropped.
+    /// Works out the cuts that nodes put back, or moved with the model,
+    /// had before.
+    fn trace_again(&mut self, tracer: &Tracer) {
+        let limbs = &mut self.cad.limbs;
+        let mut lost = 0;
+        for i in 0..limbs.loops.len() {
+            if std::mem::take(&mut limbs.loops[i].again) && limbs.trace(tracer, i).is_err() {
+                lost += 1;
+            }
+        }
+        limbs.check(tracer);
+        if lost > 0 {
+            self.status = format!(
+                "{} could not be followed again · preview or delete the nodes",
+                plural(lost, "cut", "cuts")
+            );
+        }
+    }
+
+    /// Which model it is, and where. Nodes put on another are dropped;
+    /// those on a model that moved since go with it.
     fn limb_key(&mut self, id: u64) -> Option<u64> {
         let obj = self.doc.object(id)?;
         let mut h = crate::supports::Fnv::new();
         h.u64(id);
         h.u64(obj.mesh_rev);
+        h.u64(obj.paint_rev);
         h.vec3(obj.position);
         h.vec3(obj.rotation_deg);
         h.vec3(obj.scale);
         let key = h.finish();
+        let (model, place) = ((id, obj.mesh_rev), Document::matrix(obj));
         let limbs = &mut self.cad.limbs;
         if limbs.key != key {
+            match limbs.placed {
+                Some((was, from)) if was == model => limbs.carry(place * from.inverse()),
+                _ => {
+                    limbs.loops.clear();
+                    limbs.past.clear();
+                    limbs.future.clear();
+                    limbs.node = None;
+                }
+            }
             limbs.key = key;
-            limbs.loops.clear();
-            limbs.past.clear();
-            limbs.node = None;
+            limbs.placed = Some((model, place));
+            limbs.tracer = None;
+            limbs.making = None;
+            limbs.waiting.clear();
             limbs.dragging = false;
             limbs.peg_drag = None;
             limbs.stroke = None;
@@ -614,26 +786,17 @@ impl AmberApp {
 
     /// Puts a cut at every joint of a figure.
     fn find_limbs(&mut self, id: u64) {
-        let Some(obj) = self.doc.object(id) else {
+        let Some(tracer) = self.limb_tracer(id) else {
+            self.cad.limbs.waiting.push(Waiting::Find(id));
             return;
         };
-        let mesh = self.doc.printed_mesh(obj);
-        let ready = self.cad.limbs.tracer.clone();
         self.start_shape_job("Looking for limbs", move |cancel| {
-            let tracer = match ready {
-                Some((_, tracer)) => tracer,
-                None => Arc::new(Tracer::new(&mesh)),
-            };
-            let found = tracer.limbs();
+            let found = tracer.limbs(Some(cancel));
             if cancel.is_cancelled() {
                 return Err("Stopped".into());
             }
             Ok(Box::new(move |app: &mut AmberApp| {
-                app.cad.limbs.tracer = None;
-                // Sets the key for the model as it is now.
-                if app.limb_tracer_from(id, tracer).is_none() {
-                    return;
-                }
+                // The plate is as it was, so the nodes fit the model.
                 let limbs = &mut app.cad.limbs;
                 limbs.remember();
                 limbs.loops = found
@@ -646,9 +809,7 @@ impl AmberApp {
                     .collect();
                 limbs.now = 0;
                 limbs.node = None;
-                if let Some((_, tracer)) = limbs.tracer.clone() {
-                    limbs.check(&tracer);
-                }
+                limbs.check(&tracer);
                 app.status = match app.cad.limbs.loops.len() {
                     0 => "No limbs found · click one to wrap it".into(),
                     n => format!("Found {} · adjust them, or cut", plural(n, "limb", "limbs")),
@@ -738,7 +899,14 @@ impl AmberApp {
             self.picked.clear();
             self.picked.insert(id);
         }
+        self.put_node(id, point);
+    }
+
+    /// Puts a node on the model where it was clicked, or wraps the limb
+    /// there.
+    fn put_node(&mut self, id: u64, point: Vec3) {
         let Some(tracer) = self.limb_tracer(id) else {
+            self.cad.limbs.waiting.push(Waiting::Click(id, point));
             return;
         };
         self.cad.limbs.shaping_peg = false;
@@ -841,32 +1009,36 @@ impl AmberApp {
 
     /// Takes back the last change to the nodes. False when there is none.
     pub(super) fn undo_nodes(&mut self) -> bool {
-        let Some(tracer) = self.design_target().and_then(|id| self.limb_tracer(id)) else {
+        self.step_nodes(false)
+    }
+
+    /// Makes the last change taken back again. False when there is none.
+    pub(super) fn redo_nodes(&mut self) -> bool {
+        self.step_nodes(true)
+    }
+
+    fn step_nodes(&mut self, forward: bool) -> bool {
+        let Some(id) = self.design_target() else {
             return false;
         };
+        let tracer = self.limb_tracer(id);
         let limbs = &mut self.cad.limbs;
-        let Some(nodes) = limbs.past.pop() else {
+        let now = limbs.nodes();
+        let (from, to) = if forward {
+            (&mut limbs.future, &mut limbs.past)
+        } else {
+            (&mut limbs.past, &mut limbs.future)
+        };
+        let Some(nodes) = from.pop() else {
             return false;
         };
-        limbs.loops = nodes
-            .iter()
-            .map(|(nodes, peg, _)| Loop {
-                nodes: nodes.clone(),
-                peg: *peg,
-                ..Loop::default()
-            })
-            .collect();
-        for (i, (_, _, shown)) in nodes.iter().enumerate() {
-            // Those that had a cut before have one now.
-            if *shown {
-                let _ = limbs.trace(&tracer, i);
-            }
+        to.push(now);
+        limbs.put_back(nodes);
+        self.status = if forward { "Redone" } else { "Undone" }.into();
+        if let Some(tracer) = tracer {
+            self.trace_again(&tracer);
         }
-        limbs.node = None;
-        limbs.now = limbs.loops.len().saturating_sub(1);
-        limbs.check(&tracer);
         self.limbs_changed();
-        self.status = "Undone".into();
         true
     }
 
@@ -1346,9 +1518,12 @@ impl AmberApp {
 
     pub(super) fn limb_ui(&mut self, ui: &mut egui::Ui, id: u64) {
         use egui_phosphor::regular as icon;
-        // Drops nodes that no longer fit the model.
-        if !self.cad.limbs.loops.is_empty() {
-            self.limb_tracer(id);
+        // Ready by the time it is wanted, and nodes kept with the model.
+        if self.limb_tracer(id).is_none() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Getting the model ready…");
+            });
         }
         let before = self.cad.limbs.connectors;
         if ui
