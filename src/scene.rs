@@ -130,6 +130,8 @@ struct RouteWork {
     auto_tips: Vec<supports::TipIn>,
     manual_tips: Vec<(u64, supports::ManualTipIn)>,
     manual_groups: Vec<(u64, u64, Vec<supports::TipIn>)>,
+    /// Fins drawn by hand: each point's place along its fin, and the point.
+    fins: Vec<(u64, u64, Vec<(u32, supports::TipIn)>)>,
     cached_auto: Option<Arc<AutoRouted>>,
     cached_manual: HashMap<u64, (u64, Arc<ManualPiece>)>,
     cached_groups: HashMap<u64, (u64, Arc<ManualPiece>)>,
@@ -189,6 +191,45 @@ impl RouteWork {
                 Arc::new(ManualPiece {
                     forest: gf,
                     parts: gp,
+                })
+            };
+            forest.append(&piece.forest);
+            parts.append(&piece.parts);
+            groups_out.push((*gid, *gkey, piece));
+        }
+        for (gid, gkey, points) in &self.fins {
+            let piece = if let Some((ckey, cached)) = self.cached_groups.get(gid)
+                && *ckey == *gkey
+            {
+                Arc::clone(cached)
+            } else {
+                let line: Vec<supports::fin::Point> = points
+                    .iter()
+                    .map(|&(place, tip)| supports::fin::Point {
+                        place,
+                        pos: tip.pos,
+                        normal: tip.normal,
+                    })
+                    .collect();
+                let made = supports::fin::build(
+                    &line,
+                    &self.bvh,
+                    &profile.edge_fin,
+                    profile.platform_only,
+                    0.0,
+                );
+                // A point with no neighbour left holds as an ordinary tip.
+                let alone: Vec<supports::TipIn> = made.alone.iter().map(|&i| points[i].1).collect();
+                let mut ff =
+                    supports::route::route_manual_group(&alone, &auto.pillars, &self.bvh, &params);
+                let mut fp = ff.parts(&style);
+                fp.trunks.append(&made.mesh);
+                ff.bed_points.extend(made.bed.iter().map(|p| (p.x, p.y)));
+                ff.failed
+                    .extend(made.failed.iter().map(|&i| points[i].1.id));
+                Arc::new(ManualPiece {
+                    forest: ff,
+                    parts: fp,
                 })
             };
             forest.append(&piece.forest);
@@ -336,6 +377,8 @@ impl SupportJob {
 pub struct SupportStats {
     pub tips: usize,
     pub manual: usize,
+    /// Fins drawn by hand. Their points are not counted as tips.
+    pub fins: usize,
     /// Tips with no way down to the plate. They print nothing.
     pub failed: usize,
     /// Tips whose trunk stands on the model.
@@ -4238,7 +4281,8 @@ impl Document {
         if let Some(slot) = self.supports.iter_mut().find(|s| s.id == id) {
             let mut next = Support::new_local(id, current.object_id, lp, ln, current.tip, true)
                 .with_kind(current.kind)
-                .with_group(current.group);
+                .with_group(current.group)
+                .with_fin(current.fin);
             next.base = current.base;
             *slot = next;
         }
@@ -4394,6 +4438,136 @@ impl Document {
         (count, skipped)
     }
 
+    /// The underside a fin would hold at a point picked on a model. A lower
+    /// edge at most `reach` away takes it.
+    pub fn fin_spot(
+        &self,
+        object_id: u64,
+        point: Vec3,
+        normal: Vec3,
+        reach: f32,
+    ) -> Option<supports::fin::Spot> {
+        let (_, bvh) = self.shape(self.object(object_id)?);
+        supports::fin::spot(&bvh, point, normal, reach)
+    }
+
+    /// The lower edge of a model between two places on it, from the places
+    /// near it a look along the straight line found.
+    pub fn fin_along(
+        &self,
+        object_id: u64,
+        from: supports::fin::Spot,
+        to: supports::fin::Spot,
+        near: &[supports::fin::Spot],
+    ) -> Vec<supports::fin::Spot> {
+        let Some(obj) = self.object(object_id) else {
+            return Vec::new();
+        };
+        let (_, bvh) = self.shape(obj);
+        supports::fin::along_edge(&bvh, from, to, near)
+    }
+
+    /// Stand a thin wall under the undersides found along a drawn line, as
+    /// one step to undo. No other support changes. `None` in `found` is a
+    /// place where the line left the model; `after` is the last point of a
+    /// fin this one carries on from. Returns how many walls the line made
+    /// and the id of its last point.
+    pub fn add_fin(
+        &mut self,
+        object_id: u64,
+        found: &[Option<supports::fin::Spot>],
+        after: Option<u64>,
+    ) -> Option<(usize, u64)> {
+        let obj = self.object(object_id)?;
+        if obj.kind == VolumeKind::Negative {
+            return None;
+        }
+        let mat = Self::matrix(obj);
+        let (_, bvh) = self.shape(obj);
+        let rows = supports::fin::rows(&bvh, found);
+        if rows.is_empty() {
+            return None;
+        }
+        // Carry on only from the very end of a fin, where the line starts.
+        let end = after
+            .and_then(|id| self.supports.iter().find(|s| s.id == id && s.fin > 0))
+            .copied()
+            .filter(|end| {
+                end.object_id == object_id
+                    && self.support_world(end).0.distance(rows[0][0].0) < 0.5
+                    && !self.supports.iter().any(|s| {
+                        s.object_id == object_id && s.group == end.group && s.fin > end.fin
+                    })
+            });
+        self.remember_supports();
+        let mut last = 0;
+        for (n, row) in rows.iter().enumerate() {
+            let (group, mut place, skip) = match end {
+                Some(end) if n == 0 => (end.group, end.fin, 1),
+                _ => (self.alloc(), 0, 0),
+            };
+            for &(p, normal) in &row[skip..] {
+                place += 1;
+                last = self.alloc();
+                let (lp, ln) = to_local(mat, p, normal);
+                self.supports.push(
+                    Support::new_local(last, object_id, lp, ln, self.tip_size, true)
+                        .with_group(group)
+                        .with_fin(place),
+                );
+            }
+        }
+        self.touch();
+        Some((rows.len(), last))
+    }
+
+    /// The fins drawn by hand on one model, each as the ids of its points
+    /// from end to end. Erasing the middle of a fin makes it two.
+    pub fn fins_of(&self, object_id: u64) -> Vec<Vec<u64>> {
+        let mut points: Vec<(u64, u32, u64)> = self
+            .supports
+            .iter()
+            .filter(|s| s.object_id == object_id && s.manual && s.fin > 0)
+            .map(|s| (s.group, s.fin, s.id))
+            .collect();
+        points.sort_unstable();
+        points
+            .chunk_by(|a, b| a.0 == b.0 && a.1 + 1 == b.1)
+            .map(|run| run.iter().map(|p| p.2).collect())
+            .collect()
+    }
+
+    /// These supports, with every fin that has a point among them whole.
+    pub fn whole_fins(&self, ids: &[u64]) -> Vec<u64> {
+        let picked: HashSet<u64> = ids.iter().copied().collect();
+        let owners: HashSet<u64> = self
+            .supports
+            .iter()
+            .filter(|s| s.fin > 0 && picked.contains(&s.id))
+            .map(|s| s.object_id)
+            .collect();
+        let mut all = picked.clone();
+        for fin in owners.into_iter().flat_map(|id| self.fins_of(id)) {
+            if fin.iter().any(|id| picked.contains(id)) {
+                all.extend(fin);
+            }
+        }
+        let mut all: Vec<u64> = all.into_iter().collect();
+        all.sort_unstable();
+        all
+    }
+
+    /// How many supports stand on the plate, a fin drawn by hand as one.
+    pub fn support_count(&self) -> usize {
+        let tips = self.supports.iter().filter(|s| s.fin == 0).count();
+        let fins: usize = self
+            .objects
+            .iter()
+            .map(|obj| self.fins_of(obj.id).len())
+            .sum();
+        tips + fins
+    }
+
     /// Plant supports under islands that belong to the selected model.
     /// Returns how many were added.
     pub fn add_island_supports(&mut self, islands: &[(f32, f32, f32)]) -> usize {
@@ -4486,6 +4660,7 @@ impl Document {
             if wanted.contains(&s.id) {
                 s.kind = kind;
                 s.manual = true;
+                s.fin = 0;
             }
         }
         self.touch();
@@ -4495,7 +4670,8 @@ impl Document {
     /// Move one support's base to `point` in plate coordinates, keeping its tip
     /// fixed. The caller records undo.
     pub fn relocate_support_base(&mut self, id: u64, point: Vec3) -> bool {
-        let Some(index) = self.supports.iter().position(|s| s.id == id) else {
+        // A fin stands straight under its line: it has no base to move.
+        let Some(index) = self.supports.iter().position(|s| s.id == id && s.fin == 0) else {
             return false;
         };
         let object_id = self.supports[index].object_id;
@@ -4554,7 +4730,7 @@ impl Document {
         let limit = radius.max(0.0);
         let mut best: Option<(f32, u64)> = None;
         for s in &self.supports {
-            if !ids.contains(&s.id) {
+            if s.fin > 0 || !ids.contains(&s.id) {
                 continue;
             }
             let Some(base) = self.support_base_world(s) else {
@@ -4899,7 +5075,11 @@ impl Document {
         h.f32(profile.brace_dist);
         h.f32(profile.brace_angle);
         h.u64(profile.edge_fin.fingerprint());
+        if mine.iter().any(|s| s.fin > 0) {
+            h.u64(Self::fin_shape_key(&profile));
+        }
         for s in mine {
+            h.u64(s.fin as u64);
             h.u64(s.id);
             h.f32(s.x);
             h.f32(s.y);
@@ -4921,6 +5101,16 @@ impl Document {
             }
         }
         h.finish()
+    }
+
+    /// Hash of the shape fins drawn by hand take, whether or not the model
+    /// finds edge fins by itself.
+    fn fin_shape_key(profile: &ModelSupport) -> u64 {
+        supports::EdgeFin {
+            enabled: true,
+            ..profile.edge_fin
+        }
+        .fingerprint()
     }
 
     fn auto_route_key(&self, obj: &Object) -> u64 {
@@ -4975,6 +5165,7 @@ impl Document {
             h.u64(s.island as u64);
             h.u64(s.kind as u64);
             h.u64(s.group);
+            h.u64(s.fin as u64);
         }
         h.finish()
     }
@@ -5160,12 +5351,19 @@ impl Document {
         let mut manual_tips = Vec::new();
         let mut group_counts: HashMap<u64, usize> = HashMap::new();
         for s in self.supports.iter().filter(|s| s.object_id == obj.id) {
-            if s.manual && s.group != 0 && s.kind == SupportKind::Auto && s.base.is_none() {
+            if s.manual
+                && s.fin == 0
+                && s.group != 0
+                && s.kind == SupportKind::Auto
+                && s.base.is_none()
+            {
                 *group_counts.entry(s.group).or_insert(0) += 1;
             }
         }
         let mut grouped_supports: HashMap<u64, (Vec<&Support>, Vec<supports::TipIn>)> =
             HashMap::new();
+        let mut finned: std::collections::BTreeMap<u64, (Vec<&Support>, Vec<_>)> =
+            Default::default();
         for s in self.supports.iter().filter(|s| s.object_id == obj.id) {
             let (pos, normal) = self.support_world(s);
             let tip = supports::TipIn {
@@ -5175,7 +5373,11 @@ impl Document {
                 size: s.tip,
                 island: s.island,
             };
-            if s.manual {
+            if s.manual && s.fin > 0 {
+                let entry = finned.entry(s.group).or_default();
+                entry.0.push(s);
+                entry.1.push((s.fin, tip));
+            } else if s.manual {
                 if s.group != 0
                     && s.kind == SupportKind::Auto
                     && s.base.is_none()
@@ -5216,6 +5418,16 @@ impl Document {
                 manual_groups.push((gid, gkey, tips));
             }
         }
+        let shape = Self::fin_shape_key(&obj.support);
+        let fins: Vec<_> = finned
+            .into_iter()
+            .map(|(gid, (sups, points))| {
+                let mut h = supports::Fnv::new();
+                h.u64(self.manual_group_key(auto_key, gid, &sups));
+                h.u64(shape);
+                (gid, h.finish(), points)
+            })
+            .collect();
         let (cached_auto, cached_manual, cached_groups) = {
             let cache = self.cache.borrow();
             let auto = cache
@@ -5233,11 +5445,15 @@ impl Document {
                         manual.insert(input.tip.id, (*ckey, Arc::clone(piece)));
                     }
                 }
-                for (gid, gkey, _) in &manual_groups {
-                    if let Some((ckey, piece)) = cache.manual_group_routes.get(&(obj.id, *gid))
-                        && *ckey == *gkey
+                let drawn = manual_groups
+                    .iter()
+                    .map(|g| (g.0, g.1))
+                    .chain(fins.iter().map(|f| (f.0, f.1)));
+                for (gid, gkey) in drawn {
+                    if let Some((ckey, piece)) = cache.manual_group_routes.get(&(obj.id, gid))
+                        && *ckey == gkey
                     {
-                        groups.insert(*gid, (*ckey, Arc::clone(piece)));
+                        groups.insert(gid, (*ckey, Arc::clone(piece)));
                     }
                 }
             }
@@ -5253,6 +5469,7 @@ impl Document {
             auto_tips,
             manual_tips,
             manual_groups,
+            fins,
             cached_auto,
             cached_manual,
             cached_groups,
@@ -5304,10 +5521,11 @@ impl Document {
         };
         let mut stats = SupportStats::default();
         for s in self.supports.iter().filter(|s| s.object_id == id) {
-            stats.tips += 1;
-            stats.manual += s.manual as usize;
+            stats.tips += (s.fin == 0) as usize;
+            stats.manual += (s.fin == 0 && s.manual) as usize;
         }
-        if stats.tips > 0 {
+        stats.fins = self.fins_of(id).len();
+        if stats.tips > 0 || stats.fins > 0 {
             let routed = self.routed(obj);
             stats.failed = routed.forest.failed.len();
             stats.on_model = routed.forest.on_model.len();
@@ -7173,6 +7391,105 @@ mod tests {
     }
 
     #[test]
+    fn a_fin_drawn_by_hand_changes_no_other_support() {
+        let mut doc = Document::new();
+        let id = doc.add_mesh("bar".into(), box_mesh([0.0; 3], [30.0, 6.0, 4.0]));
+        doc.object_mut(id).unwrap().position.z = 9.0;
+        doc.selection = Selection::Object(id);
+        assert!(doc.add_auto_supports());
+        let z = doc.placed_bounds(doc.object(id).unwrap()).unwrap().0.z;
+        let auto = doc.supports.clone();
+        let auto_key = doc.auto_route_key(doc.object(id).unwrap());
+        let before = Arc::clone(&doc.routed(doc.object(id).unwrap()));
+        let same = |doc: &Document, step: &str| {
+            assert_eq!(&doc.supports[..auto.len()], &auto[..], "{step}");
+            let obj = doc.object(id).unwrap();
+            assert_eq!(doc.auto_route_key(obj), auto_key, "{step}");
+            assert!(!obj.support.edge_fin.enabled, "{step}");
+            let now = doc.routed(obj);
+            let old = &before.parts.trunks;
+            assert_eq!(now.parts.contacts.vertices, before.parts.contacts.vertices);
+            assert_eq!(
+                &now.parts.trunks.vertices[..old.vertices.len()],
+                old.vertices
+            );
+            now.parts.trunks.vertices.len() - old.vertices.len()
+        };
+        let line = |from: f32, to: f32| -> Vec<Option<supports::fin::Spot>> {
+            (0..=100)
+                .map(|k| {
+                    let x = from + (to - from) * k as f32 / 100.0;
+                    Some(supports::fin::Spot {
+                        pos: Vec3::new(x, 1.5, z),
+                        normal: -Vec3::Z,
+                        edge: false,
+                    })
+                })
+                .collect()
+        };
+        let (walls, end) = doc.add_fin(id, &line(2.0, 12.0), None).unwrap();
+        assert_eq!(walls, 1);
+        assert!(same(&doc, "drawn") > 0);
+        // Clicking on along the edge makes the same fin longer.
+        let one = doc.fins_of(id)[0].len();
+        let (_, end) = doc.add_fin(id, &line(12.0, 28.0), Some(end)).unwrap();
+        assert_eq!(doc.fins_of(id).len(), 1);
+        assert!(doc.fins_of(id)[0].len() > one);
+        assert_eq!(doc.support_stats(id).fins, 1);
+        assert_eq!(doc.support_stats(id).tips, auto.len());
+        assert_eq!(doc.support_count(), auto.len() + 1);
+        same(&doc, "carried on");
+        // Another shape reshapes the fin and nothing else.
+        let mut fin = doc.object(id).unwrap().support.edge_fin;
+        fin.body_mm = 1.2;
+        assert!(doc.set_edge_fin(id, fin));
+        same(&doc, "another shape");
+        assert_eq!(doc.support_stats(id).failed, 0);
+        // Generating again keeps what was drawn.
+        let drawn: Vec<Support> = doc.supports[auto.len()..].to_vec();
+        assert!(doc.add_auto_supports());
+        assert!(drawn.iter().all(|s| doc.supports.contains(s)));
+        doc.undo();
+        same(&doc, "generated again and undone");
+        // One point stands for the whole fin when it is deleted; the eraser
+        // takes away part of it.
+        assert_eq!(doc.whole_fins(&[end]).len(), drawn.len());
+        assert!(doc.erase_supports_near(id, Vec3::new(15.0, 1.5, z), 1.0) > 0);
+        assert_eq!(doc.fins_of(id).len(), 2);
+        doc.delete_supports(&doc.whole_fins(&[end]));
+        assert_eq!(doc.fins_of(id).len(), 1);
+        same(&doc, "half deleted");
+    }
+
+    #[test]
+    fn a_fin_alone_holds_a_blade_without_islands() {
+        // A blade, edge down: nothing but the fin under it.
+        let mut doc = Document::new();
+        let id = doc.add_mesh("blade".into(), box_mesh([0.0; 3], [30.0, 0.8, 12.0]));
+        doc.object_mut(id).unwrap().position = Vec3::new(20.0, 20.0, 7.0);
+        let (min, max) = doc.placed_bounds(doc.object(id).unwrap()).unwrap();
+        let y = (min.y + max.y) * 0.5;
+        let found: Vec<_> = (0..=60)
+            .map(|k| {
+                let x = min.x + (max.x - min.x) * k as f32 / 60.0;
+                doc.fin_spot(id, Vec3::new(x, y, min.z), -Vec3::Z, 0.0)
+            })
+            .collect();
+        doc.add_fin(id, &found, None).unwrap();
+        let sliced = crate::slice::slice(crate::slice::Request {
+            solids: &doc.solids(),
+            drains: &[],
+            machine: crate::printer::Machine::photon_m3_max(),
+            settings: &crate::printer::PrintSettings::default(),
+            cancel: None,
+            progress: None,
+        })
+        .unwrap();
+        let islands: usize = sliced.layers.iter().map(|l| l.islands.len()).sum();
+        assert_eq!(islands, 0);
+    }
+
+    #[test]
     fn moving_a_base_keeps_the_tip_in_place_with_one_undo_step() {
         let mut doc = Document::new();
         let id = doc.add_mesh("box".into(), box_mesh([0.0, 0.0, 0.0], [20.0, 20.0, 10.0]));
@@ -8079,6 +8396,7 @@ mod tests {
             kind: SupportKind::Auto,
             base: None,
             group: 0,
+            fin: 0,
         });
         let mut b = a.empty_like();
         assert_eq!((b.raft, b.plate_mm), (a.raft, a.plate_mm));

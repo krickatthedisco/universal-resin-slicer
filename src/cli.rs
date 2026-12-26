@@ -886,6 +886,14 @@ fn slice_with(opts: Options) -> Result<()> {
                 .unwrap_or_default();
             fin.enabled = true;
             doc.set_edge_fin(id, fin);
+            if let Some(obj) = doc.object(id)
+                && !crate::supports::fin::suits_edge_fins(&obj.mesh)
+            {
+                eprintln!(
+                    "{}: edge fins are made for dice and other shapes with flat faces, and take long on a model like this",
+                    obj.name
+                );
+            }
         }
     }
     apply_raft(&opts, &mut doc)?;
@@ -968,7 +976,7 @@ fn slice_with(opts: Options) -> Result<()> {
             path.display(),
             plural(parts.len(), "part", "parts"),
             triangles,
-            plural(doc.supports.len(), "support", "supports")
+            plural(doc.support_count(), "support", "supports")
         );
         return Ok(());
     }
@@ -1077,7 +1085,7 @@ fn slice_with(opts: Options) -> Result<()> {
         sliced.cured_ml,
         sliced.seconds / 60,
         plural(doc.objects.len(), "model", "models"),
-        plural(doc.supports.len(), "support", "supports")
+        plural(doc.support_count(), "support", "supports")
     );
     if opts.verify && crate::open::can_open(&output) {
         let report = crate::verify::verify_file(&output, Some(machine));

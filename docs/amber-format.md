@@ -151,6 +151,7 @@ amber slice project.amber -o plate.voxl
 | `kind` | text | How a manual support routes from its tip to the plate or model. |
 | `base` | 3 numbers or null | Pinned base position (same space as the tip) when dragged by hand. |
 | `group` | whole number | Shared group id for tips placed together (Line, Area, Continuous); 0 means this tip is in a group of its own. |
+| `fin` | whole number | Place along a fin drawn by hand, from 1; 0 is an ordinary tip. Points of one group whose places follow one another carry one thin wall. A program that has no fins can treat them as a row of tips. |
 
 ### A model's support settings
 

@@ -1694,7 +1694,7 @@ fn push_fin_prism(
 /// Raycast straight down from `p` to find where a fin attaches cleanly to the
 /// lowest skin of a sharp or rounded fillet and where it lands below.
 /// Returns `Some((z_top, z_bot, on_bed))` or `None` if blocked by lower geometry.
-fn fin_clearance_at(
+pub(super) fn fin_clearance_at(
     p: Vec3,
     bvh: &Bvh,
     platform_only: bool,
@@ -2080,15 +2080,31 @@ pub fn build_edge_fins(
     bed_z: f32,
 ) -> (Mesh, Vec<glam::Vec2>) {
     let fin = fin.sanitized();
-    let mut mesh = Mesh::empty();
-    let mut bed_points = Vec::new();
     if !fin.enabled {
-        return (mesh, bed_points);
+        return (Mesh::empty(), Vec::new());
     }
     let mut segs = sharp_edge_segments(topo, style, bed_z, fin.min_angle_deg);
     weld_and_trim_edge_segments(&mut segs, bvh);
     bridge_corner_facet_gaps(&mut segs, bvh, platform_only, bed_z);
-    let chains = chain_edge_segments(&segs);
+    extrude_fins(chain_edge_segments(&segs), bvh, &fin, platform_only, bed_z)
+}
+
+/// A line a fin holds, each point with the outward normal there, and whether
+/// its end joins its start.
+pub(super) type FinLine = (Vec<(Vec3, Vec3)>, bool);
+
+/// Raise a thin wall under each line, down to the plate or the model below.
+/// `fin` must be [`super::EdgeFin::sanitized`]. Returns the watertight walls
+/// and where they stand on the plate.
+pub(super) fn extrude_fins(
+    chains: Vec<FinLine>,
+    bvh: &Bvh,
+    fin: &super::EdgeFin,
+    platform_only: bool,
+    bed_z: f32,
+) -> (Mesh, Vec<glam::Vec2>) {
+    let mut mesh = Mesh::empty();
+    let mut bed_points = Vec::new();
     let hw_tip = fin.contact_mm * 0.5;
     let hw_body = fin.body_mm * 0.5;
     let hw_base = fin.base_mm * 0.5;

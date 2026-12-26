@@ -10,6 +10,7 @@ pub(crate) use drive::HELP as DRIVE_HELP;
 #[cfg(target_os = "android")]
 pub(crate) const DRIVE_HELP: &str = "";
 mod exposure;
+mod fins;
 mod fixing;
 mod limbs;
 mod lithophane;
@@ -158,6 +159,8 @@ enum SupportDraw {
     Line,
     /// Tips over the undersides inside a box between two clicks.
     Area,
+    /// A thin wall under an edge, click by click.
+    Fin,
 }
 
 /// A print file opened to look through, change and save again.
@@ -564,6 +567,9 @@ pub struct AmberApp {
     /// The first click of a line or area, as a share of the view's width
     /// and height.
     support_anchor: Option<[f32; 2]>,
+    fin_pen: fins::FinPen,
+    /// Whether a model, at a mesh revision, suits edge fins found by themselves.
+    fin_suits: Option<(u64, u64, bool)>,
     /// Room between tips placed along a line or over an area.
     support_spacing_mm: f32,
     /// Spacing between continuous edge-support tips along sharp edges.
@@ -909,6 +915,8 @@ impl AmberApp {
             erase_supports: false,
             support_draw: SupportDraw::Single,
             support_anchor: None,
+            fin_pen: Default::default(),
+            fin_suits: None,
             support_spacing_mm: 2.5,
             edge_spacing_mm: 0.8,
             edge_angle_deg: 40.0,
@@ -2582,13 +2590,8 @@ impl AmberApp {
             && (matches!(self.doc.selection, Selection::Support(_))
                 || !self.selected_supports.is_empty())
         {
-            let removed = self.doc.delete_supports(&sup_ids);
-            self.selected_supports.clear();
             self.tip_field_for = None;
-            if removed > 0 {
-                self.invalidate_slice();
-                self.status = format!("Deleted {}", plural(removed, "tip", "tips"));
-            }
+            self.delete_tips(&sup_ids);
             return;
         }
         let picked = self.picked_ids();
@@ -2602,6 +2605,27 @@ impl AmberApp {
             self.picked.retain(|id| self.doc.object(*id).is_some());
             self.invalidate_slice();
         }
+    }
+
+    /// Deletes supports, a fin with any point among them whole. The eraser
+    /// is there to take away part of one.
+    fn delete_tips(&mut self, ids: &[u64]) {
+        let all = self.doc.whole_fins(ids);
+        let before = self.doc.support_count();
+        self.doc.delete_supports(&all);
+        self.selected_supports.retain(|id| !all.contains(id));
+        let gone = before - self.doc.support_count();
+        if gone == 0 {
+            return;
+        }
+        self.invalidate_slice();
+        let fins = all.len() > ids.len();
+        self.status = match (gone, fins) {
+            (1, true) => "Fin deleted".into(),
+            (1, false) => "Tip deleted".into(),
+            (n, true) => format!("Deleted {}", plural(n, "support", "supports")),
+            (n, false) => format!("Deleted {}", plural(n, "tip", "tips")),
+        };
     }
 
     fn duplicate_selected(&mut self) {
@@ -3071,6 +3095,8 @@ impl AmberApp {
         if pressed(egui::Key::Escape) {
             if self.aim_put_back() {
                 // Nothing else to let go of.
+            } else if self.finish_fin() {
+                self.status = "Fin finished".into();
             } else if self.support_anchor.take().is_some() {
                 self.status = "Start point cleared".into();
             } else if self.erase_supports {
@@ -4141,6 +4167,7 @@ impl AmberApp {
     fn pick_tool(&mut self, tool: Tool, view: View) {
         self.tool = tool;
         self.support_anchor = None;
+        self.finish_fin();
         if self.view == View::Preview {
             self.view = view;
         }
@@ -4289,7 +4316,7 @@ impl AmberApp {
             ui.label(format!(
                 "{}{extra} · {tris} triangles · {} · {}",
                 plural(models, "model", "models"),
-                plural(self.doc.supports.len(), "support", "supports"),
+                plural(self.doc.support_count(), "support", "supports"),
                 plural(self.doc.drains.len(), "drain", "drains"),
             ));
             if self.doc.outside_plate(self.plate()) {
@@ -6079,8 +6106,11 @@ impl AmberApp {
                 self.clear_selected_supports(false);
             }
         });
-        if stats.tips > 0 {
+        if stats.tips > 0 || stats.fins > 0 {
             let mut line = plural(stats.tips, "tip", "tips");
+            if stats.fins > 0 {
+                line += &format!(" · {}", plural(stats.fins, "drawn fin", "drawn fins"));
+            }
             if stats.failed > 0 {
                 line += &format!(" · {} with no way down (red)", stats.failed);
             }
@@ -6149,10 +6179,14 @@ impl AmberApp {
             ui.horizontal(|ui| {
                 if count > 1 {
                     ui.strong(format!("{count} tips selected"));
+                } else if support.fin > 0 {
+                    ui.strong("Selected point of a fin");
                 } else {
                     ui.strong("Selected tip");
                 }
-                ui.label(if support.manual {
+                ui.label(if support.fin > 0 {
+                    "manual".into()
+                } else if support.manual {
                     format!("manual · {}", support.kind.label())
                 } else {
                     "automatic".into()
@@ -6214,18 +6248,15 @@ impl AmberApp {
             ui.weak("Arrow keys: 1 mm · Shift: 0.1 mm");
             let del_label = if count > 1 {
                 format!("Delete {count} tips")
+            } else if support.fin > 0 {
+                "Delete fin".into()
             } else {
                 "Delete tip".into()
             };
             if ui.button(del_label).clicked() {
                 let ids = self.selected_support_ids();
                 self.tip_field_for = None;
-                let removed = self.doc.delete_supports(&ids);
-                self.selected_supports.clear();
-                if removed > 0 {
-                    self.invalidate_slice();
-                    self.status = format!("Deleted {}", plural(removed, "tip", "tips"));
-                }
+                self.delete_tips(&ids);
             }
         });
     }
@@ -7788,7 +7819,7 @@ impl AmberApp {
             if ui
                 .button("Edge supports")
                 .on_hover_text(if self.edge_fin_mode {
-                    "Generate a continuous thin fin along sharp downward edges (customize features below)"
+                    "Stand a continuous thin fin under every sharp downward edge (customize features below)\nFor dice and other shapes with flat faces · to place one fin, use Edit by hand › Fin"
                 } else {
                     "Place dense fine tips along every sharp downward edge to prevent warping"
                 })
@@ -7797,23 +7828,19 @@ impl AmberApp {
                 let picked = self.picked_ids();
                 let targets: Vec<u64> = if picked.len() > 1 { picked } else { vec![id] };
                 if self.edge_fin_mode {
-                    let mut count = 0usize;
+                    let mut on = Vec::new();
                     for &tid in &targets {
                         if let Some(obj) = self.doc.object(tid) {
                             let mut fin = obj.support.edge_fin;
                             fin.enabled = true;
                             fin.min_angle_deg = self.edge_angle_deg;
                             if self.doc.set_edge_fin(tid, fin) {
-                                count += 1;
+                                on.push(tid);
                             }
                         }
                     }
                     self.invalidate_slice();
-                    self.status = if count == 1 {
-                        "Continuous thin-fin edge support enabled (adjust features under Continuous edge supports)".into()
-                    } else {
-                        format!("Continuous thin-fin edge support enabled on {count} models")
-                    };
+                    self.status = self.edge_fins_note(&on);
                 } else {
                     let mut added = 0usize;
                     for &tid in &targets {
@@ -7871,6 +7898,21 @@ impl AmberApp {
         egui::CollapsingHeader::new("Continuous edge supports")
             .default_open(profile.edge_fin.enabled)
             .show(ui, |ui| {
+                if self.suits_edge_fins(id) {
+                    ui.weak("Holds every sharp lower edge of dice and other shapes with flat faces");
+                } else {
+                    ui.colored_label(
+                        warn,
+                        "Made for dice and other shapes with flat faces. On a detailed model like this one they rarely fit and take long to work out.",
+                    );
+                    if ui
+                        .button("Draw a fin by hand")
+                        .on_hover_text("A fin just where you want it, such as under a wing")
+                        .clicked()
+                    {
+                        self.pick_fin_tool();
+                    }
+                }
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.edge_fin_mode, true, "Thin fin");
                     ui.selectable_value(&mut self.edge_fin_mode, false, "Dense tips");
@@ -7884,51 +7926,6 @@ impl AmberApp {
                         .changed();
                     changed |= drag_f32(
                         ui,
-                        "Contact thickness",
-                        &mut fin.contact_mm,
-                        0.02,
-                        0.10,
-                        1.0,
-                        "mm",
-                    );
-                    changed |= drag_f32(
-                        ui,
-                        "Fin thickness",
-                        &mut fin.body_mm,
-                        0.05,
-                        0.25,
-                        2.5,
-                        "mm",
-                    );
-                    changed |= drag_f32(
-                        ui,
-                        "Taper height",
-                        &mut fin.taper_mm,
-                        0.1,
-                        0.3,
-                        8.0,
-                        "mm",
-                    );
-                    changed |= drag_f32(
-                        ui,
-                        "Base foot width",
-                        &mut fin.base_mm,
-                        0.1,
-                        0.5,
-                        8.0,
-                        "mm",
-                    );
-                    changed |= drag_f32(
-                        ui,
-                        "Tip embed",
-                        &mut fin.penetration_mm,
-                        0.02,
-                        0.0,
-                        0.8,
-                        "mm",
-                    );
-                    changed |= drag_f32(
-                        ui,
                         "Sharpness angle",
                         &mut fin.min_angle_deg,
                         1.0,
@@ -7936,45 +7933,7 @@ impl AmberApp {
                         120.0,
                         "°",
                     );
-                    changed |= ui
-                        .checkbox(&mut fin.perforated, "Breakaway notches")
-                        .on_hover_text("Micro-perforated contact teeth along the top of the fin for clean peel-off")
-                        .changed();
-                    if fin.perforated {
-                        changed |= drag_f32(
-                            ui,
-                            "Notch spacing",
-                            &mut fin.tooth_spacing_mm,
-                            0.1,
-                            0.8,
-                            8.0,
-                            "mm",
-                        );
-                    }
-                    changed |= ui
-                        .checkbox(&mut fin.vent_enabled, "Bottom suction vents")
-                        .on_hover_text("Open 45° self-supporting vent arches at the bed so closed fin rings drain freely")
-                        .changed();
-                    if fin.vent_enabled {
-                        changed |= drag_f32(
-                            ui,
-                            "Vent height",
-                            &mut fin.vent_height_mm,
-                            0.1,
-                            0.5,
-                            10.0,
-                            "mm",
-                        );
-                        changed |= drag_f32(
-                            ui,
-                            "Vent width",
-                            &mut fin.vent_width_mm,
-                            0.1,
-                            1.0,
-                            16.0,
-                            "mm",
-                        );
-                    }
+                    changed |= Self::fin_shape_ui(ui, &mut fin);
                     if changed {
                         self.edge_angle_deg = fin.min_angle_deg;
                         let picked = self.picked_ids();
@@ -8010,10 +7969,13 @@ impl AmberApp {
         // What the supports look like now.
         let (stats, gaps) = self.support_numbers(id);
         ui.add_space(2.0);
-        if stats.tips == 0 {
+        if stats.tips == 0 && stats.fins == 0 {
             ui.label("No tips");
         } else {
             let mut line = plural(stats.tips, "tip", "tips");
+            if stats.fins > 0 {
+                line += &format!(" · {}", plural(stats.fins, "drawn fin", "drawn fins"));
+            }
             if stats.manual > 0 {
                 line += &format!(" · {} by hand", stats.manual);
             }
@@ -8130,6 +8092,11 @@ impl AmberApp {
                     "Area",
                     "Tips on every underside in a box · click two corners",
                 ),
+                (
+                    SupportDraw::Fin,
+                    "Fin",
+                    "A thin wall under one edge, such as a wing's · click along the edge",
+                ),
             ] {
                 let lit = !self.erase_supports
                     && self.support_draw == draw
@@ -8141,6 +8108,7 @@ impl AmberApp {
                     self.erase_supports = false;
                     self.support_draw = draw;
                     self.support_anchor = None;
+                    self.finish_fin();
                 }
             }
             if ui
@@ -8150,9 +8118,12 @@ impl AmberApp {
             {
                 self.erase_supports = true;
                 self.support_anchor = None;
+                self.finish_fin();
             }
         });
-        if !self.erase_supports && self.support_draw != SupportDraw::Single {
+        if self.drawing_fins() {
+            self.fin_tool_ui(ui, id);
+        } else if !self.erase_supports && self.support_draw != SupportDraw::Single {
             let _ = drag_f32(
                 ui,
                 "Spacing",
@@ -8193,7 +8164,7 @@ impl AmberApp {
             } else {
                 "Click or drag across tips · the red ball shows the reach"
             });
-        } else {
+        } else if !self.drawing_fins() {
             ui.horizontal(|ui| {
                 ui.label("Tip size");
                 for (n, size) in TipSize::ALL.iter().enumerate() {
@@ -8228,7 +8199,7 @@ impl AmberApp {
             });
             }
         }
-        if !touch::on() {
+        if !touch::on() && !self.drawing_fins() {
             ui.label(
                 egui::RichText::new(
                     "1 2 3 tip size · E eraser · N next problem tip · Delete remove · Esc deselect",
@@ -9668,6 +9639,12 @@ impl AmberApp {
             }
             ui.painter().circle_filled(start, 4.0, stroke.color);
         }
+        if self.tool == Tool::Support
+            && self.drawing_fins()
+            && let Some(pointer) = response.hover_pos()
+        {
+            self.paint_fin_pen(ui, rect, pointer);
+        }
         if let (Some(start), Some(pointer)) = (self.marquee, response.hover_pos()) {
             let area = egui::Rect::from_two_pos(start, pointer);
             let tint = egui::Color32::from_rgb(255, 196, 96);
@@ -9747,6 +9724,11 @@ impl AmberApp {
         if self.ringing() && self.limb_right_click(response) {
             return;
         }
+        // It ends the fin rather than deleting it: its end is right there.
+        if self.tool == Tool::Support && self.finish_fin() {
+            self.status = "Fin finished".into();
+            return;
+        }
         let tip = if self.tool == Tool::Support {
             self.pointer_ray(response).and_then(|(o, d)| {
                 let hit = self.visible_hit(o, d);
@@ -9758,11 +9740,7 @@ impl AmberApp {
         };
         if let Some(id) = tip {
             self.tip_field_for = None;
-            self.selected_supports.remove(&id);
-            if self.doc.delete_support(id) {
-                self.invalidate_slice();
-                self.status = "Tip deleted".into();
-            }
+            self.delete_tips(&[id]);
         } else {
             self.open_part_menu(response);
         }
@@ -9982,8 +9960,12 @@ impl AmberApp {
         if response.drag_started_by(egui::PointerButton::Primary)
             && let Some(start) = ui.input(|i| i.pointer.press_origin())
         {
-            self.support_anchor = Some(share(start));
-            self.touch_drawing = true;
+            self.touch_drawing = if self.drawing_fins() {
+                self.start_fin_by_finger(rect, start)
+            } else {
+                self.support_anchor = Some(share(start));
+                true
+            };
         }
         if response.drag_stopped() && self.touch_drawing {
             self.touch_drawing = false;
@@ -10251,6 +10233,10 @@ impl AmberApp {
     /// A click of the Line or Area tool: the first sets the start, the
     /// second places the tips.
     fn draw_supports(&mut self, at: [f32; 2], aspect: f32) {
+        if self.drawing_fins() {
+            self.draw_fin(at, aspect);
+            return;
+        }
         let Some(anchor) = self.support_anchor.take() else {
             self.support_anchor = Some(at);
             self.status = if self.support_draw == SupportDraw::Line {
@@ -10825,6 +10811,9 @@ impl AmberApp {
             let ball = crate::shapes::uv_sphere(point.to_array(), self.erase_mm.max(0.2), 10, 20);
             return viewport::colored_tris(&ball, [0.95, 0.30, 0.25]);
         }
+        if self.drawing_fins() {
+            return self.fin_dot(response, pick_r);
+        }
         let sel_set = self.selected_support_set();
         if let Some(id) = self
             .doc
@@ -11330,20 +11319,28 @@ impl AmberApp {
         }
         if click(ui, "Continuous edge supports") {
             if self.edge_fin_mode {
-                let mut count = 0usize;
+                let (mut on, mut off) = (Vec::new(), 0);
                 for &pid in &picked {
                     if let Some(obj) = self.doc.object(pid) {
                         let mut fin = obj.support.edge_fin;
                         fin.enabled = !fin.enabled;
                         fin.min_angle_deg = self.edge_angle_deg;
-                        if self.doc.set_edge_fin(pid, fin) {
-                            count += 1;
+                        if !self.doc.set_edge_fin(pid, fin) {
+                            continue;
+                        }
+                        if fin.enabled {
+                            on.push(pid);
+                        } else {
+                            off += 1;
                         }
                     }
                 }
                 self.invalidate_slice();
-                self.status =
-                    format!("Toggled continuous thin-fin edge support on {count} model(s)");
+                self.status = if on.is_empty() {
+                    format!("Edge fins off on {}", plural(off, "model", "models"))
+                } else {
+                    self.edge_fins_note(&on)
+                };
             } else {
                 let mut added = 0usize;
                 for &pid in &picked {

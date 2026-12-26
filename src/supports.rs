@@ -15,6 +15,7 @@
 //! rest of the structure is recomputed from the contacts.
 
 pub mod detect;
+pub mod fin;
 mod geom;
 pub(crate) use geom::tapered as rod;
 mod raft;
@@ -579,6 +580,10 @@ pub struct Support {
     /// 0 means this tip is in a group of its own.
     #[serde(default)]
     pub group: u64,
+    /// Place along a fin drawn by hand, from 1; 0 is an ordinary tip. Points
+    /// of one group whose places follow one another carry one thin wall.
+    #[serde(default)]
+    pub fin: u32,
 }
 
 impl Support {
@@ -605,6 +610,7 @@ impl Support {
             kind: SupportKind::Auto,
             base: None,
             group: 0,
+            fin: 0,
         }
     }
 
@@ -615,6 +621,11 @@ impl Support {
 
     pub fn with_group(mut self, group: u64) -> Self {
         self.group = group;
+        self
+    }
+
+    pub fn with_fin(mut self, place: u32) -> Self {
+        self.fin = place;
         self
     }
 
