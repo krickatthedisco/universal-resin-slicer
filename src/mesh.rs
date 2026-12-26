@@ -1484,9 +1484,18 @@ pub fn save_mesh(mesh: &Mesh, path: &Path) -> Result<()> {
         }
         text.into_bytes()
     } else {
-        let count = u32::try_from(mesh.triangle_count())
+        u32::try_from(mesh.triangle_count())
             .map_err(|_| anyhow!("too many triangles for an STL"))?;
-        let mut out = Vec::with_capacity(84 + count as usize * 50);
+        stl_bytes(mesh)
+    };
+    write_atomic(path, &bytes)
+}
+
+/// The mesh as a binary STL.
+pub(crate) fn stl_bytes(mesh: &Mesh) -> Vec<u8> {
+    let count = mesh.triangle_count() as u32;
+    let mut out = Vec::with_capacity(84 + count as usize * 50);
+    {
         let mut header = [b' '; 80];
         let title = b"Binary STL written by Amber";
         header[..title.len()].copy_from_slice(title);
@@ -1499,9 +1508,8 @@ pub fn save_mesh(mesh: &Mesh, path: &Path) -> Result<()> {
             }
             out.extend_from_slice(&[0, 0]);
         }
-        out
-    };
-    write_atomic(path, &bytes)
+    }
+    out
 }
 
 /// Write the file beside its name first and then rename it, so a
@@ -1534,12 +1542,35 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn load_stl(path: &Path) -> Result<Mesh> {
-    let bytes = std::fs::read(path)?;
-    match stl_binary_count(&bytes) {
-        Some(count) => parse_stl_binary(&bytes, count),
-        // Read from the bytes already in hand, not the disk again.
-        None => load_stl_ascii(BufReader::new(std::io::Cursor::new(&bytes[..]))),
+    parse_stl(&std::fs::read(path)?)
+}
+
+fn parse_stl(bytes: &[u8]) -> Result<Mesh> {
+    match stl_binary_count(bytes) {
+        Some(count) => parse_stl_binary(bytes, count),
+        None => load_stl_ascii(BufReader::new(std::io::Cursor::new(bytes))),
     }
+}
+
+/// A mesh another program's project holds, tidied as an imported file is.
+/// `ext` says what it is: an STL, unless it is `ply` or `obj`.
+pub(crate) fn from_bytes(bytes: &[u8], ext: &str) -> Result<Mesh> {
+    let mut mesh = match ext {
+        "ply" => ply::parse_ply(bytes)?,
+        // Kept as an STL whatever the model was first opened from, so only
+        // a file that is no STL is taken for the OBJ it was.
+        "obj" => match parse_stl(bytes) {
+            Ok(mesh) if mesh.triangle_count() > 0 => mesh,
+            _ => parse_obj(std::io::Cursor::new(bytes))?,
+        },
+        _ => parse_stl(bytes)?,
+    };
+    if mesh.triangle_count() == 0 {
+        bail!("File has no triangles");
+    }
+    mesh.ensure_sound()?;
+    mesh.tidy_import();
+    Ok(mesh)
 }
 
 /// How many triangles `bytes` holds as a binary STL, or none when it is a
@@ -1649,8 +1680,10 @@ fn load_stl_ascii(reader: impl BufRead) -> Result<Mesh> {
 }
 
 fn load_obj(path: &Path) -> Result<Mesh> {
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
+    parse_obj(BufReader::new(File::open(path)?))
+}
+
+fn parse_obj(reader: impl BufRead) -> Result<Mesh> {
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
     for (number, line) in reader.lines().enumerate() {

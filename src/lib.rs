@@ -107,6 +107,7 @@ pub mod thumbs;
 pub mod unwrap;
 pub mod verify;
 pub mod viewport;
+pub mod voxl;
 pub mod zcode;
 pub mod zcodex;
 

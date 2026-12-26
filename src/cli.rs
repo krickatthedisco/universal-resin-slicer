@@ -608,18 +608,41 @@ fn slice_with(opts: Options) -> Result<()> {
     let (plates, meshes): (Vec<&PathBuf>, Vec<&PathBuf>) = opts.inputs.iter().partition(|p| {
         p.extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("amber"))
+            .is_some_and(|e| e.eq_ignore_ascii_case("amber") || e.eq_ignore_ascii_case("voxl"))
     });
     if plates.len() > 1 {
-        bail!("open one .amber plate at a time");
+        bail!("open one project at a time");
     }
     let mut doc = Document::new();
     let mut settings = PrintSettings::default();
     let mut printer_id = "anycubic-photon-m3-max".to_string();
     let mut flips = None;
     if let Some(path) = plates.first() {
-        let data = plate::read_plate(path)
-            .with_context(|| format!("could not read {}", path.display()))?;
+        let data = if crate::voxl::is_scene(path) {
+            let machine = opts
+                .printer
+                .as_deref()
+                .and_then(catalog::find)
+                .or_else(|| catalog::find(&printer_id))
+                .map(Machine::from_profile)
+                .context("no printer to read the scene for")?;
+            let opened = crate::voxl::read(path, machine)
+                .with_context(|| format!("could not read {}", path.display()))?;
+            for note in &opened.notes {
+                println!("{note}.");
+            }
+            let mut data = opened.plate;
+            if data.machine_id.is_empty() {
+                data.machine_id = machine.id.to_string();
+            }
+            // A scene has no print settings: the printer's own to start.
+            if let Some(profile) = catalog::find(&data.machine_id) {
+                data.settings.follow_printer(profile);
+            }
+            data
+        } else {
+            plate::read_plate(path).with_context(|| format!("could not read {}", path.display()))?
+        };
         printer_id = data.machine_id.clone();
         flips = Some((data.rotate_180, data.mirror_x, data.mirror_y));
         settings = data.settings;

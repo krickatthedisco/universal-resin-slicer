@@ -1067,15 +1067,22 @@ impl AmberApp {
             .add_filter("3MF, each model and the supports apart", &["3mf"])
             .add_filter("STL, one mesh", &["stl"])
             .add_filter("OBJ, one mesh", &["obj"])
+            .add_filter("DragonFruit scene", &["voxl"])
             .save_file()
         else {
             return;
         };
         let pieces = self.doc.plate_pieces();
+        let machine = self.machine;
         let target = path.clone();
         let worker = std::thread::spawn(move || {
             let (parts, notes) = crate::scene::bake_plate(pieces);
-            crate::mesh::save_parts(&parts, &target).map_err(|err| err.to_string())?;
+            if crate::voxl::is_scene(&target) {
+                crate::voxl::write(&target, &parts, "Supports", machine)
+                    .map_err(|err| format!("{err:#}"))?;
+            } else {
+                crate::mesh::save_parts(&parts, &target).map_err(|err| err.to_string())?;
+            }
             let triangles: usize = parts.iter().map(|(_, m)| m.triangle_count()).sum();
             let mut line = format!(
                 "Wrote {} · {} · {triangles} triangles",
@@ -1819,6 +1826,10 @@ impl AmberApp {
             self.open_plate_file(path);
             return;
         }
+        if crate::voxl::is_scene(&path) {
+            self.open_scene_file(&path);
+            return;
+        }
         if crate::open::can_open(&path) {
             self.open_print_file(path);
             return;
@@ -2047,6 +2058,36 @@ impl AmberApp {
         self.remember_recent(&path);
     }
 
+    /// Opens a DragonFruit scene in place of the plates there. It is saved
+    /// as an Amber project from then on, under a name of its own.
+    fn open_scene_file(&mut self, path: &std::path::Path) {
+        let opened = match crate::voxl::read(path, self.machine) {
+            Ok(opened) => opened,
+            Err(err) => {
+                self.status = format!("Could not open {}: {err:#}", path.display());
+                return;
+            }
+        };
+        let mut plate = opened.plate;
+        let what = plate_contents(&plate);
+        plate.settings = self.settings.clone();
+        let printer = catalog::find(&plate.machine_id).filter(|p| p.id != self.machine.id);
+        if let Some(profile) = printer {
+            plate.settings.follow_printer(profile);
+        }
+        self.apply_plate(plate);
+        self.status = format!("Opened {} · {what}", path.display());
+        if let (Some(name), false) = (&opened.printer, opened.known) {
+            self.status += &format!(" · made for {name}, kept {}", self.machine.name);
+        }
+        for note in &opened.notes {
+            self.status += &format!(" · {note}");
+        }
+        self.plate_path = None;
+        self.plate_saved = None;
+        self.remember_recent(path);
+    }
+
     /// Puts a plate on the bed in place of the one there, with its printer
     /// and settings. False when its printer is not in the catalog, and the
     /// window's printer was kept.
@@ -2240,7 +2281,7 @@ impl AmberApp {
 
     /// Models, plates and print files together, as when dropped on the window.
     fn open_anything(&mut self) {
-        let mut kinds: Vec<String> = ["stl", "obj", "3mf", "ply", "svg", "svgz", "amber"]
+        let mut kinds: Vec<String> = ["stl", "obj", "3mf", "ply", "svg", "svgz", "amber", "voxl"]
             .map(String::from)
             .into();
         kinds.extend(crate::open::extensions().iter().map(|e| e.to_string()));

@@ -16,6 +16,7 @@
 
 pub mod detect;
 mod geom;
+pub(crate) use geom::tapered as rod;
 mod raft;
 pub mod route;
 
