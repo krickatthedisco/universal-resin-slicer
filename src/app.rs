@@ -578,6 +578,9 @@ pub struct AmberApp {
     edge_spacing_mm: f32,
     /// Minimum dihedral angle (degrees) treated as a sharp edge.
     edge_angle_deg: f32,
+    /// Models whose edge fins were just turned on, until it is known whether
+    /// any edge took one.
+    edge_fins_sought: Vec<u64>,
     /// Use continuous thin-fin blade (true) or dense tip row (false) for edge supports.
     edge_fin_mode: bool,
     /// Step size (degrees) for the Rotate panel +/- buttons.
@@ -922,7 +925,8 @@ impl AmberApp {
             fin_suits: None,
             support_spacing_mm: 2.5,
             edge_spacing_mm: 0.8,
-            edge_angle_deg: 40.0,
+            edge_angle_deg: crate::supports::EdgeFin::default().min_angle_deg,
+            edge_fins_sought: Vec::new(),
             edge_fin_mode: true,
             rotate_step_deg: 45.0,
             uniform_scale: true,
@@ -3423,6 +3427,7 @@ impl eframe::App for AmberApp {
                 .request_repaint_after(std::time::Duration::from_millis(60));
         }
         self.finish_route_check();
+        self.finish_edge_fins();
         let picked_now = self.picked_stamp();
         if self.draw_gen != self.doc.changed
             || self.textures_drawn != textures_in
@@ -7837,7 +7842,7 @@ impl AmberApp {
             if ui
                 .button("Edge supports")
                 .on_hover_text(if self.edge_fin_mode {
-                    "Stand a continuous thin fin under every sharp downward edge (customize features below)\nFor dice and other shapes with flat faces · to place one fin, use Edit by hand › Fin"
+                    "Stand a continuous thin fin under every sharp downward edge (customize features below)\nFor dice and other polyhedral shapes · to place one fin, use Edit by hand › Fin"
                 } else {
                     "Place dense fine tips along every sharp downward edge to prevent warping"
                 })
@@ -7899,6 +7904,7 @@ impl AmberApp {
                 }
             });
         });
+        ui.weak("Edge supports are for dice and other polyhedral shapes · for one edge of a wing or a blade, use Fin below");
         let mut lift = profile.lift_mm;
         let mut platform_only = profile.platform_only;
         let mut placement = false;
@@ -7917,11 +7923,11 @@ impl AmberApp {
             .default_open(profile.edge_fin.enabled)
             .show(ui, |ui| {
                 if self.suits_edge_fins(id) {
-                    ui.weak("Holds every sharp lower edge of dice and other shapes with flat faces");
+                    ui.weak("Holds every sharp lower edge of dice and other polyhedral shapes");
                 } else {
                     ui.colored_label(
                         warn,
-                        "Made for dice and other shapes with flat faces. On a detailed model like this one they rarely fit and take long to work out.",
+                        "Made for dice and other polyhedral shapes. On a detailed model like this one they rarely fit and take long to work out.",
                     );
                     if ui
                         .button("Draw a fin by hand")
@@ -7942,6 +7948,12 @@ impl AmberApp {
                         .checkbox(&mut fin.enabled, "Enable continuous thin fin")
                         .on_hover_text("Live thin-blade support along sharp convex downward edges")
                         .changed();
+                    if self.doc.has_edge_fins(id) == Some(false) {
+                        ui.colored_label(
+                            warn,
+                            "No lower edge here is this sharp, so there are no fins · lower the angle",
+                        );
+                    }
                     changed |= drag_f32(
                         ui,
                         "Sharpness angle",

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.11
+
+### Fixes
+
+- **Edge supports on every die.** The button now finds the flatter edges of
+  dice such as a truncated d12, which got no fins before.
+- A note by the button says what edge supports are for: dice and other
+  polyhedral shapes. Amber also says so when no edge takes a fin.
+
 ## 0.6.10
 
 ### Features

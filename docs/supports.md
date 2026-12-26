@@ -123,7 +123,7 @@ A fin is one thin wall under an edge instead of a row of tips. It tapers to
 a fraction of a millimetre where it touches, and peels off in a strip.
 
 - **Edge supports** finds every sharp lower edge by itself. It is made for
-  dice and other shapes with flat faces and straight edges. On a figure it
+  dice and other polyhedral shapes. On a figure it
   finds little and takes long, and the panel says so.
 - **Edit by hand › Fin** stands one just where it is wanted, such as under a
   wing, a blade or the hem of a cape. Click along the edge, point by point.

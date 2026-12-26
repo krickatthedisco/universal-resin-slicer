@@ -392,7 +392,7 @@ fn tool_definitions() -> Value {
                     "infill": { "type": "string", "description": "Hollow infill: 'pillars' or 'lattice'." },
                     "vent_cups": { "type": "boolean", "description": "Automatically vent suction cups and re-slice." },
                     "supports": { "type": "string", "description": "Support preset: none, light, medium, heavy, hairpin." },
-                    "edge_fins": { "type": "boolean", "description": "Enable continuous thin-fin edge supports with bottom vents. For dice and other shapes with flat faces; leave off for figures and other detailed models." },
+                    "edge_fins": { "type": "boolean", "description": "Enable continuous thin-fin edge supports with bottom vents. For dice and other polyhedral shapes; leave off for figures and other detailed models." },
                     "raft": { "type": "string", "description": "Raft kind: none, skate, solid, grid." },
                     "verify": { "type": "boolean", "description": "Re-parse and hardware-verify the output file (default true)." },
                     "overwrite": { "type": "boolean", "description": "Replace the output file if there is one (default false)." }

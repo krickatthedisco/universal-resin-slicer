@@ -890,7 +890,7 @@ fn slice_with(opts: Options) -> Result<()> {
                 && !crate::supports::fin::suits_edge_fins(&obj.mesh)
             {
                 eprintln!(
-                    "{}: edge fins are made for dice and other shapes with flat faces, and take long on a model like this",
+                    "{}: edge fins are made for dice and other polyhedral shapes, and take long on a model like this",
                     obj.name
                 );
             }

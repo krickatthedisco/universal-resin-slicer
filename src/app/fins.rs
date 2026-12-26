@@ -375,9 +375,10 @@ impl AmberApp {
 
     /// What to say once edge fins are turned on for some models.
     pub(super) fn edge_fins_note(&mut self, ids: &[u64]) -> String {
+        self.edge_fins_sought = ids.to_vec();
         let unsuited = ids.iter().filter(|&&id| !self.suits_edge_fins(id)).count();
         if unsuited > 0 {
-            "Edge fins are made for dice and other flat-faced shapes · for one edge, use Edit by hand › Fin"
+            "Edge fins are made for dice and other polyhedral shapes · for one edge, use Edit by hand › Fin"
                 .into()
         } else if ids.len() == 1 {
             "Continuous thin-fin edge support enabled (adjust features under Continuous edge supports)"
@@ -387,6 +388,37 @@ impl AmberApp {
                 "Continuous thin-fin edge support enabled on {} models",
                 ids.len()
             )
+        }
+    }
+
+    /// Says so when edge fins were turned on and no edge took one, once that
+    /// is worked out.
+    pub(super) fn finish_edge_fins(&mut self) {
+        let ids = std::mem::take(&mut self.edge_fins_sought);
+        if ids.is_empty() {
+            return;
+        }
+        let found: Vec<Option<bool>> = ids.iter().map(|&id| self.doc.has_edge_fins(id)).collect();
+        let still = |id: &u64| {
+            let on = |o: &crate::scene::Object| o.support.edge_fin.enabled;
+            self.doc.object(*id).is_some_and(on)
+        };
+        if found.contains(&Some(true)) {
+            return;
+        }
+        if found.contains(&None) && ids.iter().any(still) {
+            // Still being worked out.
+            self.edge_fins_sought = ids;
+        } else if found.contains(&Some(false)) {
+            let suited = ids.iter().all(|&id| self.suits_edge_fins(id));
+            self.status = if suited {
+                format!(
+                    "No lower edge is sharper than {:.0}°, so no fins · lower the Sharpness angle under Continuous edge supports",
+                    self.edge_angle_deg
+                )
+            } else {
+                "No edge here takes a fin · they are for dice and other polyhedral shapes · draw one with Edit by hand › Fin".into()
+            };
         }
     }
 

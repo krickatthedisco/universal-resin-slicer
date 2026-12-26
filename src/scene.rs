@@ -5326,6 +5326,16 @@ impl Document {
             .is_some_and(|entry| entry.key == key)
     }
 
+    /// Whether any edge of a model took one of the fins it finds by itself.
+    /// `None` while that is being worked out, or when they are off.
+    pub fn has_edge_fins(&self, id: u64) -> Option<bool> {
+        let obj = self.object(id).filter(|o| o.support.edge_fin.enabled)?;
+        let key = self.auto_route_key(obj);
+        let cache = self.cache.borrow();
+        let auto = cache.auto_routes.get(&id).filter(|a| a.key == key)?;
+        Some(!auto.fin_mesh.indices.is_empty())
+    }
+
     /// Takes in the forests routed away from the window. Returns a count
     /// that rises each time one arrives, for the view to draw it.
     fn store_route_output(&self, id: u64, out: RouteOutput) {
@@ -7495,6 +7505,28 @@ mod tests {
         doc.delete_supports(&doc.whole_fins(&[end]));
         assert_eq!(doc.fins_of(id).len(), 1);
         same(&doc, "half deleted");
+    }
+
+    #[test]
+    fn it_is_known_whether_any_edge_took_a_fin() {
+        let mut doc = Document::new();
+        let id = doc.add_mesh("die".into(), box_mesh([0.0; 3], [16.0; 3]));
+        doc.object_mut(id).unwrap().position.z = 6.0;
+        assert_eq!(doc.has_edge_fins(id), None);
+        let mut fin = supports::EdgeFin {
+            enabled: true,
+            ..Default::default()
+        };
+        // The edges of a cube turn 90°.
+        for (angle, found) in [(30.0, true), (100.0, false)] {
+            fin.min_angle_deg = angle;
+            assert!(doc.set_edge_fin(id, fin));
+            let _ = doc.routed_forests();
+            assert_eq!(doc.has_edge_fins(id), Some(found), "{angle}");
+        }
+        fin.enabled = false;
+        doc.set_edge_fin(id, fin);
+        assert_eq!(doc.has_edge_fins(id), None);
     }
 
     #[test]
