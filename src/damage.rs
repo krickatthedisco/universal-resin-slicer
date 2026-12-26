@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 /// Gives `read` the file cut short in many places and with `changes` lots of
 /// bytes changed, and fails with all it crashed on.
-pub fn check(name: &str, bytes: &[u8], changes: usize, read: impl Fn(&[u8])) {
+pub fn check(name: &str, bytes: &[u8], changes: usize, read: impl Fn(&[u8]) + Sync) {
     let n = bytes.len();
     let mut tries: Vec<(String, Vec<u8>)> = Vec::new();
     for cut in (0..n.min(64)).chain((64..n).step_by((n / 40).max(1))) {
@@ -43,14 +43,34 @@ pub fn check(name: &str, bytes: &[u8], changes: usize, read: impl Fn(&[u8])) {
         }
         tries.push((format!("change {k} at {at:?}"), hurt));
     }
+    // Threads of their own: in a full test run the shared ones are busy with
+    // other tests, and a read waiting its turn there is not a slow read.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(
+            std::thread::available_parallelism()
+                .map_or(2, |n| n.get() / 2)
+                .max(2),
+        )
+        .build()
+        .unwrap();
     let mut crashed = Vec::new();
+    let mut slowest = (Duration::ZERO, "");
     for (what, hurt) in &tries {
         let started = Instant::now();
-        if catch_unwind(AssertUnwindSafe(|| read(hurt))).is_err() {
+        if pool
+            .install(|| catch_unwind(AssertUnwindSafe(|| read(hurt))))
+            .is_err()
+        {
             crashed.push(format!("{name}: {what}"));
-        } else if started.elapsed() > Duration::from_secs(20) {
-            crashed.push(format!("{name}: {what} took {:?}", started.elapsed()));
+        }
+        let took = started.elapsed();
+        if took > slowest.0 {
+            slowest = (took, what);
+        }
+        if took > Duration::from_secs(20) {
+            crashed.push(format!("{name}: {what} took {took:?}"));
         }
     }
+    println!("{name}: {} tries, the slowest {slowest:?}", tries.len());
     assert!(crashed.is_empty(), "{}", crashed.join("\n"));
 }
