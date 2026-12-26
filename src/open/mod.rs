@@ -1165,6 +1165,11 @@ fn own_machine(file: &PrintFile) -> Machine {
         ctb_version: 3,
         photon_version: 516,
         cxdlp_version: 3,
+        goo_version: if file.format == PrintFormat::Goo && file.version == 51 {
+            51
+        } else {
+            30
+        },
         native_photon: file.format == PrintFormat::Photon,
         size_x: sx,
         size_y: sy,

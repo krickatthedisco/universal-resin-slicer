@@ -8,6 +8,8 @@
 //!
 //! Layout per Elegoo's published description of the format, as also
 //! implemented by UVtools.
+//!
+//! The Jupiter 2 reads version 5.1 instead: see [`v5`].
 
 use crate::printer::{LiftSupport, Machine, Move, PrintSettings};
 use crate::slice::{Slice, TripAt, rle_runs};
@@ -15,6 +17,8 @@ use crate::thumbs;
 use rayon::prelude::*;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
+
+pub(crate) mod v5;
 
 const VERSION: &[u8; 4] = b"V3.0";
 pub(crate) const MAGIC: [u8; 8] = [0x07, 0x00, 0x00, 0x00, 0x44, 0x4C, 0x50, 0x00];
@@ -48,28 +52,40 @@ pub fn encode_goo(
     Ok(out)
 }
 
-/// Big-endian fields written in order.
-struct Be(Vec<u8>);
+/// Fields written in order: big-endian, or little-endian as version 5 has
+/// them.
+struct Fields {
+    out: Vec<u8>,
+    little: bool,
+}
 
-impl Be {
+impl Fields {
+    fn new(size: usize, little: bool) -> Self {
+        Self {
+            out: Vec::with_capacity(size),
+            little,
+        }
+    }
+    fn number<const N: usize>(&mut self, mut big: [u8; N]) -> &mut Self {
+        if self.little {
+            big.reverse();
+        }
+        self.bytes(&big)
+    }
     fn u8(&mut self, v: u8) -> &mut Self {
-        self.0.push(v);
-        self
+        self.bytes(&[v])
     }
     fn u16(&mut self, v: u16) -> &mut Self {
-        self.0.extend_from_slice(&v.to_be_bytes());
-        self
+        self.number(v.to_be_bytes())
     }
     fn u32(&mut self, v: u32) -> &mut Self {
-        self.0.extend_from_slice(&v.to_be_bytes());
-        self
+        self.number(v.to_be_bytes())
     }
     fn f32(&mut self, v: f32) -> &mut Self {
-        self.0.extend_from_slice(&v.to_be_bytes());
-        self
+        self.number(v.to_be_bytes())
     }
     fn bytes(&mut self, v: &[u8]) -> &mut Self {
-        self.0.extend_from_slice(v);
+        self.out.extend_from_slice(v);
         self
     }
     /// A zero-terminated string in a fixed field, cut to fit.
@@ -78,8 +94,7 @@ impl Be {
         let bytes = v.as_bytes();
         let n = bytes.len().min(len - 1);
         field[..n].copy_from_slice(&bytes[..n]);
-        self.0.extend_from_slice(&field);
-        self
+        self.bytes(&field)
     }
 }
 
@@ -113,6 +128,69 @@ fn encode_into<W: Write>(
         ));
     };
     let s = settings.sanitized();
+    if machine.goo_version >= 50 {
+        return v5::encode_into(w, slice, machine, &s);
+    }
+    let h = header(slice, machine, &s, [rx, ry], false);
+    debug_assert_eq!(h.out.len(), HEADER);
+    w.write_all(&h.out)?;
+
+    let n = slice.layers.len();
+    let pixels = slice.width as usize * slice.height as usize;
+    let batch = (rayon::current_num_threads() * 4).max(8);
+    for start in (0..n).step_by(batch) {
+        let end = (start + batch).min(n);
+        let blobs: Vec<Vec<u8>> = slice.layers[start..end]
+            .par_iter()
+            .map(|layer| encode_layer(rle_runs(&layer.rle), pixels))
+            .collect();
+        for (layer, blob) in slice.layers[start..end].iter().zip(&blobs) {
+            let mut d = Fields::new(LAYER_DEF, false);
+            layer_settings(&mut d, slice, layer, machine, &s);
+            d.u32(blob.len() as u32);
+            w.write_all(&d.out)?;
+            w.write_all(blob)?;
+            w.write_all(&DELIMITER)?;
+        }
+    }
+    w.write_all(&[0, 0, 0])?;
+    w.write_all(&MAGIC)
+}
+
+/// One layer's height, times and trip, up to the delimiter that ends them.
+fn layer_settings(
+    d: &mut Fields,
+    slice: &Slice,
+    layer: &crate::slice::Layer,
+    machine: Machine,
+    s: &PrintSettings,
+) {
+    let m = slice.written_move(layer, s, LiftSupport::ALL, TripAt::After);
+    // The first layers' longer wait before the cure.
+    let extra = s.extra_rest_at(layer.index, layer.z_top_mm);
+    d.u16(0)
+        .f32(machine.size_z)
+        .f32(layer.z_top_mm)
+        .f32(layer.exposure_s)
+        .f32(s.wait_s() + extra + m.seconds())
+        .f32(0.0)
+        .f32(s.rest_after_lift_s)
+        .f32(s.light_off_s + s.rest_before_s + extra);
+    for v in stages(m) {
+        d.f32(v);
+    }
+    d.u16(s.light_pwm(layer.index < s.bottom_layers))
+        .bytes(&DELIMITER);
+}
+
+/// The fields every version starts with, the two pictures among them.
+fn header(
+    slice: &Slice,
+    machine: Machine,
+    s: &PrintSettings,
+    [rx, ry]: [u16; 2],
+    v5: bool,
+) -> Fields {
     let n = slice.layers.len();
     let bottom = s.layer_move(0);
     let normal = s.layer_move(s.bottom_layers);
@@ -129,7 +207,7 @@ fn encode_into<W: Write>(
     let [lift, up, lift2, up2, down_mm, down, retract2, down2] = stages(normal);
     // Each layer's own values are read in advanced mode, which exposure
     // ramps and dynamic lift need.
-    let advanced = slice.layers_vary(&s, LiftSupport::ALL);
+    let advanced = slice.layers_vary(s, LiftSupport::ALL);
     // Pauses are absolute waits (wait-time mode). The light-off field gets
     // the equivalent "including motion" figure for readers that use it.
     let before_cure = s.light_off_s + s.rest_before_s;
@@ -137,18 +215,33 @@ fn encode_into<W: Write>(
     let light_off = s.wait_s() + normal.seconds();
     let created = created_stamp();
 
-    let mut h = Be(Vec::with_capacity(HEADER));
-    h.bytes(VERSION)
-        .bytes(&MAGIC)
-        .text("Amber", 32)
-        .text(crate::VERSION, 24)
-        .text(&created, 24)
-        .text(machine.name, 32)
-        .text("DLP", 32)
-        .text(&s.resin, 32)
-        .u16(s.anti_alias as u16)
-        .u16(1)
-        .u16(s.image_blur as u16);
+    let names = v5.then(|| v5::names(machine));
+    let mut h = Fields::new(HEADER, v5);
+    if let Some([software, printer, profile]) = &names {
+        h.bytes(v5::VERSION)
+            .bytes(&MAGIC)
+            .text(software, 32)
+            .text(crate::VERSION, 24)
+            .text(&created, 24)
+            .text(printer, 32)
+            .text(printer, 32)
+            .text(profile, 32)
+            .u16(s.anti_alias as u16)
+            .u16(0)
+            .u16(0);
+    } else {
+        h.bytes(VERSION)
+            .bytes(&MAGIC)
+            .text("Amber", 32)
+            .text(crate::VERSION, 24)
+            .text(&created, 24)
+            .text(machine.name, 32)
+            .text("DLP", 32)
+            .text(&s.resin, 32)
+            .u16(s.anti_alias as u16)
+            .u16(1)
+            .u16(s.image_blur as u16);
+    }
     for px in slice.thumbnail.fit(SMALL, SMALL) {
         h.u16(thumbs::rgb565(px));
     }
@@ -206,43 +299,7 @@ fn encode_into<W: Write>(
         // 1: gray runs carry full 8-bit values.
         .u8(1)
         .u16(s.transition_layers.min(u16::MAX as u32) as u16);
-    debug_assert_eq!(h.0.len(), HEADER);
-    w.write_all(&h.0)?;
-
-    let pixels = slice.width as usize * slice.height as usize;
-    let batch = (rayon::current_num_threads() * 4).max(8);
-    for start in (0..n).step_by(batch) {
-        let end = (start + batch).min(n);
-        let blobs: Vec<Vec<u8>> = slice.layers[start..end]
-            .par_iter()
-            .map(|layer| encode_layer(rle_runs(&layer.rle), pixels))
-            .collect();
-        for (layer, blob) in slice.layers[start..end].iter().zip(&blobs) {
-            let m = slice.written_move(layer, &s, LiftSupport::ALL, TripAt::After);
-            // The first layers' longer wait before the cure.
-            let extra = s.extra_rest_at(layer.index, layer.z_top_mm);
-            let mut d = Be(Vec::with_capacity(LAYER_DEF));
-            d.u16(0)
-                .f32(machine.size_z)
-                .f32(layer.z_top_mm)
-                .f32(layer.exposure_s)
-                .f32(s.wait_s() + extra + m.seconds())
-                .f32(0.0)
-                .f32(after_lift)
-                .f32(before_cure + extra);
-            for v in stages(m) {
-                d.f32(v);
-            }
-            d.u16(s.light_pwm(layer.index < s.bottom_layers))
-                .bytes(&DELIMITER)
-                .u32(blob.len() as u32);
-            w.write_all(&d.0)?;
-            w.write_all(blob)?;
-            w.write_all(&DELIMITER)?;
-        }
-    }
-    w.write_all(&[0, 0, 0])?;
-    w.write_all(&MAGIC)
+    h
 }
 
 fn created_stamp() -> String {

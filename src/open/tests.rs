@@ -4,10 +4,13 @@ use crate::ctb::{CtbKind, encode_ctb};
 use crate::printer::PrintSettings;
 use crate::slice::decode_rle;
 
+const JUPITER: &str = "elegoo-jupiter-2";
+
 fn machine_like(format_name: &str) -> Machine {
     let profile = catalog::PRINTERS
         .iter()
-        .find(|p| p.format_name == format_name)
+        // The Jupiter 2 has a GOO of its own, and tests of its own.
+        .find(|p| p.format_name == format_name && p.id != JUPITER)
         .unwrap_or_else(|| panic!("a {format_name} printer in the catalog"));
     let mut m = Machine::from_profile(profile);
     m.res_x = 64;
@@ -231,6 +234,29 @@ fn goo_reads_back() {
         same_moves(&read.settings, &s);
         assert!(close(read.settings.wait_s(), s.wait_s()));
     }
+}
+
+#[test]
+fn goo_for_the_jupiter_2_reads_back() {
+    let mut m = Machine::from_profile(catalog::find(JUPITER).unwrap());
+    (m.res_x, m.res_y) = (64, 40);
+    let s = settings(true);
+    let (slice, _) = slice_for(&s);
+    let bytes = crate::goo::encode_goo(&slice, m, &s).unwrap();
+    let read = open_bytes(&bytes, "goo").unwrap();
+    assert_eq!(read.format, PrintFormat::Goo);
+    assert_eq!(read.kind, "GOO V5.1");
+    assert_eq!(read.printer, "ELEGOO Jupiter 2");
+    same_moves(&read.settings, &s);
+    // Eight grays there, and sixteen here.
+    for i in 0..slice.layers.len() {
+        assert_eq!(read.slice.layers[i].exposure_s, slice.layers[i].exposure_s);
+        for (a, b) in pixels(&read.slice, i).iter().zip(pixels(&slice, i)) {
+            assert!(a.abs_diff(b) <= 27, "layer {i}: {a} for {b}");
+        }
+    }
+    // Saved again it is still for that printer.
+    assert_eq!(machine_for(&read).goo_version, 51);
 }
 
 #[test]
@@ -1188,7 +1214,7 @@ fn every_file_reads_back_with_light_power_and_a_first_layer_rest() {
     for format in PrintFormat::ALL {
         let profile = catalog::PRINTERS
             .iter()
-            .find(|p| Machine::from_profile(p).reads_format(format))
+            .find(|p| p.id != JUPITER && Machine::from_profile(p).reads_format(format))
             .unwrap_or_else(|| panic!("a printer that reads {format:?}"));
         let mut m = Machine::from_profile(profile);
         (m.res_x, m.res_y) = (slice.width, slice.height);
@@ -1239,12 +1265,19 @@ fn damaged_files_are_refused_not_crashed_on() {
         .num_threads(2)
         .build()
         .unwrap();
-    for format in PrintFormat::ALL {
-        let profile = catalog::PRINTERS
-            .iter()
-            .find(|p| Machine::from_profile(p).reads_format(format))
-            .unwrap_or_else(|| panic!("a printer that reads {format:?}"));
-        let mut m = Machine::from_profile(profile);
+    let mut cases: Vec<(PrintFormat, Machine, Slice)> = PrintFormat::ALL
+        .iter()
+        .map(|&format| {
+            let profile = catalog::PRINTERS
+                .iter()
+                .find(|p| p.id != JUPITER && Machine::from_profile(p).reads_format(format))
+                .unwrap_or_else(|| panic!("a printer that reads {format:?}"));
+            (format, Machine::from_profile(profile), slice.clone())
+        })
+        .collect();
+    let jupiter = Machine::from_profile(catalog::find(JUPITER).unwrap());
+    cases.push((PrintFormat::Goo, jupiter, narrowed(&slice, 62)));
+    for (format, mut m, slice) in cases {
         (m.res_x, m.res_y) = (slice.width, slice.height);
         // JXS files drive only the GKone's whole screen.
         let (slice, m) = if format == PrintFormat::Jxs {

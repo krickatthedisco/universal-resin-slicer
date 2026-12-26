@@ -177,6 +177,9 @@ pub struct Machine {
     pub photon_version: u32,
     /// CXDLP version to write, 2 or 3.
     pub cxdlp_version: u32,
+    /// GOO version to write: 51 for the Jupiter 2, which reads no other,
+    /// else 30.
+    pub goo_version: u32,
     pub native_photon: bool,
     pub size_x: f32,
     pub size_y: f32,
@@ -226,6 +229,11 @@ impl Machine {
                 516
             },
             cxdlp_version: 3,
+            goo_version: if profile.format_name == "GOO" && profile.file_version == 51 {
+                51
+            } else {
+                30
+            },
             native_photon: native,
             size_x: profile.size_x,
             size_y: profile.size_y,
@@ -1827,8 +1835,10 @@ mod tests {
             .into_iter()
             .filter(|f| !f.keeps_layer_heights())
             .collect();
-        assert_eq!(single.len(), 8);
+        assert_eq!(single.len(), 9);
         assert!(single.contains(&PrintFormat::Sl1) && single.contains(&PrintFormat::Cxdlp));
+        // It has heights for each layer, but one time for all of them.
+        assert!(single.contains(&PrintFormat::Zcodex));
         assert!(
             PrintFormat::Ctb.keeps_layer_heights() && PrintFormat::CxdlpV4.keeps_layer_heights()
         );

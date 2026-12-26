@@ -947,14 +947,18 @@ fn slice_with(opts: Options) -> Result<()> {
             .extension()
             .and_then(|e| e.to_str())
             .map(str::to_ascii_lowercase)
-            .filter(|e| ["stl", "obj", "3mf"].contains(&e.as_str()))
+            .filter(|e| ["stl", "obj", "3mf", "voxl"].contains(&e.as_str()))
     {
         if target.is_some() {
             bail!("a printer prints a sliced file, not a .{ext}; leave out --send");
         }
         let (parts, notes) = doc.plate_parts();
-        crate::mesh::save_parts(&parts, path)
-            .with_context(|| format!("could not write {}", path.display()))?;
+        if ext == "voxl" {
+            crate::voxl::write(path, &parts, "Supports", machine)?;
+        } else {
+            crate::mesh::save_parts(&parts, path)
+                .with_context(|| format!("could not write {}", path.display()))?;
+        }
         for note in notes {
             println!("{note}");
         }
