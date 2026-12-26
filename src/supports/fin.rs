@@ -150,7 +150,27 @@ pub fn along_edge(bvh: &Bvh, from: Spot, to: Spot, near: &[Spot]) -> Vec<Spot> {
         }
     }
     line.push(to);
-    line
+    // Where the edge drops steeply the way down runs along it and finds no
+    // place on it. The underside straight between its neighbours will do.
+    let mut whole = vec![line[0]];
+    let mut hits = Vec::new();
+    for pair in line.windows(2) {
+        let (a, b) = (pair[0].pos, pair[1].pos);
+        let across = a.truncate().distance(b.truncate());
+        let steps = if across > 1.5 { across.ceil() } else { 1.0 };
+        for k in 1..steps as usize {
+            let at = a.lerp(b, k as f32 / steps);
+            if let Some((pos, normal)) = underside_near(bvh, at, 4.0, &mut hits) {
+                whole.push(Spot {
+                    pos,
+                    normal,
+                    edge: false,
+                });
+            }
+        }
+        whole.push(pair[1]);
+    }
+    whole
 }
 
 /// The lowest skin straight below a point, just inside the model.
@@ -575,6 +595,24 @@ mod tests {
         }
         let found: Vec<_> = line.into_iter().map(Some).collect();
         assert_eq!(rows(&bent, &found).len(), 1);
+    }
+
+    #[test]
+    fn a_stretch_of_edge_not_found_is_held_from_its_underside() {
+        // Nothing seen between the clicks, and an edge too far from the
+        // straight line for a guess: the wall still runs all the way.
+        let bar = bvh(&box_mesh([0.0, 0.0, 6.0], [24.0, 2.0, 12.0]));
+        let at = |x: f32| Spot {
+            pos: Vec3::new(x, 1.0, 6.0),
+            normal: -Vec3::Z,
+            edge: true,
+        };
+        let line = along_edge(&bar, at(1.0), at(23.0), &[]);
+        assert!(line.windows(2).all(|w| {
+            let step = w[1].pos.x - w[0].pos.x;
+            step > 0.0 && step < 1.6
+        }));
+        assert!(line.iter().all(|s| (s.pos.z - 6.0).abs() < 1e-3));
     }
 
     #[test]
