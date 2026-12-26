@@ -2987,6 +2987,17 @@ impl Document {
         }
     }
 
+    /// How many edits undo can take back.
+    pub fn undo_depth(&self) -> usize {
+        self.undo.len()
+    }
+
+    /// Makes one undo of the edits past the first `depth`, whose own undo
+    /// puts back the whole plate.
+    pub fn undo_as_one(&mut self, depth: usize) {
+        self.undo.truncate(depth);
+    }
+
     /// The link of the move between plates the next redo would make again.
     pub fn redo_link(&self) -> Option<u64> {
         match self.redo.last() {

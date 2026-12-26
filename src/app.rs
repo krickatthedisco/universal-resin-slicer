@@ -11,6 +11,7 @@ pub(crate) use drive::HELP as DRIVE_HELP;
 pub(crate) const DRIVE_HELP: &str = "";
 mod exposure;
 mod fixing;
+mod limbs;
 mod lithophane;
 mod modeling;
 mod pixels;
@@ -2758,7 +2759,8 @@ impl AmberApp {
             self.clear_selection();
             self.status = "Selection cleared".into();
         }
-        if undo && !(in_preview && self.undo_pixels()) {
+        let ringing = self.ringing();
+        if undo && !(in_preview && self.undo_pixels()) && !(ringing && self.undo_nodes()) {
             self.undo_edit();
         }
         if redo && !(in_preview && self.redo_pixels()) {
@@ -2798,7 +2800,7 @@ impl AmberApp {
         if paste && let Some(copied) = self.clipboard.clone() {
             self.paste_models(&copied);
         }
-        if delete {
+        if delete && !(ringing && self.delete_node()) {
             self.delete_selected();
         }
         if duplicate {
@@ -9567,6 +9569,9 @@ impl AmberApp {
                 egui::StrokeKind::Middle,
             );
         }
+        if self.ringing() && !self.shaping() {
+            self.paint_nodes(ui, &response);
+        }
         if self.aiming() {
             self.aim_overlay(ui, rect);
         }
@@ -9628,6 +9633,9 @@ impl AmberApp {
 
     /// Takes away the support tip there, or opens the model's menu.
     fn right_click(&mut self, response: &egui::Response) {
+        if self.ringing() && self.limb_right_click(response) {
+            return;
+        }
         let tip = if self.tool == Tool::Support {
             self.pointer_ray(response).and_then(|(o, d)| {
                 let hit = self.visible_hit(o, d);
@@ -9758,6 +9766,9 @@ impl AmberApp {
                     .is_some_and(|(origin, dir)| self.visible_hit(origin, dir).is_none()))
         {
             self.support_orbit = true;
+        }
+        if self.ringing() {
+            self.limb_drag(response);
         }
         let turning = handling && self.support_orbit;
         let select_move = selecting
@@ -11662,6 +11673,7 @@ impl AmberApp {
                 }
             }
             Tool::Text | Tool::Svg => self.click_text(origin, dir),
+            Tool::Cut if self.ringing() => self.limb_click(response, origin, dir),
             Tool::Cut => self.cut_click(origin, dir),
             Tool::Drill => self.drill_click(origin, dir),
             Tool::LayFlat => self.lay_flat_click(origin, dir),

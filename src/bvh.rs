@@ -454,13 +454,26 @@ impl Bvh {
     /// edge, leaves the point outside. A mesh wound inside out has no
     /// inside at all.
     pub fn inside_wound(&self, p: Vec3) -> bool {
+        self.wound_votes(p, 3)
+    }
+
+    /// [`Bvh::inside_wound`], when two of the three rays say so: for a
+    /// question asked of many points, where one ray grazing an edge must
+    /// not settle it.
+    pub fn mostly_inside(&self, p: Vec3) -> bool {
+        self.wound_votes(p, 2)
+    }
+
+    fn wound_votes(&self, p: Vec3, needed: usize) -> bool {
         let dirs = [
             Vec3::new(0.0, 0.0, 1.0),
             Vec3::new(0.5773, 0.5774, -0.5773).normalize(),
             Vec3::new(-0.7, 0.1, 0.71).normalize(),
         ];
         let mut hits = Vec::new();
-        dirs.iter().all(|&dir| {
+        let mut left = dirs.len();
+        let mut votes = 0;
+        for &dir in &dirs {
             self.ray_all(p, dir, f32::MAX, &mut hits);
             let mut winding = 0i32;
             let mut last = (f32::NEG_INFINITY, 0i32);
@@ -474,8 +487,13 @@ impl Bvh {
                 }
                 last = (h.t, sign);
             }
-            winding > 0
-        })
+            left -= 1;
+            votes += usize::from(winding > 0);
+            if votes >= needed || votes + left < needed {
+                break;
+            }
+        }
+        votes >= needed
     }
 }
 

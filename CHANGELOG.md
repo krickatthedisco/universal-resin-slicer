@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Features
+
+- **Cut round a limb.** One click wraps an arm, tail or head, and only that
+  comes off. Move, add or delete the nodes, or place them all yourself.
+- **Pegs you shape on the model.** Turn, tilt, scale and slide a limb's peg by
+  its handles and see it as it will be cut.
+- **Sphere connectors,** as domes or loose balls.
+
+### Fixes
+
+- One undo puts a model cut into pieces back together.
+- Connectors that fit are no longer left out now and then.
+
 ## 0.6.6
 
 ### Features

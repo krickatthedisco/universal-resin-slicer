@@ -26,6 +26,8 @@ pub enum CsgError {
     Open,
     /// Nothing is left: the models do not overlap, or the cut misses.
     Empty,
+    /// Cut round, the pieces still hang together somewhere else.
+    Joined,
     /// Stopped before it finished.
     Cancelled,
     /// The kernel could not work it out.
@@ -37,6 +39,7 @@ impl std::fmt::Display for CsgError {
         match self {
             Self::Open => write!(f, "Model has holes in its surface · repair it first"),
             Self::Empty => write!(f, "Nothing would be left · the models must overlap"),
+            Self::Joined => write!(f, "Still joined somewhere else · put a ring there too"),
             Self::Cancelled => write!(f, "Stopped"),
             Self::Kernel(what) => write!(f, "Geometry failed ({what})"),
         }
@@ -516,6 +519,7 @@ pub fn connector_spots(
 // Cuts.
 
 mod connect;
+pub mod limb;
 
 pub use connect::{
     ConnectorDesign, ConnectorKind, ConnectorShape, Connectors, CutPieces, cut, cut_with,

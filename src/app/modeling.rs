@@ -32,6 +32,8 @@ pub(super) enum CutMethod {
     /// In two, on one plane at any angle.
     #[default]
     Plane,
+    /// Round one limb, leaving the rest of the model whole.
+    Limb,
     /// On a grid of planes square to the axes.
     Grid,
     /// Into wedges round an axis.
@@ -41,8 +43,13 @@ pub(super) enum CutMethod {
 }
 
 impl CutMethod {
-    const ALL: [(CutMethod, &'static str, &'static str); 4] = [
+    const ALL: [(CutMethod, &'static str, &'static str); 5] = [
         (CutMethod::Plane, "In two", "One plane at any angle"),
+        (
+            CutMethod::Limb,
+            "Round a limb",
+            "Takes off an arm, a tail or a head and leaves the rest whole",
+        ),
         (
             CutMethod::Grid,
             "Grid",
@@ -108,6 +115,8 @@ pub(super) struct Cad {
     /// The cut's outline in its plane, kept while the model, the plane and
     /// its place stay as they are.
     pub section: Option<(u64, Arc<Vec<[Vec2; 2]>>)>,
+    /// Cuts round limbs.
+    pub limbs: super::limbs::Limbs,
 }
 
 impl Default for Cad {
@@ -139,6 +148,7 @@ impl Default for Cad {
             spots_for: 0,
             dragging: None,
             section: None,
+            limbs: Default::default(),
         }
     }
 }
@@ -346,6 +356,10 @@ impl AmberApp {
         });
         if self.cad.method != method {
             self.view_rev = self.view_rev.wrapping_add(1);
+        }
+        if self.cad.method == CutMethod::Limb {
+            self.limb_ui(ui, id);
+            return;
         }
         if self.cad.method != CutMethod::Plane {
             self.split_ui(ui, id);
@@ -666,9 +680,10 @@ impl AmberApp {
         );
     }
 
-    fn connector_ui(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn connector_ui(&mut self, ui: &mut egui::Ui) {
         let sides = self.cut_sides();
         let one_cut = self.cad.method == CutMethod::Plane;
+        let limb = self.cad.method == CutMethod::Limb;
         let Cad {
             connectors: c,
             print_pins,
@@ -697,6 +712,8 @@ impl AmberApp {
         if c.kind == ConnectorKind::None {
             return;
         }
+        // A limb's peg is sized on the cut itself.
+        let sized = limb;
         let row = |ui: &mut egui::Ui, value: &mut f32, range, text: &str, unit: &str, tip: &str| {
             ui.add(
                 decimal_slider(value, range)
@@ -707,7 +724,9 @@ impl AmberApp {
             )
             .on_hover_text(tip)
         };
-        if c.kind == ConnectorKind::Magnet {
+        if c.kind == ConnectorKind::Magnet && sized {
+            // The limb picks the magnet.
+        } else if c.kind == ConnectorKind::Magnet {
             ui.horizontal(|ui| {
                 ui.label("Magnet");
                 egui::ComboBox::from_id_salt("cut-magnet")
@@ -743,25 +762,29 @@ impl AmberApp {
                 "The magnet's height",
             );
         } else {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Design");
-                for design in ConnectorDesign::ALL {
-                    ui.selectable_value(&mut c.design, design, design.label())
-                        .on_hover_text(design.about());
-                }
-            });
+            // A ball has only the one design.
+            let ball = c.shape == ConnectorShape::Sphere;
+            if !ball {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Design");
+                    for design in ConnectorDesign::ALL {
+                        ui.selectable_value(&mut c.design, design, design.label())
+                            .on_hover_text(design.about());
+                    }
+                });
+            }
             ui.horizontal(|ui| {
                 ui.label("Shape");
                 egui::ComboBox::from_id_salt("cut-shape")
                     .selected_text(c.shape.label())
                     .show_ui(ui, |ui| {
-                        for shape in ConnectorShape::ALL {
+                        for shape in ConnectorShape::CONNECTORS {
                             ui.selectable_value(&mut c.shape, shape, shape.label());
                         }
                     })
                     .response
                     .on_hover_text(
-                        "One round connector lets the pieces turn · any other shape, or two of them, does not",
+                        "One round connector or ball lets the pieces turn · any other shape, or two of them, does not",
                     );
             });
             if c.kind == ConnectorKind::Dowel {
@@ -791,16 +814,21 @@ impl AmberApp {
             } else {
                 "How far the peg stands out · made shorter by itself where it would come out through the model"
             };
-            row(
-                ui,
-                &mut c.size_mm,
-                1.0..=20.0,
-                "across",
-                " mm",
-                "Across the flats for a shape with sides",
-            );
-            row(ui, &mut c.depth_mm, 1.0..=40.0, "long", " mm", long_tip);
+            if !sized {
+                row(
+                    ui,
+                    &mut c.size_mm,
+                    1.0..=20.0,
+                    "across",
+                    " mm",
+                    "Across the flats for a shape with sides",
+                );
+                if !ball {
+                    row(ui, &mut c.depth_mm, 1.0..=40.0, "long", " mm", long_tip);
+                }
+            }
             match c.design {
+                _ if ball => {}
                 ConnectorDesign::Tapered => {
                     let mut tip = c.tip_ratio * 100.0;
                     if row(
@@ -854,15 +882,17 @@ impl AmberApp {
             " mm",
             "Bevels the mouth of each socket and the tip of each peg, so they find each other",
         );
-        row(
-            ui,
-            &mut c.wall_mm,
-            0.3..=5.0,
-            "wall round sockets",
-            " mm",
-            "The least model left round a socket · connectors keep this far in from the edge of the cut",
-        );
-        if !one_cut {
+        if !sized {
+            row(
+                ui,
+                &mut c.wall_mm,
+                0.3..=5.0,
+                "wall round sockets",
+                " mm",
+                "The least model left round a socket · connectors keep this far in from the edge of the cut",
+            );
+        }
+        if !one_cut && !sized {
             let mut count = c.count as u32;
             ui.add(
                 decimal_slider(&mut count, 1..=12)
@@ -873,12 +903,13 @@ impl AmberApp {
             c.count = count as usize;
         }
         if c.kind == ConnectorKind::Plug {
-            if one_cut {
-                let (ahead, behind) = sides;
+            if one_cut || limb {
+                let (ahead, behind) = if limb { ("limb", "body") } else { sides };
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Pegs on");
-                    ui.radio_value(&mut c.flip, false, format!("the {behind} piece"));
-                    ui.radio_value(&mut c.flip, true, format!("the {ahead} piece"));
+                    let piece = if limb { "" } else { " piece" };
+                    ui.radio_value(&mut c.flip, false, format!("the {behind}{piece}"));
+                    ui.radio_value(&mut c.flip, true, format!("the {ahead}{piece}"));
                 });
             } else {
                 ui.checkbox(&mut c.flip, "Pegs on the other pieces");
@@ -980,7 +1011,7 @@ impl AmberApp {
                 .on_hover_text("Kept clear on every side, for supports and the plate's edge");
                 ui.weak("Pieces may be turned to fit · ones that do not fit on this plate go on new plates");
             }
-            CutMethod::Plane => {}
+            CutMethod::Plane | CutMethod::Limb => {}
         }
         ui.checkbox(&mut self.cad.numbers, "Number the pieces")
             .on_hover_text(
@@ -1044,7 +1075,7 @@ impl AmberApp {
                 CutMethod::Grid => cutting::grid(&world, &grid, &connectors, Some(cancel)),
                 CutMethod::Wedges => cutting::radial(&world, &radial, &connectors, Some(cancel)),
                 CutMethod::Fit => cutting::fit(&world, &fit, &connectors, Some(cancel)),
-                CutMethod::Plane => return Err("Pick a way to cut".into()),
+                CutMethod::Plane | CutMethod::Limb => return Err("Pick a way to cut".into()),
             }
             .map_err(|err| err.to_string())?;
             let rod = rod_to_cut(&mut split.pins, print_pins, connectors.size_mm);
@@ -1057,7 +1088,13 @@ impl AmberApp {
 
     /// Puts a model cut into pieces on the plate, numbered, with any that
     /// do not fit going onto new plates.
-    fn land_split(&mut self, id: u64, split: cutting::Split, numbers: bool, rod: Option<String>) {
+    pub(super) fn land_split(
+        &mut self,
+        id: u64,
+        split: cutting::Split,
+        numbers: bool,
+        rod: Option<String>,
+    ) {
         let count = split.parts.len();
         if count < 2 {
             self.status = "The cuts miss the model · nothing to cut".into();
@@ -1074,6 +1111,7 @@ impl AmberApp {
             .map(|p| (format!("{base} part {}", p.number), p.mesh.clone()))
             .collect();
         let (ids, pins) = self.doc.finish_split(id, parts, split.pins.clone());
+        let depth = self.doc.undo_depth();
         let mut numbered = 0;
         if numbers {
             for (&piece, part) in ids.iter().zip(&split.parts) {
@@ -1107,6 +1145,9 @@ impl AmberApp {
         let mut all = ids.clone();
         all.extend(&pins);
         let new_plates = self.spread_over_plates(&all);
+        if new_plates == 0 {
+            self.doc.undo_as_one(depth);
+        }
         self.cad.sequence = split.sequence;
         self.picked.clear();
         self.tool = Tool::Select;
@@ -1251,6 +1292,10 @@ impl AmberApp {
         let Some(id) = self.design_target() else {
             return;
         };
+        if self.cad.method == CutMethod::Limb {
+            self.paint_limbs(frame);
+            return;
+        }
         if self.cad.method != CutMethod::Plane {
             self.paint_split(frame, id);
             return;
@@ -1849,7 +1894,11 @@ pub(super) enum MeshEdit {
 /// For pins cut from metal rod instead of printed: takes the loose `pins`
 /// away and says how many to cut, of what length, from rod `across` mm
 /// wide. None when the pins are printed, or there are none.
-fn rod_to_cut(pins: &mut Vec<crate::mesh::Mesh>, print: bool, across: f32) -> Option<String> {
+pub(super) fn rod_to_cut(
+    pins: &mut Vec<crate::mesh::Mesh>,
+    print: bool,
+    across: f32,
+) -> Option<String> {
     if print || pins.is_empty() {
         return None;
     }

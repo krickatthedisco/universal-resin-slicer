@@ -9,6 +9,8 @@ together after. Pegs, pins or magnets line the pieces up again.
 - **In two:** one plane at any angle. Drag the slider or click the model
   where the cut should go, tilt the plane about X and Y, or use **Level**,
   **Upright, across X** and **Upright, across Y**.
+- **Round a limb:** takes off an arm, a tail or a head and leaves the rest of
+  the model whole. See [below](#round-a-limb).
 - **Grid:** planes square to X, Y and Z, into 1 to 12 even sections each
   way. **Stagger like bricks** moves every other layer's cuts half a piece
   along, so no seam runs straight through: stronger once glued.
@@ -26,6 +28,36 @@ them cut face down, side by side, ready to print; a piece with pegs stays
 as it is, so its pegs do not end up in the plate. On the many-piece cuts,
 **Number the pieces** sinks each piece's number 0.6 mm into one of its cut
 faces, clear of the connectors.
+
+## Round a limb
+
+Click a limb where it should come off. The cut wraps it there, square across,
+with nodes round it:
+
+- **Drag** a node to move it. The cut bends smoothly to follow.
+- **Click** near the line to add a node.
+- **Right-click** a node to delete it, or press Delete for the one last used.
+- **Drag beside the nodes** to turn the view.
+
+A click on another limb starts another cut. **I place the nodes** wraps
+nothing by itself: click round the limb in any order, and three nodes make a
+cut. **Make flat** takes the nearest flat cut to the nodes, and **Space nodes
+evenly** tidies them.
+
+A limb that touches the body again further along, like a hand on a hip, is
+still joined after one cut. The panel says so: cut there too.
+
+The peg shows inside the model as it will be cut, sized to the limb. Its
+handles are on the model:
+
+- The **three circles** turn it round its middle. Hold Ctrl for steps of 15°.
+- The **orange square** makes all of it bigger or smaller.
+- The **white square** makes it longer or shorter.
+- The **middle** slides it over the cut.
+
+It stops where its socket would come through the skin. **Fit it to the limb**
+starts it over. Undo takes back one change at a time, and after a cut brings
+back the model with its nodes.
 
 ## Connectors
 
@@ -52,7 +84,7 @@ Pegs and pins come in four designs:
 | Stepped | Three steps, each narrower: easy to start, then grips. |
 | Snap | Split into four fingers with a lip that clicks into a groove and holds without glue. **click lip** sets how far the lip stands out: more clicks harder and holds tighter. For tough or flexible resin. |
 
-and seven shapes: round, triangle, square, pentagon, hex, octagon and D (a
+and eight shapes: round, sphere, triangle, square, pentagon, hex, octagon and D (a
 circle with one flat side, like a motor's shaft). One round connector lets
 the pieces turn; any other shape, or two connectors, does not.
 

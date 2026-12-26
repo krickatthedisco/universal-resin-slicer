@@ -101,9 +101,24 @@ pub enum ConnectorShape {
     Octagon,
     /// A circle with one flat side, like a motor's shaft.
     DShape,
+    /// A ball: half of it in each piece.
+    Sphere,
 }
 
 impl ConnectorShape {
+    /// Every shape a connector comes in.
+    pub const CONNECTORS: [ConnectorShape; 8] = [
+        ConnectorShape::Round,
+        ConnectorShape::Sphere,
+        ConnectorShape::Triangle,
+        ConnectorShape::Square,
+        ConnectorShape::Pentagon,
+        ConnectorShape::Hex,
+        ConnectorShape::Octagon,
+        ConnectorShape::DShape,
+    ];
+
+    /// The outlines a straight hole can have.
     pub const ALL: [ConnectorShape; 7] = [
         ConnectorShape::Round,
         ConnectorShape::Triangle,
@@ -123,6 +138,7 @@ impl ConnectorShape {
             ConnectorShape::Hex => "Hex",
             ConnectorShape::Octagon => "Octagon",
             ConnectorShape::DShape => "D",
+            ConnectorShape::Sphere => "Sphere",
         }
     }
 
@@ -134,12 +150,12 @@ impl ConnectorShape {
             ConnectorShape::Pentagon => Some(5),
             ConnectorShape::Hex => Some(6),
             ConnectorShape::Octagon => Some(8),
-            ConnectorShape::Round | ConnectorShape::DShape => None,
+            ConnectorShape::Round | ConnectorShape::DShape | ConnectorShape::Sphere => None,
         }
     }
 
     /// From its middle to a corner, for flats `half` from the middle.
-    fn outer_radius(self, half: f32) -> f32 {
+    pub(super) fn outer_radius(self, half: f32) -> f32 {
         self.corners()
             .map_or(half, |n| half / (PI / n as f32).cos())
     }
@@ -325,6 +341,18 @@ impl Connectors {
                 design: ConnectorDesign::Straight,
                 ..c
             }
+        } else if c.shape == ConnectorShape::Sphere {
+            // As long as it is wide: half of it stands out, or a whole
+            // loose ball.
+            Connectors {
+                design: ConnectorDesign::Straight,
+                chamfer_mm: 0.0,
+                depth_mm: match c.kind {
+                    ConnectorKind::Dowel => c.size_mm,
+                    _ => c.size_mm * 0.5,
+                },
+                ..c
+            }
         } else {
             c
         }
@@ -368,6 +396,15 @@ impl Connectors {
         let drop = if socket { self.drop() + extra } else { 0.0 };
         let h = self.size_mm * 0.5;
         let end = long + drop;
+        if self.shape == ConnectorShape::Sphere {
+            const STEPS: usize = 16;
+            return (0..=STEPS)
+                .map(|k| {
+                    let (up, out) = (PI * 0.5 * k as f32 / STEPS as f32).sin_cos();
+                    (end * up, h * out)
+                })
+                .collect();
+        }
         let mut out = match self.design {
             ConnectorDesign::Straight => vec![(0.0, h), (end, h)],
             ConnectorDesign::Tapered => {
@@ -472,6 +509,44 @@ impl Connectors {
         }
     }
 
+    /// How much of its length a connector at `spot` can keep with model
+    /// left round its sockets. None when there is no room for it.
+    fn kept(&self, bvh: &Bvh, frame: &Frame, spot: Vec3) -> Option<f32> {
+        let c = self;
+        let long = match c.kind {
+            ConnectorKind::Dowel => c.depth_mm * 0.5,
+            _ => c.depth_mm,
+        };
+        // The sides with a socket, which must not come through the skin.
+        let sides: &[f32] = match (c.kind, c.flip) {
+            (ConnectorKind::Plug, false) => &[1.0],
+            (ConnectorKind::Plug, true) => &[-1.0],
+            _ => &[1.0, -1.0],
+        };
+        SHORTER.into_iter().find(|&part| {
+            let mut levels = c.profile(long * part, true, Connectors::SKIN_MM);
+            // Just off the plane, where the piece's own face is.
+            levels[0].0 = 0.03;
+            sides.iter().all(|&side| {
+                let turned;
+                let levels = if side > 0.0 {
+                    &levels
+                } else {
+                    turned = mirrored(&levels);
+                    &turned
+                };
+                let grow = c.clearance_mm + Connectors::SKIN_MM;
+                room_for(bvh, frame, c.shape, spot, levels, grow)
+            })
+        })
+    }
+
+    /// Whether one fits at `spot`, a place on the plane and a height from
+    /// it, at its full length.
+    pub(super) fn stands(&self, bvh: &Bvh, frame: &Frame, spot: Vec3) -> bool {
+        self.sanitized().kept(bvh, frame, spot) == Some(1.0)
+    }
+
     /// Where the connectors of a cut along `frame` would go, as the pegs,
     /// pins or magnets themselves standing across the plane: to show before
     /// cutting.
@@ -516,7 +591,7 @@ fn room_for(
     levels: &[(f32, f32)],
     grow: f32,
 ) -> bool {
-    let solid = |p: Vec2, z: f32| bvh.inside_wound(frame.to_world(Vec3::new(p.x, p.y, at.z + z)));
+    let solid = |p: Vec2, z: f32| bvh.mostly_inside(frame.to_world(Vec3::new(p.x, p.y, at.z + z)));
     let middle = Vec2::new(at.x, at.y);
     levels.windows(2).all(|pair| {
         let ((z0, h0), (z1, h1)) = (pair[0], pair[1]);
@@ -644,30 +719,7 @@ pub(super) fn join(
             ConnectorKind::Dowel => c.depth_mm * 0.5,
             _ => c.depth_mm,
         };
-        // The sides with a socket, which must not come through the skin.
-        let sides: &[f32] = match (c.kind, c.flip) {
-            (ConnectorKind::Plug, false) => &[1.0],
-            (ConnectorKind::Plug, true) => &[-1.0],
-            _ => &[1.0, -1.0],
-        };
-        let keeps = |spot: Vec3| {
-            SHORTER.into_iter().find(|&part| {
-                let mut levels = c.profile(long * part, true, Connectors::SKIN_MM);
-                // Just off the plane, where the piece's own face is.
-                levels[0].0 = 0.03;
-                sides.iter().all(|&side| {
-                    let turned;
-                    let levels = if side > 0.0 {
-                        &levels
-                    } else {
-                        turned = mirrored(&levels);
-                        &turned
-                    };
-                    let grow = c.clearance_mm + Connectors::SKIN_MM;
-                    room_for(&bvh, frame, c.shape, spot, levels, grow)
-                })
-            })
-        };
+        let keeps = |spot: Vec3| c.kept(&bvh, frame, spot);
         let mut fitted: Vec<(Vec3, f32)> = spots
             .iter()
             .filter_map(|&spot| keeps(spot).map(|part| (spot, part)))
@@ -775,7 +827,7 @@ mod tests {
 
     #[test]
     fn every_shape_and_design_fits_its_socket_without_touching() {
-        for shape in ConnectorShape::ALL {
+        for shape in ConnectorShape::CONNECTORS {
             for design in ConnectorDesign::ALL {
                 for kind in [ConnectorKind::Plug, ConnectorKind::Dowel] {
                     let c = Connectors {
@@ -790,6 +842,11 @@ mod tests {
                         ..Connectors::default()
                     };
                     let what = format!("{} {} {}", shape.label(), design.label(), kind.label());
+                    let long = match (shape, kind) {
+                        (ConnectorShape::Sphere, _) => 3.0,
+                        (_, ConnectorKind::Plug) => 8.0,
+                        _ => 4.0,
+                    };
                     let pieces = cut_cube(c);
                     assert_eq!((pieces.made, pieces.shorter), (1, 0), "{what}");
                     assert!(closed(&pieces.ahead) && closed(&pieces.behind), "{what}");
@@ -799,7 +856,7 @@ mod tests {
                         Some(pin) => {
                             assert!(closed(pin), "{what}");
                             let mut pin = pin.clone();
-                            pin.translate([15.0, 15.0, 11.0]);
+                            pin.translate([15.0, 15.0, 15.0 - long]);
                             let pin = Solid::from_mesh(&pin).unwrap();
                             let behind = Solid::from_mesh(&pieces.behind).unwrap();
                             let shared = behind.intersect(&pin, None).unwrap().volume()
@@ -815,11 +872,6 @@ mod tests {
                         }
                     };
                     // And the peg is a real one, all the way in.
-                    let long = if kind == ConnectorKind::Plug {
-                        8.0
-                    } else {
-                        4.0
-                    };
                     assert!((reach - 15.0 - long).abs() < 1e-3, "{what}: {reach}");
                 }
             }
@@ -1003,7 +1055,7 @@ mod tests {
     fn every_shape_is_as_wide_as_asked() {
         // From the middle to the nearest side is half the size, or half
         // that to the flat of a D.
-        for shape in ConnectorShape::ALL {
+        for shape in ConnectorShape::CONNECTORS {
             let points = shape.outline(3.0, 0.0, 64);
             let n = points.len();
             let nearest = (0..n)
