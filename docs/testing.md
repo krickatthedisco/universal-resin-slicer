@@ -58,7 +58,8 @@ input. Set `AMBER_DATA` to a folder to keep its settings between runs, and
 
 `T` is one of these:
 
-- a name on the screen: `click Slice`. Icons in names are left out. `Slice #2`
+- a name on the screen: `click Slice`. Icons in names are left out, and a
+  control without a name lists as `(no name)`: please give it one. `Slice #2`
   is the second of that name, in reading order.
 - a widget beside a name: `X > 2` is the second one to the right of X.
 - a place in points from the window's top left corner: `click 500 400`. The

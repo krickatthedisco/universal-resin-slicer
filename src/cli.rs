@@ -34,14 +34,14 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 const HELP: &str = "\
-amber slice <model.stl|obj|3mf|ply|plate.amber>... [options]
+amber slice <model.stl|obj|3mf|ply|plate.amber|scene.voxl>... [options]
 
   -o, --output FILE        where to write; the suffix picks the container
                            (default: the first model's name, in the file the
                            printer reads). A .3mf, .stl or .obj name writes
                            the plate with its supports as a mesh to share
                            instead: a 3MF keeps each model and the supports
-                           apart
+                           apart. A .voxl name writes a DragonFruit scene
   --printer ID             a printer from `amber printers`
                            (default: the plate's printer, else anycubic-photon-m3-max)
   --resin NAME             a resin from `amber resins`, by id or name; fills

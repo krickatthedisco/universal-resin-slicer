@@ -715,7 +715,7 @@ impl AmberApp {
                             egui::TextEdit::singleline(&mut form.printer.host)
                                 .hint_text("192.168.1.40 or printer.local:8080")
                                 .desired_width(200.0),
-                        );
+                        ).named("Address");
                         let finding = form.finding.is_some();
                         if ui
                             .add_enabled(
@@ -757,12 +757,12 @@ impl AmberApp {
                         egui::TextEdit::singleline(&mut form.printer.name)
                             .hint_text("Name")
                             .desired_width(200.0),
-                    );
+                    ).named("Printer name");
                     ui.end_row();
 
                     if form.printer.kind.user() {
                         ui.label("User");
-                        ui.add(egui::TextEdit::singleline(&mut form.printer.user).desired_width(200.0));
+                        ui.add(egui::TextEdit::singleline(&mut form.printer.user).desired_width(200.0)).named("User name");
                         ui.end_row();
                     }
                     if let Some(hint) = form.printer.kind.password() {
@@ -772,10 +772,10 @@ impl AmberApp {
                                 egui::TextEdit::singleline(&mut form.printer.password)
                                     .password(!form.reveal)
                                     .desired_width(200.0),
-                            )
+                            ).named("Password")
                             .on_hover_text(hint);
                             let eye = if form.reveal { icon::EYE_SLASH } else { icon::EYE };
-                            if ui.little_button(eye).on_hover_text("Show or hide it").clicked() {
+                            if ui.little_button(eye).named("Show or hide the password").on_hover_text("Show or hide it").clicked() {
                                 form.reveal = !form.reveal;
                             }
                         });
@@ -791,7 +791,7 @@ impl AmberApp {
                                 "rtsp://… or http://…"
                             })
                             .desired_width(260.0),
-                    )
+                    ).named("Camera address")
                     .on_hover_text(
                         "RTSP (H.264) or HTTP (MJPEG or stills) address\nCredentials go in the address: rtsp://user:password@camera/stream\nEmpty: the printer's own camera, if any",
                     );
@@ -1115,6 +1115,7 @@ impl AmberApp {
                                                     can_print,
                                                     egui::Button::new(icon::PLAY).small(),
                                                 )
+                                                .named("Print")
                                                 .on_hover_text("Print it")
                                                 .clicked()
                                         {
@@ -1129,6 +1130,7 @@ impl AmberApp {
                                                     !busy,
                                                     egui::Button::new(icon::TRASH).small(),
                                                 )
+                                                .named("Delete from the printer")
                                                 .on_hover_text("Delete from the printer")
                                                 .clicked()
                                         {
@@ -1998,7 +2000,7 @@ impl AmberApp {
                                             )
                                             .hint_text("Filter files…")
                                             .desired_width(ui.available_width()),
-                                        );
+                                        ).named("Filter files");
                                         ui.add_space(4.0);
 
                                         match &seen.files {
@@ -2236,7 +2238,7 @@ impl AmberApp {
                                                 )
                                                 .hint_text(hint)
                                                 .desired_width((ui.available_width() - 68.0).max(120.0)),
-                                            );
+                                            ).named("Command");
                                             let submit = (resp.lost_focus()
                                                 && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                                                 || ui

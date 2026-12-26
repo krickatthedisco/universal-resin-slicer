@@ -88,6 +88,8 @@ Help → How to print (F1) repeats the steps.
 
 - Import STL (binary or ASCII), OBJ, 3MF and PLY (text or binary). Each
   object in a 3MF file comes in as its own model, where the file puts it.
+  DragonFruit scenes (`.voxl`) open too, with their plates, printer and
+  supports.
   Several models per plate, each with its own supports, holes and paint.
 - Move, rotate, scale to a size in millimetres, mirror, lay a face flat,
   auto-orient (the way up that needs the fewest supports, with flat faces
@@ -110,8 +112,9 @@ Help → How to print (F1) repeats the steps.
 - Cut the view at two heights to see inside and to click supports onto the
   surface that is left. The cut is capped with a solid face.
 - Save the plate as an `.amber` file with everything on it, or export it as
-  3MF (each model and the supports kept apart), STL or OBJ for another
-  program.
+  3MF (each model and the supports kept apart), STL, OBJ or a DragonFruit
+  scene for another program. The `.amber` format is open, for any program to
+  read and write: see [docs/amber-format.md](docs/amber-format.md).
 - Amber keeps a copy of the plate as you work. If the window closes before
   the plate is saved, or Amber stops unexpectedly, the next start offers
   the plate back with **Restore** (also under File → Restore last plate).
@@ -282,7 +285,7 @@ previews:
 | Anycubic zip | `.pm7`, `.pm7m`, `.pwsz`, `.pp1`, `.pp1m`, `.pm4u` | Anycubic M7, M7 Max, M7 Pro, P1, P1 Max, Mono 4 Ultra |
 | Chitubox CTB v2–v5 | `.ctb` | Older Chitu boards: Creality LD, EPAX, Elegoo Mars and Mars 2, Peopoly Phenom, Phrozen 4K, QIDI, UniFormation GKtwo |
 | Encrypted CTB | `.ctb` | Elegoo Saturn 2, 8K and 4 Ultra, Mars 3 and 5 Ultra, Jupiter; Phrozen 8K, 16K and Revo; EPAX 5K and 8K; Nova3D Whale; UniFormation GK3; ApexMaker |
-| Elegoo GOO | `.goo`, `.prz` | Elegoo Saturn 3, 3 Ultra and 4, Mars 4 and 5, Jupiter 2 and SE, Phrozen Sonic Mini 8K S |
+| Elegoo GOO | `.goo`, `.prz` | Elegoo Saturn 3, 3 Ultra and 4, Mars 4 and 5, Jupiter SE, Jupiter 2 (GOO 5.1), Phrozen Sonic Mini 8K S |
 | CBDDLP and Photon | `.cbddlp`, `.photon` | Original Anycubic Photon and early Chitu printers |
 | Creality CXDLP v2/v3 and v4 | `.cxdlp`, `.cxdlpv4` | All HALOT and CT printers |
 | Prusa SL1 | `.sl1` | Prusa SL1 and SL1S Speed |
@@ -336,6 +339,7 @@ amber slice cup.stl --supports medium --vent-cups  # drill a vent into each suct
 amber slice bust.stl --hollow 2 --supports medium   # hollow, drained at the lowest point
 amber slice plate.amber -o plate.3mf            # the plate and its supports as a mesh
 amber slice project.amber --plate 2             # the second plate of a project
+amber slice scene.voxl --supports none          # a DragonFruit scene, its supports kept
 amber slice model.stl --send "Workshop Saturn" --print
 amber info print.ctb --layers                   # what is in a print file
 amber convert print.pwmx --printer anycubic-photon-mono-m7 --exposure 2.2

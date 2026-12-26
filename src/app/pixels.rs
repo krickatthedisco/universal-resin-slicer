@@ -306,14 +306,14 @@ impl AmberApp {
                         "Lit areas with nothing lit below them, in red · support them or remove them with Fill and Dark",
                     );
                 if ui
-                    .add_enabled(down.is_some(), egui::Button::new(icon::CARET_DOWN))
+                    .add_enabled(down.is_some(), egui::Button::new(icon::CARET_DOWN)).named("Previous island")
                     .on_hover_text("The next layer down with islands")
                     .clicked()
                 {
                     go = down;
                 }
                 if ui
-                    .add_enabled(up.is_some(), egui::Button::new(icon::CARET_UP))
+                    .add_enabled(up.is_some(), egui::Button::new(icon::CARET_UP)).named("Next island")
                     .on_hover_text("The next layer up with islands")
                     .clicked()
                 {
@@ -350,14 +350,14 @@ impl AmberApp {
                     "Closed below and open toward the film · each lift pulls on it · blue rings on the plate",
                 );
                 if ui
-                    .add_enabled(cup_down.is_some(), egui::Button::new(icon::CARET_DOWN))
+                    .add_enabled(cup_down.is_some(), egui::Button::new(icon::CARET_DOWN)).named("Previous suction cup")
                     .on_hover_text("The next suction cup down")
                     .clicked()
                 {
                     go = cup_down;
                 }
                 if ui
-                    .add_enabled(cup_up.is_some(), egui::Button::new(icon::CARET_UP))
+                    .add_enabled(cup_up.is_some(), egui::Button::new(icon::CARET_UP)).named("Next suction cup")
                     .on_hover_text("The next suction cup up")
                     .clicked()
                 {
@@ -383,24 +383,25 @@ impl AmberApp {
                 .add_enabled(
                     !p.undo.is_empty(),
                     egui::Button::new(icon::ARROW_COUNTER_CLOCKWISE),
-                )
+                ).named("Undo pixels")
                 .on_hover_text(super::keys("Undo pixel edit (Ctrl+Z)"))
                 .clicked();
             redo = ui
-                .add_enabled(!p.redo.is_empty(), egui::Button::new(icon::ARROW_CLOCKWISE))
+                .add_enabled(!p.redo.is_empty(), egui::Button::new(icon::ARROW_CLOCKWISE)).named("Redo pixels")
                 .on_hover_text(super::keys("Redo pixel edit (Ctrl+Y)"))
                 .clicked();
         });
         if p.on {
             ui.horizontal_wrapped(|ui| {
                 if p.tool.sized() {
-                    ui.label("Size");
+                    let by = ui.label("Size").id;
                     ui.add(
                         decimal_drag(&mut p.size)
                             .range(1..=999)
                             .speed(0.25)
                             .suffix(" px"),
                     )
+                    .labelled_by(by)
                     .on_hover_text(format!(
                         "{:.3} mm across · [ and ] to resize",
                         p.size as f32 * pixel_mm
@@ -412,8 +413,9 @@ impl AmberApp {
                     ui.separator();
                 }
                 if p.light {
-                    ui.label("Gray");
+                    let by = ui.label("Gray").id;
                     ui.add(decimal_slider(&mut p.gray, 17..=255).step_by(17.0))
+                        .labelled_by(by)
                         .on_hover_text("Cure strength · 255 is full light · layers keep 16 levels");
                     ui.separator();
                 }

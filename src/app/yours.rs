@@ -174,7 +174,7 @@ impl AmberApp {
                     egui::TextEdit::singleline(&mut p.name)
                         .hint_text("Printer name")
                         .desired_width(260.0),
-                );
+                ).named("Printer name");
                 ui.end_row();
 
                 ui.label("Maker");
@@ -182,7 +182,7 @@ impl AmberApp {
                     egui::TextEdit::singleline(&mut p.vendor)
                         .hint_text("Brand")
                         .desired_width(260.0),
-                );
+                ).named("Brand");
                 ui.end_row();
 
                 ui.label("File format");
@@ -220,8 +220,8 @@ impl AmberApp {
                 ui.label("Screen");
                 ui.horizontal(|ui| {
                     ui.add(decimal_drag(&mut p.res_x).range(16..=65_536).speed(8.0));
-                    ui.label("×");
-                    ui.add(decimal_drag(&mut p.res_y).range(16..=65_536).speed(8.0));
+                    let by = ui.label("×").id;
+                    ui.add(decimal_drag(&mut p.res_y).range(16..=65_536).speed(8.0)).labelled_by(by);
                     ui.label("pixels");
                 });
                 ui.end_row();
@@ -235,14 +235,14 @@ impl AmberApp {
                             .max_decimals(3)
                             .suffix(" mm"),
                     );
-                    ui.label("×");
+                    let by = ui.label("×").id;
                     ui.add(
                         decimal_drag(&mut p.size_y)
                             .range(5.0..=2000.0)
                             .speed(0.1)
                             .max_decimals(3)
                             .suffix(" mm"),
-                    );
+                    ).labelled_by(by);
                 })
                 .response
                 .on_hover_text("Lit part of the screen, from the maker's specs");
@@ -257,13 +257,13 @@ impl AmberApp {
                 }
                 ui.end_row();
 
-                ui.label("Build height");
+                let by = ui.label("Build height").id;
                 ui.add(
                     decimal_drag(&mut p.size_z)
                         .range(5.0..=2000.0)
                         .speed(0.5)
                         .suffix(" mm"),
-                );
+                ).labelled_by(by);
                 ui.end_row();
 
                 ui.label("Image");
@@ -279,13 +279,13 @@ impl AmberApp {
                 ui.label("Lift");
                 ui.horizontal(|ui| {
                     ui.add(decimal_drag(&mut p.lift_mm).range(0.5..=50.0).speed(0.1).suffix(" mm"));
-                    ui.label("at");
+                    let by = ui.label("at").id;
                     ui.add(
                         decimal_drag(&mut p.lift_speed)
                             .range(0.05..=50.0)
                             .speed(0.05)
                             .suffix(" mm/s"),
-                    );
+                    ).labelled_by(by);
                 });
                 ui.end_row();
 
@@ -297,13 +297,13 @@ impl AmberApp {
                             .speed(0.05)
                             .suffix(" mm/s"),
                     );
-                    ui.label("· light off");
+                    let by = ui.label("· light off").id;
                     ui.add(
                         decimal_drag(&mut p.light_off_s)
                             .range(0.0..=60.0)
                             .speed(0.05)
                             .suffix(" s"),
-                    );
+                    ).labelled_by(by);
                 });
                 ui.end_row();
             });
@@ -399,6 +399,7 @@ impl AmberApp {
                     }
                     if ui
                         .little_button(icon::TRASH)
+                        .named("Delete")
                         .on_hover_text("Delete")
                         .clicked()
                     {
@@ -421,7 +422,9 @@ impl AmberApp {
             Some((name, this_printer)) => {
                 let mut finish = None;
                 ui.horizontal_wrapped(|ui| {
-                    let edit = ui.add(egui::TextEdit::singleline(name).desired_width(180.0));
+                    let edit = ui
+                        .add(egui::TextEdit::singleline(name).desired_width(180.0))
+                        .named("Name");
                     let entered =
                         edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     let ok = !name.trim().is_empty();

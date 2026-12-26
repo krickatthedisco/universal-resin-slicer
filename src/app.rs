@@ -4326,7 +4326,8 @@ impl AmberApp {
                 egui::TextEdit::singleline(&mut self.printer_filter)
                     .hint_text("Search printers")
                     .desired_width(f32::INFINITY),
-            );
+            )
+            .named("Search printers");
             let filter = self.printer_filter.to_ascii_lowercase();
             let current = self.machine.id;
             let mut pick = None;
@@ -4379,7 +4380,8 @@ impl AmberApp {
                 egui::TextEdit::singleline(&mut self.resin_filter)
                     .hint_text("Search resins")
                     .desired_width(f32::INFINITY),
-            );
+            )
+            .named("Search resins");
             let filter = self.resin_filter.to_ascii_lowercase();
             let machine_id = self.machine.id;
             let mut with_profile = std::collections::HashSet::new();
@@ -4555,6 +4557,7 @@ impl AmberApp {
         self.format_combo(ui);
         ui.label("File name");
         ui.text_edit_singleline(&mut self.export_name)
+            .named("File name")
             .on_hover_text("Some printers skip files with long names");
         if ui
             .button("Save plate…")
@@ -4868,12 +4871,14 @@ impl AmberApp {
         on_model: bool,
     ) -> bool {
         let mut changed = false;
-        let edit = ui.add(
-            egui::TextEdit::multiline(&mut label.text)
-                .desired_rows(2)
-                .desired_width(f32::INFINITY)
-                .hint_text("Text · Enter for a new line"),
-        );
+        let edit = ui
+            .add(
+                egui::TextEdit::multiline(&mut label.text)
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Text · Enter for a new line"),
+            )
+            .named("Text");
         self.text_typing = edit.has_focus();
         changed |= edit.changed();
         ui.horizontal(|ui| {
@@ -4894,7 +4899,7 @@ impl AmberApp {
             .num_columns(2)
             .spacing([10.0, 4.0])
             .show(ui, |ui| {
-                ui.label("Letter height");
+                let by = ui.label("Letter height").id;
                 changed |= ui
                     .add(
                         decimal_drag(&mut label.style.height_mm)
@@ -4903,6 +4908,7 @@ impl AmberApp {
                             .speed(0.05)
                             .suffix(" mm"),
                     )
+                    .labelled_by(by)
                     .on_hover_text("Capital letter height")
                     .changed();
                 ui.end_row();
@@ -4939,7 +4945,7 @@ impl AmberApp {
                     }
                     ui.end_row();
                 }
-                ui.label("Letter spacing");
+                let by = ui.label("Letter spacing").id;
                 changed |= ui
                     .add(
                         decimal_drag(&mut label.style.spacing_mm)
@@ -4948,10 +4954,11 @@ impl AmberApp {
                             .speed(0.02)
                             .suffix(" mm"),
                     )
+                    .labelled_by(by)
                     .changed();
                 ui.end_row();
                 if label.text.contains('\n') {
-                    ui.label("Line spacing");
+                    let by = ui.label("Line spacing").id;
                     changed |= ui
                         .add(
                             decimal_drag(&mut label.style.line_gap)
@@ -4960,10 +4967,11 @@ impl AmberApp {
                                 .speed(0.01)
                                 .suffix(" ×"),
                         )
+                        .labelled_by(by)
                         .changed();
                     ui.end_row();
                 }
-                ui.label("Slant");
+                let by = ui.label("Slant").id;
                 changed |= ui
                     .add(
                         decimal_drag(&mut label.style.skew_deg)
@@ -4972,11 +4980,12 @@ impl AmberApp {
                             .speed(0.2)
                             .suffix("°"),
                     )
+                    .labelled_by(by)
                     .on_hover_text("Lean the letters")
                     .changed();
                 ui.end_row();
                 if on_model {
-                    ui.label("Turn");
+                    let by = ui.label("Turn").id;
                     changed |= ui
                         .add(
                             decimal_slider(&mut label.angle_deg, -180.0..=180.0)
@@ -4984,6 +4993,7 @@ impl AmberApp {
                                 .step_by(1.0)
                                 .suffix("°"),
                         )
+                        .labelled_by(by)
                         .on_hover_text("Turn the text on the surface")
                         .changed();
                     ui.end_row();
@@ -5037,7 +5047,8 @@ impl AmberApp {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.font_filter)
                                 .hint_text(format!("Search {} fonts", list.len())),
-                        );
+                        )
+                        .named("Search fonts");
                         let filter = self.font_filter.to_lowercase();
                         egui::ScrollArea::vertical()
                             .max_height(260.0)
@@ -5062,6 +5073,7 @@ impl AmberApp {
             });
         if (ui
             .button(icon::FOLDER_OPEN)
+            .named("Font from a file")
             .on_hover_text("Font file (TTF, OTF, TTC)")
             .clicked()
             || files::ready(&Ask::Font))
@@ -5305,7 +5317,7 @@ impl AmberApp {
             .num_columns(2)
             .spacing([10.0, 4.0])
             .show(ui, |ui| {
-                ui.label("Width");
+                let by = ui.label("Width").id;
                 changed |= ui
                     .add(
                         decimal_drag(&mut art.width_mm)
@@ -5315,6 +5327,7 @@ impl AmberApp {
                             .max_decimals(2)
                             .suffix(" mm"),
                     )
+                    .labelled_by(by)
                     .changed();
                 ui.end_row();
                 ui.label("Height");
@@ -5349,7 +5362,7 @@ impl AmberApp {
                     .changed();
                 ui.end_row();
                 if on_model {
-                    ui.label("Turn");
+                    let by = ui.label("Turn").id;
                     changed |= ui
                         .add(
                             decimal_slider(angle_deg, -180.0..=180.0)
@@ -5357,6 +5370,7 @@ impl AmberApp {
                                 .step_by(1.0)
                                 .suffix("°"),
                         )
+                        .labelled_by(by)
                         .on_hover_text("Turn the drawing on the surface")
                         .changed();
                     ui.end_row();
@@ -6158,20 +6172,24 @@ impl AmberApp {
             let mut started = false;
             let mut changed = false;
             ui.horizontal(|ui| {
-                ui.label("X");
-                let rx = ui.add(
-                    decimal_drag(&mut x)
-                        .update_while_editing(false)
-                        .speed(0.05)
-                        .suffix(" mm"),
-                );
-                ui.label("Y");
-                let ry = ui.add(
-                    decimal_drag(&mut y)
-                        .update_while_editing(false)
-                        .speed(0.05)
-                        .suffix(" mm"),
-                );
+                let by = ui.label("X").id;
+                let rx = ui
+                    .add(
+                        decimal_drag(&mut x)
+                            .update_while_editing(false)
+                            .speed(0.05)
+                            .suffix(" mm"),
+                    )
+                    .labelled_by(by);
+                let by = ui.label("Y").id;
+                let ry = ui
+                    .add(
+                        decimal_drag(&mut y)
+                            .update_while_editing(false)
+                            .speed(0.05)
+                            .suffix(" mm"),
+                    )
+                    .labelled_by(by);
                 started = rx.drag_started() || ry.drag_started();
                 changed = rx.changed() || ry.changed();
             });
@@ -6762,7 +6780,7 @@ impl AmberApp {
             "Keep the piece each hole cuts out as a plug beside the model · once the inside is clean, set it back in with a drop of resin and cure",
         );
         ui.add_enabled_ui(self.doc.hole_keep, |ui| {
-            ui.label("Plug fit (mm)");
+            let by = ui.label("Plug fit (mm)").id;
             ui.add(
                 decimal_drag(&mut self.doc.plug_fit_mm)
                     .update_while_editing(false)
@@ -6770,6 +6788,7 @@ impl AmberApp {
                     .range(0.0..=1.0)
                     .fixed_decimals(2),
             )
+            .labelled_by(by)
             .on_hover_text("Gap all round so the plug slides back in");
         });
         if edited {
@@ -8709,7 +8728,8 @@ impl AmberApp {
             egui::TextEdit::singleline(&mut self.printer_filter)
                 .hint_text("Search printers")
                 .desired_width(f32::INFINITY),
-        );
+        )
+        .named("Search printers");
         let machine_id = self.machine.id;
         let filter = self.printer_filter.to_ascii_lowercase();
         let mut pick_printer: Option<&'static str> = None;
@@ -8757,7 +8777,8 @@ impl AmberApp {
             egui::TextEdit::singleline(&mut self.resin_filter)
                 .hint_text("Search resins")
                 .desired_width(f32::INFINITY),
-        );
+        )
+        .named("Search resins");
         let resin_filter = self.resin_filter.to_ascii_lowercase();
         let only_profiled = self.only_profiled && !yours;
         let mut with_profile = std::collections::HashSet::new();
@@ -9353,7 +9374,8 @@ impl AmberApp {
         }
         ui.add_space(6.0);
         ui.label("File name");
-        ui.text_edit_singleline(&mut self.export_name);
+        ui.text_edit_singleline(&mut self.export_name)
+            .named("File name");
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let slicing = self.job.is_some();
@@ -11920,7 +11942,9 @@ impl AmberApp {
             ui.label("Go to");
         }
         let mut text = format!("{}", self.preview_index + 1);
-        let response = ui.add(egui::TextEdit::singleline(&mut text).desired_width(64.0));
+        let response = ui
+            .add(egui::TextEdit::singleline(&mut text).desired_width(64.0))
+            .named("Layer number");
         if response.changed()
             && let Ok(n) = text.trim().parse::<usize>()
             && n >= 1
@@ -12458,7 +12482,7 @@ fn drag_f32(
     suffix: &str,
 ) -> bool {
     ui.horizontal(|ui| {
-        ui.label(label);
+        let name = ui.label(label).id;
         ui.add(
             decimal_drag(value)
                 .update_while_editing(false)
@@ -12466,6 +12490,7 @@ fn drag_f32(
                 .range(min..=max)
                 .suffix(unit(suffix)),
         )
+        .labelled_by(name)
         .changed()
     })
     .inner
@@ -12495,13 +12520,13 @@ fn variable_layers_ui(
             s.max_layer_mm = s.min_layer_mm;
         }
         ui.horizontal(|ui| {
-            ui.label("Detail");
+            let by = ui.label("Detail").id;
             changed |= ui
                 .add(
                     decimal_slider(&mut s.layer_detail, 0.0..=1.0)
                         .show_value(false)
                         .update_while_editing(false),
-                )
+                ).labelled_by(by)
                 .on_hover_text(format!(
                     "Max step on slopes: {:.3} mm · left: faster · right: finer",
                     s.cusp_mm()
@@ -12575,7 +12600,7 @@ fn drag_int<T: egui::emath::Numeric>(
     suffix: &str,
 ) -> bool {
     ui.horizontal(|ui| {
-        ui.label(label);
+        let name = ui.label(label).id;
         ui.add(
             decimal_drag(value)
                 .update_while_editing(false)
@@ -12583,6 +12608,7 @@ fn drag_int<T: egui::emath::Numeric>(
                 .range(min..=max)
                 .suffix(unit(suffix)),
         )
+        .labelled_by(name)
         .changed()
     })
     .inner

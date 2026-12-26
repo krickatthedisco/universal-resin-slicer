@@ -50,6 +50,11 @@ services.
 Give the printer a fixed address in your router (a DHCP reservation) so
 it keeps the same one.
 
+A UV exposure test or vat clean turns the screen's light on, and Amber turns
+it off again: when the time is up, when you press **Turn light off**, and when
+you close Amber. If Amber cannot reach the printer to do so it says so; switch
+the printer off then.
+
 On a Mac, allow Amber when macOS asks whether it may find devices on your
 local network. Without that, finding printers, sending and watching all
 fail. If you said no, turn Amber on under System Settings, Privacy &

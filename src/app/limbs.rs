@@ -227,6 +227,11 @@ impl Default for Limbs {
 }
 
 impl Limbs {
+    /// The model is being made ready to cut.
+    pub(super) fn preparing(&self) -> bool {
+        self.making.is_some()
+    }
+
     fn remember(&mut self) {
         self.past.push(self.nodes());
         self.future.clear();

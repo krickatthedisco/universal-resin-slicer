@@ -395,7 +395,7 @@ impl AmberApp {
             .on_hover_text("Plane position through the model");
         });
         ui.horizontal(|ui| {
-            ui.label("Tilt");
+            let by = ui.label("Tilt").id;
             ui.add(
                 decimal_drag(&mut self.cad.tilt[0])
                     .update_while_editing(false)
@@ -403,6 +403,7 @@ impl AmberApp {
                     .speed(0.5)
                     .suffix("° X"),
             )
+            .labelled_by(by)
             .on_hover_text("Tilt about the X axis");
             ui.add(
                 decimal_drag(&mut self.cad.tilt[1])

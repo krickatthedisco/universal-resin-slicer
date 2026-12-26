@@ -236,6 +236,8 @@ struct Model {
     id: String,
     name: String,
     hidden: bool,
+    /// Supports drawn as a model.
+    props: bool,
     plate: usize,
     mesh: Mesh,
     /// Where its middle stands in the scene.
@@ -341,6 +343,8 @@ pub fn read_bytes(data: &[u8], current: Machine) -> Result<Opened> {
         };
         let mut doc = Document::new();
         let mut aside = Vec::new();
+        let mut held: Vec<(u64, &Model)> = Vec::new();
+        let mut props = Vec::new();
         for m in here {
             let id = doc.add_mesh(m.name.clone(), m.mesh.clone());
             if let Some(obj) = doc.object_mut(id) {
@@ -367,6 +371,26 @@ pub fn read_bytes(data: &[u8], current: Machine) -> Result<Opened> {
             }
             if m.hidden {
                 aside.push(id);
+            }
+            if m.props {
+                props.push((id, m));
+            } else {
+                held.push((id, m));
+            }
+        }
+        // Supports that are a model are part of the one they stand under.
+        for (id, prop) in props {
+            let (lo, hi) = prop.bounds();
+            let under = |m: &Model| {
+                let (a, b) = m.bounds();
+                a.x < hi.x && b.x > lo.x && a.y < hi.y && b.y > lo.y
+            };
+            let host = held.iter().find(|(_, m)| under(m)).or(held.first());
+            let group = host
+                .and_then(|(host, _)| doc.object(*host))
+                .map(crate::scene::Object::assembly_id);
+            if let (Some(group), Some(obj)) = (group, doc.object_mut(id)) {
+                obj.assembly = group;
             }
         }
         doc.touch();
@@ -468,6 +492,7 @@ fn model(file: &mut Container, entry: &Value, index: u16, plate: usize) -> Resul
         id: entry["id"].as_str().unwrap_or_default().to_owned(),
         name: if name.is_empty() { "Model" } else { name }.to_owned(),
         hidden: entry["visible"].as_bool() == Some(false),
+        props: entry["isSupportGeometry"].as_bool() == Some(true),
         plate,
         mesh,
         at,

@@ -384,6 +384,8 @@ fn what_amber_writes_it_reads_back() {
         let (a, b) = bounds(obj);
         assert!(close(a, Vec3::from_array(lo)) && close(b, Vec3::from_array(hi)));
     }
+    // The supports belong to the model again.
+    assert_eq!(back[0].assembly_id(), back[1].assembly_id());
 }
 
 #[test]

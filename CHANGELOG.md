@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.6.9
+
+### Features
+
+- **DragonFruit scenes.** Open `.voxl` files with their plates, printer and
+  supports, and export a plate for DragonFruit to open.
+- **An open project format.** Any program may read and write `.amber` files:
+  see [docs/amber-format.md](docs/amber-format.md).
+- **Elegoo Jupiter 2** files in the newer version of the format it reads.
+
+### Fixes
+
+- **Speed.** Limb cuts no longer freeze the window, and Stop works at once.
+  Prints with drain holes slice much faster. Copies and undo take far less
+  memory.
+- **Undo.** Filling the plate or making copies is one step. Hollow settings
+  can be undone, and limb cut nodes redone. Undo goes back 100 steps.
+- **Safety.** A printer's UV light goes off if you stop it or close Amber.
+  Damaged or hostile files, cameras and printers can no longer crash Amber or
+  fill its memory.
+- **Accessibility.** Buttons and fields have names for screen readers.
+- Colour pages for light boxes line up with the print.
+- Shrink compensation takes drain holes and supports along.
+- Zortrax Inkspire files no longer drop exposure times they cannot hold: Amber
+  says so before slicing.
+- Changing plates no longer keeps supports selected from the last one.
+- Limb cut nodes stay on a model that moves.
+- Carrying cases say when a magnet hole, bump or label had to be left out.
+- A mistyped command says so instead of opening the window.
+
 ## 0.6.8
 
 ### Features

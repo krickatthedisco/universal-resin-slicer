@@ -775,14 +775,14 @@ impl AmberApp {
                 mm_field(ui, "Wall smoothing", &mut p.wall_smoothing_mm, 0.0..=5.0, "Turns the pockets' side walls into flowing curves, which print cleaner in TPU\n0: follow every fold of the mini\nThe clearance is kept whatever it is set to");
                 mm_field(ui, "Floor smoothing", &mut p.smoothing_radius_mm, 0.0..=5.0, "Rounds the floors and shelves inside the pockets");
                 ui.horizontal(|ui| {
-                    ui.label("Flare");
+                    let by = ui.label("Flare").id;
                     ui.add(
                         egui::DragValue::new(&mut p.draft_angle_deg)
                             .range(0.0..=5.0)
                             .speed(0.05)
                             .suffix("°")
                             .max_decimals(1),
-                    )
+                    ).labelled_by(by)
                     .on_hover_text("Widens the pockets toward the opening, so minis go in and out more easily");
                 });
                 mm_field(ui, "Below the top", &mut p.front_face_margin_mm, 0.0..=20.0, "How far each mini's highest point sits below the case's top face");
@@ -915,7 +915,8 @@ impl AmberApp {
                     egui::TextEdit::singleline(&mut words)
                         .hint_text("No label")
                         .desired_width(160.0),
-                );
+                )
+                .named("Label on the front");
             });
             let wanted = (!words.trim().is_empty()).then_some(words);
             if wanted.is_some() && labels.side_label.is_none() && labels.style == LabelStyle::None {

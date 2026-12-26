@@ -15,6 +15,7 @@ those programs; their editions and features change often.
 | --- | --- |
 | Import STL, OBJ, 3MF | Have |
 | Import PLY | Have |
+| Open another slicer's project | Have (DragonFruit `.voxl`, with plates and supports) |
 | Several models per plate, copies, fill the plate, arrange | Have |
 | Arrange only the selected models | Have |
 | A place beside the plate for models that wait | Have (set aside: kept with the project, not sliced) |
@@ -30,8 +31,8 @@ those programs; their editions and features change often.
 | Drill holes for magnets, screws, nut traps | Have |
 | Text and logo emboss or engrave | Have |
 | Surface textures (knurl, patterns, your own pictures) | Have |
-| Save the whole plate as a project | Have (`.amber`) |
-| Export the plate as a mesh with supports | Have (3MF, STL, OBJ) |
+| Save the whole plate as a project | Have (`.amber`, an [open format](amber-format.md)) |
+| Export the plate as a mesh with supports | Have (3MF, STL, OBJ, DragonFruit `.voxl`) |
 | Carrying case for miniatures | Have (soft TPU block for a filament printer, pockets shaped to each mini) |
 | Lithophane from a photo | Have (plates in eight outlines, curved, cylinder, lampshade, prism, cube with lid, globe; light bases, socket rings, stands and hangers) |
 

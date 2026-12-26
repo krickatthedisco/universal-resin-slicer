@@ -150,7 +150,7 @@ impl AmberApp {
                     .num_columns(2)
                     .spacing([8.0, 4.0])
                     .show(ui, |ui| {
-                        ui.label("Start exposure");
+                        let by = ui.label("Start exposure").id;
                         if ui
                             .add(
                                 decimal_drag(&mut test.start)
@@ -159,12 +159,13 @@ impl AmberApp {
                                     .max_decimals(2)
                                     .suffix(" s"),
                             )
+                            .labelled_by(by)
                             .changed()
                         {
                             test.customized = true;
                         }
                         ui.end_row();
-                        ui.label("Step increment");
+                        let by = ui.label("Step increment").id;
                         if ui
                             .add(
                                 decimal_drag(&mut test.step)
@@ -173,6 +174,7 @@ impl AmberApp {
                                     .max_decimals(2)
                                     .suffix(" s"),
                             )
+                            .labelled_by(by)
                             .changed()
                         {
                             test.customized = true;

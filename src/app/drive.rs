@@ -650,6 +650,8 @@ impl AmberApp {
             || self.carrying.working()
             || self.litho.working()
             || self.fixing.working()
+            || self.cad.limbs.preparing()
+            || self.reading_picture.is_some()
     }
 }
 

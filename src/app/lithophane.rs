@@ -536,13 +536,18 @@ impl AmberApp {
                             pick = Some(slot);
                         }
                         if chosen.is_some()
-                            && ui.button(icon::X).on_hover_text("Remove picture").clicked()
+                            && ui
+                                .button(icon::X)
+                                .named("Remove picture")
+                                .on_hover_text("Remove picture")
+                                .clicked()
                         {
                             clear = Some(slot);
                         }
                         if any {
                             if ui
                                 .button(icon::ARROW_COUNTER_CLOCKWISE)
+                                .named("Turn picture left")
                                 .on_hover_text("Turn this picture left 90°")
                                 .clicked()
                             {
@@ -550,6 +555,7 @@ impl AmberApp {
                             }
                             if ui
                                 .button(icon::ARROW_CLOCKWISE)
+                                .named("Turn picture right")
                                 .on_hover_text("Turn this picture right 90°")
                                 .clicked()
                             {
@@ -1578,6 +1584,7 @@ fn litho_tone(ui: &mut egui::Ui, s: &mut Litho) {
     ui.horizontal_wrapped(|ui| {
         if ui
             .button(icon::ARROW_COUNTER_CLOCKWISE)
+            .named("Turn picture left")
             .on_hover_text("Rotate left 90°")
             .clicked()
         {
@@ -1585,6 +1592,7 @@ fn litho_tone(ui: &mut egui::Ui, s: &mut Litho) {
         }
         if ui
             .button(icon::ARROW_CLOCKWISE)
+            .named("Turn picture right")
             .on_hover_text("Rotate right 90°")
             .clicked()
         {

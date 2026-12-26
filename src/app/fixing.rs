@@ -681,7 +681,7 @@ impl AmberApp {
                     .weak(),
                 );
                 ui.horizontal(|ui| {
-                    ui.label("Join corners closer than");
+                    let by = ui.label("Join corners closer than").id;
                     ui.add(
                         decimal_drag(&mut s.join_mm)
                             .range(0.0..=0.5)
@@ -689,7 +689,8 @@ impl AmberApp {
                             .max_decimals(4)
                             .suffix(" mm")
                             .update_while_editing(false),
-                    );
+                    )
+                    .labelled_by(by);
                 })
                 .response
                 .on_hover_text("Only corners on open edges are joined");
@@ -712,7 +713,7 @@ impl AmberApp {
                     ui.label("of the biggest");
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Thin walls: under");
+                    let by = ui.label("Thin walls: under").id;
                     ui.add(
                         decimal_drag(&mut s.thin_mm)
                             .range(0.05..=10.0)
@@ -720,7 +721,8 @@ impl AmberApp {
                             .max_decimals(2)
                             .suffix(" mm")
                             .update_while_editing(false),
-                    );
+                    )
+                    .labelled_by(by);
                 })
                 .response
                 .on_hover_text("0.4 mm suits most printers · under 0.2 mm rarely forms");
