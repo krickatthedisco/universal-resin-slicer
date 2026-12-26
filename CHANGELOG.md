@@ -16,9 +16,8 @@
 - Continuous edge supports say that they are made for dice and other shapes
   with flat faces, and offer a fin by hand on anything else.
 - **Safety.** Damaged or hostile project and model files are refused instead of
-  crashing Amber or filling its memory.
-- Printers can only be answered from their own network while Amber sends to
-  them.
+  crashing Amber or filling its memory, and Amber listens only on the printer's
+  own network while it sends.
 - Logins to printers and cameras with unusual names work.
 
 ## 0.6.9
