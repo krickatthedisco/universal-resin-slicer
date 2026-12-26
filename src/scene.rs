@@ -491,6 +491,7 @@ fn sample_triangle(tri: [Vec3; 3], step: f32, depth: u8, out: &mut impl FnMut(Ve
 /// Support and raft settings that belong to one model. Changing them does
 /// not reshape the supports on any other model.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ModelSupport {
     pub preset: usize,
     pub style: SupportStyle,
@@ -509,6 +510,12 @@ pub struct ModelSupport {
     /// Continuous thin-fin edge support along sharp downward edges.
     #[serde(default)]
     pub edge_fin: supports::EdgeFin,
+}
+
+impl Default for ModelSupport {
+    fn default() -> Self {
+        Document::new().profile()
+    }
 }
 
 /// A part adds resin. A negative volume cuts it back out of the other parts

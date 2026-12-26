@@ -573,6 +573,7 @@ impl FootTaper {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PrintSettings {
     pub resin: String,
     pub layer_mm: f32,

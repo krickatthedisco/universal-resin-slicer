@@ -2,7 +2,9 @@
 //!
 //! The file is a zip named `.amber`. `plate.json` describes the job.
 //! Each mesh is a little-endian `AMSH` blob so a round trip does not
-//! move a vertex.
+//! move a vertex. Other programs may read and write these files:
+//! `docs/amber-format.md` describes them, and a test here holds it to what
+//! is written.
 
 use crate::label::Label;
 use crate::mesh::Mesh;
@@ -26,6 +28,7 @@ const VERSION: u32 = 2;
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct PlateJson {
     version: u32,
+    #[serde(default)]
     machine_id: String,
     #[serde(default)]
     rotate_180: bool,
@@ -33,9 +36,12 @@ struct PlateJson {
     mirror_x: bool,
     #[serde(default)]
     mirror_y: bool,
+    #[serde(default)]
     settings: PrintSettings,
     objects: Vec<ObjectJson>,
+    #[serde(default)]
     supports: Vec<Support>,
+    #[serde(default)]
     drains: Vec<DrainHole>,
     /// What each plate is called, the first included.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -56,8 +62,22 @@ fn is_zero(n: &usize) -> bool {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct MoreJson {
     objects: Vec<ObjectJson>,
+    #[serde(default)]
     supports: Vec<Support>,
+    #[serde(default)]
     drains: Vec<DrainHole>,
+}
+
+fn full_size() -> Vec3 {
+    Vec3::ONE
+}
+
+fn default_wall() -> f32 {
+    2.0
+}
+
+fn default_cap() -> f32 {
+    1.5
 }
 
 fn default_infill_spacing() -> f32 {
@@ -72,16 +92,23 @@ fn default_infill_thickness() -> f32 {
 struct ObjectJson {
     id: u64,
     name: String,
+    #[serde(default)]
     position: Vec3,
+    #[serde(default)]
     rotation_deg: Vec3,
+    #[serde(default = "full_size")]
     scale: Vec3,
+    #[serde(default)]
     hollow: bool,
     #[serde(default)]
     assembly: u64,
     #[serde(default)]
     kind: VolumeKind,
+    #[serde(default = "default_wall")]
     wall_mm: f32,
+    #[serde(default = "default_cap")]
     bottom_cap_mm: f32,
+    #[serde(default = "default_cap")]
     top_cap_mm: f32,
     #[serde(default)]
     infill: InfillPattern,
@@ -89,6 +116,7 @@ struct ObjectJson {
     infill_spacing_mm: f32,
     #[serde(default = "default_infill_thickness")]
     infill_thickness_mm: f32,
+    #[serde(default)]
     support: ModelSupport,
     mesh: String,
     /// Text settings, so the lettering can be edited after a reload.
@@ -389,7 +417,14 @@ fn read_objects(zip: &mut ZipArchive<std::fs::File>, list: Vec<ObjectJson>) -> R
                 .by_name(&saved.mesh)
                 .with_context(|| format!("missing mesh {}", saved.mesh))?;
             let raw = read_entry(entry, &saved.mesh)?;
-            decode_mesh(&raw).with_context(|| format!("bad mesh {}", saved.mesh))?
+            // Other programs may keep to a kind of mesh file they know.
+            let mesh = match saved.mesh.rsplit_once('.') {
+                Some((_, ext)) if !raw.starts_with(b"AMSH") => {
+                    crate::mesh::from_bytes(&raw, &ext.to_ascii_lowercase())
+                }
+                _ => decode_mesh(&raw),
+            };
+            mesh.with_context(|| format!("bad mesh {}", saved.mesh))?
         };
         // Paint that cannot be read, or no longer fits its mesh, is left
         // off rather than failing the whole plate.
@@ -506,6 +541,122 @@ mod tests {
             12 + mesh.vertices.len() * 12 + mesh.indices.len() * 4
         );
         assert_eq!(decode_mesh(&raw).unwrap().indices, mesh.indices);
+    }
+
+    /// Every name in a JSON value, however deep.
+    fn names(value: &serde_json::Value, out: &mut std::collections::BTreeSet<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (name, inner) in map {
+                    out.insert(name.clone());
+                    names(inner, out);
+                }
+            }
+            serde_json::Value::Array(list) => list.iter().for_each(|v| names(v, out)),
+            _ => {}
+        }
+    }
+
+    const SPEC: &str = include_str!("../docs/amber-format.md");
+
+    #[test]
+    fn the_published_format_names_everything_a_project_holds() {
+        let mut doc = Document::new();
+        let id = doc.add_mesh("cup".into(), box_mesh([0.0; 3], [10.0, 12.0, 8.0]));
+        assert!(matches!(
+            doc.add_support_at(Vec3::new(2.0, 2.0, 0.0), id),
+            crate::scene::AddTip::Added(_)
+        ));
+        doc.punch_bottom_drain(id);
+        doc.paint_all(id, crate::paint::TEXTURE, crate::paint::TEXTURE);
+        let obj = doc.object_mut(id).unwrap();
+        obj.exposure_s = Some(2.0);
+        obj.label = Some(Box::new(Label::default()));
+        let body = PlateBody {
+            objects: doc.objects.clone(),
+            supports: doc.supports.clone(),
+            drains: doc.drains.clone(),
+        };
+        let data = PlateData {
+            objects: doc.objects.clone(),
+            supports: doc.supports.clone(),
+            drains: doc.drains.clone(),
+            more: vec![body],
+            names: vec!["A".into(), "B".into()],
+            shown: 1,
+            ..Default::default()
+        };
+        let path = std::env::temp_dir().join(format!("amber-spec-{}.amber", std::process::id()));
+        write_plate(&path, &data).unwrap();
+        let (_, json) = open_zip(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let mut used = std::collections::BTreeSet::new();
+        names(&serde_json::to_value(json).unwrap(), &mut used);
+        assert!(used.len() > 150, "{}", used.len());
+        let missing: Vec<&String> = used
+            .iter()
+            .filter(|name| !SPEC.contains(&format!("`{name}`")))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "not in docs/amber-format.md: {missing:?}"
+        );
+    }
+
+    #[test]
+    fn a_project_written_by_the_published_format_alone_opens() {
+        // The page's own example, with the STL it names.
+        let json = SPEC
+            .split("```json")
+            .nth(1)
+            .unwrap()
+            .split("```")
+            .next()
+            .unwrap();
+        let path = std::env::temp_dir().join(format!("amber-small-{}.amber", std::process::id()));
+        let write = |json: &str| {
+            let mut zip = ZipWriter::new(std::fs::File::create(&path).unwrap());
+            zip.start_file("plate.json", SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(json.as_bytes()).unwrap();
+            zip.start_file("meshes/1.stl", SimpleFileOptions::default())
+                .unwrap();
+            let mesh = box_mesh([0.0; 3], [10.0, 12.0, 8.0]);
+            zip.write_all(&crate::mesh::stl_bytes(&mesh)).unwrap();
+            zip.finish().unwrap();
+        };
+        write(json);
+        let back = read_plate(&path).unwrap();
+        assert_eq!(back.objects[0].name, "Knight");
+        assert_eq!(back.objects[0].mesh.triangle_count(), 12);
+        assert_eq!(back.settings.layer_mm, PrintSettings::default().layer_mm);
+        let mut doc = Document::new();
+        doc.load_plate(back.objects, back.supports, back.drains);
+        let (lo, hi) = Document::world_bounds(&doc.objects[0]).unwrap();
+        assert_eq!(
+            (lo, hi),
+            (Vec3::new(40.0, 30.0, 0.0), Vec3::new(50.0, 42.0, 8.0))
+        );
+
+        // Placed as the page says: scale, then Z, Y and X, then position.
+        write(&json.replace(
+            r#""position": [40, 30, 0]"#,
+            r#""position": [40, 30, 5], "rotation_deg": [20, -35, 70], "scale": [1, 2, -1.5]"#,
+        ));
+        let back = read_plate(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let turn = |a: f32, b: f32, deg: f32| {
+            let (s, c) = deg.to_radians().sin_cos();
+            (a * c - b * s, a * s + b * c)
+        };
+        let corner = Vec3::new(10.0, 12.0, 8.0);
+        let mut p = corner * Vec3::new(1.0, 2.0, -1.5);
+        (p.x, p.y) = turn(p.x, p.y, 70.0);
+        (p.z, p.x) = turn(p.z, p.x, -35.0);
+        (p.y, p.z) = turn(p.y, p.z, 20.0);
+        p += Vec3::new(40.0, 30.0, 5.0);
+        let ours = Document::matrix(&back.objects[0]).transform_point3(corner);
+        assert!((ours - p).length() < 1e-3, "{ours} {p}");
     }
 
     #[test]

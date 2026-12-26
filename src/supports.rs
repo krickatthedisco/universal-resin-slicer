@@ -238,6 +238,7 @@ impl EdgeFin {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SupportStyle {
     /// Faces steeper than this from vertical get support. A higher angle
     /// leaves steeper walls alone.
@@ -285,6 +286,12 @@ pub struct SupportStyle {
     /// added beside it.
     #[serde(default = "default_pillar_group")]
     pub pillar_group: u32,
+}
+
+impl Default for SupportStyle {
+    fn default() -> Self {
+        PRESETS[1].style
+    }
 }
 
 fn default_foot_diam() -> f32 {
