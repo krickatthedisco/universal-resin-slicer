@@ -298,10 +298,7 @@ impl AmberApp {
 
     fn get_button(&mut self, ui: &mut egui::Ui, newer: &Newer) {
         if newer.installs() {
-            let install = egui::Button::new(
-                egui::RichText::new("Install").color(ui.visuals().selection.stroke.color),
-            )
-            .fill(ui.visuals().selection.bg_fill);
+            let install = egui::Button::new("Install").fill(egui::Color32::from_rgb(224, 122, 47));
             if ui
                 .add(install)
                 .on_hover_text("Fetched while you work · you choose when to restart")
