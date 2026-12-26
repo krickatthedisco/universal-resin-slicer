@@ -238,10 +238,23 @@ pub fn gcode(slice: &Slice, machine: Machine, s: &PrintSettings) -> String {
 mod tests {
     use super::*;
     use crate::ctb::tests::sample_slice;
+    use crate::printer::PrintFormat;
     use std::io::Read;
 
     fn inkspire() -> Machine {
         Machine::from_profile(crate::catalog::find("zortrax-inkspire").unwrap())
+    }
+
+    #[test]
+    fn what_needs_a_time_for_each_layer_is_refused() {
+        // The file keeps one time for the bottom layers and one for the rest.
+        let m = inkspire();
+        assert!(!m.stacks_exposures(PrintFormat::Zcodex));
+        assert!(!PrintFormat::Zcodex.keeps_layer_heights());
+        let (mut slice, _) = sample_slice();
+        assert!(crate::formats::cannot_hold(&slice, m, PrintFormat::Zcodex).is_none());
+        slice.layers[1].thickness_mm *= 2.0;
+        assert!(crate::formats::cannot_hold(&slice, m, PrintFormat::Zcodex).is_some());
     }
 
     #[test]

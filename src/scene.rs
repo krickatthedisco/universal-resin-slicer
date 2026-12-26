@@ -524,7 +524,8 @@ pub enum VolumeKind {
 pub struct Object {
     pub id: u64,
     pub name: String,
-    pub mesh: Mesh,
+    /// Shared with copies and undo steps until one of them changes it.
+    pub mesh: Arc<Mesh>,
     pub position: Vec3,
     pub rotation_deg: Vec3,
     pub scale: Vec3,
@@ -741,6 +742,16 @@ enum Undo {
     Linked(u64, Box<Undo>),
 }
 
+/// How many edits can be taken back.
+const UNDO_STEPS: usize = 100;
+
+/// Several edits on their way to being one undo step.
+pub struct Step {
+    before: Undo,
+    /// The step this one is part of, and whether that has an edit yet.
+    outer: Option<bool>,
+}
+
 /// Where a new document's change counts start: far from every other
 /// document's, so a view or cache keyed on them never takes one plate of a
 /// project for another.
@@ -837,6 +848,11 @@ fn free_spot(
         for j in 0..=ny + 1 {
             let y = area.0.y + (j as f32 * step).min(room.y);
             let at = glam::Vec2::new(x, y);
+            // Looked at only where it would be nearer than the best so far.
+            let d = (at + size * 0.5).distance_squared(aim);
+            if best.is_some_and(|(b, _)| d >= b) {
+                continue;
+            }
             let far = at + size;
             let clear = taken.iter().all(|&(lo, hi)| {
                 far.x + gap <= lo.x
@@ -844,11 +860,7 @@ fn free_spot(
                     || far.y + gap <= lo.y
                     || at.y >= hi.y + gap
             });
-            if !clear {
-                continue;
-            }
-            let d = (at + size * 0.5).distance_squared(aim);
-            if best.is_none_or(|(b, _)| d < b) {
+            if clear {
                 best = Some((d, at));
             }
         }
@@ -912,6 +924,11 @@ pub struct Document {
     pub support_kind: SupportKind,
     /// The paint stroke under way, which undoes as one step.
     stroke: Option<PaintStroke>,
+    /// Edits are being gathered into one undo step, and whether there has
+    /// been one.
+    step: Option<bool>,
+    /// Edits too old to take back any more.
+    forgotten: usize,
     cache: RefCell<Caches>,
 }
 
@@ -959,6 +976,8 @@ impl Document {
             tip_size: TipSize::Normal,
             support_kind: SupportKind::Auto,
             stroke: None,
+            step: None,
+            forgotten: 0,
             cache: RefCell::new(Caches::default()),
         }
     }
@@ -1153,9 +1172,10 @@ impl Document {
         }
         let old = Self::matrix(obj);
         if let Some(obj) = self.object_mut(id) {
-            obj.mesh = obj
+            let moved = obj
                 .mesh
                 .transformed(|p| (Vec3::from_array(p) - centre).to_array());
+            obj.mesh = Arc::new(moved);
             obj.position += old.transform_vector3(centre);
             obj.mesh_rev = next_mesh_rev();
             cache_bounds(obj);
@@ -1178,7 +1198,7 @@ impl Document {
         self.objects.push(Object {
             id,
             name,
-            mesh,
+            mesh: Arc::new(mesh),
             position: Vec3::ZERO,
             rotation_deg: Vec3::ZERO,
             scale: Vec3::ONE,
@@ -1671,11 +1691,51 @@ impl Document {
     }
 
     fn push_undo(&mut self, edit: Undo) {
-        self.undo.push(edit);
-        if self.undo.len() > 40 {
-            self.undo.remove(0);
-        }
         self.redo.clear();
+        if let Some(edited) = &mut self.step {
+            // The step under way puts the whole plate back.
+            *edited = true;
+            return;
+        }
+        self.keep_undo(edit);
+    }
+
+    fn keep_undo(&mut self, edit: Undo) {
+        self.undo.push(edit);
+        if self.undo.len() > UNDO_STEPS {
+            self.undo.remove(0);
+            self.forgotten += 1;
+        }
+    }
+
+    /// Makes one undo step of every edit until [`Document::end_step`].
+    pub fn begin_step(&mut self) -> Step {
+        Step {
+            before: self.plate_snapshot(),
+            outer: self.step.replace(false),
+        }
+    }
+
+    /// Ends what [`Document::begin_step`] began. Without an edit in between
+    /// there is nothing to undo.
+    pub fn end_step(&mut self, step: Step) {
+        let edited = self.step.take() == Some(true);
+        self.step = step.outer;
+        if edited {
+            self.push_undo(step.before);
+        }
+    }
+
+    /// An undo step for changes just made to a model's settings: `before`
+    /// is the model as it was.
+    pub fn remember_model(&mut self, before: Object) {
+        let mut plate = self.plate_snapshot();
+        if let Undo::Plate { objects, .. } = &mut plate
+            && let Some(obj) = objects.iter_mut().find(|o| o.id == before.id)
+        {
+            *obj = before;
+        }
+        self.push_undo(plate);
     }
 
     /// Put the last edit back. Returns false when there is nothing to undo.
@@ -1685,7 +1745,7 @@ impl Document {
         };
         if let Some(inverse) = self.capture_inverse(&edit) {
             self.redo.push(inverse);
-            if self.redo.len() > 40 {
+            if self.redo.len() > UNDO_STEPS {
                 self.redo.remove(0);
             }
         }
@@ -1700,10 +1760,7 @@ impl Document {
             return false;
         };
         if let Some(inverse) = self.capture_inverse(&edit) {
-            self.undo.push(inverse);
-            if self.undo.len() > 40 {
-                self.undo.remove(0);
-            }
+            self.keep_undo(inverse);
         }
         self.apply_history(edit);
         self.touch();
@@ -2133,9 +2190,7 @@ impl Document {
             return Err("Model no longer exists");
         };
         let with_text = !self.labels_on(id).is_empty();
-        if with_text {
-            self.push_undo(self.plate_snapshot());
-        }
+        let step = self.begin_step();
         let w = (max.x - min.x).max(0.1);
         let d = (max.y - min.y).max(0.1);
         let step_x = w + gap;
@@ -2153,11 +2208,7 @@ impl Document {
                 y = min.y + row as f32 * step_y;
             }
             if x + w > plate_x + 0.5 || y + d > plate_y + 0.5 {
-                return if added == 0 {
-                    Err("Copies do not fit on the plate · use a smaller gap or fewer copies")
-                } else {
-                    Ok(added)
-                };
+                break;
             }
             let new_id = self.alloc();
             let mut copy = origin.clone();
@@ -2168,13 +2219,16 @@ impl Document {
             copy.position += delta;
             self.objects.push(copy);
             let drains = self.copy_attachments(id, new_id, delta);
+            self.push_undo(Undo::Added { id: new_id, drains });
             if with_text {
                 self.copy_labels(id, new_id);
-            } else {
-                self.push_undo(Undo::Added { id: new_id, drains });
             }
             added += 1;
             col += 1;
+        }
+        self.end_step(step);
+        if added == 0 {
+            return Err("Copies do not fit on the plate · use a smaller gap or fewer copies");
         }
         self.selection = Selection::Object(id);
         self.touch();
@@ -2372,7 +2426,7 @@ impl Document {
             return;
         };
         if let Some(obj) = self.object_mut(id) {
-            obj.mesh.flip_winding();
+            Arc::make_mut(&mut obj.mesh).flip_winding();
             obj.mesh_rev = next_mesh_rev();
             obj.drop_paint();
         }
@@ -2429,7 +2483,7 @@ impl Document {
     pub fn repair(&mut self, id: u64) -> Option<crate::mesh::Health> {
         let before = self.object(id)?.clone();
         let obj = self.object_mut(id)?;
-        let health = obj.mesh.repair();
+        let health = Arc::make_mut(&mut obj.mesh).repair();
         obj.mesh_rev = next_mesh_rev();
         let rev = obj.mesh_rev;
         obj.drop_paint();
@@ -2470,7 +2524,7 @@ impl Document {
             return false;
         };
         self.keep_floor(id, |obj| {
-            obj.mesh = mesh;
+            obj.mesh = Arc::new(mesh);
             obj.mesh_rev = next_mesh_rev();
             obj.drop_paint();
             cache_bounds(obj);
@@ -2513,17 +2567,9 @@ impl Document {
             return Err("Model no longer exists");
         };
         let with_text = !self.labels_on(id).is_empty();
-        if with_text {
-            self.push_undo(self.plate_snapshot());
-        }
+        let step = self.begin_step();
         self.push_xform_undo(id);
         let hole_ids = self.drain_ids_touching(id);
-        if self.supports.iter().any(|support| support.object_id == id) {
-            self.remember_supports();
-        }
-        if !hole_ids.is_empty() {
-            self.push_undo(Undo::Drains(self.drains.clone()));
-        }
         let dx0 = gap - min.x;
         let dy0 = gap - min.y;
         if let Some(obj) = self.object_mut(id) {
@@ -2545,21 +2591,14 @@ impl Document {
                 copy.position.y += dy0 + row as f32 * (d + gap);
                 self.objects.push(copy);
                 let delta = Vec3::new(col as f32 * (w + gap), row as f32 * (d + gap), 0.0);
-                let drains = self.copy_attachments(id, new_id, delta);
+                self.copy_attachments(id, new_id, delta);
                 if with_text {
                     self.copy_labels(id, new_id);
-                } else {
-                    self.push_undo(Undo::Added { id: new_id, drains });
                 }
                 added += 1;
             }
         }
-        if with_text {
-            // One undo step: the snapshot taken first puts everything back.
-            while self.undo.len() > 1 && !matches!(self.undo.last(), Some(Undo::Plate { .. })) {
-                self.undo.pop();
-            }
-        }
+        self.end_step(step);
         self.selection = Selection::Object(id);
         self.touch();
         Ok(added)
@@ -2748,7 +2787,7 @@ impl Document {
         gap_mm: f32,
     ) -> (usize, usize) {
         let groups = self.groups_of(ids);
-        let undo_len = self.undo.len();
+        let step = self.begin_step();
         let gap = gap_mm.max(0.5);
         let plate = (glam::Vec2::ZERO, glam::Vec2::new(plate_x, plate_y));
         let aim = plate.1 * 0.5;
@@ -2758,9 +2797,8 @@ impl Document {
         if !left.is_empty() {
             let still = self.place_groups(&left, aside_spot(plate_x, plate_y));
             debug_assert!(still.is_empty(), "the strip beside the plate has room");
-            // One undo step: the first puts back every model.
-            self.undo.truncate(undo_len + 1);
         }
+        self.end_step(step);
         (groups.len() - left.len(), left.len())
     }
 
@@ -2883,7 +2921,7 @@ impl Document {
             return Vec::new();
         }
         self.push_linked(self.plate_snapshot(), link);
-        let undo_len = self.undo.len();
+        let depth = self.undo_depth();
         let ids: HashMap<u64, u64> = carried
             .objects
             .iter()
@@ -2942,7 +2980,7 @@ impl Document {
         if !crowded.is_empty() {
             self.arrange(&crowded, plate_x, plate_y);
             // Still one undo step: the snapshot takes all of it back.
-            self.undo.truncate(undo_len);
+            self.undo_as_one(depth);
         }
         self.selection = added
             .iter()
@@ -2987,15 +3025,16 @@ impl Document {
         }
     }
 
-    /// How many edits undo can take back.
+    /// A mark in the history for [`Document::undo_as_one`]: how many edits
+    /// there have been that were not taken back.
     pub fn undo_depth(&self) -> usize {
-        self.undo.len()
+        self.forgotten + self.undo.len()
     }
 
     /// Makes one undo of the edits past the first `depth`, whose own undo
     /// puts back the whole plate.
     pub fn undo_as_one(&mut self, depth: usize) {
-        self.undo.truncate(depth);
+        self.undo.truncate(depth.saturating_sub(self.forgotten));
     }
 
     /// The link of the move between plates the next redo would make again.
@@ -6186,7 +6225,7 @@ impl Document {
         let mut obj = Object {
             id,
             name: label.title(),
-            mesh: built.mesh,
+            mesh: Arc::new(built.mesh),
             position,
             rotation_deg,
             scale,
@@ -6270,7 +6309,7 @@ impl Document {
         let Some(obj) = self.object_mut(id) else {
             return Err("Text no longer exists".into());
         };
-        obj.mesh = built.mesh;
+        obj.mesh = Arc::new(built.mesh);
         obj.mesh_rev = next_mesh_rev();
         obj.drop_paint();
         obj.kind = if engrave {
@@ -6365,7 +6404,7 @@ impl Document {
         if map.determinant() < 0.0 {
             mesh.flip_winding();
         }
-        obj.mesh = mesh;
+        obj.mesh = Arc::new(mesh);
         obj.mesh_rev = next_mesh_rev();
         obj.drop_paint();
         cache_bounds(obj);
@@ -6471,7 +6510,7 @@ fn box_centre(mesh: &Mesh) -> Vec3 {
 /// scaling it later works about its middle, not about the plate's corner.
 fn set_world_mesh(obj: &mut Object, mesh: Mesh) {
     let centre = box_centre(&mesh);
-    obj.mesh = mesh.transformed(|p| (Vec3::from_array(p) - centre).to_array());
+    obj.mesh = Arc::new(mesh.transformed(|p| (Vec3::from_array(p) - centre).to_array()));
     obj.position = centre;
     obj.rotation_deg = Vec3::ZERO;
     obj.scale = Vec3::ONE;
@@ -6513,6 +6552,100 @@ mod tests {
     use super::*;
     use crate::mesh::box_mesh;
     use crate::supports::SupportMode;
+
+    #[test]
+    fn copies_and_undo_steps_share_a_mesh_until_it_changes() {
+        let mut doc = Document::new();
+        let id = doc.add_mesh("Box".into(), box_mesh([0.0; 3], [8.0; 3]));
+        let mesh = Arc::clone(&doc.object(id).unwrap().mesh);
+        let before = doc.object(id).unwrap().position;
+        let undos = doc.undo.len();
+        let added = doc.fill_bed(id, 200.0, 120.0).unwrap();
+        assert!(added > UNDO_STEPS);
+        assert!(doc.objects.iter().all(|o| Arc::ptr_eq(&o.mesh, &mesh)));
+        // One undo takes all of them back, however many there are.
+        assert_eq!(doc.undo.len(), undos + 1);
+        assert!(doc.undo());
+        assert_eq!(doc.objects.len(), 1);
+        assert_eq!(doc.object(id).unwrap().position, before);
+        assert!(doc.redo());
+        assert_eq!(doc.objects.len(), added + 1);
+        // Turning one inside out leaves the others as they were.
+        let other = doc.objects[1].id;
+        doc.flip_normals(other);
+        assert!(!Arc::ptr_eq(&doc.object(other).unwrap().mesh, &mesh));
+        assert!(Arc::ptr_eq(&doc.object(id).unwrap().mesh, &mesh));
+        // A move keeps no copy of the mesh, however often.
+        let shares = Arc::strong_count(&mesh);
+        for _ in 0..50 {
+            doc.push_xform_undo(id);
+        }
+        assert_eq!(Arc::strong_count(&mesh), shares);
+    }
+
+    #[test]
+    fn copies_that_fit_count_as_a_change_and_one_undo() {
+        let mut doc = Document::new();
+        let id = doc.add_mesh("Box".into(), box_mesh([0.0; 3], [20.0, 20.0, 8.0]));
+        let (undos, changed) = (doc.undo.len(), doc.changed);
+        // Forty asked for, and room for fewer.
+        let added = doc.duplicate_copies(id, 40, 2.0, 70.0, 70.0).unwrap();
+        assert!(added > 1 && added < 40);
+        assert_ne!(doc.changed, changed);
+        assert_eq!(doc.undo.len(), undos + 1);
+        assert!(doc.undo());
+        assert_eq!(doc.objects.len(), 1);
+        // None fits: nothing to undo, and the redo is still there.
+        let changed = doc.changed;
+        assert!(doc.duplicate_copies(id, 5, 2.0, 21.0, 21.0).is_err());
+        assert_eq!((doc.undo.len(), doc.changed), (undos, changed));
+        assert!(doc.redo());
+    }
+
+    #[test]
+    fn undoing_a_layout_puts_plate_holes_back_under_their_models() {
+        let mut doc = Document::new();
+        doc.plate_mm = Some(Vec3::new(60.0, 40.0, 100.0));
+        let fits = doc.add_mesh("fits".into(), box_mesh([0.0; 3], [45.0, 30.0, 10.0]));
+        let aside = doc.add_mesh("aside".into(), box_mesh([0.0; 3], [30.0, 20.0, 10.0]));
+        doc.object_mut(fits).unwrap().position.x += 100.0;
+        doc.object_mut(aside).unwrap().position.x += 200.0;
+        let (lo, hi) = Document::display_bounds(doc.object(aside).unwrap()).unwrap();
+        // A hole on the plate, as in plates from before 0.3.
+        doc.drains.push(DrainHole {
+            id: 900,
+            object_id: None,
+            origin: (lo + hi) * 0.5,
+            axis: Vec3::Z,
+            radius_mm: 1.0,
+            depth_mm: 3.0,
+            inner_radius_mm: 0.0,
+            extend_mm: 0.5,
+        });
+        let before = doc.drains[0].origin;
+        let undos = doc.undo.len();
+        assert_eq!(doc.arrange(&[fits, aside], 60.0, 40.0), (1, 1));
+        assert_ne!(doc.drains[0].origin, before);
+        assert_eq!(doc.undo.len(), undos + 1);
+        assert!(doc.undo());
+        assert_eq!(doc.drains[0].origin, before);
+    }
+
+    #[test]
+    fn a_models_settings_can_be_put_back_with_its_holes() {
+        let mut doc = Document::new();
+        let id = doc.add_mesh("Box".into(), box_mesh([0.0; 3], [20.0; 3]));
+        let before = doc.object(id).unwrap().clone();
+        let obj = doc.object_mut(id).unwrap();
+        obj.hollow = true;
+        obj.wall_mm = 3.0;
+        doc.remember_model(before);
+        assert!(doc.undo());
+        assert!(!doc.object(id).unwrap().hollow);
+        assert!(doc.redo());
+        let obj = doc.object(id).unwrap();
+        assert!(obj.hollow && obj.wall_mm == 3.0);
+    }
 
     #[test]
     fn rescaling_keeps_models_mirrored_and_standing_where_they_were() {

@@ -100,7 +100,7 @@ pub(super) fn read(zip: &mut Archive) -> Result<Parts> {
     // pixel, blue first.
     let screen_x = v.get("res_x").copied().unwrap_or(0.0) as u32;
     let packing = match png_size(&blobs[0]) {
-        Some((w, _)) if w > 0 && w * 3 == screen_x => Packing::Bgr,
+        Some((w, _)) if w > 0 && w.checked_mul(3) == Some(screen_x) => Packing::Bgr,
         _ => Packing::One,
     };
     let (width, height, pixels) = png_layers_as(&blobs, packing)?;

@@ -138,9 +138,10 @@ impl PrintFormat {
         }
     }
 
-    /// True when the file gives every layer its own height or position, so
-    /// it can carry variable layer heights. The rest keep one layer height
-    /// in the header and step by it.
+    /// True when the file gives every layer its own height or position and
+    /// its own time, so it can carry variable layer heights. The rest keep
+    /// one layer height in the header and step by it, or, like ZCODEX, one
+    /// time for every layer after the bottom ones.
     pub fn keeps_layer_heights(self) -> bool {
         !matches!(
             self,
@@ -152,6 +153,7 @@ impl PrintFormat {
                 | Self::Svgx
                 | Self::Anet
                 | Self::Qdt
+                | Self::Zcodex
         )
     }
 }

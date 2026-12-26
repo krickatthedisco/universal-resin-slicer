@@ -62,7 +62,7 @@ pub const EXTRA_RESINS: &[Resin] = &[
     Resin {
         id: "elegoo-abs-like-2-0-clear",
         vendor: "Elegoo",
-        name: "ABS-Like 2.0 clear",
+        name: "ABS-Like 2.0 Clear",
         family: "ABS-like",
         wash: "IPA",
         density_g_ml: 1.10,

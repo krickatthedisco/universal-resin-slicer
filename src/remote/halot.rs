@@ -79,8 +79,9 @@ impl Halot {
         let _ = stream.set_nodelay(true);
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
+            .and_then(|()| stream.set_write_timeout(Some(Duration::from_secs(10))))
             .map_err(|err| err.to_string())?;
-        let (mut ws, _) = tungstenite::client(self.url.as_str(), stream)
+        let (mut ws, _) = super::web_socket(&self.url, stream)
             .map_err(|err| format!("The printer did not open its WebSocket: {err}"))?;
         let request = json!({"cmd": cmd, "token": self.token});
         ws.send(Message::text(request.to_string()))

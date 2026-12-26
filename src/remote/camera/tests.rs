@@ -314,6 +314,43 @@ fn rtsp_messages_are_split_from_the_stream() {
     // Junk is stepped over up to something that could start a message.
     let (m, used) = rtsp::parse_message(b"\x00\x01junk$").unwrap();
     assert_eq!((m, used), (Message::Other, 6));
+    // A length no answer has is not waited for, nor does it add up to a
+    // small one.
+    for length in ["18446744073709551615", "9999999999", "2000000"] {
+        let text = format!("RTSP/1.0 200 OK\r\nContent-Length: {length}\r\n\r\nabc");
+        let (m, used) = rtsp::parse_message(text.as_bytes()).unwrap();
+        assert_eq!((m, used), (Message::Other, text.len()), "{length}");
+    }
+}
+
+#[test]
+fn a_picture_without_an_end_is_given_up_on() {
+    let mut d = Depacketizer::default();
+    let mut out = Vec::new();
+    let mut sequence = 0u16;
+    let mut push = |timestamp, marker, payload: &[u8]| {
+        sequence = sequence.wrapping_add(1);
+        let header = rtp::Header {
+            marker,
+            payload_type: 96,
+            sequence,
+            timestamp,
+        };
+        d.push(header, payload, &mut out);
+    };
+    let mut piece = vec![0x7Cu8, 0x85];
+    piece.resize(60_000, 0);
+    push(1, false, &piece);
+    piece[1] = 5;
+    for _ in 0..1000 {
+        push(1, false, &piece);
+    }
+    // The next picture is whole again.
+    push(2, true, &[0x65, 1, 2]);
+    assert_eq!(out.len(), 2);
+    assert!(out[0].damaged && out[0].nals.is_empty());
+    assert!(!out[1].damaged);
+    assert_eq!(out[1].nals, vec![vec![0x65, 1, 2]]);
 }
 
 #[test]

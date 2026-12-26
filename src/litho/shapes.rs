@@ -375,6 +375,24 @@ impl Canvas {
     }
 }
 
+/// The gray a print shows at `at`, across from the left and up from the
+/// bottom of a window, each from 0 to 1.
+#[cfg(test)]
+pub(super) fn printed_gray(
+    picture: &Picture,
+    window: [f32; 2],
+    s: &Litho,
+    crop: [f32; 2],
+    at: [f32; 2],
+) -> f32 {
+    let rect = [0.0, window[0], 0.0, window[1]];
+    let toned = picture.toned(&s.tone.turned(s.turn_of(0)));
+    let step = window[0].min(window[1]) / 400.0;
+    Canvas::new(&toned, rect, 1, s.fit, crop, None, step, s.zoom)
+        .gray(at[0] * window[0], at[1] * window[1])
+        .unwrap_or(1.0)
+}
+
 /// [`sample_cut`], with explicit `(outer_inset, inner_inset)` per sample so
 /// multi-panel shapes bevel all four sides of every picture window while
 /// keeping corners, socket holes and slots at full frame thickness.
@@ -1444,6 +1462,18 @@ fn lid_mesh(s: &Litho, sl: &Slide, pic: &Picture, detail: Detail) -> Mesh {
     sheet::mesh(&grid, &samples, |u, v, t| [u - w * 0.5, t, v])
 }
 
+/// How tall a lamp, prism or cube is: as set, or to suit a first picture
+/// of `aspect` shown `across` wide.
+pub(super) fn tube_height(s: &Litho, across: f32, rise: f32, aspect: f32) -> f32 {
+    if s.height_mm > 0.0 {
+        s.height_mm
+    } else {
+        let length = across / aspect + 2.0 * s.frame_mm;
+        (length * length - rise * rise).max(100.0).sqrt()
+    }
+    .clamp(10.0, 800.0)
+}
+
 fn tube(s: &Litho, pics: &[Picture], lid_pic: Option<&Picture>, detail: Detail) -> Result<Built> {
     let mut look = Look::of(s);
     let mut notes = Vec::new();
@@ -1500,13 +1530,7 @@ fn tube(s: &Litho, pics: &[Picture], lid_pic: Option<&Picture>, detail: Detail) 
         }
     };
     let rise = (r1 - r0).abs();
-    let height = if s.height_mm > 0.0 {
-        s.height_mm
-    } else {
-        let length = across / pic.aspect() + 2.0 * fw;
-        (length * length - rise * rise).max(100.0).sqrt()
-    }
-    .clamp(10.0, 800.0);
+    let height = tube_height(s, across, rise, pic.aspect());
     let wall = match outline {
         Some(pts) => Wall::panels(pts, height),
         None => Wall::Round {

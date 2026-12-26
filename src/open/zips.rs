@@ -14,10 +14,17 @@ use zip::ZipArchive;
 /// No entry of a print file unpacks past this.
 const ENTRY_LIMIT: u64 = 1 << 30;
 
+/// What all its entries may unpack to: this and a few times the file's own
+/// size. Layer pictures are packed already and hardly grow, so a real file
+/// stays far below it.
+const TOTAL_LIMIT: u64 = 2 << 30;
+
 /// A zip's entries by name.
 pub(crate) struct Archive<'a> {
     zip: ZipArchive<Cursor<&'a [u8]>>,
     names: Vec<String>,
+    /// How much more may still be unpacked.
+    left: u64,
 }
 
 impl<'a> Archive<'a> {
@@ -27,7 +34,8 @@ impl<'a> Archive<'a> {
             .file_names()
             .filter_map(|n| n.ok().map(|n| n.into_owned()))
             .collect();
-        Ok(Self { zip, names })
+        let left = TOTAL_LIMIT + 4 * data.len() as u64;
+        Ok(Self { zip, names, left })
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -43,8 +51,9 @@ impl<'a> Archive<'a> {
             .zip
             .by_name(name)
             .with_context(|| format!("the zip holds no {name}"))?;
+        let limit = ENTRY_LIMIT.min(self.left);
         ensure!(
-            entry.size() <= ENTRY_LIMIT,
+            entry.size() <= limit,
             "{name} unpacks to {} bytes",
             entry.size()
         );
@@ -54,13 +63,14 @@ impl<'a> Archive<'a> {
         let mut out = Vec::with_capacity(entry.size().min(16 << 20) as usize);
         entry
             .by_ref()
-            .take(ENTRY_LIMIT + 1)
+            .take(limit + 1)
             .read_to_end(&mut out)
             .with_context(|| format!("could not unpack {name}"))?;
         ensure!(
-            out.len() as u64 <= ENTRY_LIMIT,
-            "{name} unpacks past {ENTRY_LIMIT} bytes"
+            out.len() as u64 <= limit,
+            "{name} unpacks past {limit} bytes"
         );
+        self.left -= out.len() as u64;
         Ok(out)
     }
 }
@@ -159,7 +169,9 @@ pub(super) fn png_layer_as(bytes: &[u8], packing: Packing) -> Result<(u32, u32, 
         let info = reader.info();
         (info.width, info.height, info.interlaced)
     };
+    super::check_size(png_width, height)?;
     let width = png_width * packing.per_pixel() as u32;
+    super::check_size(width, height)?;
     let total = width as usize * height as usize;
     let mut runs = Runs::new(total);
     let mut gray = Vec::with_capacity(width as usize);

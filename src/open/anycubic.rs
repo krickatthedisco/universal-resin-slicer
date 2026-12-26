@@ -59,10 +59,7 @@ pub(super) fn read(data: &[u8], ext: &str) -> Result<Parts> {
     let flat = Move::one_stage(b.f32(h + 24)?, b.f32(h + 28)?, b.f32(h + 32)?).canonical();
     s.anti_alias = anti_alias(b.u32(h + 40)?);
     let (width, height) = (b.u32(h + 44)?, b.u32(h + 48)?);
-    ensure!(
-        width > 0 && height > 0 && width <= 1 << 16 && height <= 1 << 16,
-        "the file gives a {width}×{height} screen"
-    );
+    super::check_size(width, height)?;
     let per_layer = b.u32(h + 64)? != 0;
     s.transition_layers = b.u32(h + 72).unwrap_or(0).min(1000);
     s.set_moves(flat, flat);
@@ -288,10 +285,7 @@ pub(super) fn read_zip(zip: &mut Archive, ext: &str) -> Result<Parts> {
         .context("no machine in the settings")?;
     let width = num(machine, "res_x").unwrap_or(0.0) as u32;
     let height = num(machine, "res_y").unwrap_or(0.0) as u32;
-    ensure!(
-        width > 0 && height > 0,
-        "the file gives a {width}×{height} screen"
-    );
+    super::check_size(width, height)?;
     let size = [
         num(machine, "print_xsize").unwrap_or(0.0),
         num(machine, "print_ysize").unwrap_or(0.0),
@@ -311,6 +305,11 @@ pub(super) fn read_zip(zip: &mut Archive, ext: &str) -> Result<Parts> {
         .get("paras")
         .and_then(Value::as_array)
         .context("the layer table lists no layers")?;
+    ensure!(
+        paras.len() < 1_000_000,
+        "the file claims {} layers",
+        paras.len()
+    );
     let mut steps = Vec::with_capacity(paras.len());
     let mut blobs = Vec::with_capacity(paras.len());
     for (i, layer) in paras.iter().enumerate() {

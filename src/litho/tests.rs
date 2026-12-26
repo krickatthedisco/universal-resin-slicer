@@ -1734,6 +1734,99 @@ fn light_box_export_folder_writes_expected_files() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The colour behind each spot of the print is the colour of the same spot
+/// of the picture, however it is turned, cropped, zoomed or fitted.
+#[test]
+fn colour_pages_line_up_with_the_print() {
+    // Gray across in one picture, up in the other, wide and tall.
+    let across = |w: u32, h: u32| ramp(w, h);
+    let up = |w: u32, h: u32| {
+        let gray = (0..h)
+            .flat_map(|y| (0..w).map(move |_| y as f32 / (h - 1) as f32))
+            .collect();
+        Picture::from_gray(w, h, gray).unwrap()
+    };
+    let pictures = [
+        across(400, 100),
+        up(400, 100),
+        across(100, 400),
+        up(100, 400),
+    ];
+    let window = [50.0, 40.0];
+    for picture in &pictures {
+        for fit in [Fit::Fill, Fit::Fit, Fit::Stretch] {
+            for (zoom, turn, own, mirror, flip_v) in [
+                (1.0, 0, 0, false, false),
+                (1.0, 1, 2, true, false),
+                (1.7, 0, 1, false, true),
+                (0.6, 3, 0, false, false),
+            ] {
+                let mut s = Litho {
+                    fit,
+                    zoom,
+                    ..Litho::default()
+                };
+                s.tone = Tone {
+                    turn: own,
+                    mirror,
+                    flip_v,
+                    ..Tone::default()
+                };
+                s.set_turn(0, turn);
+                for crop in [[0.0, 0.0], [-1.0, 0.5], [0.7, -1.0]] {
+                    let page = render_color_panel(picture, turn, crop, &s, window).unwrap();
+                    let (w, h) = page.dimensions();
+                    for (x, y) in [(0.5, 0.5), (0.2, 0.3), (0.85, 0.75), (0.07, 0.9)] {
+                        let printed = shapes::printed_gray(picture, window, &s, crop, [x, y]);
+                        let at = page.get_pixel(
+                            ((1.0 - x) * w as f32) as u32,
+                            ((1.0 - y) * h as f32) as u32,
+                        );
+                        let paper = f32::from(at.0[0]) / 255.0;
+                        assert!(
+                            (printed - paper).abs() < 0.03,
+                            "{fit:?} zoom {zoom} turn {turn}+{own} mirror {mirror} \
+                             flip {flip_v} crop {crop:?} at {x}, {y}: print {printed}, page {paper}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn colour_pages_take_the_height_the_box_prints_at() {
+    // Height 0 follows the picture; two pictures take turns round the box.
+    let mut s = Litho {
+        step_mm: 0.8,
+        height_mm: 0.0,
+        ..Litho::for_shape(Shape::Cube, &Litho::default())
+    };
+    let sides = [ramp(60, 40), ramp(60, 40)];
+    let made = make(&sides, None, &s).unwrap();
+    let tall = size(&made.pieces[0].mesh)[2];
+    let [w, _] = s.cube_mm;
+    let across = w - 2.0 * s.frame_mm;
+    assert!((shapes::tube_height(&s, across, 0.0, 1.5) - tall).abs() < 0.05);
+    let dir = std::env::temp_dir().join(format!("amber-colour-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for panorama in [false, true] {
+        s.panorama = panorama;
+        let pages = write_color_pages(&sides, None, &s.sanitized(), &dir).unwrap();
+        assert!(!pages.is_empty());
+        let page = image::open(&pages[0]).unwrap().to_rgba8();
+        let ink = |x: u32, y: u32| page.get_pixel(x, y).0[0] < 250;
+        let margin = mm_to_px(COLOR_PAGE_MARGIN_MM);
+        // Well down the first picture there is still picture.
+        assert!(ink(
+            margin + mm_to_px(across * 0.7),
+            margin + mm_to_px(tall * 0.6)
+        ));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn light_box_layout_and_wedged_lid_flush_on_bed() {
     let s = Litho {

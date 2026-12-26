@@ -299,7 +299,7 @@ impl Document {
         self.push_undo(self.plate_snapshot());
         let tips = self.tips_on_plate(&[id]);
         if let Some(obj) = self.object_mut(id) {
-            obj.mesh = mesh;
+            obj.mesh = Arc::new(mesh);
             obj.mesh_rev = next_mesh_rev();
             obj.drop_paint();
             cache_bounds(obj);
@@ -459,7 +459,7 @@ impl Document {
                 let pin_id = self.alloc();
                 let mut piece = obj.clone();
                 piece.id = pin_id;
-                piece.mesh = pin;
+                piece.mesh = Arc::new(pin);
                 piece.assembly = 0;
                 piece.label = None;
                 piece.paint = None;
@@ -542,7 +542,7 @@ impl Document {
         for (i, pin) in pins.into_iter().enumerate() {
             let mut piece = obj.clone();
             piece.id = self.alloc();
-            piece.mesh = pin;
+            piece.mesh = Arc::new(pin);
             piece.assembly = 0;
             piece.label = None;
             piece.paint = None;

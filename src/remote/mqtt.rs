@@ -63,6 +63,7 @@ impl Broker {
             .set_nonblocking(false)
             .map_err(|err| err.to_string())?;
         let _ = stream.set_nodelay(true);
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
         self.stream = Some(stream);
         self.buf.clear();
         // CONNECT first.
@@ -186,6 +187,10 @@ impl Broker {
             .map_err(|err| format!("Lost the printer: {err}"))
     }
 
+    /// The most a packet from a printer may hold. Their messages run to
+    /// some kilobytes.
+    const MOST_PACKET: usize = 4 << 20;
+
     /// The next whole packet: its first byte and its body.
     fn packet(&mut self, wait: Duration) -> Result<Option<(u8, Vec<u8>)>, String> {
         let end = Instant::now() + wait;
@@ -194,6 +199,11 @@ impl Broker {
                 let body = self.buf[start..start + len].to_vec();
                 self.buf.drain(..start + len);
                 return Ok(Some((kind, body)));
+            }
+            if self.buf.len() > Self::MOST_PACKET {
+                self.stream = None;
+                self.buf.clear();
+                return Err("The printer sent something Amber does not understand".into());
             }
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -299,6 +309,22 @@ mod tests {
             assert_eq!(start + got, packet.len());
             assert!(whole(&packet[..packet.len() - 1]).is_none() || len == 0);
         }
+    }
+
+    #[test]
+    fn a_packet_too_big_to_be_true_ends_the_connection() {
+        let mut broker = Broker::bind().unwrap();
+        let port = broker.port();
+        let printer = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            // A length of 256 MB, then bytes without end.
+            let _ = s.write_all(&[0x10, 0xFF, 0xFF, 0xFF, 0x7F]);
+            while s.write_all(&[0u8; 65536]).is_ok() {}
+        });
+        let err = broker.accept("X", Duration::from_secs(20)).unwrap_err();
+        assert!(err.contains("does not understand"), "{err}");
+        drop(broker);
+        printer.join().unwrap();
     }
 
     #[test]

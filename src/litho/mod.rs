@@ -1353,8 +1353,42 @@ fn mm_to_px(mm: f32) -> u32 {
     ((mm * COLOR_PAGE_DPI / 25.4).round() as u32).max(1)
 }
 
-/// Renders one panel's colour image oriented, cropped, mirrored for placement
-/// behind the lithophane, and scaled to its printed window size at 300 DPI.
+/// The part of a line a picture is shown on, from 0 to 1, and where on the
+/// picture that part begins and ends.
+struct Shown {
+    from: f32,
+    to: f32,
+    first: f32,
+    last: f32,
+}
+
+/// How the print lays a picture along one side of its window: `scale` is
+/// the part of the picture filling shows, or of the window fitting covers,
+/// `focus` moves it from -1 at the start to 1 at the end, and `zoom` works
+/// about the middle. `None` when nothing of it shows.
+fn laid(fit: Fit, scale: f32, focus: f32, zoom: f32) -> Option<Shown> {
+    // Place on the picture = start + reach × place on the window.
+    let (start, reach) = match fit {
+        Fit::Stretch => (0.0, 1.0),
+        Fit::Fill => (0.5 - 0.5 * scale + 0.5 * focus * (1.0 - scale), scale),
+        Fit::Fit => (0.5 - 0.5 / scale, 1.0 / scale),
+    };
+    let within = |start: f32, reach: f32| (-start / reach, (1.0 - start) / reach);
+    let zoomed = (0.5 + (start - 0.5) / zoom, reach / zoom);
+    let (a, b) = (within(start, reach), within(zoomed.0, zoomed.1));
+    let from = a.0.max(b.0).max(0.0);
+    let to = a.1.min(b.1).min(1.0);
+    (to > from).then(|| Shown {
+        from,
+        to,
+        first: (zoomed.0 + zoomed.1 * from).clamp(0.0, 1.0),
+        last: (zoomed.0 + zoomed.1 * to).clamp(0.0, 1.0),
+    })
+}
+
+/// Renders one panel's colour image to sit behind the lithophane: turned,
+/// cropped and zoomed as the print has it, and seen from the back, scaled
+/// to its window's size at 300 DPI.
 fn render_color_panel(
     pic: &Picture,
     turn: u8,
@@ -1362,72 +1396,84 @@ fn render_color_panel(
     s: &Litho,
     size_mm: [f32; 2],
 ) -> Result<image::RgbaImage> {
+    use image::imageops::{self, FilterType::Lanczos3};
     let mut img = image::RgbaImage::from_raw(pic.width, pic.height, pic.color_rgba())
         .context("invalid picture dimensions")?;
-    img = match turn % 4 {
-        1 => image::imageops::rotate90(&img),
-        2 => image::imageops::rotate180(&img),
-        3 => image::imageops::rotate270(&img),
+    img = match (s.tone.turn % 4 + turn % 4) % 4 {
+        1 => imageops::rotate90(&img),
+        2 => imageops::rotate180(&img),
+        3 => imageops::rotate270(&img),
         _ => img,
     };
     if s.tone.flip_v {
-        img = image::imageops::flip_vertical(&img);
+        img = imageops::flip_vertical(&img);
     }
-    // Placed face-in behind the lithophane, so mirror horizontally unless the
-    // user's tone already mirrored it.
+    // Seen from the back, so the other way round from the print, unless
+    // the user's tone already mirrored it.
     if !s.tone.mirror {
-        img = image::imageops::flip_horizontal(&img);
+        img = imageops::flip_horizontal(&img);
     }
-    let out_w = mm_to_px(size_mm[0]);
-    let out_h = mm_to_px(size_mm[1]);
     let (iw, ih) = img.dimensions();
-    let zoom = s.zoom.clamp(1.0, 4.0);
-    let target_aspect = size_mm[0] / size_mm[1].max(1e-3);
-    let src_aspect = iw as f32 / ih.max(1) as f32;
-    let out = match s.fit {
-        Fit::Fill => {
-            let (mut cw, mut ch) = if src_aspect > target_aspect {
-                (ih as f32 * target_aspect, ih as f32)
-            } else {
-                (iw as f32, iw as f32 / target_aspect)
-            };
-            cw = (cw / zoom).clamp(1.0, iw as f32);
-            ch = (ch / zoom).clamp(1.0, ih as f32);
-            let cx = ((iw as f32 - cw) * crop[0].clamp(0.0, 1.0)).round() as u32;
-            let cy = ((ih as f32 - ch) * crop[1].clamp(0.0, 1.0)).round() as u32;
-            let cw_u = (cw.round() as u32).clamp(1, iw - cx);
-            let ch_u = (ch.round() as u32).clamp(1, ih - cy);
-            let cropped = image::imageops::crop_imm(&img, cx, cy, cw_u, ch_u).to_image();
-            image::imageops::resize(
-                &cropped,
-                out_w,
-                out_h,
-                image::imageops::FilterType::Lanczos3,
-            )
-        }
-        Fit::Stretch => {
-            image::imageops::resize(&img, out_w, out_h, image::imageops::FilterType::Lanczos3)
-        }
-        Fit::Fit => {
-            let (rw, rh) = if src_aspect > target_aspect {
-                (out_w, ((out_w as f32 / src_aspect).round() as u32).max(1))
-            } else {
-                (((out_h as f32 * src_aspect).round() as u32).max(1), out_h)
-            };
-            let resized = image::imageops::resize(
-                &img,
-                rw.min(out_w),
-                rh.min(out_h),
-                image::imageops::FilterType::Lanczos3,
-            );
-            let mut canvas = image::RgbaImage::from_pixel(out_w, out_h, image::Rgba([255; 4]));
-            let ox = i64::from((out_w - resized.width()) / 2);
-            let oy = i64::from((out_h - resized.height()) / 2);
-            image::imageops::overlay(&mut canvas, &resized, ox, oy);
-            canvas
-        }
+    let (picture, window) = (
+        iw as f32 / ih.max(1) as f32,
+        size_mm[0] / size_mm[1].max(1e-3),
+    );
+    let wider = picture > window;
+    let scale = match s.fit {
+        Fit::Stretch => [1.0, 1.0],
+        Fit::Fill if wider => [window / picture, 1.0],
+        Fit::Fill => [1.0, picture / window],
+        Fit::Fit if wider => [1.0, window / picture],
+        Fit::Fit => [picture / window, 1.0],
     };
+    let (out_w, out_h) = (mm_to_px(size_mm[0]), mm_to_px(size_mm[1]));
+    let mut out = image::RgbaImage::from_pixel(out_w, out_h, image::Rgba([255; 4]));
+    // Across it is seen from the back; up counts from the top here.
+    let (Some(x), Some(y)) = (
+        laid(s.fit, scale[0], -crop[0], s.zoom),
+        laid(s.fit, scale[1], -crop[1], s.zoom),
+    ) else {
+        return Ok(out);
+    };
+    let piece = |shown: &Shown, count: u32| {
+        let first = ((shown.first * count as f32).round() as u32).min(count - 1);
+        let last = ((shown.last * count as f32).round() as u32).clamp(first + 1, count);
+        (first, last - first)
+    };
+    let place = |shown: &Shown, count: u32| {
+        let first = ((shown.from * count as f32).round() as u32).min(count - 1);
+        let last = ((shown.to * count as f32).round() as u32).clamp(first + 1, count);
+        (first, last - first)
+    };
+    let ((sx, sw), (sy, sh)) = (piece(&x, iw), piece(&y, ih));
+    let ((dx, dw), (dy, dh)) = (place(&x, out_w), place(&y, out_h));
+    let cut = imageops::crop_imm(&img, sx, sy, sw, sh).to_image();
+    let cut = imageops::resize(&cut, dw, dh, Lanczos3);
+    imageops::overlay(&mut out, &cut, i64::from(dx), i64::from(dy));
     Ok(out)
+}
+
+/// The colour pictures behind a box's four walls when one picture runs all
+/// the way round, its middle in the middle of the front.
+fn color_panels_round(pic: &Picture, s: &Litho, rows: f32) -> Result<Vec<image::RgbaImage>> {
+    let [w, d] = s.cube_mm;
+    let round = 2.0 * (w + d);
+    let repeat = s.repeat.max(1) as f32;
+    let strip = render_color_panel(pic, s.turn_of(0), s.crop_of(0), s, [round / repeat, rows])?;
+    let mut from = 0.0;
+    let walls = [w, d, w, d].map(|long| {
+        let start = from;
+        from += long;
+        let px = mm_to_px(long);
+        image::RgbaImage::from_fn(px, strip.height(), |x, y| {
+            // From the back, right to left.
+            let u = start + long * (1.0 - (x as f32 + 0.5) / px as f32);
+            let t = (((u - 0.5 * w) / round + 0.5).rem_euclid(1.0) * repeat).fract();
+            let column = ((1.0 - t) * strip.width() as f32) as u32;
+            *strip.get_pixel(column.min(strip.width() - 1), y)
+        })
+    });
+    Ok(walls.into())
 }
 
 /// Writes a PNG with a `pHYs` chunk declaring `dpi` so print dialogs honour
@@ -1463,15 +1509,42 @@ fn write_color_pages<P: Borrow<Picture>>(
     dir: &Path,
 ) -> Result<Vec<PathBuf>> {
     let [w, d] = s.cube_mm;
-    let h = s.height_mm;
-    let panel_count = s.panels();
-    let mut tiles = Vec::with_capacity(panel_count + usize::from(s.has_lid()));
-    for j in 0..panel_count {
-        let pic = sides.get(j).unwrap_or(&sides[0]).borrow();
-        let panel_w = if j % 2 == 0 { w } else { d };
-        let fw = s.frame_mm.min(panel_w * 0.3).min(h * 0.3);
-        let win = [(panel_w - 2.0 * fw).max(1.0), (h - 2.0 * fw).max(1.0)];
-        tiles.push(render_color_panel(pic, s.turn_of(j), s.crop_of(j), s, win)?);
+    let first = sides[0].borrow();
+    let turned = (s.tone.turn % 4 + s.turn_of(0)) % 2 == 1;
+    let aspect = if turned {
+        1.0 / first.aspect()
+    } else {
+        first.aspect()
+    };
+    let across = if s.panorama {
+        2.0 * (w + d) / s.repeat.max(1) as f32
+    } else {
+        (w - 2.0 * s.frame_mm.min(w * 0.3)).max(1.0)
+    };
+    let h = shapes::tube_height(s, across, 0.0, aspect);
+    let frame = s.frame_mm.min(h * 0.3);
+    let rows = (h - 2.0 * frame).max(1.0);
+    let bar = frame.min(w.min(d) * 0.3);
+    let mut tiles = Vec::new();
+    if s.panorama {
+        tiles = color_panels_round(first, s, rows)?;
+    } else {
+        for j in 0..s.panels() {
+            // Lit through its back, a cube's back holds no picture.
+            if j == 2 && s.lit_from_back() {
+                continue;
+            }
+            let pic = sides[j % sides.len()].borrow();
+            let wide = if j % 2 == 0 { w } else { d };
+            let window = [(wide - 2.0 * bar).max(1.0), rows];
+            tiles.push(render_color_panel(
+                pic,
+                s.turn_of(j),
+                s.crop_of(j),
+                s,
+                window,
+            )?);
+        }
     }
     if s.has_lid() {
         let pic = lid.unwrap_or_else(|| sides[0].borrow());

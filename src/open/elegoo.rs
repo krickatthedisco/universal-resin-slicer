@@ -31,10 +31,7 @@ pub(super) fn read(data: &[u8]) -> Result<Parts> {
     let aa = b.u16be(188)?;
     let count = b.u32be(P)? as usize;
     let (width, height) = (b.u16be(P + 4)? as u32, b.u16be(P + 6)? as u32);
-    ensure!(
-        width > 0 && height > 0,
-        "the file gives a {width}×{height} screen"
-    );
+    super::check_size(width, height)?;
     ensure!(
         count > 0 && count < 1_000_000,
         "the file claims {count} layers"

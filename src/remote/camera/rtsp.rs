@@ -54,6 +54,13 @@ pub(super) enum Message {
     Other,
 }
 
+/// The most a message may carry after its head. Session descriptions, the
+/// longest there are, run to a few kilobytes.
+const MOST_BODY: usize = 1 << 20;
+
+/// The most video kept while an answer is waited for.
+const MOST_EARLY: usize = 16 << 20;
+
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
@@ -94,6 +101,10 @@ pub(super) fn parse_message(buf: &[u8]) -> Option<(Message, usize)> {
         .find(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
         .and_then(|(_, v)| v.parse::<usize>().ok())
         .unwrap_or(0);
+    if length > MOST_BODY {
+        // No camera says that much: whatever this is, it is skipped.
+        return Some((Message::Other, buf.len()));
+    }
     let total = end + 4 + length;
     if buf.len() < total {
         return None;
@@ -320,6 +331,7 @@ impl Rtsp {
             crate::remote::unreachable(format!("the camera at {}", target.shown()), &err)
         })?;
         let _ = stream.set_nodelay(true);
+        let _ = stream.set_write_timeout(Some(timing.answer));
         Ok(Rtsp {
             stream,
             buf: Vec::new(),
@@ -432,8 +444,11 @@ impl Rtsp {
             let left = end.saturating_duration_since(Instant::now());
             match self.next(left)? {
                 Some(Message::Response(r)) if r.cseq().is_none_or(|c| c == cseq) => return Ok(r),
-                Some(Message::Data(channel, data)) if self.early.len() < 4096 => {
-                    self.early.push((channel, data));
+                Some(Message::Data(channel, data)) => {
+                    let held: usize = self.early.iter().map(|(_, d)| d.len()).sum();
+                    if self.early.len() < 4096 && held + data.len() <= MOST_EARLY {
+                        self.early.push((channel, data));
+                    }
                 }
                 Some(_) => {}
                 None => return Err("The camera did not answer".into()),

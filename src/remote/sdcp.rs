@@ -373,13 +373,14 @@ impl V3 {
         let _ = stream.set_nodelay(true);
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
+            .and_then(|()| stream.set_write_timeout(Some(Duration::from_secs(10))))
             .map_err(|err| err.to_string())?;
         let url = if host.contains(':') {
             format!("ws://[{host}]:{port}/websocket")
         } else {
             format!("ws://{host}:{port}/websocket")
         };
-        let (ws, _) = tungstenite::client(url.as_str(), stream)
+        let (ws, _) = super::web_socket(&url, stream)
             .map_err(|err| format!("{host} did not open its WebSocket: {err}"))?;
         ws.get_ref()
             .set_read_timeout(Some(Duration::from_millis(150)))

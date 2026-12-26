@@ -10,7 +10,7 @@
 //! `M29` closes the file.
 
 use super::http::open_file;
-use super::{Link, Printer, RemoteFile, Snapshot, State, resolve, unreachable};
+use super::{Link, Printer, RemoteFile, Snapshot, State, in_command, resolve, unreachable};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::net::UdpSocket;
 use std::path::Path;
@@ -332,7 +332,8 @@ impl Link for ChituUdp {
     }
 
     fn start(&mut self, file: &str) -> Result<(), String> {
-        self.order(&format!("M6030 ':{file}'"))?;
+        let named = in_command(file, &[])?;
+        self.order(&format!("M6030 ':{named}'"))?;
         self.printing = Some(file.to_string());
         self.paused = false;
         self.stopped = false;
@@ -370,7 +371,7 @@ impl Link for ChituUdp {
     }
 
     fn delete(&mut self, file: &RemoteFile) -> Result<(), String> {
-        self.order(&format!("M30 {}", file.id))
+        self.order(&format!("M30 {}", in_command(&file.id, &[])?))
     }
 
     fn jog_z(&mut self, delta_mm: f32) -> Result<(), String> {
@@ -384,18 +385,8 @@ impl Link for ChituUdp {
         self.order("G28 Z0")
     }
 
-    fn exposure_test(&mut self, seconds: u32) -> Result<(), String> {
-        let secs = seconds.clamp(1, 60);
-        self.order("M106 S255")?;
-        std::thread::sleep(Duration::from_secs(secs as u64));
-        self.order("M106 S0")
-    }
-
-    fn vat_clean(&mut self, seconds: u32) -> Result<(), String> {
-        let secs = seconds.clamp(3, 120);
-        self.order("M106 S255")?;
-        std::thread::sleep(Duration::from_secs(secs as u64));
-        self.order("M106 S0")
+    fn uv_light(&mut self, on: bool) -> Result<(), String> {
+        self.order(if on { "M106 S255" } else { "M106 S0" })
     }
 
     fn raw_command(&mut self, command: &str) -> Result<String, String> {

@@ -83,7 +83,7 @@ pub fn cannot_hold(slice: &Slice, machine: Machine, format: PrintFormat) -> Opti
     if slice.heights_vary() && !format.keeps_layer_heights() {
         let (thin, thick) = slice.thickness_range();
         return Some(format!(
-            "{} keeps one layer height for the whole print, and these layers run from {thin:.3} to {thick:.3} mm · turn off variable layer height and slice again, or save in a format that keeps each layer's height",
+            "{} keeps one layer height or time for the whole print, and these layers run from {thin:.3} to {thick:.3} mm · turn off variable layer height and slice again, or save in a format that keeps each layer's height",
             format.label()
         ));
     }
@@ -243,6 +243,15 @@ pub fn describe(machine: Machine, format: PrintFormat) -> String {
 mod tests {
     use super::*;
     use crate::catalog::PRINTERS;
+
+    #[test]
+    fn every_printer_gets_a_file_it_reads() {
+        for p in PRINTERS {
+            let m = Machine::from_profile(p);
+            let format = m.default_format();
+            assert!(m.reads_format(format), "{}: {}", p.name, p.format_name);
+        }
+    }
 
     /// Each printer's own file comes out under the suffix its firmware
     /// lists, and saving to that suffix keeps the printer's container.

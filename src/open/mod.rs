@@ -28,7 +28,7 @@ use crate::catalog;
 use crate::printer::{Machine, Move, PrintFormat, PrintSettings};
 use crate::slice::{Layer, Slice, TripAt, rle_runs};
 use crate::thumbs::Picture;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 use std::path::Path;
 
@@ -159,6 +159,24 @@ fn read_bytes(data: &[u8], ext: &str) -> Result<PrintFile> {
         bail!("this is not a print file Amber knows (.{ext})");
     };
     finish(parts, ext)
+}
+
+/// No screen has more pixels than this: well over twice the largest there
+/// is, and still few enough to draw a layer in memory.
+const MOST_PIXELS: u64 = 1 << 28;
+
+/// Refuses a screen size no printer has, before any memory is set aside
+/// for its layers.
+pub(super) fn check_size(width: u32, height: u32) -> Result<()> {
+    ensure!(
+        width > 0
+            && height > 0
+            && width <= 1 << 16
+            && height <= 1 << 16
+            && u64::from(width) * u64::from(height) <= MOST_PIXELS,
+        "the file gives a {width}×{height} screen"
+    );
+    Ok(())
 }
 
 /// A file's fields at fixed places, each checked against its end.

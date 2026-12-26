@@ -77,9 +77,15 @@ impl AccessUnit {
     }
 }
 
+/// The most a picture may take. A key frame from a 4K camera is a few
+/// megabytes.
+const MOST_PICTURE: usize = 32 << 20;
+
 /// Gathers RTP payloads into NAL units, and NAL units into pictures.
 #[derive(Debug, Default)]
 pub(super) struct Depacketizer {
+    /// Bytes that came for the picture being gathered.
+    size: usize,
     nals: Vec<Vec<u8>>,
     /// A NAL unit arriving in fragments.
     fragment: Option<Vec<u8>>,
@@ -138,6 +144,14 @@ impl Depacketizer {
         let Some(&first) = payload.first() else {
             return;
         };
+        self.size += payload.len();
+        if self.size > MOST_PICTURE {
+            // A picture without an end: given up on.
+            self.nals.clear();
+            self.fragment = None;
+            self.damaged = true;
+            return;
+        }
         match first & 0x1F {
             1..=23 => self.nals.push(payload.to_vec()),
             // STAP-A: several small NAL units, each after its size.
@@ -184,6 +198,7 @@ impl Depacketizer {
     }
 
     fn finish(&mut self, out: &mut Vec<AccessUnit>) {
+        self.size = 0;
         if self.fragment.take().is_some() {
             self.damaged = true;
         }

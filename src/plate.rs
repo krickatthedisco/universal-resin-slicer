@@ -400,7 +400,7 @@ fn read_objects(zip: &mut ZipArchive<std::fs::File>, list: Vec<ObjectJson>) -> R
         objects.push(Object {
             id: saved.id,
             name: saved.name,
-            mesh,
+            mesh: std::sync::Arc::new(mesh),
             position: saved.position,
             rotation_deg: saved.rotation_deg,
             scale: saved.scale,

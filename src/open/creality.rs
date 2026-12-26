@@ -48,10 +48,7 @@ fn skip_string(b: Bytes, at: usize) -> Result<usize> {
 fn lines_file(b: Bytes, version: u32, printer: String, h: usize) -> Result<Parts> {
     let count = b.u16be(h)? as usize;
     let (width, height) = (b.u16be(h + 2)? as u32, b.u16be(h + 4)? as u32);
-    ensure!(
-        width > 0 && height > 0,
-        "the file gives a {width}×{height} screen"
-    );
+    super::check_size(width, height)?;
     ensure!(count > 0, "the file holds no layers");
     let previews = h + 6 + 64;
     let big = previews + 116 * 116 * 2 + 2;
@@ -163,10 +160,7 @@ fn trip(
 
 fn tables_file(b: Bytes, printer: String, h: usize) -> Result<Parts> {
     let (width, height) = (b.u16(h)? as u32, b.u16(h + 2)? as u32);
-    ensure!(
-        width > 0 && height > 0,
-        "the file gives a {width}×{height} screen"
-    );
+    super::check_size(width, height)?;
     let size = [b.f32(h + 4)?, b.f32(h + 8)?, b.f32(h + 12)?];
     let mut s = base_settings();
     s.layer_mm = b.f32(h + 20)?;

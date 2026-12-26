@@ -484,7 +484,7 @@ impl ViewCache {
             let local = if let Some(buf) = self.locals.get(&local_key) {
                 buf.clone()
             } else {
-                let surface = relief.as_ref().map_or(&obj.mesh, |(_, t)| &t.mesh);
+                let surface = relief.as_ref().map_or(&*obj.mesh, |(_, t)| &t.mesh);
                 let buf = Arc::new(local_tris(&view_mesh(obj, surface)));
                 self.locals.insert(local_key, buf.clone());
                 buf

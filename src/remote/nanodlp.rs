@@ -243,7 +243,7 @@ impl Link for NanoDlp {
             self.find(file)?
                 .ok_or_else(|| format!("NanoDLP has no plate called {file}."))?
         };
-        self.get(&format!("/printer/start/{id}"))
+        self.get(&format!("/printer/start/{}", super::http::escape(&id)))
     }
 
     fn pause(&mut self) -> Result<(), String> {
@@ -267,7 +267,7 @@ impl Link for NanoDlp {
     }
 
     fn delete(&mut self, file: &RemoteFile) -> Result<(), String> {
-        self.get(&format!("/plate/delete/{}", file.id))
+        self.get(&format!("/plate/delete/{}", super::http::escape(&file.id)))
     }
 
     fn jog_z(&mut self, delta_mm: f32) -> Result<(), String> {
@@ -280,18 +280,12 @@ impl Link for NanoDlp {
         self.get("/z-axis/bottom")
     }
 
-    fn exposure_test(&mut self, seconds: u32) -> Result<(), String> {
-        let secs = seconds.clamp(1, 60);
-        self.get("/projector/display/white")?;
-        std::thread::sleep(Duration::from_secs(secs as u64));
-        self.get("/projector/blank")
-    }
-
-    fn vat_clean(&mut self, seconds: u32) -> Result<(), String> {
-        let secs = seconds.clamp(3, 120);
-        self.get("/projector/display/white")?;
-        std::thread::sleep(Duration::from_secs(secs as u64));
-        self.get("/projector/blank")
+    fn uv_light(&mut self, on: bool) -> Result<(), String> {
+        self.get(if on {
+            "/projector/display/white"
+        } else {
+            "/projector/blank"
+        })
     }
 
     fn raw_command(&mut self, command: &str) -> Result<String, String> {

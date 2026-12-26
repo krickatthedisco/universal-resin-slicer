@@ -164,7 +164,10 @@ pub fn verify_print_file(
             ));
         }
 
-        if !layer.exposure_s.is_finite() || layer.exposure_s < 0.05 || layer.exposure_s > 180.0 {
+        // As long as Amber lets a model take, and as short as the shortest
+        // step it cures a layer in.
+        let longest = *crate::slice::stack::OWN_EXPOSURE_S.end();
+        if !(crate::slice::stack::SAME_S..=longest).contains(&layer.exposure_s) {
             errors.push(format!(
                 "layer {idx}: unsafe exposure time {:.2} s",
                 layer.exposure_s

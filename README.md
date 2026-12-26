@@ -366,12 +366,12 @@ amber remote camera "Workshop Saturn" --picture shot.png
   Run a RERF with your own bottle before a long print.
 - Variable layers need a file that keeps each layer's height and time.
   Printers whose files hold one layer height for the whole print (SL1,
-  CXDLP v2 and v3, LGS, NanoDLP, OSF, SVGX, Anet, QDT) say so before
+  CXDLP v2 and v3, LGS, NanoDLP, OSF, SVGX, Anet, QDT, ZCODEX) say so before
   slicing. Firmware follows those per-layer values, but print a small test
   first on a printer you have not used them with.
 - Models with their own exposure need a file that can cure a layer in
   steps (CTB v3 and up, encrypted CTB, GOO, CXDLP v4, Chitubox and Klipper
-  zip, CWS, JXS, ZCODEX, ZCODE), and print on one layer height. Other
+  zip, CWS, JXS, ZCODE), and print on one layer height. Other
   printers say so, and their exposure test prints one card at a time.
 - [docs/parity.md](docs/parity.md) lists what Amber covers next to other
   resin slicers, and what is still missing.

@@ -478,15 +478,11 @@ pub trait Link: Send {
     fn home_z(&mut self) -> Result<(), String> {
         Err("Z-axis homing is not supported on this printer protocol".into())
     }
-    /// Runs an LCD/UV exposure test for `seconds`.
-    fn exposure_test(&mut self, seconds: u32) -> Result<(), String> {
-        let _ = seconds;
-        Err("Exposure test is not supported on this printer protocol".into())
-    }
-    /// Runs a full-screen vat clean exposure for `seconds`.
-    fn vat_clean(&mut self, seconds: u32) -> Result<(), String> {
-        let _ = seconds;
-        Err("Vat clean is not supported on this printer protocol".into())
+    /// Lights the whole screen, or turns it off. It stays as it is told
+    /// until told otherwise: the worker keeps the time.
+    fn uv_light(&mut self, on: bool) -> Result<(), String> {
+        let _ = on;
+        Err("The UV light cannot be switched over the network on this printer".into())
     }
     /// Sends a raw protocol command (G-code, SDCP JSON, or text command) and returns the reply.
     fn raw_command(&mut self, command: &str) -> Result<String, String> {
@@ -535,12 +531,20 @@ pub fn save_printers(printers: &[Printer]) -> Result<(), String> {
     }
     let text = serde_json::to_string_pretty(printers).map_err(|err| err.to_string())?;
     let part = path.with_extension("json.part");
-    std::fs::write(&part, text).map_err(|err| format!("Cannot write {}: {err}", part.display()))?;
+    // Private from the start, not once it is written: the passwords would
+    // be there to read in between.
+    let _ = std::fs::remove_file(&part);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
+    options
+        .open(&part)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, text.as_bytes()))
+        .map_err(|err| format!("Cannot write {}: {err}", part.display()))?;
     std::fs::rename(&part, &path).map_err(|err| format!("Cannot write {}: {err}", path.display()))
 }
 
@@ -807,6 +811,8 @@ pub struct Seen {
     pub camera: Option<Result<String, String>>,
     /// What it is being asked to do now.
     pub working: Option<String>,
+    /// Amber has its UV light on, and [`Watch::cancel`] turns it off.
+    pub light: bool,
     pub events: Vec<Event>,
     pub checked: Option<Instant>,
     /// Console transcript: `(is_outgoing, line)`.
@@ -820,6 +826,7 @@ pub struct Watch {
     orders: mpsc::Sender<Order>,
     cancel: Arc<AtomicBool>,
     quit: Arc<AtomicBool>,
+    lit: Arc<AtomicBool>,
 }
 
 impl Watch {
@@ -829,26 +836,33 @@ impl Watch {
         let (orders, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let quit = Arc::new(AtomicBool::new(false));
+        let lit = Arc::new(AtomicBool::new(false));
         let worker = Worker {
             printer: printer.clone(),
             seen: Arc::clone(&seen),
             cancel: Arc::clone(&cancel),
             quit: Arc::clone(&quit),
+            lit: Arc::clone(&lit),
             wake: Box::new(wake),
             link: None,
             was: State::Unknown,
             last_file: None,
         };
-        std::thread::Builder::new()
+        let started = std::thread::Builder::new()
             .name(format!("printer {}", printer.name))
-            .spawn(move || worker.run(rx))
-            .ok();
+            .spawn(move || worker.run(rx));
+        if let Err(err) = started
+            && let Ok(mut seen) = seen.lock()
+        {
+            seen.unreachable = Some(format!("Amber cannot watch it: {err}"));
+        }
         Watch {
             printer,
             seen,
             orders,
             cancel,
             quit,
+            lit,
         }
     }
 
@@ -863,15 +877,32 @@ impl Watch {
     }
 
     pub fn order(&self, order: Order) {
-        if matches!(order, Order::Send { .. }) {
+        if matches!(
+            order,
+            Order::Send { .. } | Order::ExposureTest(_) | Order::VatClean(_)
+        ) {
             self.cancel.store(false, Ordering::Relaxed);
         }
         let _ = self.orders.send(order);
     }
 
-    /// Stops a file on its way up.
-    pub fn cancel_send(&self) {
+    /// Stops a file on its way up, or turns off the UV light Amber has on.
+    pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// Amber is closing: whatever is going on ends, and a UV light it has
+    /// on is turned off.
+    pub fn quit(&self) {
+        self.quit.store(true, Ordering::SeqCst);
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// Waits until `end` at most for a UV light Amber had on to be off.
+    pub fn wait_dark(&self, end: Instant) {
+        while self.lit.load(Ordering::SeqCst) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     pub fn seen(&self) -> Seen {
@@ -889,8 +920,7 @@ impl Watch {
 
 impl Drop for Watch {
     fn drop(&mut self) {
-        self.quit.store(true, Ordering::Relaxed);
-        self.cancel.store(true, Ordering::Relaxed);
+        self.quit();
     }
 }
 
@@ -899,6 +929,8 @@ struct Worker {
     seen: Arc<Mutex<Seen>>,
     cancel: Arc<AtomicBool>,
     quit: Arc<AtomicBool>,
+    /// Its UV light is on, or about to be, by Amber's order.
+    lit: Arc<AtomicBool>,
     wake: Box<dyn Fn() + Send>,
     link: Option<Box<dyn Link>>,
     was: State,
@@ -1114,16 +1146,14 @@ impl Worker {
             Order::ExposureTest(secs) => {
                 let secs = secs.clamp(1, 60);
                 self.working(Some(format!("Exposure test ({secs} s)…")));
-                self.link()
-                    .and_then(|l| l.exposure_test(secs))
-                    .map(|()| format!("{name}: exposure test finished ({secs} s)"))
+                self.shine(secs)
+                    .map(|how| format!("{name}: exposure test {how}"))
             }
             Order::VatClean(secs) => {
                 let secs = secs.clamp(3, 120);
                 self.working(Some(format!("Vat clean ({secs} s)…")));
-                self.link()
-                    .and_then(|l| l.vat_clean(secs))
-                    .map(|()| format!("{name}: vat clean finished ({secs} s)"))
+                self.shine(secs)
+                    .map(|how| format!("{name}: vat clean {how}"))
             }
             Order::Command(cmd) => {
                 let cmd = cmd.trim().to_string();
@@ -1170,6 +1200,56 @@ impl Worker {
                 self.tell(Event::Failed(format!("{name}: {err}")))
             }
         }
+    }
+
+    /// Lights the whole screen for `secs`, or until told to stop or Amber
+    /// closes, and says how it went. Whatever happens the light is told to
+    /// go off again, more than once if need be.
+    fn shine(&mut self, secs: u32) -> Result<String, String> {
+        self.lit.store(true, Ordering::SeqCst);
+        if self.quit.load(Ordering::SeqCst) {
+            self.lit.store(false, Ordering::SeqCst);
+            return Err("Amber is closing".into());
+        }
+        self.show_light(true);
+        let on = self.link().and_then(|l| l.uv_light(true));
+        let began = Instant::now();
+        let time = Duration::from_secs(u64::from(secs));
+        let stopped = |w: &Self| w.cancel.load(Ordering::Relaxed) || w.quit.load(Ordering::Relaxed);
+        while on.is_ok() && began.elapsed() < time && !stopped(self) {
+            let left = time.saturating_sub(began.elapsed());
+            std::thread::sleep(left.min(Duration::from_millis(50)));
+        }
+        let lit = began.elapsed().min(time);
+        // Even when turning it on seemed to fail: the answer may be what
+        // was lost.
+        let mut off = self.link().and_then(|l| l.uv_light(false));
+        for _ in 0..2 {
+            if off.is_ok() {
+                break;
+            }
+            self.link = None;
+            std::thread::sleep(Duration::from_millis(300));
+            off = self.link().and_then(|l| l.uv_light(false));
+        }
+        self.show_light(false);
+        self.lit.store(false, Ordering::SeqCst);
+        on?;
+        off.map_err(|err| {
+            format!("The UV light may still be on · switch the printer off · {err}")
+        })?;
+        Ok(if lit < time {
+            format!("stopped after {} s", lit.as_secs())
+        } else {
+            format!("finished ({secs} s)")
+        })
+    }
+
+    fn show_light(&self, on: bool) {
+        if let Ok(mut seen) = self.seen.lock() {
+            seen.light = on;
+        }
+        (self.wake)();
     }
 
     fn send(&mut self, path: &Path, file: &str, start: bool) -> Result<String, String> {
@@ -1276,16 +1356,55 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     s
 }
 
-/// Random bits for request ids and the like: not for secrets.
+/// Opens a WebSocket to a printer over `stream`. Printers' messages are
+/// small, so nothing larger than a few megabytes is taken in.
+pub(crate) fn web_socket(
+    url: &str,
+    stream: std::net::TcpStream,
+) -> Result<
+    (
+        tungstenite::WebSocket<std::net::TcpStream>,
+        tungstenite::handshake::client::Response,
+    ),
+    String,
+> {
+    const MOST: Option<usize> = Some(4 << 20);
+    let config = tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(MOST)
+        .max_frame_size(MOST);
+    tungstenite::client::client_with_config(url, stream, Some(config))
+        .map_err(|err| err.to_string())
+}
+
+/// A printer's name for a file, when it can stand in a command: a line
+/// break in it, or one of `barred`, would start another command.
+pub(crate) fn in_command<'a>(file: &'a str, barred: &[char]) -> Result<&'a str, String> {
+    if file.chars().any(|c| c.is_control() || barred.contains(&c)) {
+        return Err("That file's name cannot be put in a command to the printer".into());
+    }
+    Ok(file)
+}
+
+/// Text as it stands between the quotes of a login header.
+pub(crate) fn quoted(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Random bits for request ids and logins. The system's own randomness is
+/// in it, by way of the keys the standard library picks for its hash maps.
 pub(crate) fn random_u64() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
     static COUNTER: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
     let stack = &nanos as *const u64 as u64;
-    let mut z =
-        COUNTER.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed) ^ nanos ^ stack.rotate_left(32);
+    let mut keyed = std::collections::hash_map::RandomState::new().build_hasher();
+    keyed.write_u64(nanos);
+    let mut z = COUNTER.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed)
+        ^ keyed.finish()
+        ^ stack.rotate_left(32);
     // SplitMix64.
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);

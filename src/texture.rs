@@ -2031,7 +2031,10 @@ impl Sampler {
     /// The angle leans a wrapped pattern into a spiral, which still meets
     /// itself all the way round: repeats across per repeat up.
     fn lean(&self) -> f32 {
-        (self.sin / self.cos.max(0.2)).clamp(-5.0, 5.0)
+        // Kept off upright, on the side it leans to.
+        let side = if self.cos < -1e-6 { -1.0 } else { 1.0 };
+        let cos = side * self.cos.abs().max(0.2);
+        (self.sin / cos).clamp(-5.0, 5.0)
     }
 
     /// A solid pattern's height at `p`, in repeats.
@@ -2449,9 +2452,9 @@ pub fn apply(mesh: &Mesh, paint: &Paint, texture: &Texture, scale: Vec3) -> Opti
     // Work in printed millimetres, in the model's own frame. A mirror keeps
     // its sign here so normals still face out.
     let scale = Vec3::new(
-        if scale.x.abs() < 1e-4 { 1e-4 } else { scale.x },
-        if scale.y.abs() < 1e-4 { 1e-4 } else { scale.y },
-        if scale.z.abs() < 1e-4 { 1e-4 } else { scale.z },
+        scale.x.abs().max(1e-4).copysign(scale.x),
+        scale.y.abs().max(1e-4).copysign(scale.y),
+        scale.z.abs().max(1e-4).copysign(scale.z),
     );
     let flips = scale.x * scale.y * scale.z < 0.0;
     // Faces with any texture on them are split down to the pattern's grain.
@@ -3738,6 +3741,26 @@ mod tests {
         );
         assert!((top_at(18.0, 3.0) - 2.0).abs() < 1e-3);
         forget_picture(id);
+    }
+
+    #[test]
+    fn a_spiral_leans_the_way_its_angle_does() {
+        for deg in [
+            -170.0f32, -135.0, -90.0, -45.0, 0.0, 30.0, 90.0, 135.0, 180.0,
+        ] {
+            let texture = Texture {
+                angle_deg: deg,
+                ..Texture::default()
+            };
+            let tangent = deg.to_radians().tan();
+            let want = if deg.abs() == 90.0 {
+                5.0f32.copysign(deg)
+            } else {
+                tangent
+            };
+            let lean = Sampler::new(texture).lean();
+            assert!((lean - want).abs() < 1e-3, "{deg}°: {lean}, not {want}");
+        }
     }
 
     #[test]

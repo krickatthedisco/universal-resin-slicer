@@ -930,6 +930,11 @@ struct ChituBoard {
     printing: Option<String>,
     paused: bool,
     dropped_one: bool,
+    /// Its UV light, and how often it was told to go off.
+    light: bool,
+    offs: u32,
+    /// Orders to turn the light off to leave unanswered.
+    deaf: u32,
 }
 
 fn chitu_printer() -> (u16, Arc<Mutex<ChituBoard>>) {
@@ -1013,6 +1018,17 @@ fn chitu_printer() -> (u16, Arc<Mutex<ChituBoard>>) {
             } else if words == "M33 I5" {
                 b.printing = None;
                 say("ok N:0");
+            } else if words == "M106 S255" {
+                b.light = true;
+                say("ok N:0");
+            } else if words == "M106 S0" {
+                b.offs += 1;
+                if b.deaf > 0 {
+                    b.deaf -= 1;
+                    continue;
+                }
+                b.light = false;
+                say("ok N:0");
             } else if let Some(name) = words.strip_prefix("M30 ") {
                 b.files.retain(|(n, _)| n != name);
                 say("ok N:0");
@@ -1020,6 +1036,56 @@ fn chitu_printer() -> (u16, Arc<Mutex<ChituBoard>>) {
         }
     });
     (port, board)
+}
+
+#[test]
+fn a_uv_light_goes_off_when_told_and_when_amber_closes() {
+    let until = |what: &str, test: &dyn Fn() -> bool| {
+        let end = Instant::now() + Duration::from_secs(15);
+        while !test() {
+            assert!(Instant::now() < end, "waited for {what}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let (port, board) = chitu_printer();
+    let lit = || board.lock().unwrap().light;
+    let printer = Printer::new("Photon", Kind::ChituUdp, &here(port));
+    let watch = Watch::start(printer.clone(), || {});
+    // To the end of its time.
+    watch.order(Order::ExposureTest(1));
+    until("the light", &lit);
+    assert!(watch.seen().light);
+    until("dark", &|| !lit() && !watch.seen().light);
+    // Told to stop long before it.
+    watch.order(Order::VatClean(120));
+    until("the light", &lit);
+    watch.cancel();
+    until("dark", &|| !lit() && !watch.seen().light);
+    let said: Vec<Event> = watch.events();
+    assert!(
+        said.iter()
+            .any(|e| matches!(e, Event::Done(t) if t.contains("stopped after 0 s"))),
+        "{said:?}"
+    );
+    // Amber closes, and the first order to go off is lost on the way.
+    watch.order(Order::VatClean(120));
+    until("the light", &lit);
+    board.lock().unwrap().deaf = 1;
+    let offs = board.lock().unwrap().offs;
+    watch.quit();
+    watch.wait_dark(Instant::now() + Duration::from_secs(15));
+    assert!(!lit());
+    assert_eq!(board.lock().unwrap().offs, offs + 2);
+}
+
+#[test]
+fn file_names_cannot_smuggle_in_commands() {
+    let (port, _) = chitu_printer();
+    let printer = Printer::new("Photon", Kind::ChituUdp, &here(port));
+    let mut link = open(&printer).unwrap();
+    assert!(link.start("cube.photon\nM106 S255").is_err());
+    assert!(in_command("a,b.pwmb", &[',']).is_err());
+    assert_eq!(in_command("a,b.photon", &[]), Ok("a,b.photon"));
 }
 
 #[test]

@@ -478,6 +478,68 @@ fn junk_is_refused_not_misread() {
     assert!(open_bytes(&bytes, "ctb").is_err());
 }
 
+#[test]
+fn screens_no_printer_has_are_refused() {
+    // Every printer in the catalog fits, with room to spare.
+    for p in catalog::PRINTERS {
+        assert!(check_size(p.res_x, p.res_y).is_ok(), "{}", p.name);
+        assert!(check_size(p.res_x, p.res_y * 2).is_ok(), "{}", p.name);
+    }
+    for (w, h) in [(0, 10), (10, 0), (65536, 65536), (u32::MAX, u32::MAX)] {
+        assert!(check_size(w, h).is_err(), "{w}×{h}");
+    }
+    // A zip of a few hundred bytes that would take a layer's worth of
+    // memory for a screen of a million by a million.
+    let zip = |side: u64| {
+        zipped(&[
+            (
+                "anycubic_photon_resins.pwsp",
+                format!(r#"{{"machine_type":{{"res_x":{side},"res_y":{side}}}}}"#).as_bytes(),
+            ),
+            (
+                "layers_controller.conf",
+                br#"{"paras":[{"layer_index":0,"layer_thickness":0.05,"exposure_time":2}]}"#,
+            ),
+            ("layer_images/layer_0.pw0Img", b""),
+        ])
+    };
+    assert!(open_bytes(&zip(1000), "pm4u").is_ok());
+    let err = open_bytes(&zip(1_000_000), "pm4u").err().unwrap();
+    assert!(format!("{err:#}").contains("screen"), "{err:#}");
+}
+
+fn zipped(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    use std::io::Write;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let packed = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    for (name, bytes) in entries {
+        zip.start_file(*name, packed).unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+#[test]
+fn a_zip_cannot_unpack_without_end() {
+    // One entry read over and over, as a layer table can ask for.
+    let data = zipped(&[("a", &vec![0u8; 100 << 20]), ("b", b"b")]);
+    assert!(data.len() < 1 << 20);
+    let mut zip = zips::Archive::new(&data).unwrap();
+    let took = (0..40).take_while(|_| zip.bytes("a").is_ok()).count();
+    assert!((19..=21).contains(&took), "{took} times 100 MB");
+    // An entry that says it is smaller than it is.
+    let mut lies = zipped(&[("a", &vec![0u8; 1 << 20])]);
+    let real = (1u32 << 20).to_le_bytes();
+    while let Some(at) = lies.windows(4).position(|w| w == real) {
+        lies[at..at + 4].copy_from_slice(&9u32.to_le_bytes());
+    }
+    let mut zip = zips::Archive::new(&lies).unwrap();
+    if let Ok(bytes) = zip.bytes("a") {
+        assert!(bytes.len() <= 1 << 20);
+    }
+}
+
 /// One layer lighting a block of the screen, in plate millimetres.
 fn block_slice(m: Machine, x_mm: [f32; 2], y_mm: [f32; 2]) -> Slice {
     let (w, h) = (m.res_x as usize, m.res_y as usize);

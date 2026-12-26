@@ -3201,6 +3201,9 @@ impl eframe::App for AmberApp {
         if let Some(export) = self.export.take() {
             let _ = export.worker.join();
         }
+        self.finish_all_plates();
+        // A printer keeps its UV light on until it is told otherwise.
+        self.lights_out();
         // Say goodbye to cameras: printers keep a viewer's place until told.
         self.close_cameras(std::time::Duration::from_secs(2));
         if let (Some(gl), Some(renderer)) = (gl, &self.renderer)

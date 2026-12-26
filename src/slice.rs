@@ -269,17 +269,19 @@ impl Bits {
 pub fn slice(req: Request<'_>) -> Result<Slice, String> {
     let settings = req.settings.sanitized();
     let machine = req.machine;
-    let scaled = shrink_solids(req.solids, &settings);
-    let solids: &[Solid] = scaled.as_deref().unwrap_or(req.solids);
+    let shrink = Shrink::of(req.solids, &settings);
+    let scaled = shrink.map(|k| (k.solids(req.solids), k.drains(req.drains)));
+    let (solids, drains): (&[Solid], &[Drain]) = match &scaled {
+        Some((solids, drains)) => (solids, drains),
+        None => (req.solids, req.drains),
+    };
     if solids.is_empty() {
         return Err("Nothing to slice".into());
     }
     let mut max_z = 0.0f32;
-    let mut min_z = f32::MAX;
     for solid in solids {
         for v in &solid.vertices {
             max_z = max_z.max(v[2]);
-            min_z = min_z.min(v[2]);
         }
     }
     if max_z <= 0.0 {
@@ -333,7 +335,6 @@ pub fn slice(req: Request<'_>) -> Result<Slice, String> {
         .collect();
     let cancel = req.cancel.clone();
     let progress = req.progress.clone();
-    let drains = req.drains;
     let fields = hollow_fields(solids, machine);
     if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err("Slice cancelled".into());
@@ -425,7 +426,6 @@ pub fn slice(req: Request<'_>) -> Result<Slice, String> {
     for layer in raw.into_iter().take((last_solid + 1) as usize).flatten() {
         layers.push(layer);
     }
-    let _ = min_z;
     if layers.is_empty() {
         return Err(
             "No lit pixels · the mesh may be below the bed or inside out · try Flip normals".into(),
@@ -491,8 +491,12 @@ pub fn slice(req: Request<'_>) -> Result<Slice, String> {
 pub fn islands_only(req: Request<'_>) -> Result<Vec<Island>, String> {
     let settings = req.settings.sanitized();
     let machine = req.machine;
-    let scaled = shrink_solids(req.solids, &settings);
-    let solids: &[Solid] = scaled.as_deref().unwrap_or(req.solids);
+    let shrink = Shrink::of(req.solids, &settings);
+    let scaled = shrink.map(|k| (k.solids(req.solids), k.drains(req.drains)));
+    let (solids, _): (&[Solid], &[Drain]) = match &scaled {
+        Some((solids, drains)) => (solids, drains),
+        None => (req.solids, req.drains),
+    };
     if solids.is_empty() {
         return Ok(Vec::new());
     }
@@ -2179,54 +2183,80 @@ fn max_into(dst: &mut Image, src: &Image) {
     }
 }
 
-fn shrink_solids(solids: &[Solid], settings: &PrintSettings) -> Option<Vec<Solid>> {
-    let xy = settings.shrink_xy_pct;
-    let z = settings.shrink_z_pct;
-    if xy.abs() < 0.01 && z.abs() < 0.01 {
-        return None;
-    }
-    let sx = 1.0 / (1.0 - xy / 100.0);
-    let sz = 1.0 / (1.0 - z / 100.0);
-    let mut n = 0.0f32;
-    let mut cx = 0.0f32;
-    let mut cy = 0.0f32;
-    for solid in solids {
-        for v in &solid.vertices {
-            cx += v[0];
-            cy += v[1];
+/// Shrink compensation: everything on the plate scaled up about its middle
+/// and the bed, so it comes out right once the resin has shrunk.
+#[derive(Clone, Copy)]
+struct Shrink {
+    centre: [f32; 2],
+    xy: f32,
+    z: f32,
+}
+
+impl Shrink {
+    /// The scaling `settings` ask for, if any.
+    fn of(solids: &[Solid], settings: &PrintSettings) -> Option<Shrink> {
+        let (xy, z) = (settings.shrink_xy_pct, settings.shrink_z_pct);
+        if xy.abs() < 0.01 && z.abs() < 0.01 {
+            return None;
+        }
+        let mut n = 0.0f32;
+        let mut centre = [0.0f32; 2];
+        for v in solids.iter().flat_map(|s| &s.vertices) {
+            centre[0] += v[0];
+            centre[1] += v[1];
             n += 1.0;
         }
+        (n > 0.0).then(|| Shrink {
+            centre: centre.map(|c| c / n),
+            xy: 1.0 / (1.0 - xy / 100.0),
+            z: 1.0 / (1.0 - z / 100.0),
+        })
     }
-    if n < 1.0 {
-        return None;
+
+    fn point(self, p: [f32; 3]) -> [f32; 3] {
+        let [cx, cy] = self.centre;
+        [
+            cx + (p[0] - cx) * self.xy,
+            cy + (p[1] - cy) * self.xy,
+            p[2] * self.z,
+        ]
     }
-    cx /= n;
-    cy /= n;
-    Some(
+
+    fn solids(self, solids: &[Solid]) -> Vec<Solid> {
         solids
             .iter()
-            .map(|solid| {
-                let vertices = solid
-                    .vertices
-                    .iter()
-                    .map(|v| [cx + (v[0] - cx) * sx, cy + (v[1] - cy) * sx, v[2] * sz])
-                    .collect();
-                let mut hollow = solid.hollow;
-                if let Some(h) = hollow.as_mut() {
-                    h.z_min *= sz;
-                    h.z_max *= sz;
-                }
-                Solid {
-                    vertices,
-                    indices: solid.indices.clone(),
-                    hollow,
-                    negative: solid.negative,
-                    watertight: false,
-                    support: false,
+            .map(|solid| Solid {
+                vertices: solid.vertices.iter().map(|v| self.point(*v)).collect(),
+                indices: solid.indices.clone(),
+                hollow: solid.hollow.map(|h| Hollow {
+                    z_min: h.z_min * self.z,
+                    z_max: h.z_max * self.z,
+                    ..h
+                }),
+                ..*solid
+            })
+            .collect()
+    }
+
+    /// The drains, still where they were on the models.
+    fn drains(self, drains: &[Drain]) -> Vec<Drain> {
+        drains
+            .iter()
+            .map(|drain| {
+                let along = normalize(drain.axis);
+                let axis = [along[0] * self.xy, along[1] * self.xy, along[2] * self.z];
+                let long = axis.iter().map(|v| v * v).sum::<f32>().sqrt();
+                Drain {
+                    origin: self.point(drain.origin),
+                    axis,
+                    radius_mm: drain.radius_mm * self.xy,
+                    inner_radius_mm: drain.inner_radius_mm * self.xy,
+                    extend_mm: drain.extend_mm * long,
+                    depth_mm: drain.depth_mm * long,
                 }
             })
-            .collect(),
-    )
+            .collect()
+    }
 }
 
 /// Grows the lit shape by `delta_mm`, or shrinks it when that is below
@@ -2999,71 +3029,88 @@ fn chamfer(dist: &mut [u32], w: usize, h: usize, steps: Steps) {
     }
 }
 
+/// Punches the drains out of a layer at `z`. Each looks only at the pixels
+/// it can reach: most layers have none, and a full plate has millions.
 fn apply_drains(img: &mut Image, drains: &[Drain], z: f32, machine: Machine) {
-    if img.width == 0 || drains.is_empty() {
+    if img.width == 0 {
         return;
     }
-    for y in 0..img.height {
-        for x in 0..img.width {
-            let i = (y * img.width + x) as usize;
-            if img.pixels[i] == 0 {
-                continue;
-            }
-            let px = img.x0 + x;
-            let py = img.y0 + y;
-            let mm = from_px(px as f32 + 0.5, py as f32 + 0.5, machine);
-            let point = [mm[0], mm[1], z];
-            for drain in drains {
-                if point_near_drain(point, drain) {
+    for drain in drains {
+        let bore = Bore::of(drain);
+        let r = bore.outer.max(bore.inner);
+        let (lo, hi) = (
+            [0, 1, 2].map(|k| bore.start[k].min(bore.end[k]) - r),
+            [0, 1, 2].map(|k| bore.start[k].max(bore.end[k]) + r),
+        );
+        if z < lo[2] || z > hi[2] {
+            continue;
+        }
+        let a = to_px([lo[0], lo[1]], machine);
+        let b = to_px([hi[0], hi[1]], machine);
+        // The pixels from one corner to the other, which way round the
+        // screen has them, and one more for rounding.
+        let span = |a: f32, b: f32, from: i32, count: i32| {
+            let first = (a.min(b).floor() as i32).saturating_sub(1).max(from);
+            let last = (a.max(b).ceil() as i32)
+                .saturating_add(1)
+                .min(from + count - 1);
+            first..=last
+        };
+        for py in span(a[1], b[1], img.y0, img.height) {
+            for px in span(a[0], b[0], img.x0, img.width) {
+                let i = ((py - img.y0) * img.width + (px - img.x0)) as usize;
+                if img.pixels[i] == 0 {
+                    continue;
+                }
+                let mm = from_px(px as f32 + 0.5, py as f32 + 0.5, machine);
+                if bore.holds([mm[0], mm[1], z]) {
                     img.pixels[i] = 0;
-                    break;
                 }
             }
         }
     }
 }
 
-fn point_near_drain(point: [f32; 3], drain: &Drain) -> bool {
-    let axis = normalize(drain.axis);
-    let extend = drain.extend_mm.max(0.0);
-    let depth = drain.depth_mm.max(0.0);
-    let start = [
-        drain.origin[0] - axis[0] * extend,
-        drain.origin[1] - axis[1] * extend,
-        drain.origin[2] - axis[2] * extend,
-    ];
-    let end = [
-        drain.origin[0] + axis[0] * depth,
-        drain.origin[1] + axis[1] * depth,
-        drain.origin[2] + axis[2] * depth,
-    ];
-    let ab = [end[0] - start[0], end[1] - start[1], end[2] - start[2]];
-    let ap = [
-        point[0] - start[0],
-        point[1] - start[1],
-        point[2] - start[2],
-    ];
-    let ab2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
-    let t = if ab2 < 1e-12 {
-        0.0
-    } else {
-        ((ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / ab2).clamp(0.0, 1.0)
-    };
-    let q = [
-        start[0] + ab[0] * t,
-        start[1] + ab[1] * t,
-        start[2] + ab[2] * t,
-    ];
-    let d = [point[0] - q[0], point[1] - q[1], point[2] - q[2]];
-    let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-    let outer = drain.radius_mm.max(0.05);
-    let inner = if drain.inner_radius_mm > 0.05 {
-        drain.inner_radius_mm
-    } else {
-        outer
-    };
-    let radius = outer + (inner - outer) * t;
-    dist <= radius
+/// The room a drain takes: from its mouth to its end, round at both.
+struct Bore {
+    start: [f32; 3],
+    end: [f32; 3],
+    /// Radius at the mouth and at the inner end.
+    outer: f32,
+    inner: f32,
+}
+
+impl Bore {
+    fn of(drain: &Drain) -> Bore {
+        let axis = normalize(drain.axis);
+        let extend = drain.extend_mm.max(0.0);
+        let depth = drain.depth_mm.max(0.0);
+        let outer = drain.radius_mm.max(0.05);
+        Bore {
+            start: [0, 1, 2].map(|k| drain.origin[k] - axis[k] * extend),
+            end: [0, 1, 2].map(|k| drain.origin[k] + axis[k] * depth),
+            outer,
+            inner: if drain.inner_radius_mm > 0.05 {
+                drain.inner_radius_mm
+            } else {
+                outer
+            },
+        }
+    }
+
+    fn holds(&self, point: [f32; 3]) -> bool {
+        let ab = [0, 1, 2].map(|k| self.end[k] - self.start[k]);
+        let ap = [0, 1, 2].map(|k| point[k] - self.start[k]);
+        let ab2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+        let t = if ab2 < 1e-12 {
+            0.0
+        } else {
+            ((ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / ab2).clamp(0.0, 1.0)
+        };
+        let d = [0, 1, 2].map(|k| ap[k] - ab[k] * t);
+        let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        dist <= self.outer + (self.inner - self.outer) * t
+    }
 }
 
 fn normalize(v: [f32; 3]) -> [f32; 3] {
@@ -4705,6 +4752,102 @@ mod tests {
         img.pixels[((y - img.y0) * img.width + (x - img.x0)) as usize]
     }
 
+    fn part(min: [f32; 3], max: [f32; 3], support: bool) -> Solid {
+        let mesh = box_mesh(min, max);
+        Solid {
+            vertices: mesh.vertices,
+            indices: mesh.indices,
+            hollow: None,
+            negative: false,
+            watertight: true,
+            support,
+        }
+    }
+
+    #[test]
+    fn drains_take_out_every_pixel_in_reach_and_no_other() {
+        let mut m = machine_no_flip();
+        (m.res_x, m.res_y) = (200, 160);
+        let full = Image {
+            x0: 20,
+            y0: 10,
+            width: 150,
+            height: 130,
+            pixels: vec![255; 150 * 130],
+        };
+        let mm = |x: f32, y: f32| {
+            let p = from_px(x, y, m);
+            [p[0], p[1], 1.0]
+        };
+        let drain = |at: [f32; 3], axis: [f32; 3]| Drain {
+            origin: at,
+            axis,
+            radius_mm: 1.2,
+            inner_radius_mm: 0.6,
+            extend_mm: 0.7,
+            depth_mm: 4.0,
+        };
+        let drains = [
+            drain(mm(60.0, 60.0), [0.0, 0.0, 1.0]),
+            drain(mm(110.0, 90.0), [1.0, -0.4, 0.3]),
+            // Partly off the lit part, and wholly off the layer.
+            drain(mm(21.0, 12.0), [-1.0, 0.0, 0.0]),
+            drain([5.0, 5.0, 40.0], [0.0, 0.0, 1.0]),
+        ];
+        for (mirror_x, mirror_y, rotate_180) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, true),
+        ] {
+            (m.mirror_x, m.mirror_y, m.rotate_180) = (mirror_x, mirror_y, rotate_180);
+            for z in [0.2f32, 1.0, 2.5, 6.0] {
+                let mut img = full.clone();
+                apply_drains(&mut img, &drains, z, m);
+                for y in 0..img.height {
+                    for x in 0..img.width {
+                        let p = from_px((img.x0 + x) as f32 + 0.5, (img.y0 + y) as f32 + 0.5, m);
+                        let out = drains.iter().any(|d| Bore::of(d).holds([p[0], p[1], z]));
+                        let lit = img.pixels[(y * img.width + x) as usize] > 0;
+                        assert_eq!(lit, !out, "({x}, {y}) at {z}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shrink_compensation_takes_the_drains_and_the_supports_along() {
+        let s = PrintSettings {
+            shrink_xy_pct: 4.0,
+            shrink_z_pct: 2.0,
+            ..PrintSettings::default()
+        };
+        let solids = [
+            part([10.0, 10.0, 0.0], [90.0, 50.0, 40.0], false),
+            part([10.0, 10.0, 0.0], [11.0, 11.0, 5.0], true),
+        ];
+        // A drain straight through the wall at the far end.
+        let drain = Drain {
+            origin: [90.0, 30.0, 20.0],
+            axis: [-1.0, 0.0, 0.0],
+            radius_mm: 1.0,
+            inner_radius_mm: 1.0,
+            extend_mm: 0.5,
+            depth_mm: 3.0,
+        };
+        let k = Shrink::of(&solids, &s).unwrap();
+        let scaled = k.solids(&solids);
+        assert!(scaled[1].support && scaled[1].watertight && !scaled[0].support);
+        let wall = scaled[0].vertices.iter().map(|v| v[0]).fold(0.0, f32::max);
+        assert!(wall > 91.0, "{wall}");
+        let moved = k.drains(&[drain])[0];
+        assert!((moved.origin[0] - wall).abs() < 1e-3, "{moved:?}");
+        assert!((moved.origin[2] - 20.0 / 0.98).abs() < 1e-3);
+        assert!((moved.depth_mm - 3.0 / 0.96).abs() < 1e-3);
+        let off = PrintSettings::default();
+        assert!(Shrink::of(&solids, &off).is_none());
+    }
+
     #[test]
     fn anti_aliasing_shades_edges_across_the_plate_as_well_as_along_it() {
         // Every edge of this square covers three quarters of its pixels, so
@@ -5391,11 +5534,11 @@ mod tests {
             extend_mm: 1.0,
             depth_mm: 4.0,
         };
-        assert!(point_near_drain([1.5, 0.0, -1.0], &drain));
-        assert!(!point_near_drain([2.5, 0.0, -1.0], &drain));
-        assert!(point_near_drain([0.3, 0.0, 4.0], &drain));
+        assert!(Bore::of(&drain).holds([1.5, 0.0, -1.0]));
+        assert!(!Bore::of(&drain).holds([2.5, 0.0, -1.0]));
+        assert!(Bore::of(&drain).holds([0.3, 0.0, 4.0]));
         assert!(
-            !point_near_drain([1.5, 0.0, 4.0], &drain),
+            !Bore::of(&drain).holds([1.5, 0.0, 4.0]),
             "the inner end is the narrow diameter"
         );
     }

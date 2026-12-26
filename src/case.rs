@@ -1232,6 +1232,9 @@ pub enum CheckKind {
     InputMeshDamaged,
     /// A corner magnet left out to keep clear of a pocket.
     MagnetLeftOut,
+    /// Bumps, magnet holes, lightening holes or letters that could not be
+    /// joined on or cut.
+    FeatureLeftOut,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1654,7 +1657,8 @@ pub fn generate_layer<M: Borrow<Mesh> + Sync>(
     let ny = ((block_y / res).ceil() as usize + 1).max(4);
     let dx = block_x / (nx - 1) as f32;
     let dy = block_y / (ny - 1) as f32;
-    let n_cells = nx * ny;
+    let n_cells = nx.saturating_mul(ny);
+    check_cells(n_cells, res)?;
 
     let mut z_surface = vec![block_z; n_cells];
     let mut swept_envelope_z = vec![f32::INFINITY; n_cells];
@@ -2027,6 +2031,7 @@ pub fn generate_layer<M: Borrow<Mesh> + Sync>(
         ny,
         dx,
         dy,
+        &mut report,
         cancel,
     )?;
 
@@ -2055,7 +2060,7 @@ pub fn generate_layer<M: Borrow<Mesh> + Sync>(
         volume_mm3,
         volume_cm3,
         mass_g,
-        estimated_print_minutes: Some((volume_cm3 * 3.8).max(5.0)),
+        estimated_print_minutes: Some((volume_cm3 * MINUTES_PER_CM3).max(5.0)),
     };
 
     let heightfield = CaseHeightfield {
@@ -2110,6 +2115,7 @@ fn build_single_mini_void(
     let max_y = ((bmax[1] + max_pad) / res).ceil() * res;
     let nx = (((max_x - origin_x) / res).round() as usize + 1).max(4);
     let ny = (((max_y - origin_y) / res).round() as usize + 1).max(4);
+    check_cells(nx.saturating_mul(ny), res)?;
 
     // Rays straight down, one for each cell of the plan, find the mini's
     // lowest and highest point there. Any mesh will do: holes, loose parts
@@ -2956,6 +2962,22 @@ fn carve_finger_notch(
 /// How far the pockets' surface may move to save triangles.
 const POCKET_TOLERANCE_MM: f32 = 0.01;
 
+/// How long a filament printer takes for a cubic centimetre of case, walls
+/// and infill at everyday TPU speeds: a rough guide to plan by.
+const MINUTES_PER_CM3: f32 = 3.8;
+
+/// The most cells a case's plan may have: a block as wide as the largest
+/// printers at the finest grid, and still well under a gigabyte.
+const MOST_CELLS: usize = 40_000_000;
+
+/// Refuses a plan too fine for its size, before it takes all the memory.
+fn check_cells(cells: usize, res: f32) -> Result<()> {
+    if cells > MOST_CELLS {
+        bail!("Too big to work out at a {res:.2} mm grid · choose a coarser one, or fewer minis");
+    }
+    Ok(())
+}
+
 /// Cuts the pockets from the block, joins on the bumps, and cuts the magnet
 /// and lightening holes and the letters.
 #[allow(clippy::too_many_arguments)]
@@ -2972,8 +2994,22 @@ fn combine_block_features(
     ny: usize,
     dx: f32,
     dy: f32,
+    report: &mut ValidationReport,
     cancel: Option<&CancelToken>,
 ) -> Result<Mesh> {
+    // What cannot be joined on or cut is left out, and said so.
+    let mut left_out = |what: &str| -> Result<()> {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            bail!("Stopped");
+        }
+        report.push(
+            CheckKind::FeatureLeftOut,
+            CheckLevel::Warning,
+            format!("{what} could not be made and are left out"),
+            None,
+        );
+        Ok(())
+    };
     // Its flat floors and long walls need far fewer triangles than the grid
     // they came from.
     let hollow = Solid::from_mesh(hollow)?.simplify(POCKET_TOLERANCE_MM)?;
@@ -2987,10 +3023,16 @@ fn combine_block_features(
                 r_solids.push(s);
             }
         }
+        let all = r_solids.len() == retention_solids.len();
         if let Ok(Some(joined_ret)) = Solid::union_all(r_solids, cancel)
             && let Ok(unioned) = block.union(&joined_ret, cancel)
         {
             block = unioned;
+            if !all {
+                left_out("Some of the bumps that hold the minis")?;
+            }
+        } else {
+            left_out("The bumps that hold the minis")?;
         }
     }
 
@@ -3036,12 +3078,19 @@ fn combine_block_features(
         }
     }
 
-    if !cuts.is_empty()
-        && let Ok(Some(cut_union)) = Solid::union_all(cuts, cancel)
-        && let Ok(cut_block) = block.subtract(&cut_union, cancel)
-        && !cut_block.is_empty()
-    {
-        block = cut_block;
+    if !cuts.is_empty() {
+        if let Ok(Some(cut_union)) = Solid::union_all(cuts, cancel)
+            && let Ok(cut_block) = block.subtract(&cut_union, cancel)
+            && !cut_block.is_empty()
+        {
+            block = cut_block;
+        } else {
+            left_out(match params.addons.lightening_grid {
+                None => "The magnet holes",
+                Some(_) if params.addons.magnet_pockets.is_none() => "The lightening holes",
+                Some(_) => "The magnet and lightening holes",
+            })?;
+        }
     }
 
     // Letters on the front and in front of the pockets.
@@ -3107,6 +3156,7 @@ fn combine_block_features(
                 ..Label::default()
             };
             lbl.place(Mat4::IDENTITY, anchor, normal, up);
+            let mut done = false;
             if let Ok(built) = label::build(&lbl, engrave, Some((Mat4::IDENTITY, &bvh)))
                 && let Ok(lbl_solid) = Solid::from_mesh(&built.mesh)
             {
@@ -3119,7 +3169,11 @@ fn combine_block_features(
                     && !updated.is_empty()
                 {
                     block = updated;
+                    done = true;
                 }
+            }
+            if !done {
+                left_out(&format!("The letters “{}”", lbl.text))?;
             }
         }
     }

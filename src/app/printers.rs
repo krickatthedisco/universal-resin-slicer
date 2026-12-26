@@ -44,7 +44,7 @@ impl Form {
 /// Something a printer's card asked for, done once the card is drawn.
 enum Act {
     Order(String, Order),
-    CancelSend(String),
+    Cancel(String),
     Send(String, bool),
     Edit(String),
     Remove(String),
@@ -215,6 +215,17 @@ fn mb(bytes: u64) -> f64 {
 }
 
 impl AmberApp {
+    /// Before Amber closes: turns off any printer's UV light it has on.
+    pub(super) fn lights_out(&self) {
+        let end = Instant::now() + Duration::from_secs(10);
+        for watch in &self.printers.watches {
+            watch.quit();
+        }
+        for watch in &self.printers.watches {
+            watch.wait_dark(end);
+        }
+    }
+
     /// Keeps the watches going and passes on what they hear.
     pub(super) fn poll_printers(&mut self, ctx: &egui::Context) {
         self.printers.sync(ctx);
@@ -932,6 +943,9 @@ impl AmberApp {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(working);
+                    if seen.light && ui.button("Turn light off").clicked() {
+                        acts.push(Act::Cancel(printer.name.clone()));
+                    }
                 });
             }
             if let Some(sending) = &seen.sending {
@@ -950,7 +964,7 @@ impl AmberApp {
                             )),
                     );
                     if ui.button("Stop").clicked() {
-                        acts.push(Act::CancelSend(printer.name.clone()));
+                        acts.push(Act::Cancel(printer.name.clone()));
                     }
                 });
             }
@@ -1589,6 +1603,9 @@ impl AmberApp {
                                         ui.horizontal(|ui| {
                                             ui.spinner();
                                             ui.label(working);
+                                            if seen.light && ui.button("Turn light off").clicked() {
+                                                acts.push(Act::Cancel(name.clone()));
+                                            }
                                         });
                                     }
                                     if let Some(sending) = &seen.sending {
@@ -1608,7 +1625,7 @@ impl AmberApp {
                                                     )),
                                             );
                                             if ui.button("Cancel").clicked() {
-                                                acts.push(Act::CancelSend(name.clone()));
+                                                acts.push(Act::Cancel(name.clone()));
                                             }
                                         });
                                     }
@@ -2306,9 +2323,9 @@ impl AmberApp {
                     watch.order(order);
                 }
             }
-            Act::CancelSend(name) => {
+            Act::Cancel(name) => {
                 if let Some(watch) = self.printers.watch(&name) {
-                    watch.cancel_send();
+                    watch.cancel();
                 }
             }
             Act::Send(name, start) => self.send_to_printer(&name, start, false),

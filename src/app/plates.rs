@@ -532,6 +532,15 @@ impl AmberApp {
         }
     }
 
+    /// Before Amber closes: the plate being written is finished, so no
+    /// staging folder is left behind, and the rest are left out.
+    pub(super) fn finish_all_plates(&mut self) {
+        self.stop_all_plates();
+        if let Some(all) = self.all_export.take() {
+            let _ = all.worker.join();
+        }
+    }
+
     /// Reports on the plates' export: progress while it runs, then what was
     /// written and what was not.
     pub(super) fn poll_all_plates(&mut self, ctx: &egui::Context) {

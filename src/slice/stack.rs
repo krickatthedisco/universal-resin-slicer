@@ -14,9 +14,7 @@
 //! layers, with at most one more lift inside a layer. Bottom and
 //! transition layers are shared, so every model sticks to the plate alike.
 
-use super::{
-    Drain, Layer, Request, Slice, Solid, apply_dynamic_lift, rle_runs, shrink_solids, slice,
-};
+use super::{Drain, Layer, Request, Shrink, Slice, Solid, apply_dynamic_lift, rle_runs, slice};
 use crate::open::Runs;
 use crate::printer::{Machine, PrintSettings};
 use rayon::prelude::*;
@@ -31,8 +29,9 @@ pub struct Group {
     pub exposure_s: Option<f32>,
 }
 
-/// Times closer than this are one time.
-const SAME_S: f32 = 0.005;
+/// Times closer than this are one time: too little light to matter, and
+/// too short a step for a printer to keep.
+pub(crate) const SAME_S: f32 = 0.02;
 
 /// The shortest and longest own exposure Amber takes.
 pub const OWN_EXPOSURE_S: std::ops::RangeInclusive<f32> = 0.1..=300.0;
@@ -124,8 +123,11 @@ pub fn slice_groups(
     // Shrink compensation scales about the middle of everything on the
     // plate, as one slice would, and then stays out of the way.
     let all: Vec<Solid> = groups.iter().flat_map(|g| g.solids.clone()).collect();
-    if let Some(scaled) = shrink_solids(&all, &s) {
-        let mut it = scaled.into_iter();
+    let shrink = Shrink::of(&all, &s);
+    let moved = shrink.map(|k| k.drains(drains));
+    let drains = moved.as_deref().unwrap_or(drains);
+    if let Some(shrink) = shrink {
+        let mut it = shrink.solids(&all).into_iter();
         for group in &mut groups {
             let n = group.solids.len();
             group.solids = it.by_ref().take(n).collect();

@@ -3,10 +3,13 @@
 //! separated by commas and ending in `,end`. They print files already on
 //! their USB stick, named by the number the board gives each one.
 
-use super::{Link, Printer, RemoteFile, Snapshot, State, resolve, unreachable};
+use super::{Link, Printer, RemoteFile, Snapshot, State, in_command, resolve, unreachable};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
+
+/// More than this is no answer, not even a long list of files.
+const MOST_REPLY: usize = 1 << 20;
 
 pub(super) struct Anycubic {
     addr: SocketAddr,
@@ -64,7 +67,7 @@ impl Anycubic {
                 Ok(0) => break,
                 Ok(n) => {
                     reply.extend_from_slice(&buf[..n]);
-                    if answer(&reply, name).is_some() {
+                    if answer(&reply, name).is_some() || reply.len() > MOST_REPLY {
                         break;
                     }
                 }
@@ -226,7 +229,7 @@ impl Link for Anycubic {
 
     fn start(&mut self, file: &str) -> Result<(), String> {
         self.order(
-            &format!("goprint,{file}"),
+            &format!("goprint,{}", in_command(file, &[','])?),
             "The printer is printing already",
         )?;
         self.stopped = false;
@@ -253,7 +256,7 @@ impl Link for Anycubic {
 
     fn delete(&mut self, file: &RemoteFile) -> Result<(), String> {
         self.order(
-            &format!("delfile,{}", file.id),
+            &format!("delfile,{}", in_command(&file.id, &[','])?),
             "The printer cannot delete that now",
         )
     }

@@ -183,8 +183,9 @@ impl Http {
             Some(q) => md5_hex(format!("{ha1}:{}:{nc}:{cnonce}:{q}:{ha2}", c.nonce).as_bytes()),
             None => md5_hex(format!("{ha1}:{}:{ha2}", c.nonce).as_bytes()),
         };
+        let shown = super::quoted(user);
         let mut value = format!(
-            "Digest username=\"{user}\", realm=\"{}\", nonce=\"{}\", uri=\"{uri}\", response=\"{response}\"",
+            "Digest username=\"{shown}\", realm=\"{}\", nonce=\"{}\", uri=\"{uri}\", response=\"{response}\"",
             c.realm, c.nonce
         );
         if let Some(algorithm) = &c.algorithm {

@@ -143,10 +143,7 @@ fn common(b: Bytes, s: &mut PrintSettings) -> Result<Common> {
 }
 
 pub(super) fn check_screen(width: u32, height: u32, count: usize) -> Result<()> {
-    ensure!(
-        width > 0 && height > 0 && width <= 1 << 16 && height <= 1 << 16,
-        "the file gives a {width}×{height} screen"
-    );
+    super::check_size(width, height)?;
     ensure!(count > 0, "the file holds no layers");
     ensure!(count < 1_000_000, "the file claims {count} layers");
     Ok(())

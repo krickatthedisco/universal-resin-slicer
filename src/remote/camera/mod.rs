@@ -843,8 +843,9 @@ impl Login {
                     Some(q) => md5_hex(format!("{ha1}:{nonce}:{nc}:{cnonce}:{q}:{ha2}").as_bytes()),
                     None => md5_hex(format!("{ha1}:{nonce}:{ha2}").as_bytes()),
                 };
+                let shown = crate::remote::quoted(user);
                 let mut value = format!(
-                    "Digest username=\"{user}\", realm=\"{realm}\", nonce=\"{nonce}\", uri=\"{uri}\", response=\"{response}\""
+                    "Digest username=\"{shown}\", realm=\"{realm}\", nonce=\"{nonce}\", uri=\"{uri}\", response=\"{response}\""
                 );
                 if let Some(algorithm) = algorithm {
                     value.push_str(&format!(", algorithm={algorithm}"));

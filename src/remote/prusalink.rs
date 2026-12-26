@@ -60,7 +60,7 @@ fn check(reply: &Reply) -> Result<(), String> {
 fn v1_path(storage: &str, name: &str) -> String {
     let path: Vec<String> = name
         .split('/')
-        .filter(|p| !p.is_empty())
+        .filter(|p| !matches!(*p, "" | "." | ".."))
         .map(escape)
         .collect();
     format!("/api/v1/files/{}/{}", escape(storage), path.join("/"))
