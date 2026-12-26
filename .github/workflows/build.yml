@@ -26,6 +26,8 @@ env:
 jobs:
   macos:
     name: macOS
+    # Pushed and released together: the release's own run builds it.
+    if: github.event_name != 'push'
     runs-on: macos-15
     timeout-minutes: 120
     env:
@@ -226,8 +228,9 @@ jobs:
         run: python3 packaging/try-update.py build/${{ matrix.file }}
 
   # Mistakes the compiler lets through, and libraries with known security
-  # advisories. The release does not wait for this either: an advisory can
-  # come out on any day, about a library Amber does not use that way.
+  # advisories. The release does not wait for this either. An advisory is a
+  # warning on the run, not a failure: one can come out on any day, about a
+  # part of a library that Amber does not use.
   checks:
     name: Checks
     runs-on: ubuntu-24.04
@@ -252,9 +255,12 @@ jobs:
           key: checks-${{ hashFiles('Cargo.lock') }}
           restore-keys: checks-
       - name: Look for known advisories
-        run: python3 packaging/advisories.py
+        run: |
+          if ! python3 packaging/advisories.py >advisories.txt; then
+            echo "::warning title=Advisories::$(tr '\n' ' ' <advisories.txt)"
+          fi
+          cat advisories.txt
       - name: Look for mistakes
-        if: success() || failure()
         run: cargo clippy --locked --all-targets -- -A clippy::all -D clippy::correctness -D clippy::suspicious
 
   # The release does not wait for this: the program itself is made and
@@ -279,6 +285,8 @@ jobs:
 
   android:
     name: Android
+    # Pushed and released together: the release's own run builds it.
+    if: github.event_name != 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -321,27 +329,68 @@ jobs:
           path: dist/Amber-android.apk
           if-no-files-found: error
 
-  publish:
-    name: Attach the downloads to the release
+  # Each download goes up as soon as it is built, so that a wait for a Mac
+  # does not hold back the others.
+  publish-macos:
+    name: Attach the macOS download
     if: github.event_name == 'release'
-    needs: [macos, linux, windows, windows-starts, android]
+    needs: [macos]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
       actions: read
     steps:
-      - name: Fetch the builds
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          for name in Amber-macos amber-linux amber-windows amber-android; do
-            gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$name" --dir files
-          done
-          ls -l files
-      - name: Attach them
-        env:
+      - env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name }}
         run: |
-          gh release upload "$TAG" files/Amber-macos.dmg files/amber-linux-x86_64.tar.gz files/amber.exe \
-            files/Amber-android.apk --clobber --repo "$GITHUB_REPOSITORY"
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name Amber-macos --dir files
+          gh release upload "$TAG" files/Amber-macos.dmg --clobber --repo "$GITHUB_REPOSITORY"
+
+  publish-linux:
+    name: Attach the Linux download
+    if: github.event_name == 'release'
+    needs: [linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name amber-linux --dir files
+          gh release upload "$TAG" files/amber-linux-x86_64.tar.gz --clobber --repo "$GITHUB_REPOSITORY"
+
+  publish-windows:
+    name: Attach the Windows download
+    if: github.event_name == 'release'
+    needs: [windows, windows-starts]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name amber-windows --dir files
+          gh release upload "$TAG" files/amber.exe --clobber --repo "$GITHUB_REPOSITORY"
+
+  publish-android:
+    name: Attach the Android download
+    if: github.event_name == 'release'
+    needs: [android]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name amber-android --dir files
+          gh release upload "$TAG" files/Amber-android.apk --clobber --repo "$GITHUB_REPOSITORY"
