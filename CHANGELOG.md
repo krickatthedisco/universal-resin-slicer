@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Features
+
+- **Find the limbs.** One click puts a cut at a figure's shoulders, hips and
+  neck, ready to adjust or cut.
+- **Cuts that follow the creases.** A wrapped limb comes off along the seam
+  where it meets clothes or body.
+- **Place or draw the line yourself.** Put down all the nodes, or draw round
+  the limb, then preview the cut.
+
+### Fixes
+
+- A click beside a cut adds a node on the model there, shown before you click.
+- Cutting off limbs is many times faster on detailed models.
+
 ## 0.6.7
 
 ### Features

@@ -31,24 +31,36 @@ faces, clear of the connectors.
 
 ## Round a limb
 
-Click a limb where it should come off. The cut wraps it there, square across,
-with nodes round it:
+**Find the limbs** puts a cut at each joint of a figure it can make out:
+shoulders, hips and neck. Look them over, adjust or remove any, and cut them
+all off at once. Loose clothes, capes and props can hide a joint or look like
+one, so add those by hand.
 
-- **Drag** a node to move it. The cut bends smoothly to follow.
-- **Click** near the line to add a node.
+There are three ways to put a cut down yourself:
+
+- **Wrap:** click a limb where it should come off. The cut goes round it
+  there, along the crease where it meets clothes or body if there is one.
+- **Place nodes:** click all round the limb, then **Preview the cut** or
+  press Enter.
+- **Draw:** draw the line on the model. Turn it with the right button and
+  draw on; preview when done, and any gap is closed for you.
+
+However it was made, a cut has nodes to adjust:
+
+- **Drag** a node to move it.
+- **Click** the model to add one. A faint dot shows where it goes, and which
+  nodes it goes between.
 - **Right-click** a node to delete it, or press Delete for the one last used.
 - **Drag beside the nodes** to turn the view.
 
-A click on another limb starts another cut. **I place the nodes** wraps
-nothing by itself: click round the limb in any order, and three nodes make a
-cut. **Make flat** takes the nearest flat cut to the nodes, and **Space nodes
-evenly** tidies them.
+Between nodes the cut keeps to creases. **Make flat** takes the nearest flat
+cut instead, and **Space nodes evenly** tidies them.
 
 A limb that touches the body again further along, like a hand on a hip, is
 still joined after one cut. The panel says so: cut there too.
 
-The peg shows inside the model as it will be cut, sized to the limb. Its
-handles are on the model:
+The peg shows inside the model as it will be cut, sized to the limb. Click
+its blue dot for its handles:
 
 - The **three circles** turn it round its middle. Hold Ctrl for steps of 15°.
 - The **orange square** makes all of it bigger or smaller.

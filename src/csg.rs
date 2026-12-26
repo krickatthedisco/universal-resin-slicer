@@ -28,6 +28,8 @@ pub enum CsgError {
     Empty,
     /// Cut round, the pieces still hang together somewhere else.
     Joined,
+    /// Two cuts cross each other.
+    Crossing,
     /// Stopped before it finished.
     Cancelled,
     /// The kernel could not work it out.
@@ -40,6 +42,7 @@ impl std::fmt::Display for CsgError {
             Self::Open => write!(f, "Model has holes in its surface · repair it first"),
             Self::Empty => write!(f, "Nothing would be left · the models must overlap"),
             Self::Joined => write!(f, "Still joined somewhere else · put a ring there too"),
+            Self::Crossing => write!(f, "Two cuts cross · move them apart"),
             Self::Cancelled => write!(f, "Stopped"),
             Self::Kernel(what) => write!(f, "Geometry failed ({what})"),
         }

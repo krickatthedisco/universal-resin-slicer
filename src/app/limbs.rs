@@ -3,16 +3,28 @@
 
 use super::*;
 use crate::csg::limb::{self, Frees, Peg, Ring, RingError, Tracer};
-use crate::csg::{ConnectorKind, ConnectorShape, Connectors, CsgError};
+use crate::csg::{ConnectorKind, ConnectorShape, Connectors};
 use crate::cutting::{Part, Split};
 use glam::{Quat, Vec2};
 
 /// Nodes a wrapped limb starts with.
-const NODES: usize = 8;
+const NODES: usize = 10;
 /// How near the pointer must be to a node to take it, in points: a finger
 /// hides more than an arrow.
 fn grab() -> f32 {
     if touch::on() { 22.0 } else { 12.0 }
+}
+
+/// How a cut's line is put down.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum How {
+    /// A click goes round the limb by itself.
+    #[default]
+    Wrap,
+    /// Node by node, then a look at the cut.
+    Place,
+    /// Drawn on the model, then a look at the cut.
+    Draw,
 }
 
 /// A cut being drawn.
@@ -107,10 +119,15 @@ pub(super) struct Limbs {
     peg_drag: Option<PegDrag>,
     /// When the peg's numbers last changed.
     peg_edited: f64,
-    /// Every node is put by hand, instead of a click wrapping the limb.
-    by_hand: bool,
+    how: How,
+    /// The line being drawn, as it goes.
+    stroke: Option<Vec<Vec3>>,
+    /// Where the pointer was on the screen as it drew last.
+    stroke_at: egui::Pos2,
+    /// The peg's handles are out.
+    shaping_peg: bool,
     /// The nodes before each change, to undo.
-    past: Vec<Vec<(Vec<Vec3>, OwnPeg)>>,
+    past: Vec<Vec<(Vec<Vec3>, OwnPeg, bool)>>,
     /// The model and place the nodes belong to.
     key: u64,
     tracer: Option<(u64, Arc<Tracer>)>,
@@ -126,7 +143,10 @@ impl Default for Limbs {
             dragging: false,
             peg_drag: None,
             peg_edited: 0.0,
-            by_hand: false,
+            how: How::Wrap,
+            stroke: None,
+            stroke_at: egui::Pos2::ZERO,
+            shaping_peg: false,
             past: Vec::new(),
             key: 0,
             tracer: None,
@@ -146,7 +166,7 @@ impl Limbs {
         self.past.push(
             self.loops
                 .iter()
-                .map(|l| (l.nodes.clone(), l.peg))
+                .map(|l| (l.nodes.clone(), l.peg, l.ring.is_some()))
                 .collect(),
         );
         if self.past.len() > 200 {
@@ -156,7 +176,13 @@ impl Limbs {
 
     /// Works out the pegs again, for the cuts as they are.
     fn seat_pegs(&mut self, tracer: &Tracer) {
-        for l in &mut self.loops {
+        for i in 0..self.loops.len() {
+            self.seat_peg(tracer, i);
+        }
+    }
+
+    fn seat_peg(&mut self, tracer: &Tracer, which: usize) {
+        if let Some(l) = self.loops.get_mut(which) {
             l.shown = (self.connectors.kind != ConnectorKind::None)
                 .then_some(l.ring.as_ref())
                 .flatten()
@@ -175,12 +201,12 @@ impl Limbs {
         let Some(l) = self.loops.get_mut(which) else {
             return Ok(());
         };
-        if l.nodes.is_empty() || (self.by_hand && l.nodes.len() < 3) {
+        if l.nodes.len() < 3 {
             l.ring = None;
             l.frees = None;
             return Ok(());
         }
-        let mut ring = tracer.ring(&l.nodes, false)?;
+        let mut ring = tracer.through(&l.nodes)?;
         // The limb stays on the side it was.
         if let Some(was) = &l.ring
             && was.frame.normal.dot(ring.frame.normal) < 0.0
@@ -188,7 +214,7 @@ impl Limbs {
             ring.turn_over();
         }
         l.ring = Some(ring);
-        self.seat_pegs(tracer);
+        self.seat_peg(tracer, which);
         Ok(())
     }
 
@@ -208,16 +234,113 @@ impl Limbs {
         self.seat_pegs(tracer);
     }
 
+    /// Whether the current cut is still nodes alone, waiting for a look.
+    fn pending(&self) -> bool {
+        self.loops
+            .get(self.now)
+            .is_some_and(|l| l.ring.is_none() && !l.nodes.is_empty())
+    }
+
+    /// Adds a drawn line to the nodes waiting, at the end it is nearer to.
+    fn add_stroke(&mut self, stroke: Vec<Vec3>, close: f32) {
+        let stroke = simpler(&stroke, close);
+        if !self.pending() {
+            self.loops.push(Loop::default());
+            self.now = self.loops.len() - 1;
+        }
+        let nodes = &mut self.loops[self.now].nodes;
+        let (Some(&from), Some(&to)) = (stroke.first(), stroke.last()) else {
+            return;
+        };
+        if let (Some(&first), Some(&last)) = (nodes.first(), nodes.last()) {
+            // Which ends meet.
+            let ends = [
+                last.distance(from),
+                last.distance(to),
+                first.distance(from),
+                first.distance(to),
+            ];
+            let best = (0..4).min_by(|&a, &b| ends[a].total_cmp(&ends[b]));
+            let turned = || stroke.iter().rev().copied().collect::<Vec<_>>();
+            match best {
+                Some(0) => nodes.extend(stroke),
+                Some(1) => nodes.extend(turned()),
+                Some(2) => {
+                    let mut all = turned();
+                    all.append(nodes);
+                    *nodes = all;
+                }
+                _ => {
+                    let mut all = stroke;
+                    all.append(nodes);
+                    *nodes = all;
+                }
+            }
+        } else {
+            *nodes = stroke;
+        }
+        // Ends that meet are one node.
+        while nodes.len() > 3 && nodes[0].distance(nodes[nodes.len() - 1]) < close * 4.0 {
+            nodes.pop();
+        }
+    }
+
     fn drop_empty(&mut self) {
         self.loops.retain(|l| !l.nodes.is_empty());
         self.now = self.now.min(self.loops.len().saturating_sub(1));
     }
 }
 
+/// A drawn line with only the places that shape it, `close` to it all along.
+fn simpler(line: &[Vec3], close: f32) -> Vec<Vec3> {
+    fn keep(line: &[Vec3], close: f32, out: &mut Vec<Vec3>) {
+        let (Some(&a), Some(&b)) = (line.first(), line.last()) else {
+            return;
+        };
+        let ab = b - a;
+        let off = |p: Vec3| {
+            let t = ((p - a).dot(ab) / ab.length_squared().max(1e-12)).clamp(0.0, 1.0);
+            (a + ab * t).distance(p)
+        };
+        let far = (1..line.len().saturating_sub(1))
+            .map(|i| (i, off(line[i])))
+            .max_by(|x, y| x.1.total_cmp(&y.1));
+        if let Some((i, d)) = far
+            && d > close
+        {
+            keep(&line[..=i], close, out);
+            keep(&line[i..], close, out);
+        } else {
+            out.push(b);
+        }
+    }
+    let mut out: Vec<Vec3> = line.first().copied().into_iter().collect();
+    keep(line, close, &mut out);
+    out.dedup_by(|b, a| a.distance(*b) < close);
+    out
+}
+
+/// Where a new node belongs among those round a cut: where it adds least
+/// to the way round.
+fn place_for(nodes: &[Vec3], p: Vec3) -> usize {
+    let n = nodes.len();
+    (0..n)
+        .min_by(|&i, &j| {
+            let more = |i: usize| {
+                let (a, b) = (nodes[i], nodes[(i + 1) % n]);
+                a.distance(p) + p.distance(b) - a.distance(b)
+            };
+            more(i).total_cmp(&more(j))
+        })
+        .map_or(0, |i| i + 1)
+}
+
 fn why(err: RingError) -> &'static str {
     match err {
         RingError::Open => "No way round there · if the model has holes, Design → Mesh mends them",
         RingError::Apart => "The cut cannot reach that spot from the others",
+        RingError::Few => "Put at least three nodes round the limb",
+        RingError::Tangled => "The line crosses itself · move or delete a node",
     }
 }
 
@@ -232,6 +355,28 @@ impl AmberApp {
     /// The model ready to trace on. Nodes put on another model, or before
     /// it moved, are dropped.
     fn limb_tracer(&mut self, id: u64) -> Option<Arc<Tracer>> {
+        let key = self.limb_key(id)?;
+        if let Some((k, tracer)) = &self.cad.limbs.tracer
+            && *k == key
+        {
+            return Some(Arc::clone(tracer));
+        }
+        // As it is cut: with any texture on it.
+        let obj = self.doc.object(id)?;
+        let tracer = Arc::new(Tracer::new(&self.doc.printed_mesh(obj)));
+        self.limb_tracer_from(id, tracer)
+    }
+
+    /// Takes a tracer made elsewhere for the model as it is.
+    fn limb_tracer_from(&mut self, id: u64, tracer: Arc<Tracer>) -> Option<Arc<Tracer>> {
+        let key = self.limb_key(id)?;
+        self.cad.limbs.tracer = Some((key, Arc::clone(&tracer)));
+        Some(tracer)
+    }
+
+    /// Which model it is, and where. Nodes put on another, or before it
+    /// moved, are dropped.
+    fn limb_key(&mut self, id: u64) -> Option<u64> {
         let obj = self.doc.object(id)?;
         let mut h = crate::supports::Fnv::new();
         h.u64(id);
@@ -248,16 +393,9 @@ impl AmberApp {
             limbs.node = None;
             limbs.dragging = false;
             limbs.peg_drag = None;
+            limbs.stroke = None;
         }
-        if let Some((k, tracer)) = &limbs.tracer
-            && *k == key
-        {
-            return Some(Arc::clone(tracer));
-        }
-        let (world, _) = self.doc.shape(obj);
-        let tracer = Arc::new(Tracer::new(&world));
-        self.cad.limbs.tracer = Some((key, Arc::clone(&tracer)));
-        Some(tracer)
+        Some(key)
     }
 
     fn reseat_pegs(&mut self, id: u64) {
@@ -286,13 +424,18 @@ impl AmberApp {
     }
 
     /// The node under the pointer: which cut, and which of its nodes.
-    fn node_under(&self, rect: egui::Rect, pointer: egui::Pos2) -> Option<(usize, usize)> {
+    fn node_under(
+        &self,
+        rect: egui::Rect,
+        pointer: egui::Pos2,
+        reach: f32,
+    ) -> Option<(usize, usize)> {
         let mut near: Vec<(f32, usize, usize)> = Vec::new();
         for (i, l) in self.cad.limbs.loops.iter().enumerate() {
             for (k, p) in l.nodes.iter().enumerate() {
                 if let Some(at) = self.to_screen(rect, *p) {
                     let d = at.distance(pointer);
-                    if d <= grab() && self.node_in_sight(rect, *p) {
+                    if d <= reach && self.node_in_sight(rect, *p) {
                         near.push((d, i, k));
                     }
                 }
@@ -314,7 +457,7 @@ impl AmberApp {
                 self.cad.limbs.remember();
                 self.cad.limbs.peg_drag = Some(drag);
             }
-            let node = start.and_then(|p| self.node_under(response.rect, p));
+            let node = start.and_then(|p| self.node_under(response.rect, p, grab()));
             match node {
                 _ if self.cad.limbs.peg_drag.is_some() => {}
                 Some((i, k)) => {
@@ -323,8 +466,13 @@ impl AmberApp {
                     self.cad.limbs.node = Some(k);
                     self.cad.limbs.dragging = true;
                 }
+                None if self.cad.limbs.how == How::Draw && self.start_stroke(response) => {}
                 None => self.support_orbit = true,
             }
+        }
+        if self.cad.limbs.stroke.is_some() {
+            self.draw_stroke(response);
+            return true;
         }
         if let Some(drag) = self.cad.limbs.peg_drag {
             self.drag_peg(response, drag);
@@ -348,10 +496,13 @@ impl AmberApp {
         {
             let limbs = &mut self.cad.limbs;
             let (i, k) = (limbs.now, limbs.node.unwrap_or(0));
-            if let Some(node) = limbs.loops.get_mut(i).and_then(|l| l.nodes.get_mut(k)) {
+            if let Some(l) = limbs.loops.get_mut(i)
+                && let Some(node) = l.nodes.get_mut(k)
+            {
                 let was = std::mem::replace(node, point);
-                // It stops where the cut can no longer follow.
-                if limbs.trace(&tracer, i).is_err() {
+                // It stops where the cut can no longer follow. Nodes put
+                // down for a cut not looked at yet just move.
+                if l.ring.is_some() && limbs.trace(&tracer, i).is_err() {
                     limbs.loops[i].nodes[k] = was;
                 }
             }
@@ -365,21 +516,223 @@ impl AmberApp {
         true
     }
 
-    /// A click on the model: wraps the limb there, or adds a node.
-    pub(super) fn limb_click(&mut self, response: &egui::Response, origin: Vec3, dir: Vec3) {
-        if let Some((i, k)) = response
-            .interact_pointer_pos()
-            .and_then(|p| self.node_under(response.rect, p))
+    /// Starts a line where the pointer went down on the model. False when it
+    /// did not.
+    fn start_stroke(&mut self, response: &egui::Response) -> bool {
+        let Some(p) = response.ctx.input(|i| i.pointer.press_origin()) else {
+            return false;
+        };
+        let (origin, dir) = self.ray_at(response, p);
+        let Some((hit, point, _)) = self.visible_hit(origin, dir) else {
+            return false;
+        };
+        let id = self.doc.owner(hit);
+        if self.design_target() != Some(id) {
+            self.doc.selection = Selection::Object(id);
+            self.picked.clear();
+            self.picked.insert(id);
+        }
+        // Drops lines of another model.
+        if self.limb_tracer(id).is_none() {
+            return false;
+        }
+        self.cad.limbs.stroke = Some(vec![point]);
+        self.cad.limbs.stroke_at = p;
+        true
+    }
+
+    /// Draws on to where the pointer is, and at the end keeps the line.
+    fn draw_stroke(&mut self, response: &egui::Response) {
+        let Some(id) = self.design_target() else {
+            self.cad.limbs.stroke = None;
+            return;
+        };
+        if let Some(now) = response.interact_pointer_pos() {
+            // Every few points on the way, however fast it went.
+            let from = self.cad.limbs.stroke_at;
+            let steps = ((now - from).length() / 4.0).ceil().clamp(0.0, 64.0) as usize;
+            for k in 1..=steps {
+                let at = from + (now - from) * (k as f32 / steps as f32);
+                let (origin, dir) = self.ray_at(response, at);
+                if let Some((hit, point, _)) = self.visible_hit(origin, dir)
+                    && self.doc.owner(hit) == id
+                    && let Some(stroke) = &mut self.cad.limbs.stroke
+                {
+                    stroke.push(point);
+                }
+            }
+            self.cad.limbs.stroke_at = now;
+        }
+        if response.drag_stopped()
+            && let Some(stroke) = self.cad.limbs.stroke.take()
         {
-            self.cad.limbs.now = i;
-            self.cad.limbs.node = Some(k);
+            let size = self
+                .doc
+                .object(id)
+                .and_then(Document::display_bounds)
+                .map_or(50.0, |(lo, hi)| (hi - lo).length());
+            let limbs = &mut self.cad.limbs;
+            limbs.remember();
+            limbs.add_stroke(stroke, size * 0.004);
+            limbs.node = None;
+            self.status = "Turn the model and draw on, or preview the cut".into();
+            self.limbs_changed();
+        }
+    }
+
+    /// Shows the cut through the nodes waiting.
+    pub(super) fn preview_nodes(&mut self) -> bool {
+        if !self.cad.limbs.pending() {
+            return false;
+        }
+        let Some(tracer) = self.design_target().and_then(|id| self.limb_tracer(id)) else {
+            return false;
+        };
+        let limbs = &mut self.cad.limbs;
+        let i = limbs.now;
+        limbs.remember();
+        let given = limbs.loops[i].nodes.clone();
+        limbs.loops[i].nodes = tracer.in_order(&given);
+        let mut done = limbs.trace(&tracer, i);
+        if done.is_err() {
+            limbs.loops[i].nodes = given;
+            done = limbs.trace(&tracer, i);
+        }
+        match done {
+            Ok(()) if limbs.loops[i].ring.is_some() => {
+                limbs.check(&tracer);
+                self.status = "Drag the nodes to adjust the cut".into();
+            }
+            other => {
+                limbs.past.pop();
+                self.status = why(other.err().unwrap_or(RingError::Few)).into();
+            }
+        }
+        self.limbs_changed();
+        true
+    }
+
+    /// Puts a cut at every joint of a figure.
+    fn find_limbs(&mut self, id: u64) {
+        let Some(obj) = self.doc.object(id) else {
+            return;
+        };
+        let mesh = self.doc.printed_mesh(obj);
+        let ready = self.cad.limbs.tracer.clone();
+        self.start_shape_job("Looking for limbs", move |cancel| {
+            let tracer = match ready {
+                Some((_, tracer)) => tracer,
+                None => Arc::new(Tracer::new(&mesh)),
+            };
+            let found = tracer.limbs();
+            if cancel.is_cancelled() {
+                return Err("Stopped".into());
+            }
+            Ok(Box::new(move |app: &mut AmberApp| {
+                app.cad.limbs.tracer = None;
+                // Sets the key for the model as it is now.
+                if app.limb_tracer_from(id, tracer).is_none() {
+                    return;
+                }
+                let limbs = &mut app.cad.limbs;
+                limbs.remember();
+                limbs.loops = found
+                    .into_iter()
+                    .map(|ring| Loop {
+                        nodes: ring.nodes(NODES, ring.line[0]),
+                        ring: Some(ring),
+                        ..Loop::default()
+                    })
+                    .collect();
+                limbs.now = 0;
+                limbs.node = None;
+                if let Some((_, tracer)) = limbs.tracer.clone() {
+                    limbs.check(&tracer);
+                }
+                app.status = match app.cad.limbs.loops.len() {
+                    0 => "No limbs found · click one to wrap it".into(),
+                    n => format!("Found {} · adjust them, or cut", plural(n, "limb", "limbs")),
+                };
+                app.limbs_changed();
+            }) as super::modeling::Finish)
+        });
+    }
+
+    /// The place on the model under the pointer, or the nearest one when it
+    /// is just off it.
+    fn surface_under(&self, rect: egui::Rect, p: egui::Pos2) -> Option<(u64, Vec3)> {
+        let look = |at: egui::Pos2| {
+            let rel = (at - rect.min) / rect.size();
+            let aspect = (rect.width() / rect.height().max(1.0)).clamp(0.2, 5.0);
+            let (origin, dir) = self.camera.ray(rel.x, rel.y, aspect);
+            let (id, point, _) = self.visible_hit(origin, dir)?;
+            Some((self.doc.owner(id), point))
+        };
+        look(p).or_else(|| {
+            [4.0f32, 8.0, 13.0, 18.0].into_iter().find_map(|r| {
+                (0..12).find_map(|k| {
+                    let a = k as f32 * std::f32::consts::TAU / 12.0;
+                    look(p + egui::vec2(a.cos(), a.sin()) * r)
+                })
+            })
+        })
+    }
+
+    /// The cut a click at `point` puts a node on. None when it starts one.
+    fn cut_for(&self, point: Vec3) -> Option<usize> {
+        let limbs = &self.cad.limbs;
+        let gap = |l: &Loop| {
+            l.ring.as_ref().map(|r| {
+                let near = r.line.iter().map(|p| p.distance(point));
+                near.fold(f32::MAX, f32::min) / r.across()
+            })
+        };
+        // Putting nodes by hand, they go on the cut in hand wherever they
+        // are.
+        if limbs.how != How::Wrap && limbs.loops.get(limbs.now).is_some_and(|l| l.ring.is_some()) {
+            return Some(limbs.now);
+        }
+        limbs
+            .loops
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| Some((gap(l)?, i)))
+            .filter(|(g, _)| *g < 0.9)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, i)| i)
+    }
+
+    /// A click on the model: wraps the limb there, or adds a node.
+    pub(super) fn limb_click(&mut self, response: &egui::Response) {
+        let Some(pointer) = response.interact_pointer_pos() else {
+            return;
+        };
+        let rect = response.rect;
+        // The peg's middle brings out its handles.
+        if let Some((_, at)) = self
+            .gizmo(rect)
+            .and_then(|g| g.handles.first().copied())
+            .filter(|(_, at)| at.distance(pointer) <= grab() * 0.75)
+            && self
+                .node_under(rect, pointer, at.distance(pointer))
+                .is_none()
+        {
+            self.cad.limbs.shaping_peg = !self.cad.limbs.shaping_peg;
             self.limbs_changed();
             return;
         }
-        let Some((id, point, _)) = self.visible_hit(origin, dir) else {
+        // Right on a node: that one. Beside it, a new one.
+        let reach = if touch::on() { 14.0 } else { 6.0 };
+        if let Some((i, k)) = self.node_under(rect, pointer, reach) {
+            self.cad.limbs.now = i;
+            self.cad.limbs.node = Some(k);
+            self.cad.limbs.shaping_peg = false;
+            self.limbs_changed();
+            return;
+        }
+        let Some((id, point)) = self.surface_under(rect, pointer) else {
             return;
         };
-        let id = self.doc.owner(id);
         if self.design_target() != Some(id) {
             self.doc.selection = Selection::Object(id);
             self.picked.clear();
@@ -388,57 +741,56 @@ impl AmberApp {
         let Some(tracer) = self.limb_tracer(id) else {
             return;
         };
+        self.cad.limbs.shaping_peg = false;
+        let on = self.cut_for(point);
         let limbs = &mut self.cad.limbs;
-        limbs.remember();
-        // A click well away from the cut starts one on another limb.
-        let near = |l: &Loop| {
-            l.ring.as_ref().is_some_and(|r| {
-                let gap = r.line.iter().map(|p| p.distance(point));
-                gap.fold(f32::MAX, f32::min) < r.across() * 0.6
-            })
-        };
-        if !limbs.by_hand && !limbs.loops.get(limbs.now).is_some_and(near) {
-            if let Some(i) = limbs.loops.iter().position(near) {
-                limbs.now = i;
-            } else {
-                match tracer.ring(&[point], false) {
-                    Ok(ring) => {
-                        limbs.loops.push(Loop {
-                            nodes: ring.nodes(NODES, point),
-                            ring: Some(ring),
-                            ..Loop::default()
-                        });
-                        limbs.now = limbs.loops.len() - 1;
-                        limbs.node = Some(0);
-                        limbs.check(&tracer);
-                        self.status = "Wrapped at its narrowest · drag the nodes to adjust".into();
-                    }
-                    Err(err) => {
-                        limbs.past.pop();
-                        self.status = why(err).into();
-                    }
+        if limbs.pending() && limbs.how != How::Wrap {
+            limbs.remember();
+            let l = &mut limbs.loops[limbs.now];
+            l.nodes.push(point);
+            limbs.node = Some(l.nodes.len() - 1);
+        } else if let Some(i) = on {
+            limbs.remember();
+            limbs.now = i;
+            let at = place_for(&limbs.loops[i].nodes, point);
+            limbs.loops[i].nodes.insert(at, point);
+            match limbs.trace(&tracer, i) {
+                Ok(()) => {
+                    limbs.node = Some(at);
+                    limbs.check(&tracer);
+                    self.status = "Node added".into();
                 }
-                self.limbs_changed();
-                return;
+                Err(err) => {
+                    limbs.loops[i].nodes.remove(at);
+                    limbs.past.pop();
+                    self.status = why(err).into();
+                }
             }
-        }
-        if limbs.loops.is_empty() {
-            limbs.loops.push(Loop::default());
-            limbs.now = 0;
-        }
-        let i = limbs.now;
-        limbs.loops[i].nodes.push(point);
-        match limbs.trace(&tracer, i) {
-            Ok(()) => {
-                limbs.node = Some(limbs.loops[i].nodes.len() - 1);
-                limbs.check(&tracer);
-                self.status = "Node added".into();
+        } else if limbs.how == How::Wrap {
+            match tracer.wrap(point) {
+                Ok(ring) => {
+                    limbs.remember();
+                    limbs.loops.retain(|l| l.ring.is_some());
+                    limbs.loops.push(Loop {
+                        nodes: ring.nodes(NODES, point),
+                        ring: Some(ring),
+                        ..Loop::default()
+                    });
+                    limbs.now = limbs.loops.len() - 1;
+                    limbs.node = None;
+                    limbs.check(&tracer);
+                    self.status = "Wrapped · drag the nodes to adjust".into();
+                }
+                Err(err) => self.status = why(err).into(),
             }
-            Err(err) => {
-                limbs.loops[i].nodes.pop();
-                limbs.past.pop();
-                self.status = why(err).into();
-            }
+        } else {
+            limbs.remember();
+            limbs.loops.push(Loop {
+                nodes: vec![point],
+                ..Loop::default()
+            });
+            limbs.now = limbs.loops.len() - 1;
+            limbs.node = Some(0);
         }
         self.limbs_changed();
     }
@@ -447,7 +799,7 @@ impl AmberApp {
     pub(super) fn limb_right_click(&mut self, response: &egui::Response) -> bool {
         let Some((i, k)) = response
             .interact_pointer_pos()
-            .and_then(|p| self.node_under(response.rect, p))
+            .and_then(|p| self.node_under(response.rect, p, grab()))
         else {
             return false;
         };
@@ -471,7 +823,8 @@ impl AmberApp {
         }
         limbs.remember();
         let gone = limbs.loops[i].nodes.remove(k);
-        if let Err(err) = limbs.trace(&tracer, i) {
+        let shown = limbs.loops[i].ring.is_some();
+        if shown && let Err(err) = limbs.trace(&tracer, i) {
             limbs.loops[i].nodes.insert(k, gone);
             limbs.past.pop();
             self.status = why(err).into();
@@ -496,16 +849,18 @@ impl AmberApp {
             return false;
         };
         limbs.loops = nodes
-            .into_iter()
-            .map(|(nodes, peg)| Loop {
-                nodes,
-                peg,
+            .iter()
+            .map(|(nodes, peg, _)| Loop {
+                nodes: nodes.clone(),
+                peg: *peg,
                 ..Loop::default()
             })
             .collect();
-        for i in 0..limbs.loops.len() {
-            // They had a cut before, so they have one now.
-            let _ = limbs.trace(&tracer, i);
+        for (i, (_, _, shown)) in nodes.iter().enumerate() {
+            // Those that had a cut before have one now.
+            if *shown {
+                let _ = limbs.trace(&tracer, i);
+            }
         }
         limbs.node = None;
         limbs.now = limbs.loops.len().saturating_sub(1);
@@ -530,7 +885,7 @@ impl AmberApp {
         };
         let ring = match (flat, &l.ring) {
             (false, Some(ring)) => ring.clone(),
-            _ => match tracer.ring(&l.nodes, true) {
+            _ => match tracer.flat(&l.nodes) {
                 Ok(ring) => ring,
                 Err(err) => {
                     self.status = why(err).into();
@@ -628,11 +983,12 @@ impl AmberApp {
         let grip = g
             .handles
             .iter()
+            .take(if self.cad.limbs.shaping_peg { 9 } else { 0 })
             .map(|&(h, at)| (h, at.distance(p)))
             .filter(|(_, d)| *d <= grab())
             .min_by(|a, b| a.1.total_cmp(&b.1));
         // A node nearer the pointer is the one meant.
-        if let Some((i, k)) = self.node_under(rect, p) {
+        if let Some((i, k)) = self.node_under(rect, p, grab()) {
             let node = self.to_screen(rect, self.cad.limbs.loops[i].nodes[k])?;
             if grip.is_none_or(|(_, d)| node.distance(p) < d) {
                 return None;
@@ -649,6 +1005,7 @@ impl AmberApp {
         let (handle, held) = match grip {
             Some((Handle::Spin(k), _)) => (Handle::Spin(k), nearest_on(k)?.1),
             Some((h, _)) => (h, 0.0),
+            None if !self.cad.limbs.shaping_peg => return None,
             None => {
                 let (k, (d, a)) = (0..3)
                     .filter_map(|k| Some((k, nearest_on(k)?)))
@@ -812,6 +1169,16 @@ impl AmberApp {
         };
         let painter = ui.painter_at(rect);
         let ink = egui::Stroke::new(1.5, egui::Color32::BLACK);
+        if !self.cad.limbs.shaping_peg {
+            // Just a dot to click.
+            painter.circle(
+                g.handles[0].1,
+                5.0,
+                egui::Color32::from_rgb(90, 200, 255),
+                ink,
+            );
+            return;
+        }
         let held = self.cad.limbs.peg_drag.map(|d| d.handle);
         let over = response
             .hover_pos()
@@ -899,7 +1266,11 @@ impl AmberApp {
         };
         let was = l.peg;
         let mut own = was;
-        ui.weak("Drag it on the model: circles turn it, orange makes it bigger or smaller, the white square longer, the middle moves it");
+        ui.weak(if self.cad.limbs.shaping_peg {
+            "Circles turn it · orange makes it bigger or smaller · the white square longer · the middle moves it"
+        } else {
+            "Click the blue dot on the model for its handles"
+        });
         let (mut wide, mut long) = (peg.connectors.size_mm, peg.connectors.depth_mm);
         let mut row = |value: &mut f32, range, text: &str, unit: &str| {
             ui.add(
@@ -980,22 +1351,56 @@ impl AmberApp {
             self.limb_tracer(id);
         }
         let before = self.cad.limbs.connectors;
+        if ui
+            .add(egui::Button::new(format!(
+                "{}  Find the limbs",
+                icon::PERSON_ARMS_SPREAD
+            )))
+            .on_hover_text("Puts a cut at each joint of a figure: shoulders, hips and neck")
+            .clicked()
+        {
+            self.find_limbs(id);
+        }
         ui.horizontal_wrapped(|ui| {
-            ui.radio_value(&mut self.cad.limbs.by_hand, false, "Wrap it for me")
-                .on_hover_text("One click goes round the limb at its narrowest");
-            ui.radio_value(&mut self.cad.limbs.by_hand, true, "I place the nodes")
-                .on_hover_text("Click round the limb, in any order");
+            let how = &mut self.cad.limbs.how;
+            ui.selectable_value(how, How::Wrap, "Wrap")
+                .on_hover_text("One click goes round the limb, along the crease if there is one");
+            ui.selectable_value(how, How::Place, "Place nodes")
+                .on_hover_text("Click round the limb, then preview the cut");
+            ui.selectable_value(how, How::Draw, "Draw")
+                .on_hover_text("Draw the line on the model, then preview the cut");
         });
         let limbs = &self.cad.limbs;
-        let hint = match (limbs.by_hand, limbs.loops.get(limbs.now)) {
-            (false, None) => "Click a limb where it should come off",
-            (true, None) => "Click round the limb · three nodes make a cut",
-            (true, Some(l)) if l.nodes.len() < 3 => "Keep clicking round the limb · drag to turn",
+        let pending = limbs.pending();
+        let hint = match (limbs.how, limbs.loops.get(limbs.now)) {
+            (How::Place, _) if pending => {
+                "Click on round the limb · drag beside the model to turn it"
+            }
+            (How::Draw, _) if pending => {
+                "Turn the model with the right button and draw on · gaps are closed for you"
+            }
+            (How::Wrap, None) => "Click a limb where it should come off",
+            (How::Place, None) => "Click round the limb where it should come off",
+            (How::Draw, None) => "Draw round the limb where it should come off",
             _ => {
-                "Drag a node to move it · click near the line to add one · right-click a node to delete it"
+                "Drag a node to move it · click the model to add one · right-click a node to delete it"
             }
         };
         ui.weak(touch::words(hint));
+        if pending {
+            let enough = limbs.loops[limbs.now].nodes.len() >= 3;
+            let button = egui::Button::new(format!("{}  Preview the cut", icon::EYE))
+                .fill(egui::Color32::from_rgb(176, 92, 32));
+            if ui
+                .add_enabled(enough, button)
+                .on_hover_text("Or press Enter")
+                .on_disabled_hover_text("Put at least three nodes round the limb")
+                .clicked()
+            {
+                self.preview_nodes();
+            }
+        }
+        let limbs = &self.cad.limbs;
         let mut remove = None;
         let mut pick = None;
         for (i, l) in limbs.loops.iter().enumerate() {
@@ -1019,11 +1424,13 @@ impl AmberApp {
                     remove = Some(i);
                 }
             });
-            if l.frees == Some(Frees::Joined) {
-                ui.colored_label(
-                    egui::Color32::from_rgb(240, 170, 70),
-                    "Still joined somewhere else · cut there too",
-                );
+            let trouble = match l.frees {
+                Some(Frees::Joined) => "Still joined somewhere else · cut there too",
+                Some(Frees::Crossing) => "Two cuts cross · move them apart",
+                _ => "",
+            };
+            if !trouble.is_empty() {
+                ui.colored_label(egui::Color32::from_rgb(240, 170, 70), trouble);
             }
         }
         if let Some(i) = pick {
@@ -1060,16 +1467,15 @@ impl AmberApp {
                 {
                     self.even_nodes(id, false);
                 }
-                if self.cad.limbs.by_hand
+                if self.cad.limbs.how != How::Wrap
                     && ui
                         .button("Start another cut")
                         .on_hover_text("The next nodes go round another limb")
                         .clicked()
                 {
-                    self.cad.limbs.remember();
-                    self.cad.limbs.loops.push(Loop::default());
-                    self.cad.limbs.now = self.cad.limbs.loops.len() - 1;
+                    self.cad.limbs.now = self.cad.limbs.loops.len();
                     self.cad.limbs.node = None;
+                    self.limbs_changed();
                 }
             });
         }
@@ -1085,8 +1491,16 @@ impl AmberApp {
         ui.separator();
         let limbs = &self.cad.limbs;
         let ready = limbs.loops.iter().any(has);
-        let joined = limbs.loops.iter().any(|l| l.frees == Some(Frees::Joined));
-        let label = format!("{}  Cut it off", icon::KNIFE);
+        let joined = limbs
+            .loops
+            .iter()
+            .any(|l| matches!(l.frees, Some(Frees::Joined | Frees::Crossing)));
+        let many = limbs.loops.iter().filter(|l| has(l)).count() > 1;
+        let label = format!(
+            "{}  {}",
+            icon::KNIFE,
+            if many { "Cut them off" } else { "Cut it off" }
+        );
         let button = egui::Button::new(label).fill(egui::Color32::from_rgb(176, 92, 32));
         let cut = ui
             .add_enabled(ready && !joined, button)
@@ -1108,6 +1522,9 @@ impl AmberApp {
                 return;
             }
         };
+        let Some(tracer) = self.limb_tracer(id) else {
+            return;
+        };
         let limbs = &self.cad.limbs;
         let rings: Vec<Ring> = limbs.loops.iter().filter_map(|l| l.ring.clone()).collect();
         let pegs: Vec<Option<Peg>> = limbs
@@ -1118,16 +1535,8 @@ impl AmberApp {
             .collect();
         let print_pins = self.cad.print_pins;
         self.start_shape_job("Cutting round the limb", move |cancel| {
-            let done = match limb::cut_limbs(&world, &rings, &pegs, Some(cancel)) {
-                // Parts pushed into each other come apart once they are one.
-                Err(CsgError::Joined | CsgError::Empty | CsgError::Kernel(_)) => {
-                    let settings = crate::repair::Settings::default();
-                    let whole = crate::repair::join_overlaps(&world, &settings, Some(cancel))?;
-                    limb::cut_limbs(&whole, &rings, &pegs, Some(cancel))
-                }
-                other => other,
-            }
-            .map_err(|err| err.to_string())?;
+            let done = limb::cut_limbs(&tracer, &world, &rings, &pegs, Some(cancel))
+                .map_err(|err| err.to_string())?;
             let mut split = Split {
                 parts: (1..)
                     .zip(done.parts)
@@ -1171,12 +1580,12 @@ impl AmberApp {
             for (k, a) in ring.line.iter().enumerate() {
                 frame.add_pin(*a, ring.line[(k + 1) % ring.line.len()], line);
             }
-            let sheet = if l.frees == Some(Frees::Joined) {
+            let sheet = if l.frees.is_some_and(|f| f != Frees::Apart) {
                 [0.95, 0.35, 0.2]
             } else {
                 [0.25, 0.8, 0.4]
             };
-            ghost.extend(viewport::colored_tris(&ring.sheet(), sheet));
+            ghost.extend(viewport::colored_tris(&ring.face(), sheet));
             if let Some(peg) = l.shown {
                 ghost.extend(viewport::colored_tris(&peg.preview(), [0.35, 0.78, 1.0]));
             }
@@ -1189,7 +1598,34 @@ impl AmberApp {
         let rect = response.rect;
         let painter = ui.painter_at(rect);
         let limbs = &self.cad.limbs;
-        let under = response.hover_pos().and_then(|p| self.node_under(rect, p));
+        // What is drawn so far, before there is a cut to show.
+        let ink = egui::Stroke::new(3.0, egui::Color32::from_rgb(255, 219, 82));
+        let trail = |line: &[Vec3]| {
+            for pair in line.windows(2) {
+                if let (Some(a), Some(b)) =
+                    (self.to_screen(rect, pair[0]), self.to_screen(rect, pair[1]))
+                {
+                    let seen = self.node_in_sight(rect, (pair[0] + pair[1]) * 0.5);
+                    let tint = if seen {
+                        ink.color
+                    } else {
+                        ink.color.gamma_multiply(0.25)
+                    };
+                    painter.line_segment([a, b], egui::Stroke::new(ink.width, tint));
+                }
+            }
+        };
+        if limbs.how == How::Draw {
+            for l in limbs.loops.iter().filter(|l| l.ring.is_none()) {
+                trail(&l.nodes);
+            }
+        }
+        if let Some(stroke) = &limbs.stroke {
+            trail(stroke);
+        }
+        let under = response
+            .hover_pos()
+            .and_then(|p| self.node_under(rect, p, grab()));
         for (i, l) in limbs.loops.iter().enumerate() {
             for (k, p) in l.nodes.iter().enumerate() {
                 let Some(at) = self.to_screen(rect, *p) else {
@@ -1210,6 +1646,31 @@ impl AmberApp {
             }
         }
         self.paint_handles(ui, response);
+        // Where a click would put a node.
+        let idle = !limbs.dragging && limbs.peg_drag.is_none() && limbs.stroke.is_none();
+        if idle
+            && let Some(pointer) = response.hover_pos()
+            && self.node_under(rect, pointer, 6.0).is_none()
+            && self.peg_handle_under(response, pointer).is_none()
+            && let Some((id, point)) = self.surface_under(rect, pointer)
+            && self.design_target() == Some(id)
+            && let Some(at) = self.to_screen(rect, point)
+        {
+            let ghost = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 130);
+            if let Some(i) = self.cut_for(point)
+                && let Some(l) = limbs.loops.get(i)
+                && !l.nodes.is_empty()
+            {
+                // The two nodes it would go between.
+                let to = place_for(&l.nodes, point);
+                for p in [l.nodes[to - 1], l.nodes[to % l.nodes.len()]] {
+                    if let Some(q) = self.to_screen(rect, p) {
+                        painter.line_segment([at, q], egui::Stroke::new(1.5, ghost));
+                    }
+                }
+            }
+            painter.circle(at, 5.0, ghost, egui::Stroke::new(1.0, egui::Color32::BLACK));
+        }
         if limbs.dragging || limbs.peg_drag.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         } else if under.is_some() {

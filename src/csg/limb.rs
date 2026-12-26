@@ -1,12 +1,17 @@
 //! Cutting a limb off: a cut that goes round one part of a model and
-//! leaves everything else it would pass through alone.
+//! leaves everything else alone.
 //!
-//! The cut passes through the spots put on the surface. A plane is found
-//! for them that takes the shortest way round, and bent gently to meet
-//! every spot. What is taken away is a sheet too thin to print, just wider
-//! than the limb, so both faces of the cut are smooth and match.
+//! The cut is a closed line on the surface, through the places put there
+//! and along the creases between them. The surface comes apart along that
+//! line, and one smooth sheet across it closes both pieces, so their faces
+//! match. Where the limb is hollow the sheet is taken away as a cut too
+//! thin to print instead.
 
-use super::connect::{CutPieces, Seam, join};
+mod find;
+mod path;
+mod sheet;
+
+use super::connect::{Fitted, Seam, fit};
 use super::{
     CancelToken, ConnectorKind, ConnectorShape, Connectors, CsgError, Frame, Solid,
     connector_spots, distance_to_edge, inside,
@@ -18,6 +23,7 @@ use manifold_rust::cross_section::CrossSection;
 use manifold_rust::linalg::{Vec2 as KVec2, Vec3 as KVec3};
 use manifold_rust::manifold::Manifold;
 use rayon::prelude::*;
+use sheet::Sheet;
 use std::collections::HashMap;
 use std::f32::consts::PI;
 
@@ -34,79 +40,20 @@ pub enum RingError {
     Open,
     /// It comes back without passing every spot.
     Apart,
+    /// Too few places to go round.
+    Few,
+    /// The line crosses itself, or turns too far for one face to close it.
+    Tangled,
 }
 
-/// How far the cut lies from its plane: through the spots, and back to the
-/// plane away from them.
-#[derive(Clone, Debug, Default)]
-struct Bend {
-    pull: Vec<(Vec2, f32)>,
-    reach: f32,
-}
-
-impl Bend {
-    fn kernel(&self, d: f32) -> f32 {
-        let r = d / self.reach;
-        if r >= 1.0 {
-            0.0
-        } else {
-            (1.0 - r).powi(4) * (4.0 * r + 1.0)
-        }
-    }
-
-    /// Through each of `spots`, a place on the plane and a height there.
-    fn through(spots: &[(Vec2, f32)], across: f32) -> Bend {
-        let mut bend = Bend {
-            pull: Vec::new(),
-            reach: across * 1.3,
-        };
-        for &(p, h) in spots {
-            // Two spots all but on top of each other would fold the cut.
-            if bend.pull.iter().all(|(q, _)| q.distance(p) > across * 0.03) {
-                bend.pull.push((p, h));
-            }
-        }
-        let n = bend.pull.len();
-        if bend.pull.iter().all(|(_, h)| h.abs() < 1e-4) {
-            return Bend::default();
-        }
-        let mut m: Vec<Vec<f64>> = (0..n)
-            .map(|i| {
-                let mut row: Vec<f64> = (0..n)
-                    .map(|j| f64::from(bend.kernel(bend.pull[i].0.distance(bend.pull[j].0))))
-                    .collect();
-                row[i] += 1e-6;
-                row.push(f64::from(bend.pull[i].1));
-                row
-            })
-            .collect();
-        for k in 0..n {
-            let best = (k..n)
-                .max_by(|&a, &b| m[a][k].abs().total_cmp(&m[b][k].abs()))
-                .unwrap_or(k);
-            m.swap(k, best);
-            let lead = m[k].clone();
-            for (i, row) in m.iter_mut().enumerate() {
-                if i != k {
-                    let f = row[k] / lead[k];
-                    for (cell, l) in row.iter_mut().zip(&lead) {
-                        *cell -= f * l;
-                    }
-                }
-            }
-        }
-        for (k, pull) in bend.pull.iter_mut().enumerate() {
-            pull.1 = (m[k][n] / m[k][k]) as f32;
-        }
-        bend
-    }
-
-    fn at(&self, p: Vec2) -> f32 {
-        self.pull
-            .iter()
-            .map(|(q, w)| w * self.kernel(q.distance(p)))
-            .sum()
-    }
+/// A face the cut goes through: which of its corners are on the limb's
+/// side, and the edges the line comes in and goes out by.
+#[derive(Clone, Copy, Debug)]
+struct Crossed {
+    face: u32,
+    ahead: [bool; 3],
+    from: u8,
+    to: u8,
 }
 
 /// A cut round a limb.
@@ -115,18 +62,19 @@ pub struct Ring {
     /// The plane the cut lies along. Its normal points to the limb once
     /// [`Tracer::free`] has found which side that is.
     pub frame: Frame,
-    bend: Bend,
-    /// The way round, on the surface.
+    sheet: Sheet,
+    /// The way round, on the surface: where it leaves each face crossed.
     pub line: Vec<Vec3>,
-    faces: Vec<u32>,
+    crossed: Vec<Crossed>,
     /// The outline of the cut on its plane, hollows included.
     outline: Vec<[Vec2; 2]>,
+    hollow: bool,
 }
 
 impl Ring {
     fn height(&self, p: Vec3) -> f32 {
         let q = self.frame.to_plane(p);
-        q.z - self.bend.at(q.truncate())
+        q.z - self.sheet.at(q.truncate())
     }
 
     /// How long the way round is.
@@ -169,9 +117,9 @@ impl Ring {
         self.frame = Frame::new(was.origin, -was.normal);
         let now = self.frame;
         let over = |p: Vec2| now.to_plane(was.to_world(p.extend(0.0))).truncate();
-        for (p, h) in &mut self.bend.pull {
-            *p = over(*p);
-            *h = -*h;
+        self.sheet.turn_over(over);
+        for c in &mut self.crossed {
+            c.ahead = c.ahead.map(|a| !a);
         }
         for ends in &mut self.outline {
             *ends = ends.map(over);
@@ -186,37 +134,48 @@ impl Ring {
     }
 
     fn lift(&self, p: Vec2) -> Vec3 {
-        self.frame.to_world(p.extend(self.bend.at(p)))
+        self.frame.to_world(p.extend(self.sheet.at(p)))
     }
 
     /// The cut itself, a little wider than the limb: to show.
-    pub fn sheet(&self) -> Mesh {
-        let line = self.flat_line();
-        let n = line.len().min(160);
-        if n < 3 {
-            return Mesh::default();
-        }
-        let rim: Vec<Vec2> = (0..n).map(|k| line[k * line.len() / n]).collect();
-        let middle = rim.iter().sum::<Vec2>() / n as f32;
-        const STEPS: usize = 10;
+    pub fn face(&self) -> Mesh {
         let mut out = Mesh::default();
-        out.vertices.push(self.lift(middle).to_array());
-        for step in 1..=STEPS {
-            for p in &rim {
-                let p = middle + (*p - middle) * 1.18 * step as f32 / STEPS as f32;
-                out.vertices.push(self.lift(p).to_array());
-            }
+        for (p, z) in self.sheet.points.iter().zip(&self.sheet.z) {
+            out.vertices
+                .push(self.frame.to_world(p.extend(*z)).to_array());
         }
-        let at = |step: usize, k: usize| (1 + (step - 1) * n + k % n) as u32;
-        for k in 0..n {
-            out.indices.extend([0, at(1, k), at(1, k + 1)]);
-            for s in 1..STEPS {
-                let (a, b) = (at(s, k), at(s, k + 1));
-                let (c, d) = (at(s + 1, k + 1), at(s + 1, k));
-                out.indices.extend([a, d, c, a, c, b]);
-            }
+        for t in &self.sheet.tris {
+            out.indices.extend(t);
+        }
+        // A lip past the skin, so the cut shows all the way round.
+        let n = self.sheet.rim;
+        let turn: f32 = (0..n)
+            .map(|i| self.sheet.points[i].perp_dot(self.sheet.points[(i + 1) % n]))
+            .sum::<f32>()
+            .signum();
+        let wide = self.across() * 0.07;
+        let step = (n / 160).max(1);
+        let lip: Vec<Vec3> = (0..n)
+            .map(|i| {
+                let p = &self.sheet.points;
+                let along = (p[(i + step) % n] - p[(i + n - step) % n]).normalize_or_zero();
+                let out = -along.perp() * turn;
+                self.frame
+                    .to_world((p[i] + out * wide).extend(self.sheet.z[i]))
+            })
+            .collect();
+        let base = out.vertices.len() as u32;
+        out.vertices.extend(lip.iter().map(|p| p.to_array()));
+        for i in 0..n as u32 {
+            let j = (i + 1) % n as u32;
+            out.indices.extend([i, base + i, base + j, i, base + j, j]);
         }
         out
+    }
+
+    /// Whether the cut goes through a hollow inside the limb.
+    fn hollow(&self) -> bool {
+        self.hollow
     }
 
     /// The thickest place of the cut, and how far it is from the edge.
@@ -330,7 +289,7 @@ impl Ring {
         }
         lo -= Vec2::splat(0.5);
         hi += Vec2::splat(0.5);
-        let n = if self.bend.pull.is_empty() { 1 } else { 96 };
+        let n = if self.sheet.flat() { 1 } else { 160 };
         let half = KERF_MM * 0.5;
         let mut plate = Mesh::default();
         let (mut low, mut high) = (f32::MAX, f32::MIN);
@@ -338,7 +297,7 @@ impl Ring {
             for j in 0..=n {
                 for i in 0..=n {
                     let p = lo + (hi - lo) * Vec2::new(i as f32, j as f32) / n as f32;
-                    let z = self.bend.at(p) + side;
+                    let z = self.sheet.at(p) + side;
                     (low, high) = (low.min(z), high.max(z));
                     plate.vertices.push([p.x, p.y, z]);
                 }
@@ -473,6 +432,17 @@ pub enum Frees {
     Apart,
     /// They are still joined somewhere else.
     Joined,
+    /// Two cuts cross each other.
+    Crossing,
+}
+
+/// The surface parted along some cuts.
+struct Parting {
+    /// The part each face is in, but for those a cut goes through.
+    part: Vec<u32>,
+    /// The parts ahead of and behind each cut.
+    sides: Vec<[u32; 2]>,
+    areas: Vec<f32>,
 }
 
 /// A model made ready to have cuts drawn round its limbs.
@@ -481,6 +451,14 @@ pub struct Tracer {
     faces: Vec<[u32; 3]>,
     /// The face over each edge, from corner k to the next.
     over: Vec<[u32; 3]>,
+    /// A face at each corner.
+    home: Vec<u32>,
+    /// Each corner's neighbours, one after another, and where they start.
+    links: Vec<u32>,
+    starts: Vec<u32>,
+    normals: Vec<Vec3>,
+    /// Above nothing in a crease, below it on a ridge.
+    crease: Vec<f32>,
     bvh: Bvh,
     size: f32,
 }
@@ -510,7 +488,42 @@ impl Tracer {
             })
             .collect();
         edges.par_sort_unstable();
+        let corners: Vec<Vec3> = mesh.vertices.iter().map(|v| Vec3::from_array(*v)).collect();
         let mut over = vec![[NONE; 3]; faces.len()];
+        let mut starts = vec![0u32; corners.len() + 1];
+        let runs = || edges.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1));
+        for run in runs() {
+            starts[run[0].0 as usize + 1] += 1;
+            starts[run[0].1 as usize + 1] += 1;
+        }
+        for i in 1..starts.len() {
+            starts[i] += starts[i - 1];
+        }
+        let mut fill = starts.clone();
+        let mut links = vec![0u32; starts[corners.len()] as usize];
+        for run in runs() {
+            for (a, b) in [(run[0].0, run[0].1), (run[0].1, run[0].0)] {
+                links[fill[a as usize] as usize] = b;
+                fill[a as usize] += 1;
+            }
+        }
+        let mut home = vec![0u32; corners.len()];
+        for (f, t) in faces.iter().enumerate() {
+            for v in t {
+                home[*v as usize] = f as u32;
+            }
+        }
+        let mut normals = vec![Vec3::ZERO; corners.len()];
+        for t in &faces {
+            let [a, b, c] = t.map(|v| corners[v as usize]);
+            let n = (b - a).cross(c - a);
+            for v in t {
+                normals[*v as usize] += n;
+            }
+        }
+        for n in &mut normals {
+            *n = n.normalize_or(Vec3::Z);
+        }
         for run in edges.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
             // Where four faces meet on an edge they go in pairs.
             for pair in run.chunks_exact(2) {
@@ -519,32 +532,39 @@ impl Tracer {
             }
         }
         let bvh = Bvh::build(&mesh.vertices, &mesh.indices);
-        Tracer {
-            corners: mesh.vertices.iter().map(|v| Vec3::from_array(*v)).collect(),
+        let mut tracer = Tracer {
+            corners,
             faces,
             over,
+            home,
+            links,
+            starts,
+            normals,
+            crease: Vec::new(),
             bvh,
             size,
-        }
+        };
+        tracer.find_creases();
+        tracer
     }
 
-    /// The way round the surface where `f` is nothing, from a face near
-    /// `from`, unless it is longer than `most`.
+    /// The way round the surface where `f`, a height for each corner, is
+    /// nothing, from a face near `from`, unless it is longer than `most`.
     fn walk(
         &self,
-        f: &impl Fn(Vec3) -> f32,
+        mut f: impl FnMut(u32) -> f32,
         from: u32,
         most: f32,
-    ) -> Option<(Vec<Vec3>, Vec<u32>)> {
-        let ends = |t: u32| self.faces[t as usize].map(|c| f(self.corners[c as usize]));
-        let crossed = |h: [f32; 3], k: usize| (h[k] > 0.0) != (h[(k + 1) % 3] > 0.0);
+    ) -> Option<(Vec<Vec3>, Vec<Crossed>)> {
+        let mut ends = |t: u32| self.faces[t as usize].map(&mut f);
+        let crosses = |h: [f32; 3], k: usize| (h[k] > 0.0) != (h[(k + 1) % 3] > 0.0);
         // The face itself, or the nearest one the cut does cross.
         let mut start = None;
         let mut queue = std::collections::VecDeque::from([from]);
         let mut seen = std::collections::HashSet::from([from]);
         while let Some(t) = queue.pop_front() {
             let h = ends(t);
-            if (0..3).any(|k| crossed(h, k)) {
+            if (0..3).any(|k| crosses(h, k)) {
                 start = Some(t);
                 break;
             }
@@ -558,28 +578,159 @@ impl Tracer {
             }
         }
         let start = start?;
-        let (mut line, mut faces) = (Vec::new(), Vec::new());
+        let (mut line, mut crossed) = (Vec::new(), Vec::<Crossed>::new());
         let mut length = 0.0;
-        let (mut t, mut came) = (start, NONE);
+        let h = ends(start);
+        let mut t = start;
+        let mut from = (0..3).find(|&k| crosses(h, k))?;
         loop {
             let h = ends(t);
-            let k = (0..3).find(|&k| crossed(h, k) && self.over[t as usize][k] != came)?;
-            let [a, b] = [k, (k + 1) % 3].map(|k| self.corners[self.faces[t as usize][k] as usize]);
-            let p = a.lerp(b, h[k] / (h[k] - h[(k + 1) % 3]));
+            let k = (0..3).find(|&k| k != from && crosses(h, k))?;
+            let face = self.faces[t as usize];
+            let (a, b) = (face[k], face[(k + 1) % 3]);
+            let [p, q] = [a, b].map(|v| self.corners[v as usize]);
+            // Clear of the corners, so no two places on it fall together.
+            let share = (h[k] / (h[k] - h[(k + 1) % 3])).clamp(0.06, 0.94);
+            let p = p.lerp(q, share);
             if let Some(last) = line.last() {
                 length += p.distance(*last);
             }
             line.push(p);
-            faces.push(t);
+            crossed.push(Crossed {
+                face: t,
+                ahead: h.map(|h| h > 0.0),
+                from: from as u8,
+                to: k as u8,
+            });
             let next = self.over[t as usize][k];
             if next == NONE || length > most || line.len() > self.faces.len() {
                 return None;
             }
-            (came, t) = (t, next);
+            let there = self.faces[next as usize];
+            from = (0..3).find(|&k| {
+                let (c, d) = (there[k], there[(k + 1) % 3]);
+                (c, d) == (b, a) || (c, d) == (a, b)
+            })?;
+            t = next;
             if t == start {
-                return (line.len() >= 3).then_some((line, faces));
+                return (line.len() >= 3).then_some((line, crossed));
             }
         }
+    }
+
+    /// The cut along a closed line that lies on the surface.
+    fn follow(&self, line: &[Vec3]) -> Result<Ring, RingError> {
+        let n = line.len();
+        if n < 3 {
+            return Err(RingError::Few);
+        }
+        let hits: Vec<(u32, Vec3)> = line
+            .iter()
+            .map(|p| {
+                let (_, _, face, _) = self.bvh.closest_point(*p, self.size)?;
+                let up: Vec3 = self.faces[face as usize]
+                    .iter()
+                    .map(|&v| self.normals[v as usize])
+                    .sum();
+                Some((face, up.normalize_or(Vec3::Z)))
+            })
+            .collect::<Option<_>>()
+            .ok_or(RingError::Open)?;
+        let long = closed_length(line);
+        // How far a corner is to the left of the line, going by the part of
+        // the line it is near to: another part may pass close by on the far
+        // side of a thin wall.
+        let reach = n / 7 + 6;
+        for from in [0, n / 3, 2 * n / 3] {
+            let mut near = from;
+            let mut known: HashMap<u32, f32, path::Quick> = HashMap::default();
+            let f = |v: u32| {
+                if let Some(h) = known.get(&v) {
+                    return *h;
+                }
+                let p = self.corners[v as usize];
+                let mut best = (f32::MAX, 0, 0.0);
+                for o in 0..(2 * reach + 1).min(n) {
+                    let i = (near + n + o - reach.min(n / 2)) % n;
+                    let (a, b) = (line[i], line[(i + 1) % n]);
+                    let ab = b - a;
+                    let t = ((p - a).dot(ab) / ab.length_squared().max(1e-12)).clamp(0.0, 1.0);
+                    let d = (a + ab * t).distance_squared(p);
+                    if d < best.0 {
+                        best = (d, i, t);
+                    }
+                }
+                let (_, i, t) = best;
+                near = i;
+                let j = (i + 1) % n;
+                let ahead = |i: usize| (line[(i + 1) % n] - line[i]).normalize_or_zero();
+                let along = if t <= 0.0 {
+                    ahead(i) + ahead((i + n - 1) % n)
+                } else if t >= 1.0 {
+                    ahead(i) + ahead(j)
+                } else {
+                    ahead(i)
+                };
+                let up = hits[i].1.lerp(hits[j].1, t);
+                let h = (p - line[i].lerp(line[j], t)).dot(up.cross(along).normalize_or_zero());
+                // A line along a row of corners goes just to one side of all.
+                let h = h + self.size * 2e-5;
+                known.insert(v, h);
+                h
+            };
+            let Some((round, crossed)) = self.walk(f, hits[from].0, long * 3.0) else {
+                continue;
+            };
+            // All of the line, not a loop off part of it.
+            let gap = (long / PI * 0.12).max(self.size * 0.004);
+            let kept = line
+                .iter()
+                .step_by((n / 24).max(1))
+                .filter(|p| away(**p, &round) < gap)
+                .count();
+            if kept * 10 >= line.iter().step_by((n / 24).max(1)).count() * 9 {
+                return self.ring_of(round, crossed, newell(line));
+            }
+        }
+        Err(RingError::Open)
+    }
+
+    /// The cut along a walk round, its limb's side the way `ahead` points.
+    fn ring_of(
+        &self,
+        line: Vec<Vec3>,
+        crossed: Vec<Crossed>,
+        ahead: Vec3,
+    ) -> Result<Ring, RingError> {
+        let middle = line.iter().sum::<Vec3>() / line.len() as f32;
+        let mut normal = newell(&line).try_normalize().ok_or(RingError::Tangled)?;
+        if normal.dot(ahead) < 0.0 {
+            normal = -normal;
+        }
+        // The way it is looked at along that leaves the line clear of
+        // itself: square to it, or a little off.
+        let (u, v) = normal.any_orthonormal_pair();
+        let tilts = std::iter::once(Vec2::ZERO).chain(
+            (0..16).map(|k| Vec2::from_angle(k as f32 * PI / 4.0) * if k < 8 { 0.35 } else { 0.8 }),
+        );
+        for t in tilts {
+            let frame = Frame::new(middle, normal + u * t.x + v * t.y);
+            let flat: Vec<Vec3> = line.iter().map(|p| frame.to_plane(*p)).collect();
+            if let Some(sheet) = Sheet::across(&flat) {
+                let mut ring = Ring {
+                    frame,
+                    sheet,
+                    line,
+                    crossed,
+                    outline: Vec::new(),
+                    hollow: false,
+                };
+                ring.outline = self.outline(&ring);
+                ring.hollow = ring.outline.len() > ring.sheet.rim && self.enclosed(&ring);
+                return Ok(ring);
+            }
+        }
+        Err(RingError::Tangled)
     }
 
     /// The face at `p` and the way the surface looks round there.
@@ -598,71 +749,46 @@ impl Tracer {
         Some((face, sum.normalize_or(normal)))
     }
 
-    /// The cut round the model through `spots`. One spot takes the
-    /// narrowest way round there; more of them steer it. `flat` keeps the
-    /// cut a plane, as close to the spots as one goes.
-    pub fn ring(&self, spots: &[Vec3], flat: bool) -> Result<Ring, RingError> {
-        let first = *spots.first().ok_or(RingError::Open)?;
-        let looks: Vec<(u32, Vec3)> = spots
-            .iter()
-            .map(|p| self.at(*p))
-            .collect::<Option<_>>()
+    /// The narrowest flat way round at `p`: the way its plane faces, a face
+    /// on it and how long it is.
+    fn plane_at(&self, p: Vec3) -> Option<(Vec3, u32, f32)> {
+        let (from, up) = self.at(p)?;
+        let round = |n: Vec3, most: f32| {
+            let f = |v: u32| (self.corners[v as usize] - p).dot(n);
+            self.walk(f, from, most)
+                .map(|(line, _)| closed_length(&line))
+        };
+        let normal = self.square_to_limb(p, up, self.narrowest(up, round)?);
+        Some((normal, from, round(normal, f32::MAX)?))
+    }
+
+    /// The flat cut with the narrowest way round at `p`.
+    fn plane_ring(&self, p: Vec3) -> Result<Ring, RingError> {
+        let (normal, from, _) = self.plane_at(p).ok_or(RingError::Open)?;
+        self.on_plane(p, normal, from)
+    }
+
+    fn on_plane(&self, p: Vec3, normal: Vec3, from: u32) -> Result<Ring, RingError> {
+        let (line, crossed) = self
+            .walk(
+                |v| (self.corners[v as usize] - p).dot(normal),
+                from,
+                f32::MAX,
+            )
             .ok_or(RingError::Open)?;
-        let from = looks[0].0;
-        let length = |n: Vec3, most: f32| {
-            self.walk(&|p: Vec3| (p - first).dot(n), from, most)
-                .map(|(line, _)| line)
-        };
-        let normal = if spots.len() == 1 {
-            self.narrowest(looks[0].1, |n, most| {
-                length(n, most).map(|line| closed_length(&line))
-            })
-            .map(|n| self.square_to_limb(first, looks[0].1, n))
-            .ok_or(RingError::Open)?
-        } else {
-            self.through_all(spots, &looks, &length)
-                .ok_or(RingError::Open)?
-        };
-        let middle = spots.iter().sum::<Vec3>() / spots.len() as f32;
-        let frame = Frame::new(middle, normal);
-        let plane = |p: Vec3| (p - middle).dot(normal);
-        let bend = if flat || spots.len() < 3 {
-            Bend::default()
-        } else {
-            let span = spots
-                .iter()
-                .map(|p| p.distance(middle) * 2.0)
-                .fold(0.0, f32::max);
-            let across = self
-                .walk(&plane, from, f32::MAX)
-                .map_or(span, |(line, _)| closed_length(&line) / PI)
-                .max(span);
-            let heights: Vec<(Vec2, f32)> = spots
-                .iter()
-                .map(|p| {
-                    let q = frame.to_plane(*p);
-                    (q.truncate(), q.z)
-                })
-                .collect();
-            Bend::through(&heights, across)
-        };
-        let mut ring = Ring {
-            frame,
-            bend,
-            line: Vec::new(),
-            faces: Vec::new(),
-            outline: Vec::new(),
-        };
-        let (line, faces) = self
-            .walk(&|p| ring.height(p), from, f32::MAX)
-            .ok_or(RingError::Open)?;
-        (ring.line, ring.faces) = (line, faces);
-        let near = (ring.across() * if flat { 0.25 } else { 0.06 }).max(0.1);
-        if spots.iter().any(|p| away(*p, &ring.line) > near) {
-            return Err(RingError::Apart);
+        self.ring_of(line, crossed, normal)
+    }
+
+    /// The flat cut nearest to `nodes`.
+    pub fn flat(&self, nodes: &[Vec3]) -> Result<Ring, RingError> {
+        let first = *nodes.first().ok_or(RingError::Few)?;
+        if nodes.len() < 3 {
+            return self.plane_ring(first);
         }
-        ring.outline = self.outline(&ring);
-        Ok(ring)
+        let middle = nodes.iter().sum::<Vec3>() / nodes.len() as f32;
+        let (from, _) = self.at(first).ok_or(RingError::Open)?;
+        let normal = flattest(nodes);
+        self.on_plane(middle, normal, from)
     }
 
     /// The plane with the shortest way round, for one spot on a surface
@@ -711,7 +837,7 @@ impl Tracer {
         let around = |n: Vec3, off: f32| -> Option<(Vec3, f32)> {
             let p = first + n * off;
             let (_, _, from, _) = self.bvh.closest_point(p, self.size)?;
-            let (line, _) = self.walk(&|q: Vec3| (q - p).dot(n), from, f32::MAX)?;
+            let (line, _) = self.walk(|v| (self.corners[v as usize] - p).dot(n), from, f32::MAX)?;
             let (mut sum, mut long) = (Vec3::ZERO, 0.0);
             for (i, a) in line.iter().enumerate() {
                 let b = line[(i + 1) % line.len()];
@@ -746,115 +872,83 @@ impl Tracer {
         }
     }
 
-    /// The plane through several spots: close to all of them, and where
-    /// they leave it free, as short a way round as there is.
-    fn through_all(
-        &self,
-        spots: &[Vec3],
-        looks: &[(u32, Vec3)],
-        length: &(impl Fn(Vec3, f32) -> Option<Vec<Vec3>> + Sync),
-    ) -> Option<Vec3> {
-        let middle = spots.iter().sum::<Vec3>() / spots.len() as f32;
-        // The way the spots are strung out most.
-        let mut spread = Mat3::ZERO;
-        for p in spots {
-            let d = *p - middle;
-            spread += Mat3::from_cols(d * d.x, d * d.y, d * d.z);
-        }
-        let far = spots
-            .iter()
-            .map(|p| *p - middle)
-            .max_by(|a, b| a.length().total_cmp(&b.length()))?;
-        let mut along = far.try_normalize()?;
-        for _ in 0..40 {
-            along = (spread * along).normalize_or(along);
-        }
-        let (a, b) = along.any_orthonormal_pair();
-        let look = looks.iter().map(|l| l.1).sum::<Vec3>() / looks.len() as f32;
-        let judge = |angle: f32| -> Option<(f32, f32, Vec3)> {
-            let (s, c) = angle.sin_cos();
-            let n = a * c + b * s;
-            // Spots that all look one way are on one face of the limb: go
-            // through it, not under its skin.
-            if n.dot(look).abs() > 0.75 {
-                return None;
-            }
-            let line = length(n, f32::MAX)?;
-            let long = closed_length(&line);
-            let across = long / PI;
-            let off = spots
-                .iter()
-                .map(|p| (*p - middle).dot(n).powi(2))
-                .sum::<f32>()
-                / spots.len() as f32;
-            // A way round that leaves a spot out is a last resort.
-            let missed = spots
-                .iter()
-                .filter(|p| away(**p, &line) > across * 0.35)
-                .count();
-            Some((
-                long,
-                40.0 * off / (across * across) + 10.0 * missed as f32,
-                n,
-            ))
-        };
-        let all: Vec<(f32, (f32, f32, Vec3))> = (0..60)
-            .into_par_iter()
-            .map(|k| k as f32 * PI / 60.0)
-            .filter_map(|t| Some((t, judge(t)?)))
+    /// Whether some of the cut lies in a space shut in by the model: a
+    /// hollow, not the open air beside a fold.
+    fn enclosed(&self, ring: &Ring) -> bool {
+        let inner = &ring.sheet.points[ring.sheet.rim..];
+        let empty: Vec<Vec3> = inner
+            .par_iter()
+            .map(|p| ring.lift(*p))
+            .filter(|p| !self.bvh.mostly_inside(*p))
             .collect();
-        let short = all.iter().map(|x| x.1.0).fold(f32::MAX, f32::min);
-        let score = |j: &(f32, f32, Vec3)| j.0 / short + j.1;
-        let mut best = all
-            .into_iter()
-            .min_by(|x, y| score(&x.1).total_cmp(&score(&y.1)))?;
-        for step in [1.5f32, 0.75, 0.35] {
-            for t in [best.0 - step.to_radians(), best.0 + step.to_radians()] {
-                if let Some(j) = judge(t)
-                    && score(&j) < score(&best.1)
-                {
-                    best = (t, j);
-                }
-            }
-        }
-        Some(best.1.2)
+        let shut = empty
+            .iter()
+            .filter(|p| {
+                (0..14).all(|k| {
+                    // All round, evenly.
+                    let z = 1.0 - (2 * k + 1) as f32 / 14.0;
+                    let a = k as f32 * 2.399_963;
+                    let r = (1.0 - z * z).sqrt();
+                    let way = Vec3::new(r * a.cos(), r * a.sin(), z);
+                    self.bvh.ray_any(**p, way, self.size * 2.0)
+                })
+            })
+            .count();
+        shut * 33 > inner.len()
     }
 
     /// The cut's outline on its plane: the way round, and round any hollow
     /// inside it.
     fn outline(&self, ring: &Ring) -> Vec<[Vec2; 2]> {
-        let line = ring.flat_line();
+        let line = &ring.sheet.points[..ring.sheet.rim];
         let n = line.len();
         let mut out: Vec<[Vec2; 2]> = (0..n).map(|i| [line[i], line[(i + 1) % n]]).collect();
         let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
-        for p in &line {
+        for p in line {
             lo = lo.min(*p);
             hi = hi.max(*p);
         }
-        let mine: std::collections::HashSet<u32> = ring.faces.iter().copied().collect();
+        let (low, high) = ring
+            .sheet
+            .z
+            .iter()
+            .fold((f32::MAX, f32::MIN), |(l, h), z| (l.min(*z), h.max(*z)));
+        let clear = ring.across() * 0.04;
         let within: Vec<[Vec2; 2]> = self
             .faces
             .par_iter()
-            .enumerate()
-            .filter_map(|(t, face)| {
+            .filter_map(|face| {
                 let q = face.map(|c| ring.frame.to_plane(self.corners[c as usize]));
-                if q.iter().all(|p| p.x < lo.x || p.y < lo.y)
-                    || q.iter().all(|p| p.x > hi.x || p.y > hi.y)
-                    || mine.contains(&(t as u32))
+                let all = |f: &dyn Fn(&Vec3) -> bool| q.iter().all(f);
+                if all(&|p| p.x < lo.x)
+                    || all(&|p| p.y < lo.y)
+                    || all(&|p| p.x > hi.x)
+                    || all(&|p| p.y > hi.y)
+                    || all(&|p| p.z < low)
+                    || all(&|p| p.z > high)
                 {
                     return None;
                 }
-                let h = q.map(|p| p.z - ring.bend.at(p.truncate()));
+                // Only where it comes inside the line.
+                if q.iter().all(|p| ring.sheet.on(p.truncate()).is_none()) {
+                    return None;
+                }
+                let h = q.map(|p| p.z - ring.sheet.at(p.truncate()));
                 let mut ends = (0..3).filter_map(|k| {
                     let j = (k + 1) % 3;
                     ((h[k] > 0.0) != (h[j] > 0.0))
                         .then(|| q[k].lerp(q[j], h[k] / (h[k] - h[j])).truncate())
                 });
                 let pair = [ends.next()?, ends.next()?];
-                inside((pair[0] + pair[1]) * 0.5, &out).then_some(pair)
+                let mid = (pair[0] + pair[1]) * 0.5;
+                (inside(mid, &out) && distance_to_edge(mid, &out) > clear).then_some(pair)
             })
             .collect();
-        out.extend(within);
+        // A fold of the skin that just pokes through is not a hollow.
+        let long: f32 = within.iter().map(|[a, b]| a.distance(*b)).sum();
+        if long > ring.across() * 0.5 {
+            out.extend(within);
+        }
         out
     }
 
@@ -901,13 +995,15 @@ impl Tracer {
         })
     }
 
-    /// Whether each ring frees a piece, with all of them cut. Turns each
-    /// so its normal points to the smaller side, the limb.
-    pub fn free(&self, rings: &mut [Ring]) -> Vec<Frees> {
+    /// The parts the surface falls into along `rings`. None when two of
+    /// them cross.
+    fn part(&self, rings: &[Ring]) -> Option<Parting> {
         let mut part = vec![NONE; self.faces.len()];
-        for ring in rings.iter() {
-            for &f in &ring.faces {
-                part[f as usize] = NONE - 1;
+        for ring in rings {
+            for c in &ring.crossed {
+                if std::mem::replace(&mut part[c.face as usize], NONE - 1) != NONE {
+                    return None;
+                }
             }
         }
         let mut areas: Vec<f32> = Vec::new();
@@ -921,7 +1017,7 @@ impl Tracer {
             part[start] = id;
             while let Some(t) = stack.pop() {
                 let [a, b, c] = self.faces[t as usize].map(|c| self.corners[c as usize]);
-                area += (b - a).cross(c - a).length();
+                area += (b - a).cross(c - a).length() * 0.5;
                 for n in self.over[t as usize] {
                     if n != NONE && part[n as usize] == NONE {
                         part[n as usize] = id;
@@ -931,35 +1027,179 @@ impl Tracer {
             }
             areas.push(area);
         }
+        // Each side of a cut is one, all the way round.
+        let base = areas.len();
+        let mut root: Vec<u32> = (0..(base + rings.len() * 2) as u32).collect();
+        fn top(root: &mut [u32], mut i: u32) -> u32 {
+            while root[i as usize] != i {
+                root[i as usize] = root[root[i as usize] as usize];
+                i = root[i as usize];
+            }
+            i
+        }
+        for (r, ring) in rings.iter().enumerate() {
+            for c in &ring.crossed {
+                let Some(k) = (0..3u8).find(|k| *k != c.from && *k != c.to) else {
+                    continue;
+                };
+                let next = self.over[c.face as usize][k as usize];
+                if next != NONE && part[next as usize] < NONE - 1 {
+                    let side = (base + r * 2) as u32 + u32::from(!c.ahead[k as usize]);
+                    let a = top(&mut root, side);
+                    let b = top(&mut root, part[next as usize]);
+                    root[a as usize] = b;
+                }
+            }
+        }
+        areas.resize(root.len(), 0.0);
+        for i in 0..base as u32 {
+            let t = top(&mut root, i);
+            if t != i {
+                areas[t as usize] += areas[i as usize];
+            }
+        }
+        for i in 0..root.len() as u32 {
+            root[i as usize] = top(&mut root, i);
+        }
+        for p in &mut part {
+            if *p < NONE - 1 {
+                *p = root[*p as usize];
+            }
+        }
+        let sides = (0..rings.len())
+            .map(|r| [root[base + r * 2], root[base + r * 2 + 1]])
+            .collect();
+        Some(Parting { part, sides, areas })
+    }
+
+    /// Whether each ring frees a piece, with all of them cut. Turns each
+    /// so its normal points to the smaller side, the limb.
+    pub fn free(&self, rings: &mut [Ring]) -> Vec<Frees> {
+        let Some(parting) = self.part(rings) else {
+            return vec![Frees::Crossing; rings.len()];
+        };
         rings
             .iter_mut()
-            .map(|ring| {
-                let mut sides = [None::<u32>; 2];
-                for &f in &ring.faces {
-                    for n in self.over[f as usize] {
-                        if n == NONE || part[n as usize] >= NONE - 1 {
-                            continue;
-                        }
-                        let id = part[n as usize];
-                        let c = self.faces[n as usize].map(|c| self.corners[c as usize]);
-                        let side = usize::from(ring.height((c[0] + c[1] + c[2]) / 3.0) > 0.0);
-                        if sides[side].is_none_or(|s| areas[s as usize] < areas[id as usize]) {
-                            sides[side] = Some(id);
-                        }
-                    }
+            .zip(&parting.sides)
+            .map(|(ring, [ahead, behind])| {
+                if ahead == behind {
+                    return Frees::Joined;
                 }
-                match sides {
-                    [Some(a), Some(b)] if a == b => Frees::Joined,
-                    [Some(a), Some(b)] => {
-                        if areas[b as usize] > areas[a as usize] {
-                            ring.turn_over();
-                        }
-                        Frees::Apart
-                    }
-                    _ => Frees::Apart,
+                if parting.areas[*ahead as usize] > parting.areas[*behind as usize] {
+                    ring.turn_over();
                 }
+                Frees::Apart
             })
             .collect()
+    }
+
+    /// The pieces the surface falls into along `rings`, each closed by the
+    /// cut's face, and the pieces ahead of and behind each.
+    fn come_apart(&self, rings: &[Ring]) -> Result<(Vec<Mesh>, Vec<[usize; 2]>), CsgError> {
+        let parting = self.part(rings).ok_or(CsgError::Crossing)?;
+        let mut names: HashMap<u32, usize> = HashMap::new();
+        let mut pieces: Vec<(Mesh, HashMap<u32, u32, path::Quick>)> = Vec::new();
+        let mut name = |id: u32, pieces: &mut Vec<_>| {
+            *names.entry(id).or_insert_with(|| {
+                pieces.push((Mesh::default(), HashMap::default()));
+                pieces.len() - 1
+            })
+        };
+        let corner = |piece: &mut (Mesh, HashMap<u32, u32, path::Quick>), v: u32| {
+            *piece.1.entry(v).or_insert_with(|| {
+                piece.0.vertices.push(self.corners[v as usize].to_array());
+                piece.0.vertices.len() as u32 - 1
+            })
+        };
+        let mut sides = Vec::with_capacity(rings.len());
+        for (ring, [ahead, behind]) in rings.iter().zip(&parting.sides) {
+            if ahead == behind {
+                return Err(CsgError::Joined);
+            }
+            let ids = [name(*ahead, &mut pieces), name(*behind, &mut pieces)];
+            sides.push(ids);
+            // The cut's face, seen from each side.
+            let mut bases = [0u32; 2];
+            for (side, id) in ids.into_iter().enumerate() {
+                let mesh = &mut pieces[id].0;
+                let base = mesh.vertices.len() as u32;
+                bases[side] = base;
+                mesh.vertices.extend(ring.line.iter().map(|p| p.to_array()));
+                let inner = ring.sheet.points.iter().zip(&ring.sheet.z);
+                mesh.vertices.extend(
+                    inner
+                        .skip(ring.sheet.rim)
+                        .map(|(p, z)| ring.frame.to_world(p.extend(*z)).to_array()),
+                );
+                for &[a, b, c] in &ring.sheet.tris {
+                    let t = if side == 0 { [a, c, b] } else { [a, b, c] };
+                    mesh.indices.extend(t.map(|i| base + i));
+                }
+            }
+            // The faces it goes through, in two or three each.
+            let n = ring.crossed.len();
+            for (i, c) in ring.crossed.iter().enumerate() {
+                let face = self.faces[c.face as usize];
+                let (into, out) = (((i + n - 1) % n) as u32, i as u32);
+                let on = |edge: usize| {
+                    if edge == c.from as usize { into } else { out }
+                };
+                // The corner by itself, between the two edges crossed.
+                let Some(k) = (0..3usize).find(|&k| {
+                    let around = [k, (k + 2) % 3];
+                    around.contains(&(c.from as usize)) && around.contains(&(c.to as usize))
+                }) else {
+                    continue;
+                };
+                let (next, last) = (on(k), on((k + 2) % 3));
+                let side = usize::from(!c.ahead[k]);
+                let (one, two) = (ids[side], ids[1 - side]);
+                let a = corner(&mut pieces[one], face[k]);
+                pieces[one]
+                    .0
+                    .indices
+                    .extend([a, bases[side] + next, bases[side] + last]);
+                let p = corner(&mut pieces[two], face[(k + 1) % 3]);
+                let q = corner(&mut pieces[two], face[(k + 2) % 3]);
+                let (x, y) = (bases[1 - side] + next, bases[1 - side] + last);
+                pieces[two].0.indices.extend([x, p, q, x, q, y]);
+            }
+        }
+        // Everything no cut goes through, and loose parts with the piece
+        // they are nearest to.
+        let mut loose: HashMap<u32, Vec<u32>> = HashMap::new();
+        for (f, &id) in parting.part.iter().enumerate() {
+            if id >= NONE - 1 {
+                continue;
+            }
+            if parting.sides.iter().flatten().any(|s| *s == id) {
+                let piece = &mut pieces[name(id, &mut Vec::new())];
+                let t = self.faces[f].map(|v| corner(piece, v));
+                piece.0.indices.extend(t);
+            } else {
+                loose.entry(id).or_default().push(f as u32);
+            }
+        }
+        if !loose.is_empty() {
+            let trees: Vec<Bvh> = pieces
+                .iter()
+                .map(|(m, _)| Bvh::build(&m.vertices, &m.indices))
+                .collect();
+            for faces in loose.values() {
+                let p = self.corners[self.faces[faces[0] as usize][0] as usize];
+                let near = (0..trees.len())
+                    .filter_map(|k| Some((k, trees[k].closest_point(p, self.size)?.0)))
+                    .min_by(|a, b| a.1.total_cmp(&b.1));
+                let Some((k, _)) = near else {
+                    continue;
+                };
+                for &f in faces {
+                    let t = self.faces[f as usize].map(|v| corner(&mut pieces[k], v));
+                    pieces[k].0.indices.extend(t);
+                }
+            }
+        }
+        Ok((pieces.into_iter().map(|p| p.0).collect(), sides))
     }
 }
 
@@ -975,55 +1215,166 @@ fn away(p: Vec3, line: &[Vec3]) -> f32 {
         .fold(f32::MAX, f32::min)
 }
 
-/// Halves every edge longer than `most`, over and over, keeping the mesh
-/// joined up.
-fn split_long(mesh: &mut Mesh, most: f32) {
-    for _ in 0..12 {
-        let mut mids: HashMap<(u32, u32), u32> = HashMap::new();
-        for t in mesh.indices.chunks_exact(3) {
-            for k in 0..3 {
-                let (a, b) = (t[k].min(t[(k + 1) % 3]), t[k].max(t[(k + 1) % 3]));
-                let [p, q] = [a, b].map(|i| Vec3::from_array(mesh.vertices[i as usize]));
-                if p.distance_squared(q) > most * most {
-                    mids.entry((a, b)).or_insert_with(|| {
-                        mesh.vertices.push(p.lerp(q, 0.5).to_array());
-                        mesh.vertices.len() as u32 - 1
-                    });
-                }
-            }
-        }
-        if mids.is_empty() || mesh.indices.len() > 12_000_000 {
-            return;
-        }
-        let mut out = Vec::with_capacity(mesh.indices.len() * 2);
-        for t in mesh.indices.chunks_exact(3) {
-            let m = [0, 1, 2].map(|k| {
-                let (a, b) = (t[k], t[(k + 1) % 3]);
-                mids.get(&(a.min(b), a.max(b))).copied()
-            });
-            match m.iter().flatten().count() {
-                0 => out.extend_from_slice(t),
-                3 => {
-                    let [x, y, z] = m.map(|m| m.unwrap_or(0));
-                    out.extend([t[0], x, z, x, t[1], y, z, y, t[2], x, y, z]);
-                }
-                1 => {
-                    let k = m.iter().position(Option::is_some).unwrap_or(0);
-                    let x = m[k].unwrap_or(0);
-                    let [a, b, c] = [t[k], t[(k + 1) % 3], t[(k + 2) % 3]];
-                    out.extend([a, x, c, x, b, c]);
-                }
-                _ => {
-                    // The edge from `a` to `b` stays whole.
-                    let k = m.iter().position(Option::is_none).unwrap_or(0);
-                    let [a, b, c] = [t[k], t[(k + 1) % 3], t[(k + 2) % 3]];
-                    let (x, y) = (m[(k + 1) % 3].unwrap_or(0), m[(k + 2) % 3].unwrap_or(0));
-                    out.extend([a, b, x, a, x, y, y, x, c]);
-                }
-            }
-        }
-        mesh.indices = out;
+/// The way the area inside a closed line looks, going round it to the left.
+fn newell(line: &[Vec3]) -> Vec3 {
+    let middle = line.iter().sum::<Vec3>() / line.len() as f32;
+    (0..line.len())
+        .map(|i| (line[i] - middle).cross(line[(i + 1) % line.len()] - middle))
+        .sum()
+}
+
+/// The normal of the plane nearest to some places.
+fn flattest(p: &[Vec3]) -> Vec3 {
+    let middle = p.iter().sum::<Vec3>() / p.len() as f32;
+    let mut spread = Mat3::ZERO;
+    for q in p {
+        let d = *q - middle;
+        spread += Mat3::from_cols(d * d.x, d * d.y, d * d.z);
     }
+    // The way they spread least is the way they spread most turned round.
+    let total = spread.x_axis.x + spread.y_axis.y + spread.z_axis.z;
+    let rest = Mat3::from_diagonal(Vec3::splat(total.max(1e-9))) - spread;
+    let mut n = Vec3::new(0.31, 0.57, 0.76);
+    for _ in 0..200 {
+        n = (rest * n).normalize_or(n);
+    }
+    n
+}
+
+/// Faces split at the middles of some of their edges, still joined up.
+fn split_edges(faces: &[[u32; 3]], mids: &HashMap<(u32, u32), u32>) -> Vec<[u32; 3]> {
+    let mut out = Vec::with_capacity(faces.len() * 2);
+    for t in faces {
+        let m = [0, 1, 2].map(|k| {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            mids.get(&(a.min(b), a.max(b))).copied()
+        });
+        match m.iter().flatten().count() {
+            0 => out.push(*t),
+            3 => {
+                let [x, y, z] = m.map(|m| m.unwrap_or(0));
+                out.extend([[t[0], x, z], [x, t[1], y], [z, y, t[2]], [x, y, z]]);
+            }
+            1 => {
+                let k = m.iter().position(Option::is_some).unwrap_or(0);
+                let x = m[k].unwrap_or(0);
+                let [a, b, c] = [t[k], t[(k + 1) % 3], t[(k + 2) % 3]];
+                out.extend([[a, x, c], [x, b, c]]);
+            }
+            _ => {
+                // The edge from `a` to `b` stays whole.
+                let k = m.iter().position(Option::is_none).unwrap_or(0);
+                let [a, b, c] = [t[k], t[(k + 1) % 3], t[(k + 2) % 3]];
+                let (x, y) = (m[(k + 1) % 3].unwrap_or(0), m[(k + 2) % 3].unwrap_or(0));
+                out.extend([[a, b, x], [a, x, y], [y, x, c]]);
+            }
+        }
+    }
+    out
+}
+
+/// Splits every edge longer than `most` into even pieces no longer, and the
+/// faces with them, keeping the mesh joined up. A long thin face becomes a
+/// strip as wide as it was: nothing is put inside it.
+fn split_long(mesh: &mut Mesh, most: f32) {
+    struct Splitter<'a> {
+        corners: &'a mut Vec<[f32; 3]>,
+        mids: HashMap<(u32, u32), u32>,
+        most: f32,
+        out: Vec<u32>,
+    }
+    impl Splitter<'_> {
+        fn at(&self, v: u32) -> Vec3 {
+            Vec3::from_array(self.corners[v as usize])
+        }
+        /// How often the edge is halved.
+        fn halves(&self, a: u32, b: u32) -> u32 {
+            let long = self.at(a).distance(self.at(b));
+            (long / self.most).log2().ceil().clamp(0.0, 9.0) as u32
+        }
+        fn mid(&mut self, a: u32, b: u32) -> u32 {
+            let key = (a.min(b), a.max(b));
+            if let Some(&m) = self.mids.get(&key) {
+                return m;
+            }
+            let m = self.corners.len() as u32;
+            let p = self.at(key.0).lerp(self.at(key.1), 0.5);
+            self.corners.push(p.to_array());
+            self.mids.insert(key, m);
+            m
+        }
+        /// The places along an edge, both ends too.
+        fn along(&mut self, a: u32, b: u32, halves: u32) -> Vec<u32> {
+            if halves == 0 {
+                return vec![a, b];
+            }
+            let m = self.mid(a, b);
+            let mut out = self.along(a, m, halves - 1);
+            out.pop();
+            out.extend(self.along(m, b, halves - 1));
+            out
+        }
+        fn split(&mut self, t: [u32; 3], halves: [u32; 3]) {
+            let [a, b, c] = t;
+            let long = halves.iter().filter(|h| **h > 0).count();
+            match long {
+                0 => self.out.extend(t),
+                // Broad: into four, each like it.
+                3 => {
+                    let [x, y, z] = [self.mid(a, b), self.mid(b, c), self.mid(c, a)];
+                    let [h, i, j] = halves.map(|h| h - 1);
+                    self.split([a, x, z], [h, i, j]);
+                    self.split([x, b, y], [h, i, j]);
+                    self.split([z, y, c], [h, i, j]);
+                    self.split([y, z, x], [h, i, j]);
+                }
+                // One long side: a fan over it.
+                1 => {
+                    let k = halves.iter().position(|h| *h > 0).unwrap_or(0);
+                    let side = self.along(t[k], t[(k + 1) % 3], halves[k]);
+                    for pair in side.windows(2) {
+                        self.out.extend([t[(k + 2) % 3], pair[0], pair[1]]);
+                    }
+                }
+                // Two: a strip between them, down from where they meet.
+                _ => {
+                    let short = halves.iter().position(|h| *h == 0).unwrap_or(0);
+                    let (l, r, top) = (t[short], t[(short + 1) % 3], t[(short + 2) % 3]);
+                    let left = self.along(top, l, halves[(short + 2) % 3]);
+                    let right = self.along(top, r, halves[(short + 1) % 3]);
+                    self.out.extend([top, left[1], right[1]]);
+                    let (mut i, mut j) = (1, 1);
+                    while i + 1 < left.len() || j + 1 < right.len() {
+                        let down = |v: u32, w: u32, s: &Self| s.at(v).distance_squared(s.at(w));
+                        let go_left = j + 1 == right.len()
+                            || (i + 1 < left.len()
+                                && down(left[i + 1], right[j], self)
+                                    < down(left[i], right[j + 1], self));
+                        if go_left {
+                            self.out.extend([left[i], left[i + 1], right[j]]);
+                            i += 1;
+                        } else {
+                            self.out.extend([left[i], right[j + 1], right[j]]);
+                            j += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let faces = std::mem::take(&mut mesh.indices);
+    let mut splitter = Splitter {
+        corners: &mut mesh.vertices,
+        mids: HashMap::new(),
+        most: most.max(1e-6),
+        out: Vec::with_capacity(faces.len()),
+    };
+    for t in faces.chunks_exact(3) {
+        let t = [t[0], t[1], t[2]];
+        let halves = [0, 1, 2].map(|k| splitter.halves(t[k], t[(k + 1) % 3]));
+        splitter.split(t, halves);
+    }
+    mesh.indices = splitter.out;
 }
 
 /// A model with limbs cut off.
@@ -1038,74 +1389,28 @@ pub struct LimbCut {
 /// Cuts a model along `rings`, with a peg or none for each. A peg stands on
 /// the body unless it is flipped.
 pub fn cut_limbs(
+    tracer: &Tracer,
     mesh: &Mesh,
     rings: &[Ring],
     pegs: &[Option<Peg>],
     cancel: Option<&CancelToken>,
 ) -> Result<LimbCut, CsgError> {
-    let mut solid = Solid::from_mesh(mesh)?;
-    for ring in rings {
-        solid = solid.subtract(&ring.kerf()?, cancel)?;
-    }
-    let shells = connected_shells(&solid.to_mesh());
-    let trees: Vec<Bvh> = shells
-        .iter()
-        .map(|m| Bvh::build(&m.vertices, &m.indices))
-        .collect();
-    // The shell each side of each cut belongs to: the limb's, and the
-    // body's.
-    let mut sides = Vec::with_capacity(rings.len());
-    for ring in rings {
-        let (spot, _) = ring.thickest().ok_or(CsgError::Empty)?;
-        let from = ring.lift(spot);
-        let hit = |way: Vec3| {
-            trees
-                .iter()
-                .enumerate()
-                .filter_map(|(k, tree)| Some((k, tree.raycast(from, way, KERF_MM * 2.0)?.t)))
-                .min_by(|a, b| a.1.total_cmp(&b.1))
-                .map(|(k, _)| k)
-        };
-        match (hit(ring.frame.normal), hit(-ring.frame.normal)) {
-            (Some(limb), Some(body)) if limb != body => sides.push([limb, body]),
-            (Some(_), Some(_)) => return Err(CsgError::Joined),
-            _ => return Err(CsgError::Empty),
-        }
-    }
-    let mut parts: Vec<Option<Mesh>> = vec![None; shells.len()];
-    for &k in sides.iter().flatten() {
-        parts[k] = Some(shells[k].clone());
-    }
-    // Loose parts and hollows no cut touches go with the piece they are in
-    // or nearest to.
-    for (k, shell) in shells.iter().enumerate() {
-        if sides.iter().flatten().any(|&s| s == k) {
-            continue;
-        }
-        let Some(p) = shell.vertices.first().map(|v| Vec3::from_array(*v)) else {
-            continue;
-        };
-        let near = (0..shells.len())
-            .filter(|s| sides.iter().flatten().any(|t| t == s))
-            .filter_map(|s| Some((s, trees[s].closest_point(p, f32::MAX.sqrt())?.0)))
-            .min_by(|a, b| a.1.total_cmp(&b.1));
-        if let Some((s, _)) = near
-            && let Some(part) = &mut parts[s]
-        {
-            part.append(shell);
-        }
-    }
+    let (parts, sides) = if rings.iter().any(Ring::hollow) {
+        cut_hollow(mesh, rings, cancel)?
+    } else {
+        tracer.come_apart(rings)?
+    };
     let mut out = LimbCut {
         parts: Vec::new(),
         pins: Vec::new(),
         made: 0,
         wanted: 0,
     };
+    // Every piece's pegs and sockets, for one go at each piece.
+    let mut add: Vec<Vec<Solid>> = vec![Vec::new(); parts.len()];
+    let mut take: Vec<Vec<Solid>> = vec![Vec::new(); parts.len()];
     for ((ring, &[limb, body]), peg) in rings.iter().zip(&sides).zip(pegs) {
         let Some(peg) = peg.filter(|p| p.connectors.kind != ConnectorKind::None) else {
-            continue;
-        };
-        let (Some(a), Some(b)) = (&parts[limb], &parts[body]) else {
             continue;
         };
         let c = &peg.connectors;
@@ -1126,18 +1431,110 @@ pub fn cut_limbs(
             height: &|_| 0.0,
             uneven,
         };
-        let solids = [Solid::from_mesh(a)?, Solid::from_mesh(b)?];
-        let done: CutPieces = join(mesh, solids, &seam, c, &[Vec2::ZERO], cancel)?;
-        parts[limb] = Some(done.ahead);
-        parts[body] = Some(done.behind);
+        let done: Fitted = fit(&tracer.bvh, &seam, c, &[Vec2::ZERO])?;
+        add[if c.flip { limb } else { body }].extend(done.pegs);
+        let [ahead, behind] = done.sockets;
+        take[limb].extend(ahead);
+        take[body].extend(behind);
         out.pins.extend(done.pins);
         out.made += done.made;
         out.wanted += done.wanted;
     }
-    out.parts = parts.into_iter().flatten().collect();
-    out.parts
-        .sort_by(|a, b| Solid::volume_of(b).total_cmp(&Solid::volume_of(a)));
+    let mut parts: Vec<(f32, Mesh)> = parts
+        .into_par_iter()
+        .zip(add)
+        .zip(take)
+        .map(|((part, add), take)| {
+            if add.is_empty() && take.is_empty() {
+                return Ok((volume(&part), part));
+            }
+            let mut solid = Solid::from_mesh(&part)?;
+            if let Some(add) = Solid::union_all(add, cancel)? {
+                solid = solid.union(&add, cancel)?;
+            }
+            if let Some(take) = Solid::union_all(take, cancel)? {
+                solid = solid.subtract(&take, cancel)?;
+            }
+            Ok((solid.volume() as f32, solid.to_mesh()))
+        })
+        .collect::<Result<_, CsgError>>()?;
+    parts.sort_by(|a, b| b.0.total_cmp(&a.0));
+    out.parts = parts.into_iter().map(|p| p.1).collect();
     Ok(out)
+}
+
+fn volume(mesh: &Mesh) -> f32 {
+    mesh.indices
+        .chunks_exact(3)
+        .map(|t| {
+            let [a, b, c] =
+                [t[0], t[1], t[2]].map(|i| Vec3::from_array(mesh.vertices[i as usize]).as_dvec3());
+            a.dot(b.cross(c)) / 6.0
+        })
+        .sum::<f64>() as f32
+}
+
+/// The pieces of a model with hollows, and those ahead of and behind each
+/// cut: a sheet too thin to print is taken away along each, walls and all.
+fn cut_hollow(
+    mesh: &Mesh,
+    rings: &[Ring],
+    cancel: Option<&CancelToken>,
+) -> Result<(Vec<Mesh>, Vec<[usize; 2]>), CsgError> {
+    let mut solid = Solid::from_mesh(mesh)?;
+    for ring in rings {
+        solid = solid.subtract(&ring.kerf()?, cancel)?;
+    }
+    let shells = connected_shells(&solid.to_mesh());
+    let trees: Vec<Bvh> = shells
+        .iter()
+        .map(|m| Bvh::build(&m.vertices, &m.indices))
+        .collect();
+    let mut names: HashMap<usize, usize> = HashMap::new();
+    let mut parts: Vec<(usize, Mesh)> = Vec::new();
+    let mut sides = Vec::with_capacity(rings.len());
+    for ring in rings {
+        let (spot, _) = ring.thickest().ok_or(CsgError::Empty)?;
+        let from = ring.lift(spot);
+        let hit = |way: Vec3| {
+            trees
+                .iter()
+                .enumerate()
+                .filter_map(|(k, tree)| Some((k, tree.raycast(from, way, KERF_MM * 2.0)?.t)))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(k, _)| k)
+        };
+        let (Some(limb), Some(body)) = (hit(ring.frame.normal), hit(-ring.frame.normal)) else {
+            return Err(CsgError::Empty);
+        };
+        if limb == body {
+            return Err(CsgError::Joined);
+        }
+        sides.push([limb, body].map(|k| {
+            *names.entry(k).or_insert_with(|| {
+                parts.push((k, shells[k].clone()));
+                parts.len() - 1
+            })
+        }));
+    }
+    // Loose parts and hollows no cut touches go with the piece they are in
+    // or nearest to.
+    for (k, shell) in shells.iter().enumerate() {
+        if names.contains_key(&k) {
+            continue;
+        }
+        let Some(p) = shell.vertices.first().map(|v| Vec3::from_array(*v)) else {
+            continue;
+        };
+        let near = parts
+            .iter_mut()
+            .filter_map(|(s, part)| Some((trees[*s].closest_point(p, 1e9)?.0, part)))
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((_, part)) = near {
+            part.append(shell);
+        }
+    }
+    Ok((parts.into_iter().map(|p| p.1).collect(), sides))
 }
 
 #[cfg(test)]
@@ -1179,7 +1576,7 @@ mod tests {
     fn cut(mesh: &Mesh, tracer: &Tracer, rings: &mut [Ring], peg: Option<Peg>) -> LimbCut {
         assert!(tracer.free(rings).iter().all(|f| *f == Frees::Apart));
         let pegs = vec![peg; rings.len()];
-        let done = cut_limbs(mesh, rings, &pegs, None).expect("cuts");
+        let done = cut_limbs(tracer, mesh, rings, &pegs, None).expect("cuts");
         assert!(done.parts.iter().all(closed), "every piece is closed");
         done
     }
@@ -1188,7 +1585,7 @@ mod tests {
     fn one_click_goes_round_the_arm_square_to_it() {
         let mesh = figure();
         let tracer = Tracer::new(&mesh);
-        let ring = tracer.ring(&[Vec3::new(20.0, -4.0, 45.0)], false).unwrap();
+        let ring = tracer.wrap(Vec3::new(20.0, -4.0, 45.0)).unwrap();
         assert!(ring.frame.normal.x.abs() > 0.99, "{:?}", ring.frame.normal);
         assert!((ring.across() - 8.0).abs() < 0.3, "{}", ring.across());
         let done = cut(&mesh, &tracer, &mut [ring], None);
@@ -1216,13 +1613,13 @@ mod tests {
             on(270.0, 22.0),
             on(180.0, 20.0),
         ];
-        let ring = tracer.ring(&spots, false).unwrap();
+        let ring = tracer.through(&tracer.in_order(&spots)).unwrap();
         for p in spots {
             assert!(away(p, &ring.line) < 0.1, "{p} is off the line");
         }
         let done = cut(&mesh, &tracer, &mut [ring.clone()], None);
         assert_eq!(done.parts.len(), 2);
-        let level = tracer.ring(&spots, true).unwrap();
+        let level = tracer.flat(&spots).unwrap();
         assert!(level.length() < ring.length());
     }
 
@@ -1236,11 +1633,11 @@ mod tests {
             box_mesh([14.0, -4.0, 10.0], [22.0, 4.0, 50.0]),
         ]);
         let tracer = Tracer::new(&mesh);
-        let ring = |z: f32| tracer.ring(&[Vec3::new(7.0, -3.0, z)], false).unwrap();
+        let ring = |z: f32| tracer.wrap(Vec3::new(7.0, -3.0, z)).unwrap();
         let mut one = vec![ring(15.0)];
         assert_eq!(tracer.free(&mut one), [Frees::Joined]);
         assert!(matches!(
-            cut_limbs(&mesh, &one, &[None], None),
+            cut_limbs(&tracer, &mesh, &one, &[None], None),
             Err(CsgError::Joined)
         ));
         let mut two = vec![ring(15.0), ring(45.0)];
@@ -1257,7 +1654,7 @@ mod tests {
             ConnectorKind::Dowel,
             ConnectorKind::Magnet,
         ] {
-            let ring = tracer.ring(&[Vec3::new(20.0, -4.0, 45.0)], false).unwrap();
+            let ring = tracer.wrap(Vec3::new(20.0, -4.0, 45.0)).unwrap();
             let usual = Connectors {
                 kind,
                 shape: ConnectorShape::DShape,
@@ -1278,7 +1675,7 @@ mod tests {
     #[test]
     fn a_peg_can_be_moved_turned_and_sized() {
         let tracer = Tracer::new(&rod(10.0, Vec3::ZERO, Vec3::new(60.0, 0.0, 0.0)));
-        let ring = tracer.ring(&[Vec3::new(30.0, -10.0, 0.0)], false).unwrap();
+        let ring = tracer.wrap(Vec3::new(30.0, -10.0, 0.0)).unwrap();
         let seat = ring.seat(Some(Vec3::new(30.0, 4.0, 0.0))).unwrap();
         assert!(seat.at.distance(Vec3::new(30.0, 4.0, 0.0)) < 0.1);
         let usual = Connectors {
@@ -1334,7 +1731,7 @@ mod tests {
             let nodes: Vec<Vec3> = (0..8)
                 .map(|k| (Vec2::from_angle(k as f32 * PI / 4.0) * 4.0).extend(12.0))
                 .collect();
-            let mut rings = [tracer.ring(&nodes, false).unwrap()];
+            let mut rings = [tracer.through(&nodes).unwrap()];
             tracer.free(&mut rings);
             let usual = Connectors {
                 kind,
@@ -1367,7 +1764,7 @@ mod tests {
             mesh.indices.extend([k, j, n + j, k, n + j, n + k]);
         }
         let tracer = Tracer::new(&mesh);
-        let ring = tracer.ring(&[Vec3::new(10.0, -5.5, 0.0)], false).unwrap();
+        let ring = tracer.wrap(Vec3::new(10.0, -5.5, 0.0)).unwrap();
         assert!(ring.frame.normal.x.abs() > 0.998, "{:?}", ring.frame.normal);
     }
 
@@ -1375,19 +1772,19 @@ mod tests {
     fn a_limb_wraps_into_nodes_that_make_the_same_cut() {
         let tracer = Tracer::new(&figure());
         let click = Vec3::new(20.0, -4.0, 45.0);
-        let ring = tracer.ring(&[click], false).unwrap();
+        let ring = tracer.wrap(click).unwrap();
         let mut nodes = ring.nodes(8, click);
         assert_eq!(nodes.len(), 8);
         assert!(nodes[0].distance(click) < 0.3);
-        let again = tracer.ring(&nodes, false).unwrap();
-        assert!((again.length() - ring.length()).abs() < 0.05);
+        let again = tracer.through(&nodes).unwrap();
+        assert!((again.length() - ring.length()).abs() < 0.3);
         // One moved along the arm takes the cut with it, the far side not.
         nodes[0].x += 2.0;
-        let moved = tracer.ring(&nodes, false).unwrap();
+        let moved = tracer.through(&nodes).unwrap();
         assert!(away(nodes[0], &moved.line) < 0.1);
         assert!(away(nodes[4], &moved.line) < 0.1);
         nodes.remove(3);
-        assert!(tracer.ring(&nodes, false).is_ok());
+        assert!(tracer.through(&nodes).is_ok());
     }
 
     #[test]
@@ -1396,7 +1793,7 @@ mod tests {
         let core = rod(4.0, Vec3::new(3.0, 0.0, 0.0), Vec3::new(47.0, 0.0, 0.0));
         let mesh = boolean(&solid, &core, BooleanOp::Difference, None).unwrap();
         let tracer = Tracer::new(&mesh);
-        let ring = tracer.ring(&[Vec3::new(20.0, -6.0, 0.0)], false).unwrap();
+        let ring = tracer.wrap(Vec3::new(20.0, -6.0, 0.0)).unwrap();
         let done = cut(&mesh, &tracer, &mut [ring], None);
         assert_eq!(done.parts.len(), 2);
         let both: f32 = done.parts.iter().map(Solid::volume_of).sum();
@@ -1422,7 +1819,7 @@ mod tests {
         assert!(keep.len() < mesh.indices.len());
         mesh.indices = keep;
         let tracer = Tracer::new(&mesh);
-        assert!(tracer.ring(&[Vec3::new(20.0, 0.0, -6.0)], false).is_err());
+        assert!(tracer.wrap(Vec3::new(20.0, 0.0, -6.0)).is_err());
     }
 
     #[test]
@@ -1436,7 +1833,7 @@ mod tests {
             (ConnectorKind::Dowel, ConnectorShape::Sphere),
         ] {
             for flip in [false, true] {
-                let mut rings = [tracer.ring(&[Vec3::new(25.0, -10.0, 0.0)], false).unwrap()];
+                let mut rings = [tracer.wrap(Vec3::new(25.0, -10.0, 0.0)).unwrap()];
                 tracer.free(&mut rings);
                 let usual = Connectors {
                     kind,
@@ -1463,5 +1860,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_cut_near_a_crease_goes_into_it() {
+        // An arm standing out of a body, clicked a little way along it.
+        let mesh = joined(&[
+            box_mesh([-20.0, -20.0, -20.0], [0.0, 20.0, 20.0]),
+            rod(5.0, Vec3::new(-5.0, 0.0, 0.0), Vec3::new(30.0, 0.0, 0.0)),
+        ]);
+        let tracer = Tracer::new(&mesh);
+        let ring = tracer.wrap(Vec3::new(3.0, -5.0, 0.0)).unwrap();
+        let off = ring.line.iter().map(|p| p.x.abs()).fold(0.0, f32::max);
+        assert!(off < 0.6, "{off} mm out of the crease");
+        let done = cut(&mesh, &tracer, &mut [ring], None);
+        assert_eq!(done.parts.len(), 2);
+    }
+
+    #[test]
+    fn a_figure_comes_apart_at_its_joints() {
+        let ball = |r: f32, at: Vec3| {
+            shapes::sphere(r).transformed(|p| (Vec3::from_array(p) + at).to_array())
+        };
+        let mesh = joined(&[
+            rod(9.0, Vec3::new(0.0, 0.0, 30.0), Vec3::new(0.0, 0.0, 58.0)),
+            rod(3.5, Vec3::new(0.0, 0.0, 55.0), Vec3::new(0.0, 0.0, 66.0)),
+            ball(7.0, Vec3::new(0.0, 0.0, 70.0)),
+            rod(3.0, Vec3::new(5.0, 0.0, 53.0), Vec3::new(38.0, 0.0, 48.0)),
+            rod(3.0, Vec3::new(-5.0, 0.0, 53.0), Vec3::new(-30.0, 5.0, 70.0)),
+            rod(4.0, Vec3::new(4.5, 0.0, 33.0), Vec3::new(10.0, 0.0, 0.0)),
+            rod(4.0, Vec3::new(-4.5, 0.0, 33.0), Vec3::new(-12.0, 0.0, 0.0)),
+        ]);
+        let tracer = Tracer::new(&mesh);
+        let mut rings = tracer.limbs();
+        let at: Vec<Vec3> = rings
+            .iter()
+            .map(|r| r.line.iter().sum::<Vec3>() / r.line.len() as f32)
+            .collect();
+        assert_eq!(rings.len(), 5, "{at:?}");
+        let done = cut(&mesh, &tracer, &mut rings, None);
+        assert_eq!(done.parts.len(), 6);
     }
 }

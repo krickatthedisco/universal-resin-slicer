@@ -683,17 +683,28 @@ pub(super) struct Seam<'a> {
     pub uneven: f32,
 }
 
-/// Fits connectors between two pieces that are cut apart: the one ahead of
-/// the cut and the one behind it. At `spots`, or spread evenly over the cut
-/// when there are none.
-pub(super) fn join(
-    mesh: &Mesh,
-    [mut ahead, mut behind]: [Solid; 2],
+/// Connectors worked out for a cut: what to add to its pieces and what to
+/// take away.
+#[derive(Default)]
+pub(super) struct Fitted {
+    /// For the piece behind the cut, or the one ahead when flipped.
+    pub pegs: Vec<Solid>,
+    /// For the piece ahead, and for the one behind.
+    pub sockets: [Vec<Solid>; 2],
+    pub pins: Vec<Mesh>,
+    pub made: usize,
+    pub wanted: usize,
+    pub shorter: usize,
+}
+
+/// Fits connectors across a cut through the model in `bvh`. At `spots`, or
+/// spread evenly over the cut when there are none.
+pub(super) fn fit(
+    bvh: &Bvh,
     seam: &Seam,
     connectors: &Connectors,
     spots: &[Vec2],
-    cancel: Option<&CancelToken>,
-) -> Result<CutPieces, CsgError> {
+) -> Result<Fitted, CsgError> {
     let c = connectors.sanitized();
     let frame = seam.frame;
     let wanted = match c.kind {
@@ -701,9 +712,10 @@ pub(super) fn join(
         _ if !spots.is_empty() => spots.len(),
         _ => c.count,
     };
-    let mut pins = Vec::new();
-    let mut pegged = [false; 2];
-    let (mut made, mut shorter) = (0, 0);
+    let mut out = Fitted {
+        wanted,
+        ..Fitted::default()
+    };
     if wanted > 0 {
         let flat = if spots.is_empty() {
             c.spread(seam.segments)
@@ -714,12 +726,11 @@ pub(super) fn join(
             .into_iter()
             .map(|p| p.extend((seam.height)(p)))
             .collect();
-        let bvh = Bvh::build(&mesh.vertices, &mesh.indices);
         let long = match c.kind {
             ConnectorKind::Dowel => c.depth_mm * 0.5,
             _ => c.depth_mm,
         };
-        let keeps = |spot: Vec3| c.kept(&bvh, frame, spot);
+        let keeps = |spot: Vec3| c.kept(bvh, frame, spot);
         let mut fitted: Vec<(Vec3, f32)> = spots
             .iter()
             .filter_map(|&spot| keeps(spot).map(|part| (spot, part)))
@@ -740,12 +751,9 @@ pub(super) fn join(
             let levels: Levels = levels.iter().map(|&(z, h)| (z + spot.z, h)).collect();
             Ok(loft(c.shape, Vec2::new(spot.x, spot.y), &levels, grow)?.transformed(frame))
         };
-        let mut pegs = Vec::new();
-        let mut sockets_ahead = Vec::new();
-        let mut sockets_behind = Vec::new();
         for &(spot, part) in &fitted {
             let long = long * part;
-            shorter += usize::from(part < 1.0);
+            out.shorter += usize::from(part < 1.0);
             let peg = c.profile(long, false, 0.0);
             let socket = rooted(&c.profile(long, true, 0.0), root);
             match c.kind {
@@ -756,54 +764,75 @@ pub(super) fn join(
                         peg = mirrored(&peg);
                     }
                     let solid = c.split_fingers(loft(c.shape, at, &peg, 0.0)?, at, &peg)?;
-                    pegs.push(
+                    out.pegs.push(
                         solid
                             .moved(KVec3::new(0.0, 0.0, f64::from(spot.z)))
                             .transformed(frame),
                     );
                     if c.flip {
-                        sockets_behind.push(place(&mirrored(&socket), c.clearance_mm, spot)?);
+                        out.sockets[1].push(place(&mirrored(&socket), c.clearance_mm, spot)?);
                     } else {
-                        sockets_ahead.push(place(&socket, c.clearance_mm, spot)?);
+                        out.sockets[0].push(place(&socket, c.clearance_mm, spot)?);
                     }
                 }
                 ConnectorKind::Dowel | ConnectorKind::Magnet => {
-                    sockets_ahead.push(place(&socket, c.clearance_mm, spot)?);
-                    sockets_behind.push(place(&mirrored(&socket), c.clearance_mm, spot)?);
+                    out.sockets[0].push(place(&socket, c.clearance_mm, spot)?);
+                    out.sockets[1].push(place(&mirrored(&socket), c.clearance_mm, spot)?);
                     if c.kind == ConnectorKind::Dowel {
                         let levels = both_sides(&peg);
                         let body = loft(c.shape, Vec2::ZERO, &levels, 0.0)?;
                         let pin = c.split_fingers(body, Vec2::ZERO, &levels)?;
-                        pins.push(pin.moved(KVec3::new(0.0, 0.0, f64::from(long))).to_mesh());
+                        out.pins
+                            .push(pin.moved(KVec3::new(0.0, 0.0, f64::from(long))).to_mesh());
                     }
                 }
                 ConnectorKind::None => {}
             }
         }
-        if let Some(pegs) = Solid::union_all(pegs, cancel)? {
-            if c.flip {
-                ahead = ahead.union(&pegs, cancel)?;
-            } else {
-                behind = behind.union(&pegs, cancel)?;
-            }
-            pegged[usize::from(!c.flip)] = true;
+        out.made = fitted.len();
+    }
+    Ok(out)
+}
+
+/// Fits connectors between two pieces that are cut apart: the one ahead of
+/// the cut and the one behind it.
+fn join(
+    mesh: &Mesh,
+    [mut ahead, mut behind]: [Solid; 2],
+    seam: &Seam,
+    connectors: &Connectors,
+    spots: &[Vec2],
+    cancel: Option<&CancelToken>,
+) -> Result<CutPieces, CsgError> {
+    let mut done = Fitted::default();
+    if connectors.kind != ConnectorKind::None {
+        let bvh = Bvh::build(&mesh.vertices, &mesh.indices);
+        done = fit(&bvh, seam, connectors, spots)?;
+    }
+    let mut pegged = [false; 2];
+    if let Some(pegs) = Solid::union_all(done.pegs, cancel)? {
+        if connectors.flip {
+            ahead = ahead.union(&pegs, cancel)?;
+        } else {
+            behind = behind.union(&pegs, cancel)?;
         }
-        if let Some(sockets) = Solid::union_all(sockets_ahead, cancel)? {
-            ahead = ahead.subtract(&sockets, cancel)?;
-        }
-        if let Some(sockets) = Solid::union_all(sockets_behind, cancel)? {
-            behind = behind.subtract(&sockets, cancel)?;
-        }
-        made = fitted.len();
+        pegged[usize::from(!connectors.flip)] = true;
+    }
+    let [sockets_ahead, sockets_behind] = done.sockets;
+    if let Some(sockets) = Solid::union_all(sockets_ahead, cancel)? {
+        ahead = ahead.subtract(&sockets, cancel)?;
+    }
+    if let Some(sockets) = Solid::union_all(sockets_behind, cancel)? {
+        behind = behind.subtract(&sockets, cancel)?;
     }
     Ok(CutPieces {
         ahead: ahead.to_mesh(),
         behind: behind.to_mesh(),
-        pins,
+        pins: done.pins,
         pegged,
-        made,
-        wanted,
-        shorter,
+        made: done.made,
+        wanted: done.wanted,
+        shorter: done.shorter,
     })
 }
 

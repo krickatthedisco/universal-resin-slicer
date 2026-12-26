@@ -2800,6 +2800,9 @@ impl AmberApp {
         if paste && let Some(copied) = self.clipboard.clone() {
             self.paste_models(&copied);
         }
+        if ringing && !slice_now && ctx.input(|i| i.key_pressed(Key::Enter)) {
+            self.preview_nodes();
+        }
         if delete && !(ringing && self.delete_node()) {
             self.delete_selected();
         }
@@ -11673,7 +11676,7 @@ impl AmberApp {
                 }
             }
             Tool::Text | Tool::Svg => self.click_text(origin, dir),
-            Tool::Cut if self.ringing() => self.limb_click(response, origin, dir),
+            Tool::Cut if self.ringing() => self.limb_click(response),
             Tool::Cut => self.cut_click(origin, dir),
             Tool::Drill => self.drill_click(origin, dir),
             Tool::LayFlat => self.lay_flat_click(origin, dir),
