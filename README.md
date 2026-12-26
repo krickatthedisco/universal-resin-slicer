@@ -59,16 +59,20 @@ one with plenty of memory. There is no command line there.
 
 ### Updates
 
-Amber keeps itself up to date on Windows, macOS and Linux. Once a day it asks
-GitHub whether there is a new version, fetches it while you work and has it
-ready the next time Amber opens. Nothing about you or your models is sent.
+When Amber opens it asks GitHub whether there is a new version, and offers to
+install it. Nothing is downloaded or installed until you click **Install**,
+and nothing about you or your models is sent. **Later** asks again next time,
+and **Skip this one** waits for the version after it.
 
-A new version is put in place only after it matches the checksum GitHub gives
-for it and has opened its window on your computer. The one before is kept.
-**Help › Updates** goes back to it, looks for a new version at any time, and
-sets whether Amber installs new versions, only tells you, or does neither.
-`amber update` does the same from the command line. On Android it says when
-there is one to download.
+**Help › Updates** has the choice between being asked, installing new versions
+without asking, and not looking at all. It also goes back to the version you
+had before, which Amber keeps. A new version takes the old one's place only
+after it matches the checksum GitHub gives for it and has opened its window on
+your computer.
+
+This works on Windows, macOS and Linux, and as `amber update` from the command
+line. On Android, get new versions from the
+[download page](https://github.com/krickatthedisco/universal-resin-slicer/releases/latest).
 
 ## A first print
 

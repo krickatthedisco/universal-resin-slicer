@@ -1,5 +1,6 @@
-//! New versions in the window: the daily look, the strip that says one is
-//! ready, and Help › Updates.
+//! New versions in the window: the look when Amber opens, the strip that asks
+//! about one, and Help › Updates. Nothing is fetched or installed until the
+//! person says so, there or once for all.
 
 use super::*;
 use crate::update::{self, Memory, Mode, Newer, Progress, Version};
@@ -34,7 +35,7 @@ pub(super) struct Updates {
     /// The look now under way is Amber's own, not a person's: trouble with
     /// it is kept quiet.
     by_itself: bool,
-    /// The daily look has been thought about.
+    /// The look when Amber opens has been thought about.
     begun: bool,
     /// The strip was sent away.
     hidden: bool,
@@ -92,7 +93,7 @@ impl Updates {
         });
     }
 
-    /// The daily look, and what came of the job under way. Returns what the
+    /// The look when Amber opens, and what came of the job under way. Returns what the
     /// status bar should say, if anything.
     fn poll(&mut self, ctx: &egui::Context) -> Option<String> {
         if !self.begun {
@@ -103,12 +104,13 @@ impl Updates {
             let driven = false;
             if !driven || update::on_trial() {
                 std::thread::spawn(update::tidy);
-                if self.memory.due() && !cfg!(test) {
+                if self.memory.mode != Mode::Off && !cfg!(test) {
                     self.look(ctx, true);
                 }
             }
         }
-        let (receive, _) = self.job.as_ref()?;
+        let (receive, progress) = self.job.as_ref()?;
+        let stopped = progress.stop.load(std::sync::atomic::Ordering::Relaxed);
         let told = match receive.try_recv() {
             Ok(told) => told,
             Err(TryRecvError::Empty) => {
@@ -132,7 +134,6 @@ impl Updates {
                 let mode = self.memory.mode;
                 self.memory = Memory::load();
                 self.memory.mode = mode;
-                self.memory.mark_checked();
                 self.newer.clone_from(&found);
                 let Some(newer) = found else {
                     self.state = State::Newest;
@@ -165,11 +166,14 @@ impl Updates {
                 let mode = self.memory.mode;
                 self.memory = Memory::load();
                 self.memory.mode = mode;
-                self.state = State::Trouble(why);
+                self.state = match &self.newer {
+                    Some(newer) if stopped => State::Found(newer.clone()),
+                    _ => State::Trouble(why),
+                };
                 None
             }
             Told::Back(version, Ok(())) => {
-                // Not to be put straight back by the next daily look.
+                // Not to be offered again at the next start.
                 self.memory = Memory::load();
                 self.memory.skip = crate::VERSION.into();
                 self.memory.save();
@@ -189,7 +193,10 @@ impl Updates {
             && match &self.state {
                 State::Ready(_) => true,
                 State::Found(_) => !self.open,
-                State::Trouble(_) => self.by_itself && self.newer.is_some() && !self.open,
+                // One Amber was told to install by itself is no bother until
+                // it is ready.
+                State::Fetching(_) => !self.by_itself && !self.open,
+                State::Trouble(_) => self.newer.is_some() && !self.open,
                 _ => false,
             }
     }
@@ -242,21 +249,24 @@ impl AmberApp {
                         }
                     }
                     State::Found(newer) => {
-                        ui.label(format!("Amber {} is out", newer.version));
+                        ui.label(if newer.installs() {
+                            format!("Amber {} is out · install it?", newer.version)
+                        } else {
+                            format!("Amber {} is out", newer.version)
+                        });
                         self.get_button(ui, &newer);
-                        if ui
-                            .button("Skip this one")
-                            .on_hover_text("Say nothing more until the version after it")
-                            .clicked()
-                        {
-                            self.updates.memory.skip = newer.version.to_string();
-                            self.updates.memory.save();
-                            self.updates.state = State::Quiet;
-                        }
+                    }
+                    State::Fetching(version) => {
+                        self.fetching_ui(ui, version);
+                        return;
                     }
                     State::Trouble(why) => {
-                        if let Some(newer) = &self.updates.newer {
+                        if let Some(newer) = self.updates.newer.clone() {
                             ui.label(format!("Amber {} is out · {why}", newer.version));
+                            if newer.installs() && ui.button("Try again").clicked() {
+                                self.updates.by_itself = false;
+                                self.updates.install(&ctx, newer);
+                            }
                         }
                         ui.hyperlink_to("Download page", update::PAGE);
                     }
@@ -265,8 +275,22 @@ impl AmberApp {
                 if self.updates.newer.is_some() && ui.button("What's new").clicked() {
                     self.updates.open = true;
                 }
-                if ui.button("Later").clicked() {
+                if ui
+                    .button("Later")
+                    .on_hover_text("Ask again the next time Amber opens")
+                    .clicked()
+                {
                     self.updates.hidden = true;
+                }
+                if let State::Found(newer) = &self.updates.state
+                    && ui
+                        .button("Skip this one")
+                        .on_hover_text("Say nothing more until the version after it")
+                        .clicked()
+                {
+                    self.updates.memory.skip = newer.version.to_string();
+                    self.updates.memory.save();
+                    self.updates.state = State::Quiet;
                 }
             });
         });
@@ -274,7 +298,15 @@ impl AmberApp {
 
     fn get_button(&mut self, ui: &mut egui::Ui, newer: &Newer) {
         if newer.installs() {
-            if ui.button("Install").clicked() {
+            let install = egui::Button::new(
+                egui::RichText::new("Install").color(ui.visuals().selection.stroke.color),
+            )
+            .fill(ui.visuals().selection.bg_fill);
+            if ui
+                .add(install)
+                .on_hover_text("Fetched while you work · you choose when to restart")
+                .clicked()
+            {
                 let ctx = ui.ctx().clone();
                 self.updates.by_itself = false;
                 self.updates.install(&ctx, newer.clone());
@@ -314,19 +346,23 @@ impl AmberApp {
                     .show(ui, |ui| ui.label(&newer.notes));
             }
             ui.separator();
-            ui.label("When there is a new version");
+            ui.label("When Amber opens and there is a new version");
             let before = self.updates.memory.mode;
             for (mode, name, hint) in [
                 (
+                    Mode::Ask,
+                    "Ask me",
+                    "Nothing is fetched or installed until you say so",
+                ),
+                (
                     Mode::Auto,
-                    "Install it",
+                    "Install it without asking",
                     "Fetched while you work, and there the next time Amber opens",
                 ),
-                (Mode::Ask, "Tell me", "Nothing is fetched until you say so"),
                 (
                     Mode::Off,
-                    "Do nothing",
-                    "Amber never looks for one by itself",
+                    "Do not look",
+                    "Amber looks only when you ask it to, here",
                 ),
             ] {
                 ui.radio_value(&mut self.updates.memory.mode, mode, name)
@@ -335,9 +371,34 @@ impl AmberApp {
             if self.updates.memory.mode != before {
                 self.updates.memory.save();
             }
-            ui.weak("Amber asks GitHub once a day · nothing about you or your models is sent");
+            ui.weak("Amber asks GitHub when it opens · nothing about you or your models is sent");
         });
         self.updates.open = open;
+    }
+
+    /// How far the version being installed is, and a way to stop it.
+    fn fetching_ui(&self, ui: &mut egui::Ui, version: Version) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some((_, progress)) = &self.updates.job else {
+            return;
+        };
+        let (done, total) = (progress.done.load(Relaxed), progress.total.load(Relaxed));
+        if done < total {
+            ui.label(format!("Fetching Amber {version}"));
+            ui.add(
+                egui::ProgressBar::new(done as f32 / total as f32)
+                    .desired_width(220.0)
+                    .text(format!("{} of {} MB", done >> 20, total >> 20)),
+            );
+            if ui.button("Stop").clicked() {
+                progress.stop.store(true, Relaxed);
+            }
+        } else {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(format!("Trying out Amber {version}"));
+            });
+        }
     }
 
     fn updates_state(&mut self, ui: &mut egui::Ui) {
@@ -361,34 +422,7 @@ impl AmberApp {
                     self.get_button(ui, &newer);
                 });
             }
-            State::Fetching(version) => {
-                let (done, total) = self.updates.job.as_ref().map_or((0, 0), |(_, p)| {
-                    use std::sync::atomic::Ordering::Relaxed;
-                    (p.done.load(Relaxed), p.total.load(Relaxed))
-                });
-                if total > 0 && done < total {
-                    ui.label(format!("Fetching Amber {version}"));
-                    ui.add(
-                        egui::ProgressBar::new(done as f32 / total as f32).text(format!(
-                            "{} of {} MB",
-                            done >> 20,
-                            total >> 20
-                        )),
-                    );
-                } else {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(format!("Trying out Amber {version}"));
-                    });
-                }
-                if ui.button("Stop").clicked()
-                    && let Some((_, progress)) = &self.updates.job
-                {
-                    progress
-                        .stop
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
+            State::Fetching(version) => self.fetching_ui(ui, version),
             State::Ready(version) => {
                 ui.label(format!("Amber {version} is ready and opens next time"));
                 if ui

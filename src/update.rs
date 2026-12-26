@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 const LATEST: &str =
     "https://api.github.com/repos/krickatthedisco/universal-resin-slicer/releases/latest";
@@ -32,8 +32,6 @@ const TRIAL: &str = "AMBER_UPDATES_FROM";
 /// itself, and whether to do without a window, on a computer that shows none.
 const TRIAL_AS: &str = "AMBER_UPDATES_AS";
 const TRIAL_BLIND: &str = "AMBER_UPDATES_BLIND";
-/// How long after one look for a new version the next one is due.
-const EVERY: Duration = Duration::from_secs(20 * 60 * 60);
 /// The most a download may hold: several times what Amber does.
 const MOST_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -72,15 +70,15 @@ impl fmt::Display for Version {
     }
 }
 
-/// What to do about new versions.
+/// What to do about a new version when Amber opens.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
-    /// Install them.
+    /// Say there is one, and leave it to the person.
     #[default]
-    Auto,
-    /// Say there is one.
     Ask,
+    /// Install it, for people who chose that.
+    Auto,
     /// Never look.
     Off,
 }
@@ -90,8 +88,6 @@ pub enum Mode {
 #[serde(default)]
 pub struct Memory {
     pub mode: Mode,
-    /// When a look for a new version last got an answer, in seconds since 1970.
-    pub checked: u64,
     /// A version the person went back from or does not want.
     pub skip: String,
     /// The version kept to go back to.
@@ -121,26 +117,10 @@ impl Memory {
         }
     }
 
-    pub fn mark_checked(&mut self) {
-        self.checked = now();
-        self.save();
-    }
-
-    /// Time to look again by itself.
-    pub fn due(&self) -> bool {
-        self.mode != Mode::Off && now().abs_diff(self.checked) >= EVERY.as_secs()
-    }
-
     /// The version kept to go back to, if its program is still there.
     pub fn kept(&self) -> Option<Version> {
         Version::parse(&self.previous).filter(|_| kept_program().is_some_and(|p| p.exists()))
     }
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 /// A version newer than this one.
@@ -339,7 +319,7 @@ pub fn install(newer: &Newer, progress: &Progress) -> Result<(), String> {
     }
     let work = Workplace::beside(&home)?;
     let packed = work.dir.join("download");
-    fetch(file, &packed, progress)?;
+    fetch(file, &packed, progress, source().schemes)?;
     let fresh = unpack(&packed, &work, &home)?;
     let _ = std::fs::remove_file(&packed);
     progress.check()?;
@@ -370,7 +350,7 @@ fn replace(home: &Path, fresh: &Path, version: Version, work: &Workplace) -> Res
         opens_window(&program)
     });
     if let Err(unfit) = fit {
-        // Not to be fetched again every day, only to fail the same way.
+        // Not to be offered again at every start, only to fail the same way.
         let mut memory = Memory::load();
         memory.skip = version.to_string();
         memory.save();
@@ -590,10 +570,10 @@ fn copy_program(from: &Path, to: &Path) -> Result<(), String> {
 }
 
 /// Downloads a file and holds it to its size and checksum.
-fn fetch(file: &File, to: &Path, progress: &Progress) -> Result<(), String> {
+fn fetch(file: &File, to: &Path, progress: &Progress, schemes: &str) -> Result<(), String> {
     progress.done.store(0, Ordering::Relaxed);
     progress.total.store(file.size, Ordering::Relaxed);
-    let mut child = curl(source().schemes)
+    let mut child = curl(schemes)
         .args(["--speed-limit", "500", "--speed-time", "60"])
         .args(["--max-filesize", &file.size.to_string()])
         .arg("--output")
@@ -846,7 +826,7 @@ pub fn command(args: &[String]) -> anyhow::Result<()> {
             let mut memory = Memory::load();
             memory.skip = left.to_string();
             memory.save();
-            println!("Amber is back at {version} · it will not install {left} by itself again");
+            println!("Amber is back at {version} · it will not offer {left} again");
         }
         ref rest @ ([] | ["--check"]) => {
             let Some(newer) = check().map_err(fail)? else {
@@ -946,19 +926,87 @@ mod tests {
     }
 
     #[test]
-    fn looks_once_a_day_unless_told_not_to() {
-        let mut memory = Memory::default();
-        assert!(memory.due());
-        memory.checked = now() - 60;
-        assert!(!memory.due());
-        memory.checked = now() - EVERY.as_secs();
-        assert!(memory.due());
-        // A clock that was set back does not stop it for good.
-        memory.checked = now() + 90 * 24 * 60 * 60;
-        assert!(memory.due());
-        memory.mode = Mode::Off;
-        assert!(!memory.due());
-        let old: Memory = serde_json::from_str("{}").unwrap();
-        assert_eq!(old.mode, Mode::Auto);
+    fn a_download_is_held_to_its_checksum_and_can_be_stopped() {
+        // A server that gives the file at once, or drips it for a minute.
+        let body: Vec<u8> = (0..600_000u32).map(|i| (i * 7) as u8).collect();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sent = body.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let sent = sent.clone();
+                std::thread::spawn(move || {
+                    let mut stream = stream;
+                    let mut asked = [0; 2048];
+                    let n = stream.read(&mut asked).unwrap_or(0);
+                    let slow = asked[..n].starts_with(b"GET /slow");
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                        sent.len()
+                    );
+                    for part in sent.chunks(if slow { 1000 } else { sent.len() }) {
+                        if stream.write_all(part).is_err() {
+                            return;
+                        }
+                        if slow {
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                });
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("amber-fetch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let to = dir.join("download");
+        let sha256: String = Sha256::digest(&body)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let file = |path: &str, sha256: &str, size: u64| File {
+            url: format!("http://127.0.0.1:{port}/{path}"),
+            size,
+            sha256: sha256.into(),
+        };
+        let size = body.len() as u64;
+        let progress = Progress::default();
+        fetch(&file("x", &sha256, size), &to, &progress, "=http").unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), body);
+        assert_eq!(progress.done.load(Ordering::Relaxed), size);
+        let bad = "ab".repeat(32);
+        let why = fetch(&file("x", &bad, size), &to, &progress, "=http").unwrap_err();
+        assert!(why.contains("checksum"), "{why}");
+        assert!(fetch(&file("x", &sha256, size - 1), &to, &progress, "=http").is_err());
+        // Only HTTPS outside a trial.
+        assert!(fetch(&file("x", &sha256, size), &to, &progress, "=https").is_err());
+        // Stopped partway.
+        let progress = std::sync::Arc::new(Progress::default());
+        let stopper = std::sync::Arc::clone(&progress);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(700));
+            stopper.stop.store(true, Ordering::Relaxed);
+        });
+        let begun = Instant::now();
+        let why = fetch(&file("slow", &sha256, size), &to, &progress, "=http").unwrap_err();
+        assert_eq!(why, "Stopped");
+        assert!(begun.elapsed() < Duration::from_secs(10));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nothing_is_installed_unless_someone_chose_that() {
+        assert_eq!(Memory::default().mode, Mode::Ask);
+        // A file from another version, or one that lost its choice.
+        let read = |raw: &str| serde_json::from_str::<Memory>(raw).unwrap_or_default();
+        for raw in [
+            "{}",
+            "not json",
+            r#"{"skip":"0.6.11"}"#,
+            r#"{"mode":"later"}"#,
+        ] {
+            assert_eq!(read(raw).mode, Mode::Ask, "{raw}");
+        }
+        assert_eq!(read(r#"{"mode":"auto"}"#).mode, Mode::Auto);
+        assert_eq!(read(r#"{"mode":"off"}"#).mode, Mode::Off);
     }
 }

@@ -4,9 +4,9 @@
 
 ### Features
 
-- **Updates.** Amber finds and installs new versions by itself, and can go back
-  to the one before. Help › Updates sets whether it installs them, only tells
-  you, or does neither.
+- **Updates.** Amber looks for a new version when it opens and asks before
+  installing it. Help › Updates can go back to the version before, install new
+  ones without asking, or stop looking.
 - **Fins by hand.** Click along the edge of a wing, a blade or a cape and a
   thin wall stands under it. It follows the edge between clicks, and your
   other supports stay as they are.
