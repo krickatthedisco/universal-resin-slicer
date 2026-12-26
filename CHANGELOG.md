@@ -18,8 +18,8 @@
 - **Undo.** Filling the plate or making copies is one step. Hollow settings
   can be undone, and limb cut nodes redone. Undo goes back 100 steps.
 - **Safety.** A printer's UV light goes off if you stop it or close Amber.
-  Damaged or hostile files, cameras and printers can no longer crash Amber or
-  fill its memory.
+  Damaged or hostile files and network replies are refused instead of filling
+  its memory.
 - **Accessibility.** Buttons and fields have names for screen readers.
 - Colour pages for light boxes line up with the print.
 - Shrink compensation takes drain holes and supports along.
